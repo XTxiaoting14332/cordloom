@@ -1,0 +1,782 @@
+package node
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"cordloom/internal/approval"
+	"cordloom/internal/runtime"
+	"cordloom/internal/store"
+	"cordloom/internal/workspace"
+	"github.com/gorilla/websocket"
+)
+
+const (
+	wsPingInterval   = 20 * time.Second
+	wsReadTimeout    = 65 * time.Second
+	wsWriteTimeout   = 15 * time.Second
+	wsMaxMessageSize = 32 * 1024 * 1024 // 32MB to accommodate attachment transfer
+)
+
+var wsUpgrader = websocket.Upgrader{
+	ReadBufferSize:  8192,
+	WriteBufferSize: 8192,
+	CheckOrigin:     func(_ *http.Request) bool { return true },
+}
+
+// Manager is the Hub-side registry of local and remote execution nodes.
+type Manager struct {
+	local        *LocalNode
+	coord        *approval.Coordinator
+	workerToken  string
+	workerTokens map[string]string // node_id -> dedicated token
+	logger       *slog.Logger
+
+	connSeq atomic.Int64
+	reqSeq  atomic.Int64
+
+	mu           sync.RWMutex
+	remote       map[string]*RemoteNode
+	known        map[string]NodeInfo
+	onNodeOnline func(nodeID string)
+}
+
+// NewManager creates a Hub node manager with the local node pre-registered and a shared worker token.
+func NewManager(local *LocalNode, coord *approval.Coordinator, workerToken string, logger *slog.Logger) *Manager {
+	return NewManagerWithAuth(local, coord, workerToken, nil, logger)
+}
+
+// NewManagerWithAuth creates a Hub node manager with optional per-node worker_tokens and a fallback shared token.
+func NewManagerWithAuth(local *LocalNode, coord *approval.Coordinator, workerToken string, workerTokens map[string]string, logger *slog.Logger) *Manager {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	tokens := make(map[string]string, len(workerTokens))
+	for nid, tok := range workerTokens {
+		nid = strings.TrimSpace(nid)
+		tok = strings.TrimSpace(tok)
+		if nid != "" && tok != "" {
+			tokens[nid] = tok
+		}
+	}
+	return &Manager{
+		local:        local,
+		coord:        coord,
+		workerToken:  strings.TrimSpace(workerToken),
+		workerTokens: tokens,
+		logger:       logger,
+		remote:       make(map[string]*RemoteNode),
+		known:        make(map[string]NodeInfo),
+	}
+}
+
+// SetOnNodeOnline registers a callback invoked asynchronously when a remote worker completes registration.
+func (m *Manager) SetOnNodeOnline(fn func(nodeID string)) {
+	m.mu.Lock()
+	m.onNodeOnline = fn
+	m.mu.Unlock()
+}
+
+// FlushPendingCleanups replays deferred workspace cleanups queued while nodeID was offline.
+func (m *Manager) FlushPendingCleanups(ctx context.Context, st *store.Store, nodeID string) {
+	if m == nil || st == nil {
+		return
+	}
+	nid := strings.TrimSpace(nodeID)
+	if nid == "" {
+		return
+	}
+	items, err := st.ListPendingCleanupsByNode(ctx, nid)
+	if err != nil {
+		m.logger.Warn("list pending cleanups failed", "component", "node", "node_id", nid, "err", err)
+		return
+	}
+	for _, c := range items {
+		exec, err := m.Get(nid)
+		if err != nil {
+			m.logger.Debug("stopping cleanup flush; node offline", "component", "node", "node_id", nid, "err", err)
+			return
+		}
+		if err := exec.CleanupWorkspace(ctx, c.WorkspacePath, c.WorkspaceType); err != nil {
+			m.logger.Warn("deferred workspace cleanup failed",
+				"component", "node",
+				"cleanup_id", c.ID,
+				"thread_id", c.ThreadID,
+				"node_id", nid,
+				"path", c.WorkspacePath,
+				"err", err,
+			)
+			_ = st.MarkPendingCleanupError(ctx, c.ID, err.Error())
+			continue
+		}
+		_ = st.DeletePendingCleanup(ctx, c.ID)
+		m.logger.Info("deferred workspace cleanup completed",
+			"component", "node",
+			"cleanup_id", c.ID,
+			"thread_id", c.ThreadID,
+			"node_id", nid,
+			"path", c.WorkspacePath,
+		)
+	}
+}
+
+// Local returns the local Hub executor.
+func (m *Manager) Local() *LocalNode {
+	return m.local
+}
+
+// Get resolves an Executor by nodeID (empty or "local" returns the local Hub node).
+func (m *Manager) Get(nodeID string) (Executor, error) {
+	id := NormalizeNodeID(nodeID)
+	if id == LocalNodeID {
+		if m.local == nil {
+			return nil, fmt.Errorf("%w: %s", ErrNodeOffline, id)
+		}
+		return m.local, nil
+	}
+	m.mu.RLock()
+	rn := m.remote[id]
+	m.mu.RUnlock()
+	if rn == nil {
+		return nil, fmt.Errorf("%w: %s", ErrNodeOffline, id)
+	}
+	return rn, nil
+}
+
+// ListNodes returns NodeInfo for the local Hub followed by all known remote nodes sorted by ID.
+func (m *Manager) ListNodes() []NodeInfo {
+	out := make([]NodeInfo, 0, 1+len(m.known))
+	if m.local != nil {
+		out = append(out, m.local.Info())
+	}
+	m.mu.RLock()
+	ids := make([]string, 0, len(m.known))
+	for id := range m.known {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if rn := m.remote[id]; rn != nil {
+			out = append(out, rn.Info())
+		} else {
+			info := m.known[id]
+			info.Online = false
+			out = append(out, info)
+		}
+	}
+	m.mu.RUnlock()
+	return out
+}
+
+// FindNodeWithRuntime finds the first online remote worker (sorted by node ID)
+// whose reported runtimes include rtID.
+func (m *Manager) FindNodeWithRuntime(rtID string) (Executor, string) {
+	rtID = strings.TrimSpace(rtID)
+	if rtID == "" {
+		return nil, ""
+	}
+	m.mu.RLock()
+	ids := make([]string, 0, len(m.remote))
+	for id := range m.remote {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		rn := m.remote[id]
+		if rn == nil {
+			continue
+		}
+		for _, r := range rn.Info().Runtimes {
+			if r == rtID {
+				m.mu.RUnlock()
+				return rn, id
+			}
+		}
+	}
+	m.mu.RUnlock()
+	return nil, ""
+}
+
+// Shutdown closes all active remote worker WebSocket connections.
+func (m *Manager) Shutdown() {
+	m.mu.Lock()
+	conns := make([]*RemoteNode, 0, len(m.remote))
+	for _, rn := range m.remote {
+		conns = append(conns, rn)
+	}
+	m.remote = make(map[string]*RemoteNode)
+	m.mu.Unlock()
+	for _, rn := range conns {
+		rn.close()
+	}
+}
+
+func (m *Manager) authorizeWorker(r *http.Request) (ok bool, boundNodeID string) {
+	got := ""
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		got = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	if got == "" {
+		got = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if got == "" {
+		return false, ""
+	}
+	var matchedNode string
+	for nid, tok := range m.workerTokens {
+		if subtle.ConstantTimeCompare([]byte(got), []byte(tok)) == 1 {
+			matchedNode = nid
+		}
+	}
+	if matchedNode != "" {
+		return true, matchedNode
+	}
+	if m.workerToken != "" && subtle.ConstantTimeCompare([]byte(got), []byte(m.workerToken)) == 1 {
+		return true, ""
+	}
+	return false, ""
+}
+
+// HandleWorkerWS upgrades and serves an inbound Worker node WebSocket connection.
+func (m *Manager) HandleWorkerWS(w http.ResponseWriter, r *http.Request) {
+	ok, boundNodeID := m.authorizeWorker(r)
+	if !ok {
+		http.Error(w, `{"error":"unauthorized worker token"}`, http.StatusUnauthorized)
+		return
+	}
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		m.logger.Warn("worker websocket upgrade failed", "component", "node", "err", err)
+		return
+	}
+	conn.SetReadLimit(wsMaxMessageSize)
+
+	// Wait for initial hello frame.
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	var helloEnv Envelope
+	if err := conn.ReadJSON(&helloEnv); err != nil || helloEnv.Type != msgTypeHello {
+		m.logger.Warn("worker handshake failed", "component", "node", "err", err)
+		_ = conn.Close()
+		return
+	}
+	var info NodeInfo
+	if err := json.Unmarshal(helloEnv.Payload, &info); err != nil {
+		m.logger.Warn("worker hello payload invalid", "component", "node", "err", err)
+		_ = conn.Close()
+		return
+	}
+	info.ID = strings.TrimSpace(info.ID)
+	if info.ID == "" || info.ID == LocalNodeID {
+		_ = conn.WriteJSON(Envelope{Type: msgTypeHelloAck, Error: "invalid node_id (cannot be empty or 'local')"})
+		_ = conn.Close()
+		return
+	}
+	if boundNodeID != "" && info.ID != boundNodeID {
+		m.logger.Warn("worker node_id does not match token binding",
+			"component", "node", "claimed_node_id", info.ID, "bound_node_id", boundNodeID)
+		_ = conn.WriteJSON(Envelope{
+			Type:  msgTypeHelloAck,
+			Error: fmt.Sprintf("worker token is bound to node %q, cannot register as %q", boundNodeID, info.ID),
+		})
+		_ = conn.Close()
+		return
+	}
+	if boundNodeID == "" {
+		if _, dedicated := m.workerTokens[info.ID]; dedicated {
+			m.logger.Warn("worker attempted shared token for node with dedicated token",
+				"component", "node", "node_id", info.ID)
+			_ = conn.WriteJSON(Envelope{
+				Type:  msgTypeHelloAck,
+				Error: fmt.Sprintf("node %q requires its dedicated worker token", info.ID),
+			})
+			_ = conn.Close()
+			return
+		}
+	}
+	if strings.TrimSpace(info.Name) == "" {
+		info.Name = info.ID
+	}
+	now := time.Now().Unix()
+	info.Online = true
+	info.IsLocal = false
+	info.ConnectedAt = now
+	info.LastSeen = now
+
+	connID := fmt.Sprintf("conn-%d", m.connSeq.Add(1))
+	rn := newRemoteNode(m, conn, connID, info)
+	if err := rn.writeEnvelope(Envelope{Type: msgTypeHelloAck, ConnID: connID}); err != nil {
+		_ = conn.Close()
+		return
+	}
+
+	m.mu.Lock()
+	prev := m.remote[info.ID]
+	m.remote[info.ID] = rn
+	m.known[info.ID] = info
+	onOnline := m.onNodeOnline
+	m.mu.Unlock()
+	if prev != nil {
+		m.logger.Info("replacing existing worker connection", "component", "node", "node_id", info.ID, "old_conn_id", prev.connID, "new_conn_id", connID)
+		prev.close()
+	}
+
+	m.logger.Info("worker connected",
+		"component", "node",
+		"node_id", info.ID,
+		"conn_id", connID,
+		"hostname", info.Hostname,
+		"os", info.OS,
+		"arch", info.Arch,
+		"runtimes", strings.Join(info.Runtimes, ","),
+	)
+
+	if onOnline != nil {
+		go onOnline(info.ID)
+	}
+
+	rn.run()
+
+	m.mu.Lock()
+	if m.remote[info.ID] == rn {
+		delete(m.remote, info.ID)
+		k := rn.Info()
+		k.Online = false
+		m.known[info.ID] = k
+	}
+	m.mu.Unlock()
+	m.logger.Info("worker disconnected", "component", "node", "node_id", info.ID, "conn_id", connID)
+}
+
+// RemoteNode proxies Executor calls over a live WebSocket to a remote Worker.
+type RemoteNode struct {
+	mgr    *Manager
+	conn   *websocket.Conn
+	connID string
+
+	writeMu sync.Mutex
+	mu      sync.Mutex
+	info    NodeInfo
+	pending map[string]chan Envelope
+	turns   map[string]*activeRemoteTurn
+	closed  bool
+	done    chan struct{}
+}
+
+type activeRemoteTurn struct {
+	onEvent        func(runtime.Event)
+	onApprovalWait func(waiting bool)
+	ctx            context.Context
+}
+
+func newRemoteNode(mgr *Manager, conn *websocket.Conn, connID string, info NodeInfo) *RemoteNode {
+	return &RemoteNode{
+		mgr:     mgr,
+		conn:    conn,
+		connID:  connID,
+		info:    info,
+		pending: make(map[string]chan Envelope),
+		turns:   make(map[string]*activeRemoteTurn),
+		done:    make(chan struct{}),
+	}
+}
+
+func (rn *RemoteNode) Info() NodeInfo {
+	rn.mu.Lock()
+	defer rn.mu.Unlock()
+	return rn.info
+}
+
+func (rn *RemoteNode) touch() {
+	rn.mu.Lock()
+	rn.info.LastSeen = time.Now().Unix()
+	rn.mu.Unlock()
+}
+
+func (rn *RemoteNode) writeEnvelope(env Envelope) error {
+	env.ConnID = rn.connID
+	rn.writeMu.Lock()
+	defer rn.writeMu.Unlock()
+	_ = rn.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+	return rn.conn.WriteJSON(env)
+}
+
+func (rn *RemoteNode) close() {
+	rn.mu.Lock()
+	if rn.closed {
+		rn.mu.Unlock()
+		return
+	}
+	rn.closed = true
+	close(rn.done)
+	for id := range rn.pending {
+		delete(rn.pending, id)
+	}
+	rn.mu.Unlock()
+	_ = rn.conn.Close()
+}
+
+func (rn *RemoteNode) run() {
+	defer rn.close()
+
+	rn.conn.SetPongHandler(func(string) error {
+		rn.touch()
+		_ = rn.conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
+		return nil
+	})
+
+	go func() {
+		tk := time.NewTicker(wsPingInterval)
+		defer tk.Stop()
+		for {
+			select {
+			case <-rn.done:
+				return
+			case <-tk.C:
+				if err := rn.writeEnvelope(Envelope{Type: msgTypePing}); err != nil {
+					rn.close()
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		_ = rn.conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
+		var env Envelope
+		if err := rn.conn.ReadJSON(&env); err != nil {
+			return
+		}
+		rn.touch()
+
+		switch env.Type {
+		case msgTypePing:
+			_ = rn.writeEnvelope(Envelope{Type: msgTypePong})
+		case msgTypePong:
+			// keepalive acknowledged
+		case msgTypeResp:
+			if env.ConnID != rn.connID {
+				rn.mgr.logger.Warn("dropping response with mismatched conn_id",
+					"component", "node", "node_id", rn.info.ID, "expected_conn_id", rn.connID, "got_conn_id", env.ConnID, "req_id", env.ID)
+				continue
+			}
+			rn.mu.Lock()
+			ch := rn.pending[env.ID]
+			delete(rn.pending, env.ID)
+			rn.mu.Unlock()
+			if ch != nil {
+				ch <- env
+			}
+		case msgTypeEvent:
+			if env.ConnID != rn.connID {
+				rn.mgr.logger.Warn("dropping event with mismatched conn_id",
+					"component", "node", "node_id", rn.info.ID, "expected_conn_id", rn.connID, "got_conn_id", env.ConnID, "run_id", env.RunID)
+				continue
+			}
+			var ep eventPayload
+			if err := json.Unmarshal(env.Payload, &ep); err == nil {
+				rn.mu.Lock()
+				turn := rn.turns[env.RunID]
+				rn.mu.Unlock()
+				if turn != nil && turn.onEvent != nil {
+					turn.onEvent(runtime.Event{Kind: ep.Kind, Text: ep.Text})
+				}
+			}
+		case msgTypeApprovalReq:
+			if env.ConnID != rn.connID {
+				rn.mgr.logger.Warn("dropping approval_req with mismatched conn_id",
+					"component", "node", "node_id", rn.info.ID, "expected_conn_id", rn.connID, "got_conn_id", env.ConnID, "req_id", env.ID)
+				continue
+			}
+			go rn.handleApprovalReq(env)
+		}
+	}
+}
+
+func (rn *RemoteNode) handleApprovalReq(env Envelope) {
+	var req approvalReqPayload
+	if err := json.Unmarshal(env.Payload, &req); err != nil {
+		_ = rn.writeEnvelope(Envelope{
+			Type:    msgTypeApprovalResp,
+			ID:      env.ID,
+			Payload: mustMarshal(approvalRespPayload{Approved: false, Status: "error", Error: err.Error()}),
+		})
+		return
+	}
+	if rn.mgr.coord == nil {
+		_ = rn.writeEnvelope(Envelope{
+			Type:    msgTypeApprovalResp,
+			ID:      env.ID,
+			Payload: mustMarshal(approvalRespPayload{Approved: false, Status: "cancelled", Error: "approval coordinator unavailable"}),
+		})
+		return
+	}
+
+	rn.mu.Lock()
+	turn := rn.turns[req.RunID]
+	rn.mu.Unlock()
+
+	baseCtx := context.Background()
+	var onWait func(bool)
+	if turn != nil {
+		if turn.ctx != nil {
+			baseCtx = turn.ctx
+		}
+		onWait = turn.onApprovalWait
+	}
+	callCtx, cancel := context.WithCancel(baseCtx)
+	defer cancel()
+	go func() {
+		select {
+		case <-rn.done:
+			cancel()
+		case <-callCtx.Done():
+		}
+	}()
+	waitEnded := false
+	endWait := func() {
+		if onWait != nil && !waitEnded {
+			waitEnded = true
+			onWait(false)
+		}
+	}
+	if onWait != nil {
+		onWait(true)
+		defer endWait()
+	}
+
+	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
+	approved, status, err := rn.mgr.coord.Request(callCtx, req.RunID, req.ThreadID, req.ActionDesc, timeout)
+	// Signal approval wait end BEFORE writing the response back to the worker,
+	// so callers awaiting RunTurn observe onApprovalWait(false) reliably.
+	endWait()
+	resp := approvalRespPayload{
+		Approved: approved,
+		Status:   status,
+	}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	_ = rn.writeEnvelope(Envelope{
+		Type:    msgTypeApprovalResp,
+		ID:      env.ID,
+		Payload: mustMarshal(resp),
+	})
+}
+
+func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out any) error {
+	id := fmt.Sprintf("%s-req-%d", rn.connID, rn.mgr.reqSeq.Add(1))
+	ch := make(chan Envelope, 1)
+
+	rn.mu.Lock()
+	if rn.closed {
+		nodeID := rn.info.ID
+		rn.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrNodeOffline, nodeID)
+	}
+	rn.pending[id] = ch
+	rn.mu.Unlock()
+
+	if err := rn.writeEnvelope(Envelope{
+		Type:    msgTypeReq,
+		ID:      id,
+		Method:  method,
+		Payload: mustMarshal(payload),
+	}); err != nil {
+		rn.mu.Lock()
+		delete(rn.pending, id)
+		rn.mu.Unlock()
+		return fmt.Errorf("%w: send %s to node %s: %v", ErrNodeOffline, method, rn.info.ID, err)
+	}
+
+	decodeResp := func(resp Envelope) error {
+		if resp.Error != "" {
+			if resp.ErrorCode == errCodeAuthRequired {
+				return fmt.Errorf("%w: %s", runtime.ErrAuthRequired, resp.Error)
+			}
+			return errors.New(resp.Error)
+		}
+		if out != nil && len(resp.Payload) > 0 {
+			if err := json.Unmarshal(resp.Payload, out); err != nil {
+				return fmt.Errorf("decode %s response: %w", method, err)
+			}
+		}
+		return nil
+	}
+
+	select {
+	case resp := <-ch:
+		return decodeResp(resp)
+	case <-rn.done:
+		// If a valid response raced with close(), prefer the delivered response.
+		select {
+		case resp := <-ch:
+			return decodeResp(resp)
+		default:
+		}
+		return &InFlightDisconnectError{
+			NodeID: rn.info.ID,
+			Method: method,
+			Cause:  ErrNodeOffline,
+		}
+	case <-ctx.Done():
+		rn.mu.Lock()
+		delete(rn.pending, id)
+		rn.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (rn *RemoteNode) InspectLocalPath(ctx context.Context, repoPath string) (workspace.LocalPathInfo, error) {
+	var out workspace.LocalPathInfo
+	err := rn.call(ctx, methodWorkspaceInspect, inspectReq{RepoPath: repoPath}, &out)
+	return out, err
+}
+
+func (rn *RemoteNode) PrepareWorkspace(ctx context.Context, threadID string, ch store.Channel) (workspace.PrepareResult, error) {
+	var out workspace.PrepareResult
+	err := rn.call(ctx, methodWorkspacePrepare, prepareReq{ThreadID: threadID, Channel: ch}, &out)
+	return out, err
+}
+
+func (rn *RemoteNode) CollectDiff(ctx context.Context, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error) {
+	var out workspace.DiffSummary
+	err := rn.call(ctx, methodWorkspaceDiff, diffReq{WSPath: wsPath, BaseRef: baseRef, MaxBytes: maxBytes}, &out)
+	return out, err
+}
+
+func (rn *RemoteNode) PushBranch(ctx context.Context, wsPath, branchName string) error {
+	return rn.call(ctx, methodWorkspacePush, pushReq{WSPath: wsPath, BranchName: branchName}, nil)
+}
+
+func (rn *RemoteNode) CleanupWorkspace(ctx context.Context, wsPath, wsType string) error {
+	return rn.call(ctx, methodWorkspaceCleanup, cleanupReq{WSPath: wsPath, WSType: wsType}, nil)
+}
+
+func (rn *RemoteNode) DiscoverModels(ctx context.Context, rtID string, refresh bool) (runtime.ModelListResult, error) {
+	var out runtime.ModelListResult
+	err := rn.call(ctx, methodRuntimeModels, runtimeModelsReq{Runtime: rtID, Refresh: refresh}, &out)
+	return out, err
+}
+
+func (rn *RemoteNode) WriteInboxFile(ctx context.Context, wsPath, msgID, filename string, data []byte) (string, error) {
+	var out writeInboxResp
+	err := rn.call(ctx, methodWorkspaceWriteInbox, writeInboxReq{
+		WSPath:   wsPath,
+		MsgID:    msgID,
+		Filename: filename,
+		DataB64:  base64.StdEncoding.EncodeToString(data),
+	}, &out)
+	return out.RelPath, err
+}
+
+func (rn *RemoteNode) Runtime(name string) (runtime.Runtime, bool) {
+	rn.mu.Lock()
+	rts := rn.info.Runtimes
+	rn.mu.Unlock()
+	for _, r := range rts {
+		if r == name {
+			return &remoteRuntime{node: rn, name: name}, true
+		}
+	}
+	return nil, false
+}
+
+// remoteRuntime implements runtime.Runtime and runtime.SessionResumer over a RemoteNode.
+type remoteRuntime struct {
+	node *RemoteNode
+	name string
+}
+
+func (r *remoteRuntime) EnsureSession(ctx context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+	var resp sessionResp
+	err := r.node.call(ctx, methodRuntimeEnsureSession, ensureSessionReq{
+		Runtime:    r.name,
+		Agent:      agent,
+		Thread:     thread,
+		InitPrompt: initPrompt,
+	}, &resp)
+	return resp.SessionID, err
+}
+
+func (r *remoteRuntime) ResumeSession(ctx context.Context, sessionID string, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+	var resp sessionResp
+	err := r.node.call(ctx, methodRuntimeResumeSession, resumeSessionReq{
+		Runtime:    r.name,
+		SessionID:  sessionID,
+		Agent:      agent,
+		Thread:     thread,
+		InitPrompt: initPrompt,
+	}, &resp)
+	return resp.SessionID, err
+}
+
+func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEvent func(runtime.Event)) (string, error) {
+	meta := runtime.TurnMetaFromContext(ctx)
+	runID := meta.RunID
+	if runID == "" {
+		runID = fmt.Sprintf("rturn-%d", r.node.mgr.reqSeq.Add(1))
+	}
+	bypass := false
+	if meta.IsBypass != nil {
+		bypass = meta.IsBypass()
+	}
+
+	r.node.mu.Lock()
+	r.node.turns[runID] = &activeRemoteTurn{
+		onEvent:        onEvent,
+		onApprovalWait: meta.OnApprovalWait,
+		ctx:            ctx,
+	}
+	r.node.mu.Unlock()
+	defer func() {
+		r.node.mu.Lock()
+		delete(r.node.turns, runID)
+		r.node.mu.Unlock()
+	}()
+
+	var resp runTurnResp
+	err := r.node.call(ctx, methodRuntimeRunTurn, runTurnReq{
+		Runtime:   r.name,
+		SessionID: sessionID,
+		Prompt:    prompt,
+		RunID:     runID,
+		Bypass:    bypass,
+	}, &resp)
+	if err != nil {
+		var inFlight *InFlightDisconnectError
+		if errors.As(err, &inFlight) && ctx.Err() == nil {
+			return "", fmt.Errorf("%w: %w", ErrTurnOutcomeUnknown, err)
+		}
+		if ctx.Err() != nil {
+			// Propagate cancellation to the remote worker so it stops its child process.
+			cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = r.node.call(cancelCtx, methodRuntimeCancel, cancelReq{
+				Runtime:   r.name,
+				SessionID: sessionID,
+				RunID:     runID,
+			}, nil)
+			cancel()
+		}
+	}
+	return resp.Reply, err
+}
+
+func (r *remoteRuntime) Cancel(sessionID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return r.node.call(ctx, methodRuntimeCancel, cancelReq{
+		Runtime:   r.name,
+		SessionID: sessionID,
+	}, nil)
+}

@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install frontend dependencies
+        run: npm --prefix web ci
+
+      - name: Typecheck and test frontend
+        run: |
+          npm --prefix web run typecheck
+          npm --prefix web test
+
+      - name: Build embedded WebUI
+        run: npm --prefix web run build
+
+      - name: Vet and test Go
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build binary
+        run: go build -o bin/cordloom ./cmd/cordloom

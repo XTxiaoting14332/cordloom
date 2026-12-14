@@ -1,0 +1,328 @@
+import { useEffect, useState, type FormEvent } from 'react'
+import { AlertTriangle, Cpu, RefreshCw, Save, Terminal } from 'lucide-react'
+import { api } from '../api'
+import { Badge, type BadgeTone } from '../components/ui'
+import type { OverviewResponse, RuntimeInfo, SettingsMap, ToastType } from '../types'
+
+interface SettingsViewProps {
+  runtimes: RuntimeInfo[]
+  overview: OverviewResponse | null
+  onRefresh: () => Promise<void>
+  toast: (msg: string, type?: ToastType) => void
+}
+
+interface ProbeState {
+  status: 'idle' | 'probing' | 'ok' | 'err'
+  modelCount?: number
+  error?: string
+}
+
+const SETTING_FIELDS = [
+  {
+    key: 'max_concurrent_runs',
+    label: '全局最大并发槽位',
+    desc: '同时运行的 Agent 任务上限（1GB VPS 建议保持 1）',
+    unit: '个',
+  },
+  {
+    key: 'max_idle_acp_procs',
+    label: '最大空闲 ACP 进程数',
+    desc: '保活等待复用的 CLI 子进程数，超出后按 LRU 回收',
+    unit: '个',
+  },
+  {
+    key: 'turn_budget',
+    label: '默认 Thread 轮次预算',
+    desc: '频道未单独指定 turn_budget 时使用的默认上限',
+    unit: '轮',
+  },
+  {
+    key: 'turn_timeout_min',
+    label: '单轮执行超时',
+    desc: '单次 Agent 回合最长允许执行时间，超时后自动取消',
+    unit: '分钟',
+  },
+  {
+    key: 'approval_timeout_min',
+    label: '高风险审批超时',
+    desc: '等待人工在 Discord 或 WebUI 批准的最长时间',
+    unit: '分钟',
+  },
+  {
+    key: 'acp_idle_timeout_min',
+    label: 'ACP 空闲回收时间',
+    desc: 'ACP 进程无活动超过该时间后自动释放内存',
+    unit: '分钟',
+  },
+] as const
+
+export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsViewProps) {
+  const [values, setValues] = useState<SettingsMap>({})
+  const [initial, setInitial] = useState<SettingsMap>({})
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [probes, setProbes] = useState<Record<string, ProbeState>>({})
+  const [probingAll, setProbingAll] = useState(false)
+
+  useEffect(() => {
+    setLoading(true)
+    api
+      .settings()
+      .then((res) => {
+        setValues(res)
+        setInitial(res)
+      })
+      .catch((err) => {
+        toast(err instanceof Error ? err.message : '加载设置失败', 'err')
+      })
+      .finally(() => setLoading(false))
+  }, [toast])
+
+  const isDirty = SETTING_FIELDS.some((f) => (values[f.key] || '') !== (initial[f.key] || ''))
+
+  async function handleSave(e: FormEvent) {
+    e.preventDefault()
+    setSaving(true)
+    try {
+      const payload: SettingsMap = {}
+      for (const f of SETTING_FIELDS) {
+        payload[f.key] = (values[f.key] || '').trim()
+      }
+      const updated = await api.saveSettings(payload)
+      setValues(updated)
+      setInitial(updated)
+      toast('全局调度设置已保存', 'ok')
+      await onRefresh()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '保存设置失败', 'err')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function probeOne(rt: RuntimeInfo) {
+    if (!rt.available) return
+    setProbes((prev) => ({ ...prev, [rt.id]: { status: 'probing' } }))
+    try {
+      const res =
+        rt.category === 'api'
+          ? await api.probeRuntimeModels(rt.id, { api_base_url: '', api_key: '' })
+          : await api.runtimeModels(rt.id, true)
+      if (res.error) {
+        setProbes((prev) => ({ ...prev, [rt.id]: { status: 'err', error: res.error } }))
+      } else {
+        setProbes((prev) => ({
+          ...prev,
+          [rt.id]: { status: 'ok', modelCount: res.models.length },
+        }))
+      }
+    } catch (err) {
+      setProbes((prev) => ({
+        ...prev,
+        [rt.id]: { status: 'err', error: err instanceof Error ? err.message : '探测失败' },
+      }))
+    }
+  }
+
+  async function probeAllAvailable() {
+    setProbingAll(true)
+    try {
+      const targets = runtimes.filter((r) => r.available && r.id !== 'mock')
+      await Promise.all(targets.map((r) => probeOne(r)))
+    } finally {
+      setProbingAll(false)
+    }
+  }
+
+  const authErrors = Object.entries(overview?.auth_health || {})
+
+  function resolveRuntimeBadge(rt: RuntimeInfo): { tone: BadgeTone; label: string; dotColor: string; detail?: string } {
+    const authErr = overview?.auth_health?.[rt.id]
+    if (authErr) {
+      return { tone: 'red', label: '鉴权异常', dotColor: 'bg-rose-500', detail: authErr }
+    }
+    const probe = probes[rt.id]
+    if (probe?.status === 'probing') {
+      return { tone: 'indigo', label: '探测中...', dotColor: 'bg-[#635BFF]' }
+    }
+    if (probe?.status === 'err') {
+      return { tone: 'red', label: '连接失败', dotColor: 'bg-rose-500', detail: probe.error }
+    }
+    if (probe?.status === 'ok') {
+      return { tone: 'emerald', label: `已连通 (${probe.modelCount ?? 0})`, dotColor: 'bg-emerald-500' }
+    }
+    if (!rt.available) {
+      return {
+        tone: 'neutral',
+        label: rt.unavailable_label || '不可用',
+        dotColor: 'bg-slate-300 dark:bg-slate-600',
+      }
+    }
+    if (rt.id === 'mock') {
+      return { tone: 'emerald', label: '内置就绪', dotColor: 'bg-emerald-500' }
+    }
+    if (rt.category === 'api') {
+      return { tone: 'indigo', label: '已配密钥', dotColor: 'bg-[#635BFF]' }
+    }
+    return { tone: 'neutral', label: '已安装', dotColor: 'bg-slate-400 dark:bg-slate-500' }
+  }
+
+  return (
+    <div className="flex-1 overflow-y-auto">
+      <div className="max-w-5xl mx-auto px-5 sm:px-8 py-8 space-y-7">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-[#0A2540] dark:text-white">系统设置</h1>
+          <p className="mt-1.5 text-xs text-[#697386] dark:text-slate-400">
+            管理全局调度并发、超时预算，并检测各 CLI / API 运行时的真实连通性与鉴权状态。
+          </p>
+        </div>
+
+        {/* Auth health alerts if any */}
+        {authErrors.length > 0 && (
+          <div className="rounded-2xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/90 dark:bg-rose-500/10 p-4 space-y-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-rose-700 dark:text-rose-300">
+              <AlertTriangle className="w-4 h-4" />
+              检测到运行时鉴权异常 ({authErrors.length})
+            </div>
+            <div className="space-y-1.5">
+              {authErrors.map(([rt, msg]) => (
+                <div key={rt} className="text-xs font-mono text-rose-700 dark:text-rose-300">
+                  <span className="font-semibold">[{rt}]</span> {msg}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Scheduler settings form */}
+        <form onSubmit={handleSave} className="stripe-card overflow-hidden">
+          <div className="px-6 py-4 border-b border-[#E3E8EE] dark:border-slate-800 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5">
+              <span className="h-7 w-7 rounded-lg bg-[#635BFF]/10 text-[#635BFF] dark:text-[#A5A0FF] flex items-center justify-center">
+                <Cpu className="w-4 h-4" />
+              </span>
+              <h2 className="text-sm font-semibold text-[#0A2540] dark:text-white">调度与资源预算</h2>
+            </div>
+            {isDirty && <Badge tone="amber" dot>有未保存更改</Badge>}
+          </div>
+
+          {loading ? (
+            <div className="p-6 text-xs text-[#697386]">加载配置中...</div>
+          ) : (
+            <div className="p-6 grid grid-cols-1 md:grid-cols-2 gap-6">
+              {SETTING_FIELDS.map((f) => (
+                <div key={f.key} className="space-y-1.5">
+                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300">
+                    {f.label}
+                  </label>
+                  <div className="flex items-center gap-2.5">
+                    <input
+                      type="number"
+                      min={1}
+                      required
+                      value={values[f.key] ?? ''}
+                      onChange={(e) => setValues({ ...values, [f.key]: e.target.value })}
+                      className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 shadow-[0_1px_1px_rgba(10,37,64,0.03)] focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 tabular-nums transition-all"
+                    />
+                    <span className="text-xs text-[#697386] dark:text-slate-400 shrink-0 w-8">{f.unit}</span>
+                  </div>
+                  <p className="text-[11px] text-[#697386] dark:text-slate-400">{f.desc}</p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="px-6 py-4 bg-[#F6F9FC]/80 dark:bg-slate-900/50 border-t border-[#E3E8EE] dark:border-slate-800 flex items-center justify-between gap-4">
+            <span className="text-xs text-[#697386] dark:text-slate-400">修改后立即对新触发的回合生效，无需重启 daemon。</span>
+            <button
+              type="submit"
+              disabled={saving || loading || !isDirty}
+              className="h-9 px-4 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium shadow-[0_1px_2px_rgba(99,91,255,0.3)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {saving ? '保存中...' : '保存设置'}
+            </button>
+          </div>
+        </form>
+
+        {/* Runtimes inventory */}
+        <div className="stripe-card overflow-hidden">
+          <div className="px-6 py-4 border-b border-[#E3E8EE] dark:border-slate-800 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5">
+              <span className="h-7 w-7 rounded-lg bg-[#635BFF]/10 text-[#635BFF] dark:text-[#A5A0FF] flex items-center justify-center">
+                <Terminal className="w-4 h-4" />
+              </span>
+              <h2 className="text-sm font-semibold text-[#0A2540] dark:text-white">运行时可用性检测</h2>
+            </div>
+            <button
+              type="button"
+              disabled={probingAll}
+              onClick={() => void probeAllAvailable()}
+              className="h-8 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#425466] dark:text-slate-200 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 hover:text-[#0A2540] dark:hover:text-white shadow-[0_1px_1px_rgba(10,37,64,0.03)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${probingAll ? 'animate-spin text-[#635BFF]' : ''}`} />
+              探测连通性
+            </button>
+          </div>
+
+          <div className="divide-y divide-[#E3E8EE] dark:divide-slate-800/80">
+            {runtimes.map((rt) => {
+              const st = resolveRuntimeBadge(rt)
+              const canProbe = rt.available && rt.id !== 'mock'
+              const isProbing = probes[rt.id]?.status === 'probing'
+              return (
+                <div key={rt.id} className="px-6 py-4 space-y-1.5 hover:bg-[#F6F9FC]/60 dark:hover:bg-slate-800/30 transition-colors">
+                  <div className="grid grid-cols-[1fr_auto] sm:grid-cols-[1fr_64px_128px_68px] items-center gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className={`h-2 w-2 rounded-full shrink-0 ${st.dotColor}`} />
+                      <div className="min-w-0">
+                        <div className="flex items-baseline gap-2.5 min-w-0">
+                          <span className="text-[13px] font-semibold text-[#0A2540] dark:text-slate-100 truncate">
+                            {rt.name}
+                          </span>
+                          <span className="font-mono text-xs text-[#697386] dark:text-slate-400 shrink-0">{rt.id}</span>
+                        </div>
+                        <div className="text-[11px] font-mono text-[#8792A2] dark:text-slate-500 truncate">{rt.command}</div>
+                      </div>
+                    </div>
+
+                    <div className="hidden sm:flex justify-end">
+                      {rt.recommended ? <Badge tone="indigo">推荐</Badge> : null}
+                    </div>
+
+                    <div className="flex justify-end">
+                      <Badge tone={st.tone} dot>
+                        {st.label}
+                      </Badge>
+                    </div>
+
+                    <div className="hidden sm:flex justify-end">
+                      {canProbe ? (
+                        <button
+                          type="button"
+                          disabled={isProbing}
+                          onClick={() => void probeOne(rt)}
+                          className="h-7 px-2.5 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/70 text-[11px] font-medium text-[#425466] dark:text-slate-300 hover:border-[#635BFF]/40 hover:text-[#635BFF] dark:hover:text-[#A5A0FF] cursor-pointer disabled:opacity-40 transition-colors"
+                        >
+                          {isProbing ? '探测中' : '探测'}
+                        </button>
+                      ) : (
+                        <span className="text-xs text-[#8792A2] dark:text-slate-600">-</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {st.detail && (
+                    <div className="pl-5 text-[11px] font-mono text-rose-600 dark:text-rose-400 break-all">
+                      {st.detail}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}

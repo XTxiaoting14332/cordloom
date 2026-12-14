@@ -1,0 +1,260 @@
+export interface HealthResponse {
+  ok: boolean
+  token_enabled: boolean
+  authenticated: boolean
+}
+
+export interface ThreadQueueInfo {
+  thread_id: string
+  running: boolean
+  waiting_approval: boolean
+  active_agent: string
+  active_run_id: string
+  wait_reason: string
+}
+
+export interface OverviewResponse {
+  queue: {
+    active_slots: number
+    max_concurrent: number
+    threads?: ThreadQueueInfo[]
+  }
+  auth_health: Record<string, string>
+}
+
+export interface RuntimeInfo {
+  id: string
+  name: string
+  command: string
+  category: 'cli' | 'api' | 'builtin' | string
+  available: boolean
+  available_nodes?: string[]
+  unavailable_label: string
+  recommended: boolean
+  mode_hint?: string
+}
+
+export interface ModelOption {
+  id: string
+  name: string
+  is_default?: boolean
+  efforts?: string[]
+  default_effort?: string
+}
+
+export interface ModelListResult {
+  runtime: string
+  models: ModelOption[]
+  default_model?: string
+  default_efforts?: string[]
+  default_effort?: string
+  cached: boolean
+  error?: string
+}
+
+export interface Agent {
+  id: string
+  name: string
+  avatar_url: string
+  role_prompt: string
+  runtime: string
+  model: string
+  effort: string
+  mode: 'plan' | 'accept-edits' | 'auto' | string
+  api_base_url: string
+  api_key: string
+  api_key_set?: boolean
+  enabled: boolean
+}
+
+export interface NodeInfo {
+  id: string
+  name: string
+  hostname: string
+  os: string
+  arch: string
+  runtimes?: string[]
+  online: boolean
+  is_local: boolean
+  connected_at?: number
+  last_seen?: number
+}
+
+export interface Channel {
+  id: string
+  discord_channel_id: string
+  name: string
+  default_agent_id: string
+  node_id?: string
+  webhook_url: string
+  repo_url: string
+  repo_path: string
+  copy_files: string
+  setup_cmd: string
+  auto_push_branch: boolean
+  channel_prompt: string
+  turn_budget: number
+  workspace_mode?: 'empty' | 'worktree' | 'dir' | 'remote' | 'invalid' | 'offline' | string
+  workspace_note?: string
+}
+
+export interface WorkspaceInspectResult {
+  path: string
+  exists: boolean
+  is_dir: boolean
+  mode: 'empty' | 'worktree' | 'dir' | 'invalid' | 'offline' | string
+  base_ref?: string
+  reason?: string
+}
+
+export interface Thread {
+  id: string
+  channel_id: string
+  discord_thread_id: string
+  title: string
+  workspace_path: string
+  workspace_type: string
+  branch_name: string
+  base_ref: string
+  node_id: string
+  status: 'open' | 'done' | 'waiting_human' | 'stopped' | 'paused' | 'outcome_unknown' | string
+  turn_budget: number
+  turns_used: number
+  reset_seq: number
+  created_at: number
+  updated_at: number
+}
+
+export interface ThreadMessage {
+  id: number
+  thread_id: string
+  author_type: 'human' | 'agent' | 'system' | string
+  author_id: string
+  kind: 'speech' | 'progress' | 'status' | string
+  content: string
+  discord_msg_id: string
+  created_at: number
+}
+
+export interface Run {
+  id: string
+  thread_id: string
+  agent_id: string
+  trigger_msg_id: number
+  is_repair: boolean
+  status: string
+  action: string
+  error_msg: string
+  started_at: number
+  ended_at: number
+  duration_ms: number
+  token_usage: string
+  log_path: string
+}
+
+export interface Approval {
+  id: string
+  run_id: string
+  thread_id: string
+  action_desc: string
+  risk_level: string
+  status: 'pending' | 'approved' | 'rejected' | 'timeout' | 'cancelled' | string
+  discord_msg_id: string
+  created_at: number
+  decided_at: number
+}
+
+export interface DiffSummary {
+  stat: string
+  commits: string
+  patch: string
+  line_count: number
+  truncated: boolean
+  dirty: boolean
+  dirty_status: string
+}
+
+export interface ThreadDiffResponse {
+  thread: Thread
+  diff: DiffSummary
+  compare_url: string
+  node_error?: string
+  pending_approval?: Approval
+}
+
+export interface PendingCleanup {
+  id: string
+  thread_id: string
+  node_id: string
+  workspace_path: string
+  workspace_type: string
+  last_error: string
+  attempts: number
+  created_at: number
+  updated_at: number
+}
+
+export interface DeleteThreadResponse {
+  ok: boolean
+  cleanup_deferred?: boolean
+}
+
+export interface ChannelMemoryResponse {
+  content: string
+  prompt_limit: number
+}
+
+export type SettingsMap = Record<string, string>
+
+export interface DiscordGuildInfo {
+  guild_id: string
+  name: string
+}
+
+export interface AgentRoleBinding {
+  role_id: string
+  agent_id: string
+  guild_id: string
+  role_name: string
+  managed: boolean
+  created_at: number
+}
+
+export interface RoleSyncEntry {
+  agent_id: string
+  agent_name: string
+  role_id?: string
+  action: 'created' | 'recreated' | 'renamed' | 'updated' | 'unchanged' | 'skipped' | 'error' | string
+  err?: string
+}
+
+export interface GuildSyncResult {
+  guild_id: string
+  err?: string
+  entries: RoleSyncEntry[]
+}
+
+export interface DiscordRolesOverview {
+  configured: boolean
+  enabled: boolean
+  last_sync_at: number
+  last_results: GuildSyncResult[] | null
+  guilds: DiscordGuildInfo[]
+  bindings: AgentRoleBinding[]
+}
+
+export interface RemoteRoleInfo {
+  id: string
+  name: string
+  mentionable: boolean
+  managed: boolean
+  position: number
+}
+
+export type ToastType = 'ok' | 'err'
+
+export interface ToastItem {
+  id: number
+  message: string
+  type: ToastType
+}

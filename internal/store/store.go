@@ -1,0 +1,1820 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"cordloom/internal/config"
+	_ "modernc.org/sqlite"
+)
+
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL UNIQUE,
+    avatar_url   TEXT NOT NULL DEFAULT '',
+    role_prompt  TEXT NOT NULL,
+    runtime      TEXT NOT NULL,
+    model        TEXT NOT NULL DEFAULT '',
+    effort       TEXT NOT NULL DEFAULT '',
+    mode         TEXT NOT NULL,
+    api_base_url TEXT NOT NULL DEFAULT '',
+    api_key      TEXT NOT NULL DEFAULT '',
+    enabled      INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS agent_roles (
+    role_id    TEXT PRIMARY KEY,
+    agent_id   TEXT NOT NULL,
+    guild_id   TEXT NOT NULL DEFAULT '',
+    role_name  TEXT NOT NULL DEFAULT '',
+    managed    INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_roles_agent_id ON agent_roles(agent_id);
+
+CREATE TABLE IF NOT EXISTS channels (
+    id                 TEXT PRIMARY KEY,
+    discord_channel_id TEXT NOT NULL UNIQUE,
+    name               TEXT NOT NULL DEFAULT '',
+    default_agent_id   TEXT NOT NULL,
+    node_id            TEXT NOT NULL DEFAULT 'local',
+    webhook_url        TEXT NOT NULL DEFAULT '',
+    repo_url           TEXT NOT NULL DEFAULT '',
+    repo_path          TEXT NOT NULL DEFAULT '',
+    copy_files         TEXT NOT NULL DEFAULT '',
+    setup_cmd          TEXT NOT NULL DEFAULT '',
+    auto_push_branch   INTEGER NOT NULL DEFAULT 0,
+    channel_prompt     TEXT NOT NULL DEFAULT '',
+    turn_budget        INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS threads (
+    id                TEXT PRIMARY KEY,
+    channel_id        TEXT NOT NULL,
+    discord_thread_id TEXT NOT NULL UNIQUE,
+    title             TEXT NOT NULL,
+    workspace_path    TEXT NOT NULL,
+    workspace_type    TEXT NOT NULL,
+    branch_name       TEXT NOT NULL DEFAULT '',
+    base_ref          TEXT NOT NULL DEFAULT '',
+    node_id           TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL,
+    turn_budget       INTEGER NOT NULL,
+    turns_used        INTEGER NOT NULL DEFAULT 0,
+    reset_seq         INTEGER NOT NULL DEFAULT 0,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id      TEXT NOT NULL,
+    author_type    TEXT NOT NULL,
+    author_id      TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    content        TEXT NOT NULL,
+    discord_msg_id TEXT UNIQUE,
+    created_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_thread_id ON messages(thread_id, id);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    agent_id           TEXT NOT NULL,
+    thread_id          TEXT NOT NULL,
+    runtime_session_id TEXT NOT NULL DEFAULT '',
+    prompt_hash        TEXT NOT NULL DEFAULT '',
+    last_seen_msg_id   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (agent_id, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id             TEXT PRIMARY KEY,
+    thread_id      TEXT NOT NULL,
+    agent_id       TEXT NOT NULL,
+    trigger_msg_id INTEGER NOT NULL DEFAULT 0,
+    is_repair      INTEGER NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL,
+    action         TEXT NOT NULL DEFAULT '',
+    error_msg      TEXT NOT NULL DEFAULT '',
+    started_at     INTEGER NOT NULL DEFAULT 0,
+    ended_at       INTEGER NOT NULL DEFAULT 0,
+    duration_ms    INTEGER NOT NULL DEFAULT 0,
+    token_usage    TEXT NOT NULL DEFAULT '',
+    log_path       TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id             TEXT PRIMARY KEY,
+    run_id         TEXT NOT NULL,
+    thread_id      TEXT NOT NULL,
+    action_desc    TEXT NOT NULL,
+    risk_level     TEXT NOT NULL,
+    status         TEXT NOT NULL,
+    discord_msg_id TEXT NOT NULL DEFAULT '',
+    created_at     INTEGER NOT NULL,
+    decided_at     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_discord_msg_id ON approvals(discord_msg_id);
+CREATE INDEX IF NOT EXISTS idx_threads_updated_id ON threads(updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_started_id ON runs(started_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_thread_started_id ON runs(thread_id, started_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_approvals_created_id ON approvals(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_approvals_thread_created_id ON approvals(thread_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_approvals_status_created_id ON approvals(status, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_approvals_thread_status_created_id ON approvals(thread_id, status, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS pending_cleanups (
+    id             TEXT PRIMARY KEY,
+    thread_id      TEXT NOT NULL,
+    node_id        TEXT NOT NULL,
+    workspace_path TEXT NOT NULL,
+    workspace_type TEXT NOT NULL,
+    last_error     TEXT NOT NULL DEFAULT '',
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_cleanups_node_id ON pending_cleanups(node_id, created_at);
+`
+
+type Store struct {
+	db                *sql.DB
+	dbPath            string
+	addedThreadNodeID bool
+}
+
+// Open initializes SQLite with WAL mode, busy timeout, foreign keys, 0700 dir, 0600 file, and MaxOpenConns(1).
+func Open(dbPath string) (*Store, error) {
+	isMemory := dbPath == ":memory:" || strings.HasPrefix(dbPath, "file::memory:")
+	if !isMemory {
+		dir := filepath.Dir(dbPath)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("create db dir %s: %w", dir, err)
+		}
+		_ = os.Chmod(dir, 0o700)
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
+	}
+	db.SetMaxOpenConns(1)
+
+	pragmas := []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA busy_timeout=5000;",
+		"PRAGMA foreign_keys=ON;",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("exec %s: %w", p, err)
+		}
+	}
+
+	if _, err := db.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	addedNodeID, err := migrateColumns(db)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+
+	if !isMemory {
+		_ = os.Chmod(dbPath, 0o600)
+	}
+
+	return &Store{db: db, dbPath: dbPath, addedThreadNodeID: addedNodeID}, nil
+}
+
+// CheckpointAndClose flushes WAL to the main DB file and closes SQLite.
+func (s *Store) CheckpointAndClose() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+	return s.db.Close()
+}
+
+// SeedIfEmpty populates initial settings, default agents, and seed channels on cold start.
+func (s *Store) SeedIfEmpty(ctx context.Context, cfg *config.Config, defaultRuntime string) error {
+	if defaultRuntime == "" {
+		defaultRuntime = "acp"
+	}
+
+	var settingCount int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM settings").Scan(&settingCount); err != nil {
+		return err
+	}
+	if settingCount == 0 {
+		defaults := map[string]string{
+			"max_concurrent_runs":  strconv.Itoa(cfg.Defaults.MaxConcurrentRuns),
+			"max_idle_acp_procs":   strconv.Itoa(cfg.Defaults.MaxIdleACPProcs),
+			"turn_budget":          strconv.Itoa(cfg.Defaults.TurnBudget),
+			"turn_timeout_min":     strconv.Itoa(cfg.Defaults.TurnTimeoutMin),
+			"approval_timeout_min": strconv.Itoa(cfg.Defaults.ApprovalTimeoutMin),
+			"acp_idle_timeout_min": strconv.Itoa(cfg.Defaults.ACPIdleTimeoutMin),
+		}
+		for k, v := range defaults {
+			if _, err := s.db.ExecContext(ctx, "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", k, v); err != nil {
+				return err
+			}
+		}
+	}
+
+	var agentCount int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM agents").Scan(&agentCount); err != nil {
+		return err
+	}
+	if agentCount == 0 {
+		seedAgents := []Agent{
+			{
+				ID:         "planner",
+				Name:       "规划者",
+				RolePrompt: "负责理解人类需求、拆解任务步骤、给出明确验收标准，并分派给执行者或审查者；完成后对最终成果验收并向人类汇报。严禁直接修改代码。",
+				Runtime:    defaultRuntime,
+				Mode:       "plan",
+				Enabled:    true,
+			},
+			{
+				ID:         "executor",
+				Name:       "执行者",
+				RolePrompt: "负责按规划方案编写或修改代码、补充并运行测试，完成后提交变更至当前分支并交棒给审查者；若需求不清或反复受阻，退回规划者。",
+				Runtime:    defaultRuntime,
+				Mode:       "accept-edits",
+				Enabled:    true,
+			},
+			{
+				ID:         "reviewer",
+				Name:       "审查者",
+				RolePrompt: "负责检查 git diff、运行测试并排查逻辑与边界问题。若通过审查则交棒规划者验收；若发现问题则退回执行者修改。严禁直接修改代码。",
+				Runtime:    defaultRuntime,
+				Mode:       "plan",
+				Enabled:    true,
+			},
+		}
+		for _, a := range seedAgents {
+			if err := s.CreateAgent(ctx, a); err != nil {
+				return err
+			}
+		}
+	}
+
+	var chCount int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM channels").Scan(&chCount); err != nil {
+		return err
+	}
+	if chCount == 0 {
+		for i, sc := range cfg.SeedChannels {
+			if sc.DiscordChannelID == "" {
+				continue
+			}
+			defAgent := sc.DefaultAgentID
+			if defAgent == "" {
+				defAgent = "planner"
+			}
+			ch := Channel{
+				ID:               fmt.Sprintf("ch-%d", i+1),
+				DiscordChannelID: sc.DiscordChannelID,
+				Name:             sc.Name,
+				DefaultAgentID:   defAgent,
+				NodeID:           normalizeNodeID(sc.NodeID),
+				RepoURL:          sc.RepoURL,
+				RepoPath:         sc.RepoPath,
+				CopyFiles:        sc.CopyFiles,
+				SetupCmd:         sc.SetupCmd,
+				AutoPushBranch:   sc.AutoPushBranch,
+				ChannelPrompt:    sc.ChannelPrompt,
+				TurnBudget:       sc.TurnBudget,
+			}
+			if err := s.CreateChannel(ctx, ch); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// RecoverOnStartup marks unfinished runs as interrupted, pending approvals as cancelled,
+// and finds open threads with unconsumed human messages.
+func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
+	var res RecoveryResult
+	now := time.Now().Unix()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return res, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rRes, err := tx.ExecContext(ctx, `
+		UPDATE runs
+		SET status = 'interrupted',
+		    error_msg = CASE WHEN error_msg = '' THEN 'daemon restarted' ELSE error_msg END,
+		    ended_at = CASE WHEN ended_at = 0 THEN ? ELSE ended_at END
+		WHERE status IN ('queued', 'running', 'waiting_approval')
+	`, now)
+	if err != nil {
+		return res, err
+	}
+	affected, _ := rRes.RowsAffected()
+	res.InterruptedRuns = int(affected)
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, run_id, thread_id, action_desc, risk_level, status, discord_msg_id, created_at, decided_at
+		FROM approvals WHERE status = 'pending'
+	`)
+	if err != nil {
+		return res, err
+	}
+	for rows.Next() {
+		var a Approval
+		if err := rows.Scan(&a.ID, &a.RunID, &a.ThreadID, &a.ActionDesc, &a.RiskLevel, &a.Status, &a.DiscordMsgID, &a.CreatedAt, &a.DecidedAt); err != nil {
+			_ = rows.Close()
+			return res, err
+		}
+		a.Status = "cancelled"
+		a.DecidedAt = now
+		res.CancelledApprovals = append(res.CancelledApprovals, a)
+	}
+	_ = rows.Close()
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE approvals SET status = 'cancelled', decided_at = ? WHERE status = 'pending'
+	`, now); err != nil {
+		return res, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+
+	// Find open threads where the latest human message after reset_seq has no corresponding or subsequent run.
+	tRows, err := s.db.QueryContext(ctx, `
+		SELECT t.id, t.channel_id, t.discord_thread_id, t.title, t.workspace_path, t.workspace_type,
+		       t.branch_name, t.base_ref, t.node_id, t.status, t.turn_budget, t.turns_used, t.reset_seq, t.created_at, t.updated_at
+		FROM threads t
+		WHERE t.status = 'open'
+		  AND EXISTS (
+			SELECT 1 FROM messages m
+			WHERE m.thread_id = t.id
+			  AND m.author_type = 'human'
+			  AND m.id > t.reset_seq
+			  AND m.id > COALESCE((SELECT MAX(r.trigger_msg_id) FROM runs r WHERE r.thread_id = t.id), 0)
+		  )
+	`)
+	if err != nil {
+		return res, err
+	}
+	defer tRows.Close()
+	for tRows.Next() {
+		var t Thread
+		if err := scanThread(tRows, &t); err != nil {
+			return res, err
+		}
+		res.UnconsumedThreads = append(res.UnconsumedThreads, t)
+	}
+	return res, tRows.Err()
+}
+
+// --- Settings ---
+
+func (s *Store) GetAllSettings(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT key, value FROM settings")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetSettingInt(ctx context.Context, key string, fallback int) int {
+	var val string
+	if err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = ?", key).Scan(&val); err != nil {
+		return fallback
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(val))
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+func (s *Store) SetSetting(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO settings(key, value) VALUES(?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`, key, value)
+	return err
+}
+
+// SetSettings writes a batch of settings inside one transaction: either all
+// keys are persisted or none are. Keys are applied in sorted order for
+// deterministic behavior.
+func (s *Store) SetSettings(ctx context.Context, kv map[string]string) error {
+	if len(kv) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(kv))
+	for k := range kv {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, k := range keys {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO settings(key, value) VALUES(?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value
+		`, k, kv[k]); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// --- Agents ---
+
+func (s *Store) CreateAgent(ctx context.Context, a Agent) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO agents(id, name, avatar_url, role_prompt, runtime, model, effort, mode, api_base_url, api_key, enabled)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, a.ID, a.Name, a.AvatarURL, a.RolePrompt, a.Runtime, a.Model, a.Effort, a.Mode, a.APIBaseURL, a.APIKey, boolToInt(a.Enabled))
+	return err
+}
+
+func (s *Store) UpdateAgent(ctx context.Context, a Agent) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE agents SET name=?, avatar_url=?, role_prompt=?, runtime=?, model=?, effort=?, mode=?, api_base_url=?, api_key=?, enabled=?
+		WHERE id=?
+	`, a.Name, a.AvatarURL, a.RolePrompt, a.Runtime, a.Model, a.Effort, a.Mode, a.APIBaseURL, a.APIKey, boolToInt(a.Enabled), a.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteAgent(ctx context.Context, id string) error {
+	var refCount int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM channels WHERE default_agent_id = ?", id).Scan(&refCount); err != nil {
+		return err
+	}
+	if refCount > 0 {
+		return ErrAgentInUse
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, "DELETE FROM agents WHERE id = ?", id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM agent_roles WHERE agent_id = ?", id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteAgentForce reassigns any channels referencing id and deletes the agent atomically.
+func (s *Store) DeleteAgentForce(ctx context.Context, id, reassignTo string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, "UPDATE channels SET default_agent_id = ? WHERE default_agent_id = ?", reassignTo, id); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, "DELETE FROM agents WHERE id = ?", id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM agent_roles WHERE agent_id = ?", id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) GetAgent(ctx context.Context, id string) (Agent, error) {
+	var a Agent
+	var enabled int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, name, avatar_url, role_prompt, runtime, model, effort, mode, api_base_url, api_key, enabled
+		FROM agents WHERE id = ?
+	`, id).Scan(&a.ID, &a.Name, &a.AvatarURL, &a.RolePrompt, &a.Runtime, &a.Model, &a.Effort, &a.Mode, &a.APIBaseURL, &a.APIKey, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return a, ErrNotFound
+	}
+	a.Enabled = enabled != 0
+	return a, err
+}
+
+func (s *Store) GetAgentByName(ctx context.Context, name string) (Agent, error) {
+	var a Agent
+	var enabled int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, name, avatar_url, role_prompt, runtime, model, effort, mode, api_base_url, api_key, enabled
+		FROM agents WHERE name = ?
+	`, name).Scan(&a.ID, &a.Name, &a.AvatarURL, &a.RolePrompt, &a.Runtime, &a.Model, &a.Effort, &a.Mode, &a.APIBaseURL, &a.APIKey, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return a, ErrNotFound
+	}
+	a.Enabled = enabled != 0
+	return a, err
+}
+
+func (s *Store) ListAgents(ctx context.Context, onlyEnabled bool) ([]Agent, error) {
+	query := "SELECT id, name, avatar_url, role_prompt, runtime, model, effort, mode, api_base_url, api_key, enabled FROM agents"
+	if onlyEnabled {
+		query += " WHERE enabled = 1"
+	}
+	query += " ORDER BY rowid ASC"
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Agent
+	for rows.Next() {
+		var a Agent
+		var enabled int
+		if err := rows.Scan(&a.ID, &a.Name, &a.AvatarURL, &a.RolePrompt, &a.Runtime, &a.Model, &a.Effort, &a.Mode, &a.APIBaseURL, &a.APIKey, &enabled); err != nil {
+			return nil, err
+		}
+		a.Enabled = enabled != 0
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// --- Agent role bindings ---
+
+func (s *Store) UpsertAgentRole(ctx context.Context, r AgentRole) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO agent_roles(role_id, agent_id, guild_id, role_name, managed, created_at)
+		VALUES(?, ?, ?, ?, ?, ?)
+		ON CONFLICT(role_id) DO UPDATE SET agent_id = excluded.agent_id, guild_id = excluded.guild_id, role_name = excluded.role_name, managed = excluded.managed
+	`, r.RoleID, r.AgentID, r.GuildID, r.RoleName, boolToInt(r.Managed), time.Now().Unix())
+	return err
+}
+
+// ReplaceAgentRoleBinding atomically removes all bindings for (agentID, guildID)
+// and optionally inserts r as the single binding. r == nil clears the binding.
+func (s *Store) ReplaceAgentRoleBinding(ctx context.Context, agentID, guildID string, r *AgentRole) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM agent_roles WHERE agent_id = ? AND guild_id = ?", agentID, guildID); err != nil {
+		return err
+	}
+	if r != nil {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO agent_roles(role_id, agent_id, guild_id, role_name, managed, created_at)
+			VALUES(?, ?, ?, ?, ?, ?)
+		`, r.RoleID, r.AgentID, r.GuildID, r.RoleName, boolToInt(r.Managed), time.Now().Unix()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) DeleteAgentRole(ctx context.Context, roleID string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM agent_roles WHERE role_id = ?", roleID)
+	return err
+}
+
+func (s *Store) DeleteAgentRolesByAgent(ctx context.Context, agentID string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM agent_roles WHERE agent_id = ?", agentID)
+	return err
+}
+
+func (s *Store) GetAgentIDByRole(ctx context.Context, roleID string) (string, error) {
+	var agentID string
+	err := s.db.QueryRowContext(ctx, "SELECT agent_id FROM agent_roles WHERE role_id = ?", roleID).Scan(&agentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return agentID, err
+}
+
+func (s *Store) ListAgentRoles(ctx context.Context) ([]AgentRole, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT role_id, agent_id, guild_id, role_name, managed, created_at FROM agent_roles ORDER BY created_at ASC, role_id ASC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AgentRole
+	for rows.Next() {
+		var r AgentRole
+		var managed int
+		if err := rows.Scan(&r.RoleID, &r.AgentID, &r.GuildID, &r.RoleName, &managed, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		r.Managed = managed != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// --- Channels ---
+
+func normalizeNodeID(nodeID string) string {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return DefaultNodeID
+	}
+	return nodeID
+}
+
+func (s *Store) CreateChannel(ctx context.Context, c Channel) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO channels(id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, c.ID, c.DiscordChannelID, c.Name, c.DefaultAgentID, normalizeNodeID(c.NodeID), c.WebhookURL, c.RepoURL, c.RepoPath, c.CopyFiles, c.SetupCmd, boolToInt(c.AutoPushBranch), c.ChannelPrompt, c.TurnBudget)
+	return err
+}
+
+func (s *Store) UpdateChannel(ctx context.Context, c Channel) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE channels
+		SET discord_channel_id=?, name=?, default_agent_id=?, node_id=?, repo_url=?, repo_path=?, copy_files=?, setup_cmd=?, auto_push_branch=?, channel_prompt=?, turn_budget=?
+		WHERE id=?
+	`, c.DiscordChannelID, c.Name, c.DefaultAgentID, normalizeNodeID(c.NodeID), c.RepoURL, c.RepoPath, c.CopyFiles, c.SetupCmd, boolToInt(c.AutoPushBranch), c.ChannelPrompt, c.TurnBudget, c.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpdateChannelWebhook(ctx context.Context, channelID, webhookURL string) error {
+	res, err := s.db.ExecContext(ctx, "UPDATE channels SET webhook_url=? WHERE id=?", webhookURL, channelID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteChannel(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM channels WHERE id=?", id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) GetChannel(ctx context.Context, id string) (Channel, error) {
+	return s.scanChannelRow(s.db.QueryRowContext(ctx, `
+		SELECT id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget
+		FROM channels WHERE id = ?
+	`, id))
+}
+
+func (s *Store) GetChannelByDiscordID(ctx context.Context, discordChannelID string) (Channel, error) {
+	return s.scanChannelRow(s.db.QueryRowContext(ctx, `
+		SELECT id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget
+		FROM channels WHERE discord_channel_id = ?
+	`, discordChannelID))
+}
+
+func (s *Store) ListChannels(ctx context.Context) ([]Channel, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget
+		FROM channels ORDER BY rowid ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Channel
+	for rows.Next() {
+		var c Channel
+		var autoPush int
+		if err := rows.Scan(&c.ID, &c.DiscordChannelID, &c.Name, &c.DefaultAgentID, &c.NodeID, &c.WebhookURL, &c.RepoURL, &c.RepoPath, &c.CopyFiles, &c.SetupCmd, &autoPush, &c.ChannelPrompt, &c.TurnBudget); err != nil {
+			return nil, err
+		}
+		c.NodeID = normalizeNodeID(c.NodeID)
+		c.AutoPushBranch = autoPush != 0
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) scanChannelRow(row *sql.Row) (Channel, error) {
+	var c Channel
+	var autoPush int
+	err := row.Scan(&c.ID, &c.DiscordChannelID, &c.Name, &c.DefaultAgentID, &c.NodeID, &c.WebhookURL, &c.RepoURL, &c.RepoPath, &c.CopyFiles, &c.SetupCmd, &autoPush, &c.ChannelPrompt, &c.TurnBudget)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, ErrNotFound
+	}
+	c.NodeID = normalizeNodeID(c.NodeID)
+	c.AutoPushBranch = autoPush != 0
+	return c, err
+}
+
+// --- Threads ---
+
+func (s *Store) CreateThread(ctx context.Context, t Thread) error {
+	now := time.Now().Unix()
+	if t.CreatedAt == 0 {
+		t.CreatedAt = now
+	}
+	if t.UpdatedAt == 0 {
+		t.UpdatedAt = now
+	}
+	t.NodeID = strings.TrimSpace(t.NodeID)
+	if t.NodeID == "" {
+		if t.ChannelID != "" {
+			var chNode string
+			if err := s.db.QueryRowContext(ctx, "SELECT node_id FROM channels WHERE id = ?", t.ChannelID).Scan(&chNode); err == nil {
+				t.NodeID = normalizeNodeID(chNode)
+			}
+		}
+		if t.NodeID == "" {
+			t.NodeID = DefaultNodeID
+		}
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO threads(id, channel_id, discord_thread_id, title, workspace_path, workspace_type, branch_name, base_ref, node_id, status, turn_budget, turns_used, reset_seq, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, t.ID, t.ChannelID, t.DiscordThreadID, t.Title, t.WorkspacePath, t.WorkspaceType, t.BranchName, t.BaseRef, t.NodeID, t.Status, t.TurnBudget, t.TurnsUsed, t.ResetSeq, t.CreatedAt, t.UpdatedAt)
+	return err
+}
+
+func (s *Store) GetThread(ctx context.Context, id string) (Thread, error) {
+	var t Thread
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, channel_id, discord_thread_id, title, workspace_path, workspace_type, branch_name, base_ref, node_id, status, turn_budget, turns_used, reset_seq, created_at, updated_at
+		FROM threads WHERE id = ?
+	`, id)
+	err := scanThread(row, &t)
+	if errors.Is(err, sql.ErrNoRows) {
+		return t, ErrNotFound
+	}
+	return t, err
+}
+
+func (s *Store) GetThreadByDiscordID(ctx context.Context, discordThreadID string) (Thread, error) {
+	var t Thread
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, channel_id, discord_thread_id, title, workspace_path, workspace_type, branch_name, base_ref, node_id, status, turn_budget, turns_used, reset_seq, created_at, updated_at
+		FROM threads WHERE discord_thread_id = ?
+	`, discordThreadID)
+	err := scanThread(row, &t)
+	if errors.Is(err, sql.ErrNoRows) {
+		return t, ErrNotFound
+	}
+	return t, err
+}
+
+// ThreadCursor is an exclusive keyset position in the threads list ordering
+// (updated_at DESC, id DESC).
+type ThreadCursor struct {
+	UpdatedAt int64
+	ID        string
+}
+
+func (s *Store) ListThreads(ctx context.Context, limit int) ([]Thread, error) {
+	items, _, err := s.ListThreadsPage(ctx, nil, limit)
+	return items, err
+}
+
+// ListThreadsPage returns up to limit threads ordered by (updated_at DESC, id DESC).
+// When before is non-nil only rows strictly older than the cursor are returned.
+// hasMore reports whether older rows exist beyond the returned page.
+// Note: updated_at is mutable, so rows can move between pages across requests;
+// there is no cross-request snapshot guarantee.
+func (s *Store) ListThreadsPage(ctx context.Context, before *ThreadCursor, limit int) ([]Thread, bool, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	query := `
+		SELECT id, channel_id, discord_thread_id, title, workspace_path, workspace_type, branch_name, base_ref, node_id, status, turn_budget, turns_used, reset_seq, created_at, updated_at
+		FROM threads
+	`
+	var args []any
+	if before != nil {
+		query += " WHERE updated_at < ? OR (updated_at = ? AND id < ?)"
+		args = append(args, before.UpdatedAt, before.UpdatedAt, before.ID)
+	}
+	query += " ORDER BY updated_at DESC, id DESC LIMIT ?"
+	args = append(args, limit+1)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var out []Thread
+	for rows.Next() {
+		var t Thread
+		if err := scanThread(rows, &t); err != nil {
+			return nil, false, err
+		}
+		out = append(out, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
+}
+
+func (s *Store) UpdateThreadStatus(ctx context.Context, id, status string) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE threads SET status=?, updated_at=? WHERE id=?", status, time.Now().Unix(), id)
+	return err
+}
+
+// UpdateThreadNodeID assigns an execution node to a thread (clearing 'paused' if set).
+func (s *Store) UpdateThreadNodeID(ctx context.Context, threadID, nodeID string) error {
+	nid := strings.TrimSpace(nodeID)
+	if nid == "" {
+		return errors.New("node_id must not be empty")
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE threads
+		SET node_id = ?,
+		    status = CASE WHEN status = 'paused' THEN 'open' ELSE status END,
+		    updated_at = ?
+		WHERE id = ?
+	`, nid, time.Now().Unix(), threadID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// LatestUnknownOutcomeRun returns the most recent run still marked
+// 'outcome_unknown' for the thread, or ErrNoUnknownOutcome when none exists.
+// It does not mutate state, so callers can validate preconditions (agent,
+// node availability) before committing to a resolution.
+func (s *Store) LatestUnknownOutcomeRun(ctx context.Context, threadID string) (Run, error) {
+	var r Run
+	var isRepair int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path
+		FROM runs
+		WHERE thread_id = ? AND status = 'outcome_unknown'
+		ORDER BY started_at DESC, id DESC
+		LIMIT 1
+	`, threadID).Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Run{}, ErrNoUnknownOutcome
+	}
+	if err != nil {
+		return Run{}, err
+	}
+	r.IsRepair = isRepair != 0
+	return r, nil
+}
+
+// ResolveUnknownOutcome atomically verifies a thread is in 'outcome_unknown', transitions
+// its status to newThreadStatus, updates its 'outcome_unknown' runs to newRunStatus,
+// and returns the latest 'outcome_unknown' run (if present).
+func (s *Store) ResolveUnknownOutcome(ctx context.Context, threadID, newThreadStatus, newRunStatus string) (Run, error) {
+	return s.resolveUnknownOutcome(ctx, threadID, newThreadStatus, newRunStatus, false)
+}
+
+// ConfirmUnknownOutcome resolves an 'outcome_unknown' thread as human-confirmed
+// (run -> 'confirmed_done'). In the same transaction it advances every session
+// watermark for the thread past the unknown turn's trigger message, so the
+// original instruction is not replayed as unseen input on the next turn.
+func (s *Store) ConfirmUnknownOutcome(ctx context.Context, threadID, newThreadStatus string) (Run, error) {
+	return s.resolveUnknownOutcome(ctx, threadID, newThreadStatus, "confirmed_done", true)
+}
+
+func (s *Store) resolveUnknownOutcome(ctx context.Context, threadID, newThreadStatus, newRunStatus string, confirmDone bool) (Run, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Run{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var status string
+	if err := tx.QueryRowContext(ctx, "SELECT status FROM threads WHERE id = ?", threadID).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Run{}, ErrNotFound
+		}
+		return Run{}, err
+	}
+	if status != "outcome_unknown" {
+		return Run{}, ErrNoUnknownOutcome
+	}
+
+	var latest Run
+	var isRepair int
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path
+		FROM runs
+		WHERE thread_id = ? AND status = 'outcome_unknown'
+		ORDER BY started_at DESC, id DESC
+		LIMIT 1
+	`, threadID).Scan(&latest.ID, &latest.ThreadID, &latest.AgentID, &latest.TriggerMsgID, &isRepair, &latest.Status, &latest.Action, &latest.ErrorMsg, &latest.StartedAt, &latest.EndedAt, &latest.DurationMs, &latest.TokenUsage, &latest.LogPath)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Run{}, err
+	}
+	if err == nil {
+		latest.IsRepair = isRepair != 0
+	}
+
+	if newRunStatus != "" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE runs SET status = ? WHERE thread_id = ? AND status = 'outcome_unknown'
+		`, newRunStatus, threadID); err != nil {
+			return Run{}, err
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE threads SET status = ?, updated_at = ? WHERE id = ? AND status = 'outcome_unknown'
+	`, newThreadStatus, time.Now().Unix(), threadID)
+	if err != nil {
+		return Run{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Run{}, ErrNoUnknownOutcome
+	}
+
+	if confirmDone && latest.TriggerMsgID > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE sessions SET last_seen_msg_id = ?
+			WHERE thread_id = ? AND last_seen_msg_id < ?
+		`, latest.TriggerMsgID, threadID, latest.TriggerMsgID); err != nil {
+			return Run{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Run{}, err
+	}
+	return latest, nil
+}
+
+// BackfillLegacyThreadNodes conservatively backfills threads with node_id == ”
+// once after schema migration. Only threads provably belonging to the local Hub
+// machine are assigned 'local'; ambiguous legacy threads keep ” so execution pauses.
+func (s *Store) BackfillLegacyThreadNodes(ctx context.Context, localWSRoot string) (BackfillResult, error) {
+	var res BackfillResult
+
+	const doneKey = "legacy_thread_node_backfilled"
+	var doneVal string
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = ?", doneKey).Scan(&doneVal)
+	if err == nil && doneVal == "1" && !s.addedThreadNodeID {
+		return res, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return res, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return res, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var remoteChCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM channels WHERE COALESCE(NULLIF(TRIM(node_id), ''), 'local') != 'local'
+	`).Scan(&remoteChCount); err != nil {
+		return res, err
+	}
+	hasRemoteChannels := remoteChCount > 0
+
+	chNodes := make(map[string]string)
+	cRows, err := tx.QueryContext(ctx, "SELECT id, node_id FROM channels")
+	if err != nil {
+		return res, err
+	}
+	for cRows.Next() {
+		var cid, nid string
+		if err := cRows.Scan(&cid, &nid); err != nil {
+			_ = cRows.Close()
+			return res, err
+		}
+		chNodes[cid] = nid
+	}
+	if err := cRows.Err(); err != nil {
+		_ = cRows.Close()
+		return res, err
+	}
+	_ = cRows.Close()
+
+	type legacyRow struct {
+		id        string
+		channelID string
+		wsPath    string
+		wsType    string
+	}
+	var legacy []legacyRow
+	tRows, err := tx.QueryContext(ctx, "SELECT id, channel_id, workspace_path, workspace_type FROM threads WHERE TRIM(node_id) = ''")
+	if err != nil {
+		return res, err
+	}
+	for tRows.Next() {
+		var r legacyRow
+		if err := tRows.Scan(&r.id, &r.channelID, &r.wsPath, &r.wsType); err != nil {
+			_ = tRows.Close()
+			return res, err
+		}
+		legacy = append(legacy, r)
+	}
+	if err := tRows.Err(); err != nil {
+		_ = tRows.Close()
+		return res, err
+	}
+	_ = tRows.Close()
+
+	for _, r := range legacy {
+		res.TotalLegacy++
+		chNode, ok := chNodes[r.channelID]
+		if !ok {
+			res.LeftUnknown++
+			continue
+		}
+		wsPath := strings.TrimSpace(r.wsPath)
+		assigned := ""
+		if (r.wsType == "empty" || r.wsType == "worktree") && wsPath != "" && isLocalDirUnderRoot(wsPath, localWSRoot) {
+			assigned = DefaultNodeID
+		} else if !hasRemoteChannels && normalizeNodeID(chNode) == DefaultNodeID {
+			if wsPath == "" {
+				assigned = DefaultNodeID
+			} else if r.wsType == "dir" && isLocalDir(wsPath) {
+				assigned = DefaultNodeID
+			} else if isLocalDirUnderRoot(wsPath, localWSRoot) {
+				assigned = DefaultNodeID
+			}
+		}
+		if assigned != "" {
+			if _, err := tx.ExecContext(ctx, "UPDATE threads SET node_id = ? WHERE id = ?", assigned, r.id); err != nil {
+				return res, err
+			}
+			res.AssignedLocal++
+		} else {
+			res.LeftUnknown++
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO settings(key, value) VALUES(?, '1')
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`, doneKey); err != nil {
+		return res, err
+	}
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	s.addedThreadNodeID = false
+	return res, nil
+}
+
+func isLocalDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+func isLocalDirUnderRoot(path, root string) bool {
+	if !isLocalDir(path) {
+		return false
+	}
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return true
+	}
+	absRoot, err1 := filepath.Abs(root)
+	absPath, err2 := filepath.Abs(path)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absPath)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (s *Store) IncrementThreadTurns(ctx context.Context, id string) (int, error) {
+	now := time.Now().Unix()
+	var turns int
+	err := s.db.QueryRowContext(ctx, `
+		UPDATE threads SET turns_used = turns_used + 1, updated_at = ?
+		WHERE id = ?
+		RETURNING turns_used
+	`, now, id).Scan(&turns)
+	return turns, err
+}
+
+func (s *Store) ResetThreadTurns(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE threads
+		SET turns_used = 0,
+		    status = CASE WHEN status = 'outcome_unknown' THEN status ELSE 'open' END,
+		    updated_at = ?
+		WHERE id = ?
+	`, time.Now().Unix(), id)
+	return err
+}
+
+func (s *Store) ResetThreadSeq(ctx context.Context, threadID string) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var maxID int64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(id), 0) FROM messages WHERE thread_id = ?", threadID).Scan(&maxID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE threads
+		SET reset_seq = ?, turns_used = 0,
+		    status = CASE WHEN status = 'outcome_unknown' THEN status ELSE 'open' END,
+		    updated_at = ?
+		WHERE id = ?
+	`, maxID, time.Now().Unix(), threadID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE thread_id = ?", threadID); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return maxID, nil
+}
+
+func (s *Store) DeleteThread(ctx context.Context, threadID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, q := range []string{
+		"DELETE FROM approvals WHERE thread_id = ?",
+		"DELETE FROM runs WHERE thread_id = ?",
+		"DELETE FROM sessions WHERE thread_id = ?",
+		"DELETE FROM messages WHERE thread_id = ?",
+	} {
+		if _, err := tx.ExecContext(ctx, q, threadID); err != nil {
+			return err
+		}
+	}
+	res, err := tx.ExecContext(ctx, "DELETE FROM threads WHERE id = ?", threadID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+// --- Messages ---
+
+// InsertMessage inserts a message. If discord_msg_id collides, returns (m, false, nil) for idempotency.
+func (s *Store) InsertMessage(ctx context.Context, m Message) (Message, bool, error) {
+	if m.CreatedAt == 0 {
+		m.CreatedAt = time.Now().Unix()
+	}
+	var dID sql.NullString
+	if m.DiscordMsgID != "" {
+		dID = sql.NullString{String: m.DiscordMsgID, Valid: true}
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO messages(thread_id, author_type, author_id, kind, content, discord_msg_id, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)
+	`, m.ThreadID, m.AuthorType, m.AuthorID, m.Kind, m.Content, dID, m.CreatedAt)
+	if err != nil {
+		if m.DiscordMsgID != "" && isUniqueConstraintErr(err) {
+			return m, false, nil
+		}
+		return m, false, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return m, true, err
+	}
+	m.ID = id
+	return m, true, nil
+}
+
+func (s *Store) ListMessagesSince(ctx context.Context, threadID string, afterID int64, authorType string) ([]Message, error) {
+	query := `
+		SELECT id, thread_id, author_type, author_id, kind, content, COALESCE(discord_msg_id, ''), created_at
+		FROM messages
+		WHERE thread_id = ? AND id > ? AND kind = 'speech'
+	`
+	args := []any{threadID, afterID}
+	if authorType != "" {
+		query += " AND author_type = ?"
+		args = append(args, authorType)
+	}
+	query += " ORDER BY id ASC"
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.ID, &m.ThreadID, &m.AuthorType, &m.AuthorID, &m.Kind, &m.Content, &m.DiscordMsgID, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListThreadMessages(ctx context.Context, threadID string, limit int) ([]Message, error) {
+	items, _, err := s.ListThreadMessagesBefore(ctx, threadID, 0, limit)
+	return items, err
+}
+
+// ListThreadMessagesBefore returns up to limit messages for a thread with
+// id < beforeID (beforeID <= 0 means no lower bound), ordered by id ASC —
+// i.e. the newest page ending just below beforeID. hasMore reports whether
+// even older messages exist beyond the returned page.
+func (s *Store) ListThreadMessagesBefore(ctx context.Context, threadID string, beforeID int64, limit int) ([]Message, bool, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	// Fetch limit+1 rows newest-first; the extra oldest row is only a probe
+	// for hasMore and is dropped before the page is reversed to ASC order.
+	query := `
+		SELECT id, thread_id, author_type, author_id, kind, content, COALESCE(discord_msg_id, ''), created_at
+		FROM messages
+		WHERE thread_id = ?
+	`
+	args := []any{threadID}
+	if beforeID > 0 {
+		query += " AND id < ?"
+		args = append(args, beforeID)
+	}
+	query += " ORDER BY id DESC LIMIT ?"
+	args = append(args, limit+1)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var desc []Message
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.ID, &m.ThreadID, &m.AuthorType, &m.AuthorID, &m.Kind, &m.Content, &m.DiscordMsgID, &m.CreatedAt); err != nil {
+			return nil, false, err
+		}
+		desc = append(desc, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(desc) > limit
+	if hasMore {
+		desc = desc[:limit]
+	}
+	out := make([]Message, len(desc))
+	for i, m := range desc {
+		out[len(desc)-1-i] = m
+	}
+	return out, hasMore, nil
+}
+
+func (s *Store) ListRecentSpeechSince(ctx context.Context, threadID string, resetSeq int64, limit int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, thread_id, author_type, author_id, kind, content, COALESCE(discord_msg_id, ''), created_at
+		FROM (
+			SELECT id, thread_id, author_type, author_id, kind, content, discord_msg_id, created_at
+			FROM messages
+			WHERE thread_id = ? AND id > ? AND kind = 'speech'
+			ORDER BY id DESC LIMIT ?
+		) sub
+		ORDER BY id ASC
+	`, threadID, resetSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.ID, &m.ThreadID, &m.AuthorType, &m.AuthorID, &m.Kind, &m.Content, &m.DiscordMsgID, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// --- Sessions ---
+
+func (s *Store) GetSession(ctx context.Context, agentID, threadID string) (Session, error) {
+	var sess Session
+	err := s.db.QueryRowContext(ctx, `
+		SELECT agent_id, thread_id, runtime_session_id, prompt_hash, last_seen_msg_id
+		FROM sessions WHERE agent_id = ? AND thread_id = ?
+	`, agentID, threadID).Scan(&sess.AgentID, &sess.ThreadID, &sess.RuntimeSessionID, &sess.PromptHash, &sess.LastSeenMsgID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sess, ErrNotFound
+	}
+	return sess, err
+}
+
+func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO sessions(agent_id, thread_id, runtime_session_id, prompt_hash, last_seen_msg_id)
+		VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT(agent_id, thread_id) DO UPDATE SET
+			runtime_session_id = excluded.runtime_session_id,
+			prompt_hash = excluded.prompt_hash,
+			last_seen_msg_id = excluded.last_seen_msg_id
+	`, sess.AgentID, sess.ThreadID, sess.RuntimeSessionID, sess.PromptHash, sess.LastSeenMsgID)
+	return err
+}
+
+// --- Runs ---
+
+func (s *Store) CreateRun(ctx context.Context, r Run) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO runs(id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, r.ID, r.ThreadID, r.AgentID, r.TriggerMsgID, boolToInt(r.IsRepair), r.Status, r.Action, r.ErrorMsg, r.StartedAt, r.EndedAt, r.DurationMs, r.TokenUsage, r.LogPath)
+	return err
+}
+
+func (s *Store) GetRun(ctx context.Context, id string) (Run, error) {
+	var r Run
+	var isRepair int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path
+		FROM runs WHERE id = ?
+	`, id).Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	r.IsRepair = isRepair != 0
+	return r, err
+}
+
+// RunCursor is an exclusive keyset position in the runs list ordering
+// (started_at DESC, id DESC).
+type RunCursor struct {
+	StartedAt int64
+	ID        string
+}
+
+func (s *Store) ListRuns(ctx context.Context, threadID string, limit int) ([]Run, error) {
+	items, _, err := s.ListRunsPage(ctx, threadID, nil, limit)
+	return items, err
+}
+
+// ListRunsPage returns up to limit runs ordered by (started_at DESC, id DESC),
+// optionally filtered to one thread. When before is non-nil only rows strictly
+// older than the cursor are returned. hasMore reports whether older rows exist.
+// Note: started_at is set when a queued run begins and can be 0 for queued
+// runs; ordering ties are broken by id. started_at does not change on
+// completion, so mutable fields (status) may go stale for deep pages.
+func (s *Store) ListRunsPage(ctx context.Context, threadID string, before *RunCursor, limit int) ([]Run, bool, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	query := `
+		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path
+		FROM runs
+	`
+	var clauses []string
+	var args []any
+	if threadID != "" {
+		clauses = append(clauses, "thread_id = ?")
+		args = append(args, threadID)
+	}
+	if before != nil {
+		clauses = append(clauses, "(started_at < ? OR (started_at = ? AND id < ?))")
+		args = append(args, before.StartedAt, before.StartedAt, before.ID)
+	}
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY started_at DESC, id DESC LIMIT ?"
+	args = append(args, limit+1)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var out []Run
+	for rows.Next() {
+		var r Run
+		var isRepair int
+		if err := rows.Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath); err != nil {
+			return nil, false, err
+		}
+		r.IsRepair = isRepair != 0
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
+}
+
+func (s *Store) UpdateRunStatus(ctx context.Context, id, status string, startedAt int64) error {
+	if startedAt > 0 {
+		_, err := s.db.ExecContext(ctx, "UPDATE runs SET status=?, started_at=? WHERE id=?", status, startedAt, id)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, "UPDATE runs SET status=? WHERE id=?", status, id)
+	return err
+}
+
+func (s *Store) CompleteRun(ctx context.Context, id, status, action, errMsg, tokenUsage string, endedAt, durationMs int64) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE runs SET status=?, action=?, error_msg=?, token_usage=?, ended_at=?, duration_ms=?
+		WHERE id=?
+	`, status, action, errMsg, tokenUsage, endedAt, durationMs, id)
+	return err
+}
+
+// --- Approvals ---
+
+func (s *Store) CreateApproval(ctx context.Context, a Approval) error {
+	if a.CreatedAt == 0 {
+		a.CreatedAt = time.Now().Unix()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO approvals(id, run_id, thread_id, action_desc, risk_level, status, discord_msg_id, created_at, decided_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, a.ID, a.RunID, a.ThreadID, a.ActionDesc, a.RiskLevel, a.Status, a.DiscordMsgID, a.CreatedAt, a.DecidedAt)
+	return err
+}
+
+func (s *Store) SetApprovalDiscordMsgID(ctx context.Context, id, discordMsgID string) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE approvals SET discord_msg_id=? WHERE id=?", discordMsgID, id)
+	return err
+}
+
+func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
+	var a Approval
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, run_id, thread_id, action_desc, risk_level, status, discord_msg_id, created_at, decided_at
+		FROM approvals WHERE id = ?
+	`, id).Scan(&a.ID, &a.RunID, &a.ThreadID, &a.ActionDesc, &a.RiskLevel, &a.Status, &a.DiscordMsgID, &a.CreatedAt, &a.DecidedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return a, ErrNotFound
+	}
+	return a, err
+}
+
+func (s *Store) GetApprovalByDiscordMsgID(ctx context.Context, discordMsgID string) (Approval, error) {
+	var a Approval
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, run_id, thread_id, action_desc, risk_level, status, discord_msg_id, created_at, decided_at
+		FROM approvals WHERE discord_msg_id = ?
+	`, discordMsgID).Scan(&a.ID, &a.RunID, &a.ThreadID, &a.ActionDesc, &a.RiskLevel, &a.Status, &a.DiscordMsgID, &a.CreatedAt, &a.DecidedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return a, ErrNotFound
+	}
+	return a, err
+}
+
+// ApprovalCursor is an exclusive keyset position in the approvals list ordering
+// (created_at DESC, id DESC).
+type ApprovalCursor struct {
+	CreatedAt int64
+	ID        string
+}
+
+func (s *Store) ListApprovals(ctx context.Context, status string, limit int) ([]Approval, error) {
+	items, _, err := s.ListApprovalsPage(ctx, status, "", nil, limit)
+	return items, err
+}
+
+func (s *Store) ListApprovalsFiltered(ctx context.Context, status, threadID string, limit int) ([]Approval, error) {
+	items, _, err := s.ListApprovalsPage(ctx, status, threadID, nil, limit)
+	return items, err
+}
+
+// ListApprovalsPage returns up to limit approvals ordered by
+// (created_at DESC, id DESC) with optional status and thread_id filters.
+// When before is non-nil only rows strictly older than the cursor are returned.
+// hasMore reports whether older rows exist beyond the returned page.
+// Note: status/decided_at are mutable; deep pages may show stale decision state.
+func (s *Store) ListApprovalsPage(ctx context.Context, status, threadID string, before *ApprovalCursor, limit int) ([]Approval, bool, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	query := "SELECT id, run_id, thread_id, action_desc, risk_level, status, discord_msg_id, created_at, decided_at FROM approvals"
+	var clauses []string
+	var args []any
+	if status != "" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, status)
+	}
+	if threadID != "" {
+		clauses = append(clauses, "thread_id = ?")
+		args = append(args, threadID)
+	}
+	if before != nil {
+		clauses = append(clauses, "(created_at < ? OR (created_at = ? AND id < ?))")
+		args = append(args, before.CreatedAt, before.CreatedAt, before.ID)
+	}
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+	args = append(args, limit+1)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var out []Approval
+	for rows.Next() {
+		var a Approval
+		if err := rows.Scan(&a.ID, &a.RunID, &a.ThreadID, &a.ActionDesc, &a.RiskLevel, &a.Status, &a.DiscordMsgID, &a.CreatedAt, &a.DecidedAt); err != nil {
+			return nil, false, err
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
+}
+
+// GetPendingApprovalByThread returns the latest pending approval for a thread, or nil if none.
+func (s *Store) GetPendingApprovalByThread(ctx context.Context, threadID string) (*Approval, error) {
+	var a Approval
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, run_id, thread_id, action_desc, risk_level, status, discord_msg_id, created_at, decided_at
+		FROM approvals WHERE thread_id = ? AND status = 'pending'
+		ORDER BY created_at DESC LIMIT 1
+	`, threadID).Scan(&a.ID, &a.RunID, &a.ThreadID, &a.ActionDesc, &a.RiskLevel, &a.Status, &a.DiscordMsgID, &a.CreatedAt, &a.DecidedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+// DecideApproval atomically transitions a pending approval to a decided status.
+func (s *Store) DecideApproval(ctx context.Context, id, newStatus string) (Approval, error) {
+	now := time.Now().Unix()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE approvals SET status = ?, decided_at = ?
+		WHERE id = ? AND status = 'pending'
+	`, newStatus, now, id)
+	if err != nil {
+		return Approval{}, err
+	}
+	n, _ := res.RowsAffected()
+	a, err := s.GetApproval(ctx, id)
+	if err != nil {
+		return Approval{}, err
+	}
+	if n == 0 {
+		return a, ErrAlreadyDecided
+	}
+	return a, nil
+}
+
+// --- Pending Cleanups ---
+
+func (s *Store) CreatePendingCleanup(ctx context.Context, c PendingCleanup) error {
+	now := time.Now().Unix()
+	if c.CreatedAt == 0 {
+		c.CreatedAt = now
+	}
+	if c.UpdatedAt == 0 {
+		c.UpdatedAt = now
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO pending_cleanups(id, thread_id, node_id, workspace_path, workspace_type, last_error, attempts, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, c.ID, c.ThreadID, strings.TrimSpace(c.NodeID), c.WorkspacePath, c.WorkspaceType, c.LastError, c.Attempts, c.CreatedAt, c.UpdatedAt)
+	return err
+}
+
+func (s *Store) GetPendingCleanup(ctx context.Context, id string) (PendingCleanup, error) {
+	var c PendingCleanup
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, thread_id, node_id, workspace_path, workspace_type, last_error, attempts, created_at, updated_at
+		FROM pending_cleanups WHERE id = ?
+	`, id).Scan(&c.ID, &c.ThreadID, &c.NodeID, &c.WorkspacePath, &c.WorkspaceType, &c.LastError, &c.Attempts, &c.CreatedAt, &c.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, ErrNotFound
+	}
+	return c, err
+}
+
+func (s *Store) ListPendingCleanups(ctx context.Context) ([]PendingCleanup, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, thread_id, node_id, workspace_path, workspace_type, last_error, attempts, created_at, updated_at
+		FROM pending_cleanups ORDER BY created_at ASC, id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PendingCleanup
+	for rows.Next() {
+		var c PendingCleanup
+		if err := rows.Scan(&c.ID, &c.ThreadID, &c.NodeID, &c.WorkspacePath, &c.WorkspaceType, &c.LastError, &c.Attempts, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListPendingCleanupsByNode(ctx context.Context, nodeID string) ([]PendingCleanup, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, thread_id, node_id, workspace_path, workspace_type, last_error, attempts, created_at, updated_at
+		FROM pending_cleanups WHERE node_id = ? ORDER BY created_at ASC, id ASC
+	`, strings.TrimSpace(nodeID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PendingCleanup
+	for rows.Next() {
+		var c PendingCleanup
+		if err := rows.Scan(&c.ID, &c.ThreadID, &c.NodeID, &c.WorkspacePath, &c.WorkspaceType, &c.LastError, &c.Attempts, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MarkPendingCleanupError(ctx context.Context, id, errMsg string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE pending_cleanups
+		SET attempts = attempts + 1, last_error = ?, updated_at = ?
+		WHERE id = ?
+	`, errMsg, time.Now().Unix(), id)
+	return err
+}
+
+func (s *Store) DeletePendingCleanup(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM pending_cleanups WHERE id = ?", id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// --- Helpers ---
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanThread(row rowScanner, t *Thread) error {
+	return row.Scan(
+		&t.ID, &t.ChannelID, &t.DiscordThreadID, &t.Title, &t.WorkspacePath,
+		&t.WorkspaceType, &t.BranchName, &t.BaseRef, &t.NodeID, &t.Status, &t.TurnBudget, &t.TurnsUsed,
+		&t.ResetSeq, &t.CreatedAt, &t.UpdatedAt,
+	)
+}
+
+func migrateColumns(db *sql.DB) (bool, error) {
+	addedThreadNodeID := false
+	migrations := []struct {
+		table string
+		col   string
+		ddl   string
+	}{
+		{"channels", "copy_files", "ALTER TABLE channels ADD COLUMN copy_files TEXT NOT NULL DEFAULT ''"},
+		{"channels", "setup_cmd", "ALTER TABLE channels ADD COLUMN setup_cmd TEXT NOT NULL DEFAULT ''"},
+		{"channels", "node_id", "ALTER TABLE channels ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local'"},
+		{"threads", "base_ref", "ALTER TABLE threads ADD COLUMN base_ref TEXT NOT NULL DEFAULT ''"},
+		{"threads", "node_id", "ALTER TABLE threads ADD COLUMN node_id TEXT NOT NULL DEFAULT ''"},
+		{"agents", "effort", "ALTER TABLE agents ADD COLUMN effort TEXT NOT NULL DEFAULT ''"},
+		{"agents", "api_base_url", "ALTER TABLE agents ADD COLUMN api_base_url TEXT NOT NULL DEFAULT ''"},
+		{"agents", "api_key", "ALTER TABLE agents ADD COLUMN api_key TEXT NOT NULL DEFAULT ''"},
+		{"agent_roles", "managed", "ALTER TABLE agent_roles ADD COLUMN managed INTEGER NOT NULL DEFAULT 0"},
+		{"agent_roles", "role_name", "ALTER TABLE agent_roles ADD COLUMN role_name TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, m := range migrations {
+		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))
+		if err != nil {
+			return false, err
+		}
+		found := false
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notnull int
+			var dflt sql.NullString
+			var pk int
+			if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+				_ = rows.Close()
+				return false, err
+			}
+			if name == m.col {
+				found = true
+				break
+			}
+		}
+		_ = rows.Close()
+		if !found {
+			if _, err := db.Exec(m.ddl); err != nil {
+				return false, err
+			}
+			if m.table == "threads" && m.col == "node_id" {
+				addedThreadNodeID = true
+			}
+		}
+	}
+	return addedThreadNodeID, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func isUniqueConstraintErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "constraint failed: UNIQUE")
+}

@@ -1,0 +1,207 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	goruntime "runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"cordloom/internal/runtime"
+	"cordloom/internal/store"
+	"cordloom/internal/workspace"
+)
+
+// LocalNodeID identifies the Hub machine itself.
+const LocalNodeID = store.DefaultNodeID
+
+// ErrNodeOffline is returned when a channel is bound to a worker node that is not connected.
+var ErrNodeOffline = errors.New("execution node is offline")
+
+// ErrTurnOutcomeUnknown is returned when a remote runtime.run_turn request had already been
+// sent over WebSocket and the connection dropped before a response arrived.
+var ErrTurnOutcomeUnknown = errors.New("turn execution outcome unknown after disconnect")
+
+// InFlightDisconnectError indicates a request was written to the worker WebSocket
+// and the connection closed before its response was received.
+type InFlightDisconnectError struct {
+	NodeID string
+	Method string
+	Cause  error
+}
+
+func (e *InFlightDisconnectError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("node %s disconnected while %s was in flight: %v", e.NodeID, e.Method, e.Cause)
+	}
+	return fmt.Sprintf("node %s disconnected while %s was in flight", e.NodeID, e.Method)
+}
+
+func (e *InFlightDisconnectError) Unwrap() []error {
+	if e.Cause != nil {
+		return []error{ErrNodeOffline, e.Cause}
+	}
+	return []error{ErrNodeOffline}
+}
+
+// NodeInfo describes an execution node (either the local Hub or a connected remote Worker).
+type NodeInfo struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Hostname    string   `json:"hostname"`
+	OS          string   `json:"os"`
+	Arch        string   `json:"arch"`
+	Runtimes    []string `json:"runtimes"`
+	Online      bool     `json:"online"`
+	IsLocal     bool     `json:"is_local"`
+	ConnectedAt int64    `json:"connected_at,omitempty"`
+	LastSeen    int64    `json:"last_seen,omitempty"`
+}
+
+// Executor abstracts all machine-local operations (workspace + runtimes) for a single node.
+type Executor interface {
+	Info() NodeInfo
+	InspectLocalPath(ctx context.Context, repoPath string) (workspace.LocalPathInfo, error)
+	PrepareWorkspace(ctx context.Context, threadID string, ch store.Channel) (workspace.PrepareResult, error)
+	CollectDiff(ctx context.Context, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error)
+	PushBranch(ctx context.Context, wsPath, branchName string) error
+	CleanupWorkspace(ctx context.Context, wsPath, wsType string) error
+	WriteInboxFile(ctx context.Context, wsPath, msgID, filename string, data []byte) (string, error)
+	Runtime(name string) (runtime.Runtime, bool)
+	DiscoverModels(ctx context.Context, rtID string, refresh bool) (runtime.ModelListResult, error)
+}
+
+var cliBinaryByRuntime = map[string]string{
+	"acp":      "agy",
+	"codex":    "codex",
+	"claude":   "claude",
+	"devin":    "devin",
+	"opencode": "opencode",
+	"kimi":     "kimi",
+	"pi":       "pi",
+}
+
+// CLIBinaryForRuntime returns the CLI executable name for a CLI runtime ID, or "" for non-CLI runtimes.
+func CLIBinaryForRuntime(rtID string) string {
+	return cliBinaryByRuntime[strings.TrimSpace(rtID)]
+}
+
+// DetectAvailableRuntimes returns the sorted runtime IDs from runtimes that are
+// actually available on this machine (checking PATH for CLI-backed runtimes).
+func DetectAvailableRuntimes(runtimes map[string]runtime.Runtime) []string {
+	out := make([]string, 0, len(runtimes))
+	for k := range runtimes {
+		if bin, isCLI := cliBinaryByRuntime[k]; isCLI {
+			if _, err := exec.LookPath(bin); err != nil {
+				continue
+			}
+		}
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// NormalizeNodeID returns LocalNodeID when nodeID is blank.
+func NormalizeNodeID(nodeID string) string {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return LocalNodeID
+	}
+	return nodeID
+}
+
+// LocalNode executes workspace and runtime operations directly on the Hub machine.
+type LocalNode struct {
+	wsMgr     *workspace.Manager
+	runtimes  map[string]runtime.Runtime
+	info      NodeInfo
+	discMu    sync.Mutex
+	modelDisc *runtime.ModelDiscoverer
+}
+
+// NewLocalNode constructs a LocalNode wrapping the Hub's workspace manager and runtimes.
+func NewLocalNode(wsMgr *workspace.Manager, runtimes map[string]runtime.Runtime) *LocalNode {
+	host, _ := os.Hostname()
+	rtNames := DetectAvailableRuntimes(runtimes)
+	now := time.Now().Unix()
+	return &LocalNode{
+		wsMgr:    wsMgr,
+		runtimes: runtimes,
+		info: NodeInfo{
+			ID:          LocalNodeID,
+			Name:        "本机 (Hub)",
+			Hostname:    host,
+			OS:          goruntime.GOOS,
+			Arch:        goruntime.GOARCH,
+			Runtimes:    rtNames,
+			Online:      true,
+			IsLocal:     true,
+			ConnectedAt: now,
+			LastSeen:    now,
+		},
+	}
+}
+
+func (l *LocalNode) Info() NodeInfo {
+	info := l.info
+	info.LastSeen = time.Now().Unix()
+	return info
+}
+
+func (l *LocalNode) InspectLocalPath(ctx context.Context, repoPath string) (workspace.LocalPathInfo, error) {
+	return workspace.InspectLocalPath(ctx, repoPath), nil
+}
+
+func (l *LocalNode) PrepareWorkspace(ctx context.Context, threadID string, ch store.Channel) (workspace.PrepareResult, error) {
+	if l.wsMgr == nil {
+		return workspace.PrepareResult{}, errors.New("workspace manager not configured")
+	}
+	return l.wsMgr.Prepare(ctx, threadID, ch)
+}
+
+func (l *LocalNode) CollectDiff(ctx context.Context, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error) {
+	return workspace.CollectDiff(ctx, wsPath, baseRef, maxBytes)
+}
+
+func (l *LocalNode) PushBranch(ctx context.Context, wsPath, branchName string) error {
+	return workspace.PushBranch(ctx, wsPath, branchName)
+}
+
+func (l *LocalNode) CleanupWorkspace(ctx context.Context, wsPath, wsType string) error {
+	if l.wsMgr == nil {
+		return nil
+	}
+	return l.wsMgr.Cleanup(ctx, wsPath, wsType)
+}
+
+func (l *LocalNode) WriteInboxFile(_ context.Context, wsPath, msgID, filename string, data []byte) (string, error) {
+	absPath, relPath, err := workspace.InboxPath(wsPath, msgID, filename)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(absPath, data, 0o644); err != nil {
+		return "", err
+	}
+	return relPath, nil
+}
+
+func (l *LocalNode) Runtime(name string) (runtime.Runtime, bool) {
+	rt, ok := l.runtimes[name]
+	return rt, ok
+}
+
+func (l *LocalNode) DiscoverModels(ctx context.Context, rtID string, refresh bool) (runtime.ModelListResult, error) {
+	l.discMu.Lock()
+	if l.modelDisc == nil {
+		l.modelDisc = runtime.NewModelDiscoverer(runtime.ModelDiscovererOptions{})
+	}
+	disc := l.modelDisc
+	l.discMu.Unlock()
+	return disc.Discover(ctx, rtID, refresh)
+}

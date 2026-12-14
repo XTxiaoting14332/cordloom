@@ -1,0 +1,885 @@
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import * as Tabs from '@radix-ui/react-tabs'
+import { AlertCircle, Bot, CheckCircle2, Folder, FolderGit2, GitBranch, Plus, RefreshCw, RotateCcw, Save, Search, Server, Terminal, Trash2 } from 'lucide-react'
+import { api } from '../api'
+import { Badge, ConfirmDialog, Drawer, SelectField, type BadgeTone } from '../components/ui'
+import type { Agent, Channel, NodeInfo, ToastType, WorkspaceInspectResult } from '../types'
+
+interface ChannelsViewProps {
+  channels: Channel[]
+  agents: Agent[]
+  onRefresh: () => Promise<void>
+  toast: (msg: string, type?: ToastType) => void
+}
+
+interface ChannelDraft {
+  name: string
+  discord_channel_id: string
+  default_agent_id: string
+  node_id: string
+  repo_path: string
+  repo_url: string
+  auto_push_branch: boolean
+  turn_budget: number
+  setup_cmd: string
+  copy_files: string
+  channel_prompt: string
+}
+
+function emptyDraft(agents: Agent[]): ChannelDraft {
+  return {
+    name: '',
+    discord_channel_id: '',
+    default_agent_id: agents[0]?.id || '',
+    node_id: 'local',
+    repo_path: '',
+    repo_url: '',
+    auto_push_branch: false,
+    turn_budget: 0,
+    setup_cmd: '',
+    copy_files: '',
+    channel_prompt: '',
+  }
+}
+
+function draftFromChannel(ch: Channel): ChannelDraft {
+  return {
+    name: ch.name || '',
+    discord_channel_id: ch.discord_channel_id || '',
+    default_agent_id: ch.default_agent_id || '',
+    node_id: ch.node_id || 'local',
+    repo_path: ch.repo_path || '',
+    repo_url: ch.repo_url || '',
+    auto_push_branch: Boolean(ch.auto_push_branch),
+    turn_budget: ch.turn_budget || 0,
+    setup_cmd: ch.setup_cmd || '',
+    copy_files: ch.copy_files || '',
+    channel_prompt: ch.channel_prompt || '',
+  }
+}
+
+function workspaceModeBadge(mode?: string): { label: string; tone: BadgeTone } | null {
+  switch (mode) {
+    case 'worktree':
+      return { label: 'Git Worktree', tone: 'indigo' }
+    case 'remote':
+      return { label: '远程仓库', tone: 'indigo' }
+    case 'dir':
+      return { label: '本地目录直连', tone: 'amber' }
+    case 'invalid':
+      return { label: '路径无效', tone: 'red' }
+    case 'offline':
+      return { label: '节点离线', tone: 'neutral' }
+    case 'empty':
+      return { label: '空工作区', tone: 'neutral' }
+    default:
+      return null
+  }
+}
+
+export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsViewProps) {
+  const [search, setSearch] = useState('')
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [draft, setDraft] = useState<ChannelDraft>(() => emptyDraft(agents))
+  const [baseline, setBaseline] = useState<string>('')
+  const [subTab, setSubTab] = useState<'config' | 'memory'>('config')
+
+  const [memoryContent, setMemoryContent] = useState('')
+  const [memoryBaseline, setMemoryBaseline] = useState('')
+  const [memoryLimit, setMemoryLimit] = useState(4096)
+  const [memoryLoading, setMemoryLoading] = useState(false)
+
+  const [saving, setSaving] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [confirmWebhook, setConfirmWebhook] = useState(false)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
+  const [pathInspect, setPathInspect] = useState<WorkspaceInspectResult | null>(null)
+  const [pathInspecting, setPathInspecting] = useState(false)
+  const [nodes, setNodes] = useState<NodeInfo[]>([])
+  const [nodesLoading, setNodesLoading] = useState(false)
+
+  const refreshNodes = useCallback(async () => {
+    setNodesLoading(true)
+    try {
+      const list = await api.nodes()
+      setNodes(list)
+    } catch {
+      // keep existing list if fetch fails
+    } finally {
+      setNodesLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshNodes()
+  }, [refreshNodes])
+
+  const editingChannel = useMemo(
+    () => (editingId ? channels.find((c) => c.id === editingId) || null : null),
+    [channels, editingId],
+  )
+
+  const filteredChannels = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    if (!q) return channels
+    return channels.filter((c) =>
+      `${c.name} ${c.discord_channel_id} ${c.node_id || 'local'} ${c.repo_path} ${c.repo_url}`.toLowerCase().includes(q),
+    )
+  }, [channels, search])
+
+  const agentOptions = useMemo(
+    () =>
+      agents.map((a) => ({
+        value: a.id,
+        label: a.name,
+        meta: `@${a.id}`,
+        badge: a.enabled ? undefined : '已停用',
+      })),
+    [agents],
+  )
+
+  const nodeMap = useMemo(() => {
+    const m = new Map<string, NodeInfo>()
+    for (const n of nodes) m.set(n.id, n)
+    return m
+  }, [nodes])
+
+  const missingAgentRuntimes = useMemo(() => {
+    const targetNodeId = (draft.node_id || 'local').trim()
+    const info = nodeMap.get(targetNodeId)
+    if (!info || !info.online || !info.runtimes) return []
+    const installed = new Set(info.runtimes)
+    const cliRuntimes = new Set(['acp', 'codex', 'claude', 'devin', 'opencode', 'kimi', 'pi'])
+    const missing: Array<{ agentName: string; runtime: string; isDefault: boolean }> = []
+    for (const ag of agents) {
+      if (!ag.enabled) continue
+      if (!cliRuntimes.has(ag.runtime)) continue
+      if (!installed.has(ag.runtime)) {
+        missing.push({
+          agentName: ag.name || ag.id,
+          runtime: ag.runtime,
+          isDefault: ag.id === draft.default_agent_id,
+        })
+      }
+    }
+    return missing
+  }, [draft.node_id, draft.default_agent_id, nodeMap, agents])
+
+  const nodeOptions = useMemo(() => {
+    const opts: Array<{ value: string; label: string; meta?: string; badge?: string }> = []
+    const seen = new Set<string>()
+    for (const n of nodes) {
+      seen.add(n.id)
+      opts.push({
+        value: n.id,
+        label: n.is_local ? `${n.name || '本机 (Hub)'}` : `${n.name || n.id}`,
+        meta: n.is_local ? 'local' : `${n.id}${n.hostname ? ` · ${n.hostname}` : ''}`,
+        badge: n.online ? '在线' : '离线',
+      })
+    }
+    if (!seen.has('local')) {
+      seen.add('local')
+      opts.unshift({ value: 'local', label: '本机 (Hub)', meta: 'local', badge: '在线' })
+    }
+    const cur = (draft.node_id || 'local').trim()
+    if (cur && !seen.has(cur)) {
+      opts.push({ value: cur, label: cur, meta: cur, badge: '离线' })
+    }
+    return opts
+  }, [nodes, draft.node_id])
+
+  useEffect(() => {
+    if (drawerOpen && editingChannel && subTab === 'memory') {
+      setMemoryLoading(true)
+      api
+        .channelMemory(editingChannel.id)
+        .then((res) => {
+          const content = res.content || ''
+          setMemoryContent(content)
+          setMemoryBaseline(content)
+          setMemoryLimit(res.prompt_limit || 4096)
+        })
+        .catch((err) => {
+          toast(err instanceof Error ? err.message : '读取频道记忆失败', 'err')
+        })
+        .finally(() => setMemoryLoading(false))
+    }
+  }, [drawerOpen, editingChannel?.id, subTab, toast])
+
+  useEffect(() => {
+    if (!drawerOpen || subTab !== 'config') return
+    const trimmed = draft.repo_path.trim()
+    if (!trimmed) {
+      setPathInspect(null)
+      setPathInspecting(false)
+      return
+    }
+    let cancelled = false
+    setPathInspecting(true)
+    const timer = window.setTimeout(() => {
+      api
+        .inspectWorkspacePath(trimmed, draft.node_id || 'local')
+        .then((res) => {
+          if (!cancelled) setPathInspect(res)
+        })
+        .catch(() => {
+          if (!cancelled) setPathInspect(null)
+        })
+        .finally(() => {
+          if (!cancelled) setPathInspecting(false)
+        })
+    }, 280)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [drawerOpen, subTab, draft.repo_path, draft.node_id])
+
+  function openEdit(ch: Channel) {
+    const d = draftFromChannel(ch)
+    setEditingId(ch.id)
+    setDraft(d)
+    setBaseline(JSON.stringify(d))
+    setSubTab('config')
+    setDrawerOpen(true)
+    void refreshNodes()
+  }
+
+  function openNew() {
+    const d = emptyDraft(agents)
+    setEditingId(null)
+    setDraft(d)
+    setBaseline(JSON.stringify(d))
+    setSubTab('config')
+    setDrawerOpen(true)
+    void refreshNodes()
+  }
+
+  const isDirty = useMemo(() => {
+    if (!drawerOpen) return false
+    if (subTab === 'memory' && editingChannel) return memoryContent !== memoryBaseline
+    return JSON.stringify(draft) !== baseline
+  }, [drawerOpen, subTab, editingChannel, memoryContent, memoryBaseline, draft, baseline])
+
+  function requestCloseDrawer(nextOpen: boolean) {
+    if (nextOpen) {
+      setDrawerOpen(true)
+      return
+    }
+    if (isDirty) {
+      setConfirmDiscard(true)
+      return
+    }
+    setDrawerOpen(false)
+  }
+
+  async function handleSave(e: FormEvent) {
+    e.preventDefault()
+    if (!draft.discord_channel_id.trim()) {
+      toast('请填写 Discord 频道 ID', 'err')
+      return
+    }
+    if (!draft.default_agent_id) {
+      toast('请选择默认响应 Agent', 'err')
+      return
+    }
+    setSaving(true)
+    try {
+      const payload = {
+        name: draft.name.trim(),
+        discord_channel_id: draft.discord_channel_id.trim(),
+        default_agent_id: draft.default_agent_id,
+        node_id: draft.node_id.trim() || 'local',
+        repo_path: draft.repo_path.trim(),
+        repo_url: draft.repo_url.trim(),
+        auto_push_branch: draft.auto_push_branch,
+        turn_budget: Number(draft.turn_budget) || 0,
+        setup_cmd: draft.setup_cmd.trim(),
+        copy_files: draft.copy_files.trim(),
+        channel_prompt: draft.channel_prompt,
+      }
+      if (editingChannel) {
+        const updated = await api.updateChannel(editingChannel.id, payload)
+        const nextDraft = draftFromChannel(updated)
+        setDraft(nextDraft)
+        setBaseline(JSON.stringify(nextDraft))
+        toast('频道配置已保存', 'ok')
+        await onRefresh()
+      } else {
+        const created = await api.createChannel(payload)
+        toast('频道已创建', 'ok')
+        await onRefresh()
+        setEditingId(created.id)
+        const nextDraft = draftFromChannel(created)
+        setDraft(nextDraft)
+        setBaseline(JSON.stringify(nextDraft))
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '保存失败', 'err')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function handleDelete() {
+    if (!editingChannel) return
+    setSaving(true)
+    try {
+      await api.deleteChannel(editingChannel.id)
+      toast('频道已删除', 'ok')
+      setConfirmDelete(false)
+      setDrawerOpen(false)
+      await onRefresh()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '删除失败', 'err')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function handleResetWebhook() {
+    if (!editingChannel) return
+    setSaving(true)
+    try {
+      await api.resetWebhook(editingChannel.id)
+      toast('Webhook 缓存已清空，下次发送消息时自动重建', 'ok')
+      setConfirmWebhook(false)
+      await onRefresh()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '重置失败', 'err')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function handleSaveMemory() {
+    if (!editingChannel) return
+    setSaving(true)
+    try {
+      await api.saveChannelMemory(editingChannel.id, memoryContent)
+      setMemoryBaseline(memoryContent)
+      toast('频道记忆已保存', 'ok')
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '保存记忆失败', 'err')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="flex-1 overflow-y-auto">
+      <div className="max-w-6xl mx-auto px-5 sm:px-8 py-8 space-y-6">
+        {/* Header + Toolbar */}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-[#0A2540] dark:text-white">频道绑定</h1>
+            <p className="mt-1.5 text-xs text-[#697386] dark:text-slate-400">
+              将 Discord 频道映射到代码仓库、Worktree 初始化脚本与项目长期记忆（MEMORY.md）。
+            </p>
+          </div>
+          <div className="flex items-center gap-2.5 w-full sm:w-auto">
+            <div className="relative flex-1 sm:w-64">
+              <Search className="w-3.5 h-3.5 text-[#8792A2] absolute left-3 top-3 pointer-events-none" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索频道名称或仓库..."
+                className="w-full h-9.5 pl-8.5 pr-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-xs text-[#0A2540] dark:text-slate-100 shadow-[0_1px_1px_rgba(10,37,64,0.03)] focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={openNew}
+              className="h-9.5 px-4 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium inline-flex items-center gap-1.5 shadow-[0_1px_2px_rgba(99,91,255,0.3)] cursor-pointer shrink-0 transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              绑定频道
+            </button>
+          </div>
+        </div>
+
+        {/* Execution Nodes Bar */}
+        <div className="stripe-card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="text-xs font-semibold text-[#0A2540] dark:text-slate-200 inline-flex items-center gap-1.5 mr-1">
+              <Server className="w-3.5 h-3.5 text-[#635BFF] dark:text-[#8B85FF]" />
+              执行节点
+            </span>
+            {nodes.length === 0 ? (
+              <span className="text-xs text-[#697386] dark:text-slate-400">本机 (local) 在线</span>
+            ) : (
+              nodes.map((n) => (
+                <span
+                  key={n.id}
+                  title={`${n.hostname || n.id} · ${n.os}/${n.arch}${n.runtimes?.length ? ` · Runtimes: ${n.runtimes.join(', ')}` : ''}`}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#E3E8EE] dark:border-slate-700/80 bg-[#F6F9FC] dark:bg-slate-800/60 text-[11px] leading-none text-[#0A2540] dark:text-slate-200"
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      n.online ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-500'
+                    }`}
+                  />
+                  <span className="inline-flex items-baseline gap-1.5">
+                    <span className="font-medium">{n.is_local ? '本机 (Hub)' : n.name || n.id}</span>
+                    <span className="font-mono text-[10px] text-[#697386] dark:text-slate-400">
+                      {n.is_local ? 'local' : n.id}
+                    </span>
+                    {n.os && (
+                      <span className="text-[10px] text-[#8792A2] dark:text-slate-500 hidden sm:inline">
+                        {n.os}/{n.arch}
+                      </span>
+                    )}
+                  </span>
+                </span>
+              ))
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => void refreshNodes()}
+            disabled={nodesLoading}
+            title="刷新节点在线状态"
+            className="h-7 px-2.5 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-[11px] font-medium text-[#425466] dark:text-slate-300 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+          >
+            <RefreshCw className={`w-3 h-3 ${nodesLoading ? 'animate-spin' : ''}`} />
+            刷新节点
+          </button>
+        </div>
+
+        {/* Grid of channel cards */}
+        {filteredChannels.length === 0 ? (
+          <div className="stripe-card border-dashed p-12 text-center">
+            <div className="text-sm font-semibold text-[#0A2540] dark:text-slate-200">
+              {channels.length === 0 ? '尚未绑定任何 Discord 频道' : '没有匹配的频道'}
+            </div>
+            <p className="mt-1.5 text-xs text-[#697386] dark:text-slate-400">
+              {channels.length === 0 ? '点击右上角「绑定频道」，将 Discord 频道连接到你的项目仓库。' : '尝试更换搜索关键词。'}
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {filteredChannels.map((ch) => {
+              const ag = agents.find((a) => a.id === ch.default_agent_id)
+              const wsBadge = workspaceModeBadge(ch.workspace_mode)
+              const chNodeId = ch.node_id || 'local'
+              const nodeInfo = nodeMap.get(chNodeId)
+              const nodeOnline = chNodeId === 'local' ? true : Boolean(nodeInfo?.online)
+              const nodeLabel = chNodeId === 'local' ? '本机 (local)' : nodeInfo?.name ? `${nodeInfo.name} (${chNodeId})` : chNodeId
+              return (
+                <div
+                  key={ch.id}
+                  onClick={() => openEdit(ch)}
+                  className="group stripe-card stripe-card-hover p-5 cursor-pointer flex flex-col justify-between gap-4"
+                >
+                  <div className="space-y-3.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-[#0A2540] dark:text-white truncate group-hover:text-[#635BFF] dark:group-hover:text-[#A5A0FF] transition-colors">
+                          # {ch.name || ch.discord_channel_id}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-[#8792A2] dark:text-slate-400 truncate">
+                          ID: {ch.discord_channel_id}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {wsBadge && (
+                          <Badge tone={wsBadge.tone} title={ch.workspace_note || undefined}>
+                            {wsBadge.label}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2 text-xs text-[#425466] dark:text-slate-400">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {ch.workspace_mode === 'dir' ? (
+                          <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                        ) : (
+                          <FolderGit2 className="w-3.5 h-3.5 text-[#8792A2] shrink-0" />
+                        )}
+                        <span className="font-mono text-[11px] truncate">
+                          {ch.repo_path || ch.repo_url || '未绑定仓库（空工作区）'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Bot className="w-3.5 h-3.5 text-[#8792A2] shrink-0" />
+                        <span className="truncate">
+                          默认角色：<span className="text-[#0A2540] dark:text-slate-200 font-medium">{ag?.name || ch.default_agent_id}</span>
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Server className="w-3.5 h-3.5 text-[#8792A2] shrink-0" />
+                        <span className="truncate inline-flex items-center gap-1.5">
+                          执行节点：
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              nodeOnline ? 'bg-emerald-500' : 'bg-rose-400'
+                            }`}
+                          />
+                          <span className="text-[#0A2540] dark:text-slate-200 font-medium truncate">{nodeLabel}</span>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="pt-3.5 border-t border-[#E3E8EE] dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#697386] dark:text-slate-400">
+                    <div className="flex items-center gap-1.5">
+                      {ch.auto_push_branch && <Badge tone="emerald">自动推送</Badge>}
+                      {ch.setup_cmd && (
+                        <Badge tone="indigo">
+                          <Terminal className="w-2.5 h-2.5" />
+                          Setup Hook
+                        </Badge>
+                      )}
+                      {ch.copy_files && <Badge>同步配置</Badge>}
+                      {!ch.auto_push_branch && !ch.setup_cmd && !ch.copy_files && <span>无预热钩子</span>}
+                    </div>
+                    <span className="font-mono tabular-nums">
+                      预算 {ch.turn_budget > 0 ? `${ch.turn_budget} 轮` : '全局默认'}
+                    </span>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Right Slide-over Drawer */}
+      <Drawer
+        open={drawerOpen}
+        onOpenChange={requestCloseDrawer}
+        title={editingChannel ? `# ${editingChannel.name || editingChannel.discord_channel_id}` : '绑定新频道'}
+        subtitle="配置 Discord 频道对应的代码仓库、工作区初始化脚本与默认 Agent。"
+        headerActions={
+          editingChannel && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setConfirmWebhook(true)}
+                title="清空 Webhook 缓存"
+                className="h-8 px-2.5 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#425466] dark:text-slate-300 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span className="hidden sm:inline">重置 Webhook</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                title="删除频道"
+                className="h-8 w-8 rounded-lg border border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 inline-flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )
+        }
+      >
+        <Tabs.Root value={editingChannel ? subTab : 'config'} onValueChange={(v) => setSubTab(v as 'config' | 'memory')}>
+          {editingChannel && (
+            <Tabs.List className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F6F9FC] dark:bg-slate-800/70 border border-[#E3E8EE] dark:border-slate-700/80 mb-5">
+              <Tabs.Trigger
+                value="config"
+                className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-white data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#5851DF] dark:data-[state=active]:text-[#A5A0FF] data-[state=active]:shadow-xs cursor-pointer transition-all"
+              >
+                基础配置
+              </Tabs.Trigger>
+              <Tabs.Trigger
+                value="memory"
+                className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-white data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#5851DF] dark:data-[state=active]:text-[#A5A0FF] data-[state=active]:shadow-xs cursor-pointer transition-all"
+              >
+                频道记忆 (MEMORY.md)
+              </Tabs.Trigger>
+            </Tabs.List>
+          )}
+
+          <Tabs.Content value="config" className="focus:outline-none">
+            <form onSubmit={handleSave} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">频道名称</label>
+                  <input
+                    type="text"
+                    value={draft.name}
+                    onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                    placeholder="例如：核心后端"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+                    Discord 频道 ID <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={draft.discord_channel_id}
+                    onChange={(e) => setDraft({ ...draft, discord_channel_id: e.target.value })}
+                    placeholder="18-20 位数字 ID"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+                    默认响应 Agent <span className="text-rose-500">*</span>
+                  </label>
+                  <SelectField
+                    value={draft.default_agent_id}
+                    onValueChange={(v) => setDraft({ ...draft, default_agent_id: v })}
+                    options={agentOptions}
+                    placeholder="选择默认 Agent"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+                    执行节点（机器）
+                  </label>
+                  <SelectField
+                    value={draft.node_id || 'local'}
+                    onValueChange={(v) => setDraft({ ...draft, node_id: v || 'local' })}
+                    options={nodeOptions}
+                    placeholder="选择执行节点"
+                  />
+                </div>
+              </div>
+
+              {missingAgentRuntimes.length > 0 && (
+                <div className="rounded-xl border border-amber-200/80 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <div className="min-w-0 leading-relaxed">
+                    <span className="font-semibold">节点 Runtime 兼容性提醒：</span>
+                    节点 <span className="font-mono">{draft.node_id || 'local'}</span> 未检测到以下已启用 Agent 所需的 CLI：
+                    {missingAgentRuntimes
+                      .map((m) => `${m.agentName}${m.isDefault ? '(默认)' : ''}[${m.runtime}]`)
+                      .join('、')}
+                    。在此频道触发这些角色时将执行失败。
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">本地仓库 / 目录路径</label>
+                  <input
+                    type="text"
+                    value={draft.repo_path}
+                    onChange={(e) => setDraft({ ...draft, repo_path: e.target.value })}
+                    placeholder="/path/to/repo"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">远程仓库地址</label>
+                  <input
+                    type="text"
+                    value={draft.repo_url}
+                    onChange={(e) => setDraft({ ...draft, repo_url: e.target.value })}
+                    placeholder="https://github.com/owner/repo"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                  />
+                </div>
+              </div>
+
+              {draft.repo_path.trim() && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-start gap-2.5 ${
+                    pathInspecting
+                      ? 'border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC] dark:bg-slate-900/50 text-[#697386] dark:text-slate-400'
+                      : pathInspect?.mode === 'worktree'
+                        ? 'border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/60 dark:bg-indigo-500/10 text-indigo-800 dark:text-indigo-200'
+                        : pathInspect?.mode === 'dir'
+                          ? 'border-amber-200/80 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                          : pathInspect?.mode === 'invalid'
+                            ? 'border-rose-200/80 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                            : 'border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC] dark:bg-slate-900/50 text-[#697386] dark:text-slate-400'
+                  }`}
+                >
+                  {pathInspect?.mode === 'worktree' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-indigo-600 dark:text-indigo-400" />
+                  ) : pathInspect?.mode === 'dir' ? (
+                    <Folder className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  )}
+                  <div className="min-w-0 leading-relaxed">
+                    {pathInspecting ? (
+                      <span>正在检测本地路径模式...</span>
+                    ) : pathInspect ? (
+                      <>
+                        <span className="font-semibold mr-1.5">
+                          {pathInspect.mode === 'worktree'
+                            ? 'Git Worktree 模式'
+                            : pathInspect.mode === 'dir'
+                              ? '本地目录直连模式'
+                              : pathInspect.mode === 'offline'
+                                ? '节点离线（暂跳过校验）'
+                                : '路径无效'}
+                        </span>
+                        <span className="opacity-90">{pathInspect.reason}</span>
+                      </>
+                    ) : (
+                      <span>将在保存时校验本地路径。</span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/80 dark:bg-slate-900/50 p-4 space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#0A2540] dark:text-slate-200 inline-flex items-center gap-1.5">
+                    <GitBranch className="w-3.5 h-3.5 text-[#635BFF] dark:text-[#8B85FF]" />
+                    Worktree 环境与预算
+                  </span>
+                  <label className="inline-flex items-center gap-2 text-xs text-[#425466] dark:text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={draft.auto_push_branch}
+                      onChange={(e) => setDraft({ ...draft, auto_push_branch: e.target.checked })}
+                      className="rounded border-[#CBD5E1] accent-[#635BFF]"
+                    />
+                    <span>自动推送分支</span>
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+                      轮次上限（0 为全局默认）
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={draft.turn_budget}
+                      onChange={(e) => setDraft({ ...draft, turn_budget: Number(e.target.value) || 0 })}
+                      className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+                      需同步复制的文件
+                    </label>
+                    <input
+                      type="text"
+                      value={draft.copy_files}
+                      onChange={(e) => setDraft({ ...draft, copy_files: e.target.value })}
+                      placeholder=".env,.env.local"
+                      className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+                    Worktree 初始化命令 (Setup Hook)
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.setup_cmd}
+                    onChange={(e) => setDraft({ ...draft, setup_cmd: e.target.value })}
+                    placeholder="例如：npm ci 或 go mod download"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">频道背景说明</label>
+                <textarea
+                  rows={4}
+                  value={draft.channel_prompt}
+                  onChange={(e) => setDraft({ ...draft, channel_prompt: e.target.value })}
+                  placeholder="每次该频道下的 Thread 运行时都会附加这段项目背景说明..."
+                  className="w-full p-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                />
+              </div>
+
+              <div className="pt-4 border-t border-[#E3E8EE] dark:border-slate-800 flex items-center justify-end gap-2">
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="h-9.5 px-4 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium shadow-[0_1px_2px_rgba(99,91,255,0.3)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {saving ? '保存中...' : editingChannel ? '保存配置' : '创建绑定'}
+                </button>
+              </div>
+            </form>
+          </Tabs.Content>
+
+          <Tabs.Content value="memory" className="space-y-4 focus:outline-none">
+            <div className="rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/80 dark:bg-slate-900/50 p-3.5 flex items-center justify-between text-xs text-[#697386] dark:text-slate-400">
+              <span>跨 Thread 持久化生效，也可在 Discord 中发送 <code className="font-mono text-[#0A2540] dark:text-slate-200">!remember 内容</code> 追加。</span>
+              <span className="font-mono shrink-0 ml-2 tabular-nums">
+                {memoryContent.length}/{memoryLimit}
+              </span>
+            </div>
+
+            {memoryLoading ? (
+              <div className="py-10 text-center text-xs text-[#697386]">正在加载频道记忆...</div>
+            ) : (
+              <>
+                <textarea
+                  rows={14}
+                  value={memoryContent}
+                  onChange={(e) => setMemoryContent(e.target.value)}
+                  placeholder="# 项目长期记忆&#10;- 例如：运行单测必须加 -tags=sqlite_fts5..."
+                  className="w-full p-3.5 rounded-xl border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-xs font-mono leading-relaxed text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                />
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={handleSaveMemory}
+                    className="h-9.5 px-4 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium shadow-[0_1px_2px_rgba(99,91,255,0.3)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {saving ? '保存中...' : '保存记忆'}
+                  </button>
+                </div>
+              </>
+            )}
+          </Tabs.Content>
+        </Tabs.Root>
+      </Drawer>
+
+      <ConfirmDialog
+        open={confirmDelete}
+        onOpenChange={setConfirmDelete}
+        title="删除频道绑定"
+        description={`确定要解绑频道「${editingChannel?.name || editingChannel?.discord_channel_id}」吗？关联的历史 Thread 与日志不会自动清理。`}
+        confirmText="确认删除"
+        danger
+        busy={saving}
+        onConfirm={handleDelete}
+      />
+
+      <ConfirmDialog
+        open={confirmWebhook}
+        onOpenChange={setConfirmWebhook}
+        title="重置频道 Webhook"
+        description="将清空当前缓存的 Discord Webhook 地址，下次有 Agent 发言时会自动重新创建。"
+        confirmText="确认重置"
+        busy={saving}
+        onConfirm={handleResetWebhook}
+      />
+
+      <ConfirmDialog
+        open={confirmDiscard}
+        onOpenChange={setConfirmDiscard}
+        title="放弃未保存的更改？"
+        description="当前表单中有尚未保存的修改，关闭抽屉将会丢失这些改动。"
+        confirmText="放弃更改"
+        danger
+        onConfirm={() => {
+          setConfirmDiscard(false)
+          setDrawerOpen(false)
+        }}
+      />
+    </div>
+  )
+}

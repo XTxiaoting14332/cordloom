@@ -1,0 +1,83 @@
+[discord]
+bot_token = "YOUR_DISCORD_BOT_TOKEN"
+human_user_id = "123456789012345678"
+
+[server]
+webui_addr = "127.0.0.1:8787"           # Production: bind to Tailscale/private IP (e.g. 100.x.y.z:8787)
+webui_public_url = ""                   # Optional public/VPN URL for Discord Diff links; defaults to http://<webui_addr>
+webui_token = "CHANGE_TO_RANDOM_SECRET" # WebUI access token
+# Application data root. Automatically creates workspaces/, db/cordloom.db, and logs/ inside.
+# Individual paths can still be overridden via workspace_root, db_path, and log_dir.
+app_root = "./data"
+max_attachment_mb = 20
+
+# Optional: Multi-machine Worker authentication on Hub (per-node tokens recommended).
+# Workers connect to Hub over WebSocket at ws://<webui_addr>/api/worker/ws (see worker.example.toml).
+# [server.worker_tokens]
+# gpu-box = "CHANGE_TO_PER_NODE_SECRET_1"
+# mac-mini = "CHANGE_TO_PER_NODE_SECRET_2"
+
+# Daemon logging (defaults: text / info / auto; invalid values fail fast on startup)
+# format: "text" (compact logrus-style) | "json" | "logfmt"
+# level: "debug" | "info" | "warn" | "error"
+# color: "auto" (TTY auto color, respects NO_COLOR) | "always" | "never"
+# Common credentials (API keys, tokens, webhooks) are redacted automatically.
+[log]
+format = "text"
+level = "info"
+color = "auto"
+
+# Seeded into SQLite on first boot only; subsequently managed via WebUI/DB.
+[defaults]
+max_concurrent_runs = 1
+max_idle_acp_procs = 1
+turn_budget = 12
+turn_timeout_min = 15
+approval_timeout_min = 5
+acp_idle_timeout_min = 10
+
+[[seed_channels]]
+discord_channel_id = "987654321098765432"
+name = "general-dev"
+default_agent_id = ""                   # Empty defaults to Planner
+node_id = "local"                       # Target execution node ("local" for Hub, or a Worker node ID)
+repo_url = ""
+repo_path = ""
+copy_files = ""                         # Optional: comma-separated files copied from repo_path into new worktrees (e.g. ".env,.env.local")
+setup_cmd = ""                          # Optional: warmup command run in new worktrees (e.g. "go mod download")
+auto_push_branch = false
+channel_prompt = ""
+turn_budget = 0                         # 0 uses global default
+
+# Optional: Direct LLM API providers (also configurable in WebUI Settings; precedence: WebUI/DB > config.toml > env)
+# [providers.openai]
+# api_key = "sk-..."
+# base_url = "https://api.openai.com/v1"
+#
+# [providers.anthropic]
+# api_key = "sk-ant-..."
+# base_url = "https://api.anthropic.com"
+#
+# [providers.gemini]
+# api_key = "AIza..."
+# base_url = "https://generativelanguage.googleapis.com"
+
+# Optional: MCP (Model Context Protocol) tool servers for direct API runtimes (openai/anthropic/gemini).
+# Connected on demand per turn and closed when the turn finishes.
+# Tools are exposed as mcp_<server>_<tool>; empty tools whitelist allows all tools.
+# readonly_tools are allowed in plan mode and skip approval; all other MCP tools require approval in every mode (including auto).
+#
+# [[mcp.servers]]
+# name = "filesystem"
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/var/lib/cordloom/workspaces"]
+# env = { "TMPDIR" = "/tmp" }
+# tools = ["read_file", "list_directory"]
+# readonly_tools = ["read_file", "list_directory"]
+#
+# [[mcp.servers]]
+# name = "internal-api"
+# transport = "http"
+# url = "https://mcp.internal.example.com/mcp"
+# headers_env = { "Authorization" = "MCP_INTERNAL_TOKEN" }

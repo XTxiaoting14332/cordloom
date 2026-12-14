@@ -1,0 +1,49 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(100, 116, 139, 0.28) transparent;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.stripe-card {
+  background-color: #ffffff;
+  border: 1px solid #e3e8ee;
+  border-radius: 1rem;
+  box-shadow: 0 1px 2px rgba(10, 37, 64, 0.04), 0 4px 14px rgba(10, 37, 64, 0.03);
+}
+
+.dark .stripe-card {
+  background-color: #111827;
+  border-color: rgba(148, 163, 184, 0.14);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 6px 20px rgba(0, 0, 0, 0.22);
+}
+
+.stripe-card-hover {
+  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+}
+
+.stripe-card-hover:hover {
+  border-color: rgba(99, 91, 255, 0.35);
+  box-shadow: 0 4px 12px rgba(10, 37, 64, 0.06), 0 10px 24px rgba(99, 91, 255, 0.06);
+  transform: translateY(-1px);
+}
+
+.dark .stripe-card-hover:hover {
+  border-color: rgba(122, 115, 255, 0.4);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(122, 115, 255, 0.12);
+}
+

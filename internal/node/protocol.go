@@ -1,0 +1,152 @@
+package node
+
+import (
+	"encoding/json"
+
+	"cordloom/internal/store"
+)
+
+const (
+	msgTypeHello        = "hello"
+	msgTypeHelloAck     = "hello_ack"
+	msgTypePing         = "ping"
+	msgTypePong         = "pong"
+	msgTypeReq          = "req"
+	msgTypeResp         = "resp"
+	msgTypeEvent        = "event"
+	msgTypeApprovalReq  = "approval_req"
+	msgTypeApprovalResp = "approval_resp"
+)
+
+const (
+	methodWorkspaceInspect    = "workspace.inspect"
+	methodWorkspacePrepare    = "workspace.prepare"
+	methodWorkspaceDiff       = "workspace.diff"
+	methodWorkspacePush       = "workspace.push"
+	methodWorkspaceCleanup    = "workspace.cleanup"
+	methodWorkspaceWriteInbox = "workspace.write_inbox"
+
+	methodRuntimeEnsureSession = "runtime.ensure_session"
+	methodRuntimeResumeSession = "runtime.resume_session"
+	methodRuntimeRunTurn       = "runtime.run_turn"
+	methodRuntimeCancel        = "runtime.cancel"
+	methodRuntimeModels        = "runtime.models"
+)
+
+const errCodeAuthRequired = "auth_required"
+
+// Envelope is the single JSON frame exchanged over the Hub <-> Worker WebSocket.
+type Envelope struct {
+	Type      string          `json:"type"`
+	ConnID    string          `json:"conn_id,omitempty"`
+	ID        string          `json:"id,omitempty"`
+	Method    string          `json:"method,omitempty"`
+	RunID     string          `json:"run_id,omitempty"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	ErrorCode string          `json:"error_code,omitempty"`
+}
+
+type inspectReq struct {
+	RepoPath string `json:"repo_path"`
+}
+
+type prepareReq struct {
+	ThreadID string        `json:"thread_id"`
+	Channel  store.Channel `json:"channel"`
+}
+
+type diffReq struct {
+	WSPath   string `json:"ws_path"`
+	BaseRef  string `json:"base_ref"`
+	MaxBytes int    `json:"max_bytes"`
+}
+
+type pushReq struct {
+	WSPath     string `json:"ws_path"`
+	BranchName string `json:"branch_name"`
+}
+
+type cleanupReq struct {
+	WSPath string `json:"ws_path"`
+	WSType string `json:"ws_type"`
+}
+
+type writeInboxReq struct {
+	WSPath   string `json:"ws_path"`
+	MsgID    string `json:"msg_id"`
+	Filename string `json:"filename"`
+	DataB64  string `json:"data_b64"`
+}
+
+type writeInboxResp struct {
+	RelPath string `json:"rel_path"`
+}
+
+type ensureSessionReq struct {
+	Runtime    string       `json:"runtime"`
+	Agent      store.Agent  `json:"agent"`
+	Thread     store.Thread `json:"thread"`
+	InitPrompt string       `json:"init_prompt"`
+}
+
+type resumeSessionReq struct {
+	Runtime    string       `json:"runtime"`
+	SessionID  string       `json:"session_id"`
+	Agent      store.Agent  `json:"agent"`
+	Thread     store.Thread `json:"thread"`
+	InitPrompt string       `json:"init_prompt"`
+}
+
+type sessionResp struct {
+	SessionID string `json:"session_id"`
+}
+
+type runTurnReq struct {
+	Runtime   string `json:"runtime"`
+	SessionID string `json:"session_id"`
+	Prompt    string `json:"prompt"`
+	RunID     string `json:"run_id"`
+	Bypass    bool   `json:"bypass"`
+}
+
+type runTurnResp struct {
+	Reply string `json:"reply"`
+}
+
+type cancelReq struct {
+	Runtime   string `json:"runtime"`
+	SessionID string `json:"session_id"`
+	RunID     string `json:"run_id,omitempty"`
+}
+
+type runtimeModelsReq struct {
+	Runtime string `json:"runtime"`
+	Refresh bool   `json:"refresh"`
+}
+
+type eventPayload struct {
+	Kind string `json:"kind"`
+	Text string `json:"text"`
+}
+
+type approvalReqPayload struct {
+	RunID      string `json:"run_id"`
+	ThreadID   string `json:"thread_id"`
+	ActionDesc string `json:"action_desc"`
+	TimeoutMs  int64  `json:"timeout_ms"`
+}
+
+type approvalRespPayload struct {
+	Approved bool   `json:"approved"`
+	Status   string `json:"status"`
+	Error    string `json:"error,omitempty"`
+}
+
+func mustMarshal(v any) json.RawMessage {
+	if v == nil {
+		return nil
+	}
+	b, _ := json.Marshal(v)
+	return b
+}

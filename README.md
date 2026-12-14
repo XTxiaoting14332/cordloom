@@ -1,0 +1,182 @@
+<p align="center">
+  <img src="web/public/favicon.svg" width="64" height="64" alt="cordloom logo" />
+</p>
+
+<h1 align="center">cordloom</h1>
+
+<p align="center">
+  <a href="https://github.com/XTxiaoting14332/cordloom/actions/workflows/ci.yml"><img src="https://github.com/XTxiaoting14332/cordloom/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/XTxiaoting14332/cordloom/releases"><img src="https://img.shields.io/github/v/release/XTxiaoting14332/cordloom?include_prereleases" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
+  <img src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white" alt="Go 1.26+" />
+  <img src="https://img.shields.io/badge/WebUI-React-61DAFB?logo=react&logoColor=black" alt="React WebUI" />
+</p>
+
+[中文 README](README.zh-CN.md)
+
+`cordloom` is a Go daemon that connects Discord channels and threads to local or remote coding agents. It compiles to a single binary with an embedded WebUI and SQLite storage, and is tuned to run on 1 GB RAM Linux hosts.
+
+## Overview
+
+- **Channel-to-workspace mapping**: Messages sent in a bound Discord channel automatically create a thread, initialize an isolated git worktree, and dispatch the configured agent.
+- **Multi-agent collaboration**: Supports multiple agents in the same server (e.g. Planner, Reviewer, Executor) with independent webhook identities and optional Discord `@Role` synchronization.
+- **Multi-machine Hub + Worker mode**: Run a single Hub connected to Discord and attach `cordloom worker` processes on additional hosts. Channels can be bound to `local` or any remote worker node.
+- **Runtime support**: Integrates with CLI agents (`agy acp`, `codex`, `claude`, `devin`, `opencode`, `kimi acp`, `pi --mode rpc`) as well as direct OpenAI, Anthropic, and Gemini APIs with MCP tool servers (`stdio` and Streamable HTTP).
+- **Progress tracking and approvals**: Streams tool call history, duration, and recent output into Discord, flags tools with no output for over 2 minutes, and routes sensitive operations through Discord/WebUI approval prompts.
+- **Read-only `plan` enforcement**: Agents in `plan` mode are blocked from modifying files or running mutating shell/git commands at the runtime and approval layer, including when `!bypass on` is active.
+
+## Architecture
+
+```text
+Discord
+   │
+   ▼
+cordloom (Hub) ── local workspaces & CLIs ("local")
+   │
+   ├── ws(s)://.../api/worker/ws ──► cordloom worker (e.g. gpu-box)
+   └── ws(s)://.../api/worker/ws ──► cordloom worker (e.g. mac-mini)
+```
+
+Each channel binds to an execution node (`local` or a worker ID). Threads remain pinned to the node assigned at creation time so that their worktree, git diff, attachments, and runtime session stay on the same host.
+
+## Build and Test
+
+Requirements: Go 1.26+, Node.js 20+.
+
+```bash
+npm --prefix web ci
+make build   # Build web/ into internal/webui/static, then compile bin/cordloom
+make test    # Run typecheck, vitest, go vet, and go test -race
+```
+
+The WebUI is embedded into the binary via `//go:embed all:static` in `internal/webui/server.go`. After changing frontend code, run `make build` (or `npm --prefix web run build` first) before compiling the Go binary.
+
+## Discord Bot Setup
+
+### 1. Create an Application and Obtain `bot_token`
+
+1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and create a **New Application**.
+2. Navigate to the **Bot** tab.
+3. Click **Reset Token** and copy the token to `[discord].bot_token` in `config.toml`.
+4. Disable **Public Bot** to restrict installation to your own servers.
+5. Under **Privileged Gateway Intents**, enable **Message Content Intent** (required to read message content) and save changes.
+
+### 2. Invite the Bot to Your Server
+
+1. Navigate to **OAuth2 -> URL Generator**.
+2. Under **Scopes**, select `bot`.
+3. Under **Bot Permissions**, select:
+   - Required: `View Channels`, `Send Messages`, `Create Public Threads`, `Send Messages in Threads`, `Manage Webhooks`, `Add Reactions`, `Read Message History`.
+   - Optional: `Manage Messages`, `Manage Roles` (required only for automatic `@Agent` role synchronization).
+4. Open the generated URL in a browser, select your server, and authorize.
+
+### 3. Obtain `human_user_id` and `discord_channel_id`
+
+1. In Discord, open **User Settings -> Advanced** and enable **Developer Mode**.
+2. Right-click your profile and select **Copy User ID**. Set this value as `[discord].human_user_id`. Only this user is permitted to trigger agents and approve operations.
+3. Right-click the target text channel (e.g. `#dev-agents`) and select **Copy Channel ID**. Set this value as `[[seed_channels]].discord_channel_id`.
+   - For private channels, explicitly grant the bot (or its role) access under **Edit Channel -> Permissions**.
+
+### 4. Configure Role Hierarchy (Optional)
+
+If `Manage Roles` is enabled for `@Agent` role sync, open **Server Settings -> Roles** and place the bot's role above any agent roles it manages.
+
+### 5. Bind Additional Channels
+
+Once the Hub is running, channels can be added or updated from the WebUI (**Channels** view), including repository paths and target execution nodes. Sending a message (or mentioning an agent) in a bound channel starts a new thread.
+
+## Running the Hub
+
+Ensure that any CLI runtimes you intend to use (`agy`, `codex`, `claude`, `kimi`, `pi`, etc.) are authenticated under the same OS user running the daemon.
+
+```bash
+cp config.example.toml config.toml
+chmod 600 config.toml
+# Configure bot_token, human_user_id, webui_token, and app_root
+
+./bin/cordloom -config config.toml
+```
+
+### Configuration Overview
+
+| Key | Description |
+| --- | --- |
+| `[discord].bot_token` | Discord Bot token from the Developer Portal. |
+| `[discord].human_user_id` | Your Discord User ID. Only this user can trigger agents and approve operations. |
+| `[server].webui_addr` | WebUI listen address (default `127.0.0.1:8787`; bind to a private or Tailscale IP in production). |
+| `[server].webui_token` | Access token required to log in to the WebUI. |
+| `[server].app_root` | Application data root (default `./data`). Automatically creates `workspaces/` (git worktrees), `db/cordloom.db` (SQLite database), and `logs/` (per-run logs). Each path can still be overridden individually via `workspace_root`, `db_path`, and `log_dir`. |
+| `[server.worker_tokens]` | Optional per-node tokens for remote `cordloom worker` connections. |
+
+### Linux Systemd Installation
+
+Use the bundled installer script (`deploy/install.sh`) to register `cordloom` as a systemd service:
+
+```bash
+# Option A: System-wide service installed under /opt/cordloom (runs as your sudo user by default)
+sudo ./deploy/install.sh
+
+# Option B: Non-root user service installed under ~/.local/share/cordloom
+./deploy/install.sh --user
+
+# Uninstall service (keeps data directory)
+sudo ./deploy/install.sh --uninstall
+```
+
+Deployment notes:
+- Keep `config.toml` (`0600`) and the database directory outside `workspaces/`.
+- On 1 GB RAM Linux hosts, the generated system service includes `MemoryHigh=768M`, `MemoryMax=950M`, and `OOMPolicy=continue` (see [`deploy/cordloom.service`](./deploy/cordloom.service)). Configuring 1-2 GB of swap is recommended.
+
+## Running Remote Workers
+
+Configure per-node tokens in the Hub's `config.toml`:
+
+```toml
+[server.worker_tokens]
+gpu-box = "replace-with-a-random-secret"
+```
+
+Start a Worker on the remote host using either a **config file** or **CLI flags**:
+
+**Option A: Config file (recommended; supports multiple `[[workers]]` blocks to connect one Worker process to multiple Hubs, and works directly with `deploy/install.sh --config worker.toml`)**
+
+```bash
+cp worker.example.toml worker.toml
+chmod 600 worker.toml
+# Configure one or more [[workers]] blocks (hub, token, node, name, workspace_root)
+
+./bin/cordloom -config worker.toml
+# Or explicitly (CLI flags can override fields when a single worker entry is configured):
+./bin/cordloom worker -config worker.toml
+```
+
+**Option B: CLI flags**
+
+```bash
+CORDLOOM_WORKER_TOKEN="replace-with-a-random-secret" \
+./bin/cordloom worker \
+  --hub ws://100.64.0.1:8787/api/worker/ws \
+  --node gpu-box \
+  --name "GPU Box" \
+  --workspace-root /opt/cordloom/workspaces
+```
+
+Workers automatically report installed CLI runtimes to the Hub. Remote nodes can then be assigned to channels in **Channels** and selected for model probing in **Agents**.
+
+## Permission Modes
+
+| Mode | Behavior |
+| --- | --- |
+| `plan` | Read-only. File modifications and mutating shell/git commands are denied even with `!bypass on`. For direct API + MCP, only tools listed in `readonly_tools` are exposed. |
+| `accept-edits` | Permits file edits within the workspace; shell and other sensitive operations require approval (`pi` maps to `--tools read,write,edit,grep,find,ls`). |
+| `auto` | Runtime actions execute without per-step approval (`pi` uses its default toolset). Non-readonly MCP tools still require approval in all modes. |
+
+## Operations
+
+- **Logging**: Configured under `[log]` (`format`: `text`/`json`/`logfmt`, `level`: `debug`/`info`/`warn`/`error`). Common credentials are redacted in daemon logs. Per-run logs are stored in `log_dir/<run_id>.log` (`GET /api/runs/{id}/log?tail=N`).
+- **Crash recovery**: On startup after an unclean exit, unfinished runs are marked `interrupted`, pending approvals are marked `cancelled`, and unconsumed messages are reported in Discord.
+- **Worktree cleanup**: Remove stale git worktrees with `git worktree remove --force <path>` followed by `git worktree prune` rather than deleting directories directly.
+
+## License
+
+Licensed under the [GNU General Public License v3.0](./LICENSE).

@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install and build WebUI
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+
+      - name: Upload WebUI static assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: webui-static
+          path: internal/webui/static
+
+  build:
+    needs: build-web
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            goos: linux
+            goarch: amd64
+            output: cordloom-linux-amd64
+          - name: linux-arm64
+            goos: linux
+            goarch: arm64
+            output: cordloom-linux-arm64
+          - name: darwin-amd64
+            goos: darwin
+            goarch: amd64
+            output: cordloom-darwin-amd64
+          - name: darwin-arm64
+            goos: darwin
+            goarch: arm64
+            output: cordloom-darwin-arm64
+          - name: windows-amd64
+            goos: windows
+            goarch: amd64
+            output: cordloom-windows-amd64.exe
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download WebUI static assets
+        uses: actions/download-artifact@v4
+        with:
+          name: webui-static
+          path: internal/webui/static
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build ${{ matrix.name }}
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p release-artifacts
+          go build -buildvcs=false -trimpath -ldflags='-s -w' -o "release-artifacts/${{ matrix.output }}" ./cmd/cordloom
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}
+          path: release-artifacts/${{ matrix.output }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist-release
+        run: |
+          sha256sum cordloom-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist-release/cordloom-*
+            dist-release/SHA256SUMS.txt

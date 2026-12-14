@@ -1,0 +1,603 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"cordloom/internal/config"
+)
+
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db", "test.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	info, err := os.Stat(filepath.Dir(dbPath))
+	if err != nil {
+		t.Fatalf("stat db dir: %v", err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected db dir mode 0700, got %04o", info.Mode().Perm())
+	}
+	return st
+}
+
+func TestSeedIdempotentDedupeAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	cfg := &config.Config{
+		Defaults: config.Defaults{
+			MaxConcurrentRuns:  1,
+			MaxIdleACPProcs:    1,
+			TurnBudget:         12,
+			TurnTimeoutMin:     15,
+			ApprovalTimeoutMin: 5,
+			ACPIdleTimeoutMin:  10,
+		},
+		SeedChannels: []config.SeedChannel{
+			{DiscordChannelID: "dc-1", Name: "proj-a"},
+		},
+	}
+
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	agents, err := st.ListAgents(ctx, true)
+	if err != nil || len(agents) != 3 {
+		t.Fatalf("expected 3 seeded agents, got %d err=%v", len(agents), err)
+	}
+
+	// Referenced agent cannot be deleted.
+	if err := st.DeleteAgent(ctx, "planner"); !errors.Is(err, ErrAgentInUse) {
+		t.Fatalf("expected ErrAgentInUse, got %v", err)
+	}
+
+	// Create thread & test message deduplication.
+	th := Thread{
+		ID:              "th-1",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-1",
+		Title:           "hello",
+		WorkspacePath:   "/tmp/ws-1",
+		WorkspaceType:   "empty",
+		Status:          "open",
+		TurnBudget:      12,
+	}
+	if err := st.CreateThread(ctx, th); err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+
+	m1, inserted, err := st.InsertMessage(ctx, Message{
+		ThreadID:     "th-1",
+		AuthorType:   "human",
+		AuthorID:     "u-1",
+		Kind:         "speech",
+		Content:      "do work",
+		DiscordMsgID: "dmsg-100",
+	})
+	if err != nil || !inserted || m1.ID == 0 {
+		t.Fatalf("first insert failed: inserted=%v err=%v", inserted, err)
+	}
+	_, inserted2, err := st.InsertMessage(ctx, Message{
+		ThreadID:     "th-1",
+		AuthorType:   "human",
+		AuthorID:     "u-1",
+		Kind:         "speech",
+		Content:      "do work",
+		DiscordMsgID: "dmsg-100",
+	})
+	if err != nil || inserted2 {
+		t.Fatalf("expected duplicate discord_msg_id to be ignored, inserted=%v err=%v", inserted2, err)
+	}
+
+	// Messages without discord_msg_id should not collide.
+	_, insA, err := st.InsertMessage(ctx, Message{ThreadID: "th-1", AuthorType: "agent", AuthorID: "planner", Kind: "speech", Content: "a"})
+	_, insB, err := st.InsertMessage(ctx, Message{ThreadID: "th-1", AuthorType: "agent", AuthorID: "executor", Kind: "speech", Content: "b"})
+	if err != nil || !insA || !insB {
+		t.Fatalf("expected empty discord_msg_id inserts to succeed: %v %v %v", insA, insB, err)
+	}
+
+	// Create a running run and pending approval, then test recovery.
+	if err := st.CreateRun(ctx, Run{
+		ID:           "run-1",
+		ThreadID:     "th-1",
+		AgentID:      "planner",
+		TriggerMsgID: 0, // older than m1.ID so m1 counts as unconsumed
+		Status:       "running",
+	}); err != nil {
+		t.Fatalf("create run: %v", err)
+	}
+	if err := st.CreateApproval(ctx, Approval{
+		ID:         "app-1",
+		RunID:      "run-1",
+		ThreadID:   "th-1",
+		ActionDesc: "git push",
+		RiskLevel:  "high",
+		Status:     "pending",
+	}); err != nil {
+		t.Fatalf("create approval: %v", err)
+	}
+
+	rec, err := st.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if rec.InterruptedRuns != 1 || len(rec.CancelledApprovals) != 1 || len(rec.UnconsumedThreads) != 1 {
+		t.Fatalf("unexpected recovery result: %+v", rec)
+	}
+
+	// Atomic approval decision race: second decision must return ErrAlreadyDecided.
+	if err := st.CreateApproval(ctx, Approval{
+		ID:         "app-2",
+		RunID:      "run-1",
+		ThreadID:   "th-1",
+		ActionDesc: "rm file",
+		RiskLevel:  "high",
+		Status:     "pending",
+	}); err != nil {
+		t.Fatalf("create app-2: %v", err)
+	}
+	if _, err := st.DecideApproval(ctx, "app-2", "approved"); err != nil {
+		t.Fatalf("first decide: %v", err)
+	}
+	if _, err := st.DecideApproval(ctx, "app-2", "rejected"); !errors.Is(err, ErrAlreadyDecided) {
+		t.Fatalf("expected ErrAlreadyDecided, got %v", err)
+	}
+
+	// Verify GetPendingApprovalByThread and BaseRef/CopyFiles/SetupCmd fields
+	_ = st.CreateApproval(ctx, Approval{
+		ID:         "app-3",
+		RunID:      "run-1",
+		ThreadID:   "th-1",
+		ActionDesc: "push branch",
+		RiskLevel:  "high",
+		Status:     "pending",
+	})
+	pend, err := st.GetPendingApprovalByThread(ctx, "th-1")
+	if err != nil || pend == nil || pend.ID != "app-3" {
+		t.Fatalf("expected app-3 pending, got %+v err=%v", pend, err)
+	}
+
+	// Verify Agent.Effort create, get, list, and update
+	if err := st.CreateAgent(ctx, Agent{
+		ID:         "eff-agent",
+		Name:       "强思考角色",
+		RolePrompt: "test effort",
+		Runtime:    "codex",
+		Model:      "gpt-6.3-astra",
+		Effort:     "xhigh",
+		Mode:       "plan",
+		APIBaseURL: "https://proxy.example.com/v1",
+		APIKey:     "sk-test-secret",
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("create eff-agent: %v", err)
+	}
+	gotAg, err := st.GetAgent(ctx, "eff-agent")
+	if err != nil || gotAg.Effort != "xhigh" || gotAg.APIBaseURL != "https://proxy.example.com/v1" || gotAg.APIKey != "sk-test-secret" {
+		t.Fatalf("expected effort and api creds, got %+v err=%v", gotAg, err)
+	}
+	gotAg.Effort = "high"
+	gotAg.APIBaseURL = "https://proxy2.example.com/v1"
+	if err := st.UpdateAgent(ctx, gotAg); err != nil {
+		t.Fatalf("update eff-agent: %v", err)
+	}
+	gotByName, err := st.GetAgentByName(ctx, "强思考角色")
+	if err != nil || gotByName.Effort != "high" || gotByName.APIBaseURL != "https://proxy2.example.com/v1" {
+		t.Fatalf("expected updated effort/base_url, got %+v err=%v", gotByName, err)
+	}
+}
+
+func TestPaginationAndBatchSettings(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Threads with explicit updated_at to control ordering, incl. a timestamp tie.
+	base := int64(1_700_000_000)
+	for i := 0; i < 5; i++ {
+		th := Thread{
+			ID:              fmt.Sprintf("th-%d", i+1),
+			ChannelID:       "ch-1",
+			DiscordThreadID: fmt.Sprintf("dth-%d", i+1),
+			Title:           fmt.Sprintf("t%d", i+1),
+			WorkspacePath:   "/tmp/ws",
+			WorkspaceType:   "empty",
+			Status:          "open",
+			TurnBudget:      12,
+			UpdatedAt:       base + int64(i),
+			CreatedAt:       base,
+		}
+		if err := st.CreateThread(ctx, th); err != nil {
+			t.Fatalf("create thread %d: %v", i, err)
+		}
+	}
+	// Force a tie: th-1 and th-2 share updated_at; id DESC must break the tie.
+	if _, err := st.db.ExecContext(ctx, "UPDATE threads SET updated_at = ? WHERE id IN ('th-1','th-2')", base+10); err != nil {
+		t.Fatal(err)
+	}
+
+	page1, more, err := st.ListThreadsPage(ctx, nil, 2)
+	if err != nil || !more || len(page1) != 2 {
+		t.Fatalf("threads page1: len=%d more=%v err=%v", len(page1), more, err)
+	}
+	if page1[0].ID != "th-2" || page1[1].ID != "th-1" {
+		t.Fatalf("expected id DESC tie-break th-2,th-1 got %s,%s", page1[0].ID, page1[1].ID)
+	}
+	last := page1[len(page1)-1]
+	page2, more2, err := st.ListThreadsPage(ctx, &ThreadCursor{UpdatedAt: last.UpdatedAt, ID: last.ID}, 2)
+	if err != nil || !more2 || len(page2) != 2 {
+		t.Fatalf("threads page2: len=%d more=%v err=%v", len(page2), more2, err)
+	}
+	page3, more3, err := st.ListThreadsPage(ctx, &ThreadCursor{UpdatedAt: page2[1].UpdatedAt, ID: page2[1].ID}, 2)
+	if err != nil || more3 || len(page3) != 1 {
+		t.Fatalf("threads page3: len=%d more=%v err=%v", len(page3), more3, err)
+	}
+
+	// Runs: thread filter + started_at ordering with queued (0) runs last.
+	for i := 0; i < 3; i++ {
+		if err := st.CreateRun(ctx, Run{ID: fmt.Sprintf("run-a-%d", i), ThreadID: "th-1", AgentID: "planner", Status: "done", StartedAt: base + int64(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.CreateRun(ctx, Run{ID: "run-a-q", ThreadID: "th-1", AgentID: "planner", Status: "queued"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{ID: "run-b-1", ThreadID: "th-2", AgentID: "planner", Status: "done", StartedAt: base + 100}); err != nil {
+		t.Fatal(err)
+	}
+	runs, more, err := st.ListRunsPage(ctx, "th-1", nil, 2)
+	if err != nil || !more || len(runs) != 2 {
+		t.Fatalf("runs th-1 page1: len=%d more=%v err=%v", len(runs), more, err)
+	}
+	if runs[0].ID != "run-a-2" {
+		t.Fatalf("expected newest run-a-2 first, got %s", runs[0].ID)
+	}
+	// Cursor continues strictly older; queued run (started_at=0) lands on last page.
+	cur := &RunCursor{StartedAt: runs[1].StartedAt, ID: runs[1].ID}
+	runs2, more2, err := st.ListRunsPage(ctx, "th-1", cur, 2)
+	if err != nil || more2 || len(runs2) != 2 {
+		t.Fatalf("runs page2: len=%d more=%v err=%v", len(runs2), more2, err)
+	}
+	if runs2[0].ID != "run-a-0" || runs2[1].ID != "run-a-q" {
+		t.Fatalf("expected page2 [run-a-0 run-a-q] (started_at DESC, queued last), got %s,%s", runs2[0].ID, runs2[1].ID)
+	}
+	all := append(append([]Run{}, runs...), runs2...)
+	seen := map[string]bool{}
+	for _, r := range all {
+		seen[r.ID] = true
+	}
+	for _, want := range []string{"run-a-0", "run-a-1", "run-a-2", "run-a-q"} {
+		if !seen[want] {
+			t.Fatalf("missing run %s in paged results: %+v", want, all)
+		}
+	}
+	// Global (no thread filter) includes th-2 run.
+	global, _, err := st.ListRunsPage(ctx, "", nil, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundB := false
+	for _, r := range global {
+		if r.ID == "run-b-1" {
+			foundB = true
+		}
+	}
+	if !foundB {
+		t.Fatal("expected run-b-1 in unfiltered runs")
+	}
+
+	// Messages: before_id paging returns ASC pages ending below cursor.
+	for i := 0; i < 5; i++ {
+		if _, _, err := st.InsertMessage(ctx, Message{ThreadID: "th-1", AuthorType: "human", AuthorID: "u", Kind: "speech", Content: fmt.Sprintf("m%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 5 messages m0..m4 (ids 1..5): page1 limit 3 -> newest three ASC
+	// [m2,m3,m4]; page2 before first id of page1 -> remaining [m0,m1].
+	mPage1, mMore, err := st.ListThreadMessagesBefore(ctx, "th-1", 0, 3)
+	if err != nil || !mMore || len(mPage1) != 3 {
+		t.Fatalf("messages page1: len=%d more=%v err=%v", len(mPage1), mMore, err)
+	}
+	for i, want := range []string{"m2", "m3", "m4"} {
+		if mPage1[i].Content != want || mPage1[i].ID != int64(i+3) {
+			t.Fatalf("messages page1[%d] = %+v, want content %s id %d", i, mPage1[i], want, i+3)
+		}
+	}
+	mPage2, mMore2, err := st.ListThreadMessagesBefore(ctx, "th-1", mPage1[0].ID, 3)
+	if err != nil || mMore2 || len(mPage2) != 2 {
+		t.Fatalf("messages page2: len=%d more=%v err=%v", len(mPage2), mMore2, err)
+	}
+	for i, want := range []string{"m0", "m1"} {
+		if mPage2[i].Content != want {
+			t.Fatalf("messages page2[%d] = %+v, want content %s", i, mPage2[i], want)
+		}
+	}
+
+	// Approvals: status + thread_id filter combinations.
+	mkApp := func(id, th, status string, created int64) {
+		if err := st.CreateApproval(ctx, Approval{ID: id, RunID: "r", ThreadID: th, ActionDesc: "x", RiskLevel: "low", Status: status, CreatedAt: created}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkApp("app-p1", "th-1", "pending", base+1)
+	mkApp("app-p2", "th-1", "pending", base+2)
+	mkApp("app-a1", "th-1", "approved", base+3)
+	mkApp("app-p3", "th-2", "pending", base+4)
+
+	pendTh1, more, err := st.ListApprovalsPage(ctx, "pending", "th-1", nil, 10)
+	if err != nil || more || len(pendTh1) != 2 {
+		t.Fatalf("approvals pending+th-1: len=%d more=%v err=%v", len(pendTh1), more, err)
+	}
+	if pendTh1[0].ID != "app-p2" {
+		t.Fatalf("expected newest pending app-p2 first, got %s", pendTh1[0].ID)
+	}
+	allPend, _, _ := st.ListApprovalsPage(ctx, "pending", "", nil, 10)
+	if len(allPend) != 3 {
+		t.Fatalf("expected 3 pending across threads, got %d", len(allPend))
+	}
+	th1All, _, _ := st.ListApprovalsPage(ctx, "", "th-1", nil, 10)
+	if len(th1All) != 3 {
+		t.Fatalf("expected 3 approvals for th-1, got %d", len(th1All))
+	}
+
+	// SetSettings batch write is atomic and sorted; canceled ctx fails cleanly.
+	if err := st.SetSettings(ctx, map[string]string{"turn_budget": "30", "max_concurrent_runs": "2"}); err != nil {
+		t.Fatal(err)
+	}
+	all2, _ := st.GetAllSettings(ctx)
+	if all2["turn_budget"] != "30" || all2["max_concurrent_runs"] != "2" {
+		t.Fatalf("settings not persisted: %v", all2)
+	}
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := st.SetSettings(cancelCtx, map[string]string{"turn_budget": "99"}); err == nil {
+		t.Fatal("expected error for canceled ctx")
+	}
+	all3, _ := st.GetAllSettings(ctx)
+	if all3["turn_budget"] != "30" {
+		t.Fatalf("canceled batch must not write, got %q", all3["turn_budget"])
+	}
+}
+
+func TestApprovalListQueriesUseIndexes(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	// Seed enough rows that the planner prefers indexes.
+	for i := 0; i < 50; i++ {
+		if err := st.CreateApproval(ctx, Approval{
+			ID: fmt.Sprintf("ai-%d", i), RunID: "r", ThreadID: fmt.Sprintf("th-%d", i%4),
+			ActionDesc: "x", RiskLevel: "low", Status: "pending", CreatedAt: int64(1700000000 + i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cols := "id, run_id, thread_id, action_desc, risk_level, status, discord_msg_id, created_at, decided_at"
+	cases := []struct {
+		name  string
+		where string
+		args  []any
+	}{
+		{"unfiltered", "", nil},
+		{"status only", "status = ?", []any{"pending"}},
+		{"thread only", "thread_id = ?", []any{"th-1"}},
+		{"status+thread", "status = ? AND thread_id = ?", []any{"pending", "th-1"}},
+		{"cursor position", "status = ? AND thread_id = ? AND (created_at < ? OR (created_at = ? AND id < ?))", []any{"pending", "th-1", 1700000025, 1700000025, "ai-25"}},
+	}
+	for _, tc := range cases {
+		q := "EXPLAIN QUERY PLAN SELECT " + cols + " FROM approvals"
+		if tc.where != "" {
+			q += " WHERE " + tc.where
+		}
+		q += " ORDER BY created_at DESC, id DESC LIMIT ?"
+		args := append(append([]any{}, tc.args...), 100)
+		rows, err := st.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			t.Fatalf("%s: explain failed: %v", tc.name, err)
+		}
+		var details []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			details = append(details, detail)
+		}
+		_ = rows.Close()
+		joined := strings.Join(details, " | ")
+		usedIndex := false
+		for _, d := range details {
+			if strings.Contains(d, "SCAN ") && !strings.Contains(d, "USING") {
+				t.Fatalf("%s: expected index usage, got %s", tc.name, joined)
+			}
+			if strings.Contains(d, "INDEX") {
+				usedIndex = true
+			}
+		}
+		if !usedIndex {
+			t.Fatalf("%s: expected index usage, got %s", tc.name, joined)
+		}
+	}
+}
+
+func TestSetSettingsMidTransactionRollback(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// A trigger that aborts on one specific key simulates a mid-batch write
+	// failure after earlier keys were already applied inside the tx.
+	if _, err := st.db.ExecContext(ctx, `
+		CREATE TRIGGER fail_settings_zzz BEFORE INSERT ON settings
+		WHEN NEW.key = 'zzz_boom' BEGIN SELECT RAISE(ABORT, 'forced failure'); END
+	`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = st.db.ExecContext(ctx, "DROP TRIGGER IF EXISTS fail_settings_zzz") }()
+
+	err := st.SetSettings(ctx, map[string]string{"aaa_first": "1", "zzz_boom": "2"})
+	if err == nil {
+		t.Fatal("expected SetSettings to fail on zzz_boom")
+	}
+	all, _ := st.GetAllSettings(ctx)
+	if _, ok := all["aaa_first"]; ok {
+		t.Fatalf("earlier key must be rolled back, got settings %v", all)
+	}
+	if _, ok := all["zzz_boom"]; ok {
+		t.Fatalf("failing key must not be written, got settings %v", all)
+	}
+}
+
+func TestListQueriesUseIndexes(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := int64(1_700_000_000)
+
+	for i := 0; i < 60; i++ {
+		if err := st.CreateThread(ctx, Thread{
+			ID: fmt.Sprintf("ti-%d", i), ChannelID: "ch-1", DiscordThreadID: fmt.Sprintf("dti-%d", i),
+			Title: "t", WorkspacePath: "/tmp/ws", WorkspaceType: "empty", Status: "open",
+			TurnBudget: 12, CreatedAt: base, UpdatedAt: base + int64(i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CreateRun(ctx, Run{ID: fmt.Sprintf("ri-%d", i), ThreadID: "th-x", AgentID: "planner", Status: "done", StartedAt: base + int64(i)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.InsertMessage(ctx, Message{ThreadID: "th-x", AuthorType: "human", AuthorID: "u", Kind: "speech", Content: "m"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	threadCols := "id, channel_id, discord_thread_id, title, workspace_path, workspace_type, branch_name, base_ref, status, turn_budget, turns_used, reset_seq, created_at, updated_at"
+	runCols := "id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path"
+	msgCols := "id, thread_id, author_type, author_id, kind, content, COALESCE(discord_msg_id, ''), created_at"
+
+	cases := []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"threads page", "SELECT " + threadCols + " FROM threads ORDER BY updated_at DESC, id DESC LIMIT ?", []any{50}},
+		{"threads cursor", "SELECT " + threadCols + " FROM threads WHERE updated_at < ? OR (updated_at = ? AND id < ?) ORDER BY updated_at DESC, id DESC LIMIT ?", []any{base + 30, base + 30, "ti-30", 50}},
+		{"runs global", "SELECT " + runCols + " FROM runs ORDER BY started_at DESC, id DESC LIMIT ?", []any{50}},
+		{"runs thread", "SELECT " + runCols + " FROM runs WHERE thread_id = ? ORDER BY started_at DESC, id DESC LIMIT ?", []any{"th-x", 50}},
+		{"runs thread+cursor", "SELECT " + runCols + " FROM runs WHERE thread_id = ? AND (started_at < ? OR (started_at = ? AND id < ?)) ORDER BY started_at DESC, id DESC LIMIT ?", []any{"th-x", base + 30, base + 30, "ri-30", 50}},
+		{"messages thread+cursor", "SELECT " + msgCols + " FROM messages WHERE thread_id = ? AND id < ? ORDER BY id DESC LIMIT ?", []any{"th-x", 50, 50}},
+	}
+	for _, tc := range cases {
+		rows, err := st.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+tc.query, tc.args...)
+		if err != nil {
+			t.Fatalf("%s: explain failed: %v", tc.name, err)
+		}
+		var details []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			details = append(details, detail)
+		}
+		_ = rows.Close()
+		joined := strings.Join(details, " | ")
+		usedIndex := false
+		for _, d := range details {
+			if strings.Contains(d, "SCAN ") && !strings.Contains(d, "USING") {
+				t.Fatalf("%s: expected index usage, got %s", tc.name, joined)
+			}
+			if strings.Contains(d, "INDEX") {
+				usedIndex = true
+			}
+		}
+		if !usedIndex {
+			t.Fatalf("%s: expected index usage, got %s", tc.name, joined)
+		}
+	}
+}
+
+func TestAgentRoleBindings(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	cfg := &config.Config{
+		Defaults: config.Defaults{
+			MaxConcurrentRuns:  1,
+			MaxIdleACPProcs:    1,
+			TurnBudget:         12,
+			TurnTimeoutMin:     15,
+			ApprovalTimeoutMin: 5,
+			ACPIdleTimeoutMin:  10,
+		},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if err := st.UpsertAgentRole(ctx, AgentRole{RoleID: "111", AgentID: "executor", GuildID: "g-1"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := st.UpsertAgentRole(ctx, AgentRole{RoleID: "222", AgentID: "reviewer", GuildID: "g-1"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	agentID, err := st.GetAgentIDByRole(ctx, "111")
+	if err != nil || agentID != "executor" {
+		t.Fatalf("GetAgentIDByRole = %q, %v", agentID, err)
+	}
+	if _, err := st.GetAgentIDByRole(ctx, "999"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unmapped role, got %v", err)
+	}
+
+	// Rebind same role to a different agent (manual binding override).
+	if err := st.UpsertAgentRole(ctx, AgentRole{RoleID: "111", AgentID: "planner", GuildID: "g-2"}); err != nil {
+		t.Fatalf("rebind: %v", err)
+	}
+	agentID, err = st.GetAgentIDByRole(ctx, "111")
+	if err != nil || agentID != "planner" {
+		t.Fatalf("after rebind GetAgentIDByRole = %q, %v", agentID, err)
+	}
+
+	roles, err := st.ListAgentRoles(ctx)
+	if err != nil || len(roles) != 2 {
+		t.Fatalf("ListAgentRoles = %d, %v", len(roles), err)
+	}
+
+	if err := st.DeleteAgentRole(ctx, "222"); err != nil {
+		t.Fatalf("delete role: %v", err)
+	}
+	if _, err := st.GetAgentIDByRole(ctx, "222"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+
+	// Deleting an agent unbinds its roles but keeps other bindings.
+	if err := st.UpsertAgentRole(ctx, AgentRole{RoleID: "333", AgentID: "planner", GuildID: "g-1"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := st.DeleteAgent(ctx, "planner"); err != nil {
+		t.Fatalf("delete agent: %v", err)
+	}
+	roles, err = st.ListAgentRoles(ctx)
+	if err != nil {
+		t.Fatalf("list after delete: %v", err)
+	}
+	for _, r := range roles {
+		if r.AgentID == "planner" {
+			t.Fatalf("expected planner bindings removed, got %+v", r)
+		}
+	}
+	agentID, err = st.GetAgentIDByRole(ctx, "111")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("role 111 should be unbound after planner delete, got %q %v", agentID, err)
+	}
+}

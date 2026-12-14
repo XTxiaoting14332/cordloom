@@ -1,0 +1,276 @@
+package workspace
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"cordloom/internal/store"
+)
+
+func initTestRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	cmds := [][]string{
+		{"git", "init", "-b", "main"},
+		{"git", "config", "user.email", "test@example.com"},
+		{"git", "config", "user.name", "Test"},
+	}
+	for _, c := range cmds {
+		cmd := exec.Command(c[0], c[1:]...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v %s", c, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][]string{{"git", "add", "."}, {"git", "commit", "-m", "init"}} {
+		cmd := exec.Command(c[0], c[1:]...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v %s", c, err, out)
+		}
+	}
+	return dir
+}
+
+func TestValidatePathInWorkspace(t *testing.T) {
+	root := t.TempDir()
+	ws := filepath.Join(root, "ws")
+	outside := filepath.Join(root, "outside")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ValidatePathInWorkspace(ws, "newdir/sub/file.go")
+	if err != nil {
+		t.Fatalf("expected valid new nested path, got %v", err)
+	}
+	if !strings.HasSuffix(got, filepath.Join("ws", "newdir", "sub", "file.go")) {
+		t.Fatalf("unexpected resolved path: %s", got)
+	}
+
+	if _, err := ValidatePathInWorkspace(ws, "../outside/secret.txt"); err == nil {
+		t.Fatalf("expected traversal error")
+	}
+
+	symDir := filepath.Join(ws, "escape")
+	if err := os.Symlink(outside, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidatePathInWorkspace(ws, "escape/new.txt"); err == nil {
+		t.Fatalf("expected symlink escape error")
+	}
+}
+
+func TestGitWorktreeConcurrentAndInboxExclude(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	wsRoot := t.TempDir()
+	mgr := NewManager(wsRoot)
+
+	ch := store.Channel{ID: "ch-1", RepoPath: repo}
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+	for _, tid := range []string{"th-aaa", "th-bbb", "th-ccc"} {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			res, err := mgr.Prepare(ctx, id, ch)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if res.WorkspaceType != "worktree" || !strings.HasPrefix(res.BranchName, "agent-thread-") || res.BaseRef != "main" {
+				errs <- os.ErrInvalid
+				return
+			}
+			inboxAbs, _, err := InboxPath(res.WorkspacePath, "999", "../../evil name.png")
+			if err != nil {
+				errs <- err
+				return
+			}
+			if err := os.WriteFile(inboxAbs, []byte("png"), 0o644); err != nil {
+				errs <- err
+				return
+			}
+			dirty, _, err := CheckDirty(ctx, res.WorkspacePath)
+			if err != nil || dirty {
+				errs <- os.ErrInvalid
+				return
+			}
+			if err := mgr.Cleanup(ctx, res.WorkspacePath, res.WorkspaceType); err != nil {
+				errs <- err
+			}
+		}(tid)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent worktree test failed: %v", err)
+		}
+	}
+}
+
+func TestCopyFilesSetupCmdAndCollectDiff(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("PORT=8080\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Invalid traversal in copy_files must fail
+	mgr := NewManager(t.TempDir())
+	if _, err := mgr.Prepare(ctx, "th-bad", store.Channel{
+		ID: "ch-bad", RepoPath: repo, CopyFiles: "../etc/passwd",
+	}); err == nil {
+		t.Fatalf("expected traversal copy_files error")
+	}
+
+	res, err := mgr.Prepare(ctx, "th-ok", store.Channel{
+		ID:        "ch-ok",
+		RepoPath:  repo,
+		CopyFiles: ".env,missing.env",
+		SetupCmd:  "echo ready > .setup-ok",
+	})
+	if err != nil {
+		t.Fatalf("prepare with copy_files+setup_cmd failed: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(res.WorkspacePath, ".env")); err != nil || string(b) != "PORT=8080\n" {
+		t.Fatalf("expected .env copied, got %q err=%v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(res.WorkspacePath, ".setup-ok")); err != nil || strings.TrimSpace(string(b)) != "ready" {
+		t.Fatalf("expected setup_cmd marker, got %q err=%v", b, err)
+	}
+
+	// Commit a change and verify CollectDiff
+	if err := os.WriteFile(filepath.Join(res.WorkspacePath, "README.md"), []byte("hello\nworld\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][]string{{"git", "add", "README.md"}, {"git", "commit", "-m", "update readme"}} {
+		cmd := exec.Command(c[0], c[1:]...)
+		cmd.Dir = res.WorkspacePath
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v %s", c, err, out)
+		}
+	}
+	diff, err := CollectDiff(ctx, res.WorkspacePath, res.BaseRef, 64*1024)
+	if err != nil {
+		t.Fatalf("CollectDiff failed: %v", err)
+	}
+	if !strings.Contains(diff.Commits, "update readme") || !strings.Contains(diff.Stat, "README.md") || !strings.Contains(diff.Patch, "+world") {
+		t.Fatalf("unexpected diff summary: %+v", diff)
+	}
+}
+
+func TestGitHubCompareURLAndChannelMemory(t *testing.T) {
+	if got := GitHubCompareURL("https://github.com/acme/demo.git", "main", "agent-thread-1"); got != "https://github.com/acme/demo/compare/main...agent-thread-1" {
+		t.Fatalf("unexpected https compare url: %s", got)
+	}
+	if got := GitHubCompareURL("git@github.com:acme/demo.git", "main", "agent-thread-1"); got != "https://github.com/acme/demo/compare/main...agent-thread-1" {
+		t.Fatalf("unexpected ssh compare url: %s", got)
+	}
+	if got := GitHubCompareURL("https://gitlab.com/acme/demo.git", "main", "b"); got != "" {
+		t.Fatalf("expected empty for non-github, got %s", got)
+	}
+
+	mgr := NewManager(t.TempDir())
+	if err := mgr.AppendChannelMemory("ch-1", "first rule", 80); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.AppendChannelMemory("ch-1", "second much longer rule that trims the oldest entry", 80); err != nil {
+		t.Fatal(err)
+	}
+	mem, err := mgr.ReadChannelMemory("ch-1", 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(mem, "first rule") || !strings.Contains(mem, "second much longer rule") {
+		t.Fatalf("expected oldest entry trimmed under 80 bytes, got %q", mem)
+	}
+}
+
+func TestPushBranchGuard(t *testing.T) {
+	ctx := context.Background()
+	if err := PushBranch(ctx, t.TempDir(), "main"); err == nil {
+		t.Fatalf("expected PushBranch to reject main")
+	}
+}
+
+func TestDirectDirFallbackAndCleanupGuard(t *testing.T) {
+	ctx := context.Background()
+	wsRoot := t.TempDir()
+	mgr := NewManager(wsRoot)
+
+	// 1. Plain non-Git local directory falls back to "dir" mode and Cleanup never deletes it.
+	plainDir := t.TempDir()
+	marker := filepath.Join(plainDir, "keep.txt")
+	if err := os.WriteFile(marker, []byte("precious"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Prepare(ctx, "th-plain", store.Channel{ID: "ch-plain", RepoPath: plainDir})
+	if err != nil {
+		t.Fatalf("expected plain dir fallback to succeed, got %v", err)
+	}
+	if res.WorkspaceType != "dir" || res.WorkspacePath != plainDir {
+		t.Fatalf("unexpected prepare result: %+v", res)
+	}
+	if err := mgr.Cleanup(ctx, res.WorkspacePath, res.WorkspaceType); err != nil {
+		t.Fatalf("cleanup dir failed: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("expected plain dir marker preserved after dir cleanup, got %v", err)
+	}
+	// Even if Cleanup is called with a non-"dir" type on an external path, boundary check must protect it.
+	if err := mgr.Cleanup(ctx, plainDir, "empty"); err != nil {
+		t.Fatalf("cleanup external path failed: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("expected external dir protected by root boundary guard, got %v", err)
+	}
+
+	// 2. Empty `git init` repo with 0 commits also falls back to "dir" mode cleanly.
+	unbornGit := t.TempDir()
+	cmd := exec.Command("git", "init", "-b", "main")
+	cmd.Dir = unbornGit
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v %s", err, out)
+	}
+	res2, err := mgr.Prepare(ctx, "th-unborn", store.Channel{ID: "ch-unborn", RepoPath: unbornGit})
+	if err != nil {
+		t.Fatalf("expected unborn git repo fallback to succeed, got %v", err)
+	}
+	if res2.WorkspaceType != "dir" || res2.WorkspacePath != unbornGit {
+		t.Fatalf("unexpected unborn git prepare result: %+v", res2)
+	}
+
+	// 3. InspectLocalPath covers worktree, dir (plain & unborn git), empty, and invalid.
+	gitRepo := initTestRepo(t)
+	if info := InspectLocalPath(ctx, gitRepo); info.Mode != "worktree" || info.BaseRef != "main" {
+		t.Fatalf("expected worktree mode, got %+v", info)
+	}
+	if info := InspectLocalPath(ctx, plainDir); info.Mode != "dir" {
+		t.Fatalf("expected dir mode for plain dir, got %+v", info)
+	}
+	if info := InspectLocalPath(ctx, unbornGit); info.Mode != "dir" {
+		t.Fatalf("expected dir mode for unborn git repo, got %+v", info)
+	}
+	if info := InspectLocalPath(ctx, ""); info.Mode != "empty" {
+		t.Fatalf("expected empty mode, got %+v", info)
+	}
+	if info := InspectLocalPath(ctx, filepath.Join(plainDir, "does-not-exist")); info.Mode != "invalid" {
+		t.Fatalf("expected invalid mode for missing path, got %+v", info)
+	}
+	if info := InspectLocalPath(ctx, marker); info.Mode != "invalid" {
+		t.Fatalf("expected invalid mode for file path, got %+v", info)
+	}
+}

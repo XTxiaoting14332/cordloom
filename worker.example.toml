@@ -1,0 +1,28 @@
+# Standalone Worker configuration for cordloom.
+# Start with:
+#   ./bin/cordloom -config worker.toml
+# or:
+#   ./bin/cordloom worker -config worker.toml
+
+[[workers]]
+hub = "ws://100.64.0.1:8787/api/worker/ws"
+token = "CHANGE_TO_PER_NODE_SECRET_1" # Must match [server.worker_tokens] on Hub (or CORDLOOM_WORKER_TOKEN env)
+node = "gpu-box"                      # Unique node ID (must not be "local"; defaults to hostname)
+name = "GPU Workstation"              # Display name shown in WebUI
+workspace_root = "./workspaces"       # Local directory for git worktrees on this worker
+max_idle_acp = 1
+acp_idle_timeout = 10                 # Minutes
+approval_timeout = 5                  # Minutes
+
+# Repeat [[workers]] to connect the same Worker process to additional Hub instances:
+# [[workers]]
+# hub = "ws://100.64.0.2:8787/api/worker/ws"
+# token = "CHANGE_TO_PER_NODE_SECRET_2"
+# node = "gpu-box"
+# name = "GPU Workstation"
+# workspace_root = "./workspaces-hub2"
+
+[log]
+format = "text"                       # "text" | "json" | "logfmt"
+level = "info"                        # "debug" | "info" | "warn" | "error"
+color = "auto"                        # "auto" | "always" | "never"

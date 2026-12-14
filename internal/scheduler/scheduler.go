@@ -1,0 +1,1616 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"cordloom/internal/approval"
+	"cordloom/internal/logging"
+	"cordloom/internal/node"
+	"cordloom/internal/prompt"
+	"cordloom/internal/runtime"
+	"cordloom/internal/store"
+	"cordloom/internal/workspace"
+)
+
+// Messenger decouples scheduler from Discord transport.
+type Messenger interface {
+	SendProgress(ctx context.Context, thread store.Thread, agent store.Agent, text string) (string, error)
+	EditProgress(ctx context.Context, thread store.Thread, agent store.Agent, discordMsgID, text string) error
+	DeleteProgress(ctx context.Context, thread store.Thread, discordMsgID string) error
+	SendAgentSpeech(ctx context.Context, thread store.Thread, agent store.Agent, cleanText, badge string) (string, error)
+	SendSystemMessage(ctx context.Context, thread store.Thread, text string) error
+}
+
+type ThreadQueueInfo struct {
+	ThreadID        string `json:"thread_id"`
+	Running         bool   `json:"running"`
+	WaitingApproval bool   `json:"waiting_approval"`
+	ActiveAgent     string `json:"active_agent"`
+	ActiveRunID     string `json:"active_run_id"`
+	WaitReason      string `json:"wait_reason"`
+}
+
+type QueueSnapshot struct {
+	ActiveSlots   int               `json:"active_slots"`
+	MaxConcurrent int               `json:"max_concurrent"`
+	Threads       []ThreadQueueInfo `json:"threads"`
+}
+
+type threadCtrl struct {
+	running            bool
+	waitingApproval    bool
+	bypassApproval     bool
+	activeAgent        string
+	activeRunID        string
+	activeSessionID    string
+	activeRuntime      runtime.Runtime
+	waitReason         string
+	cancel             context.CancelFunc
+	doneCh             chan struct{}
+	consecutiveAgentID string
+	consecutiveCount   int
+}
+
+type Scheduler struct {
+	store          *store.Store
+	runtimes       map[string]runtime.Runtime
+	coord          *approval.Coordinator
+	messenger      Messenger
+	wsMgr          *workspace.Manager
+	nodeMgr        *node.Manager
+	webUIPublicURL string
+	logDir         string
+	logger         *slog.Logger
+
+	mu           sync.Mutex
+	threads      map[string]*threadCtrl
+	shuttingDown bool
+	authErrors   map[string]string
+
+	semMu             sync.Mutex
+	activeSlotsByNode map[string]int
+	semNotify         chan struct{}
+
+	wg sync.WaitGroup
+}
+
+func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordinator, msg Messenger, logDir string) *Scheduler {
+	return &Scheduler{
+		store:             st,
+		runtimes:          rts,
+		coord:             coord,
+		messenger:         msg,
+		logDir:            logDir,
+		logger:            slog.Default(),
+		threads:           make(map[string]*threadCtrl),
+		authErrors:        make(map[string]string),
+		activeSlotsByNode: make(map[string]int),
+		semNotify:         make(chan struct{}),
+	}
+}
+
+// SetLogger installs the daemon logger used for scheduler lifecycle events.
+func (s *Scheduler) SetLogger(l *slog.Logger) {
+	if l == nil {
+		return
+	}
+	s.logger = l
+}
+
+func (s *Scheduler) SetMessenger(m Messenger) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.messenger = m
+}
+
+func (s *Scheduler) SetWorkspaceManager(m *workspace.Manager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.wsMgr = m
+}
+
+func (s *Scheduler) SetNodeManager(m *node.Manager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nodeMgr = m
+}
+
+func (s *Scheduler) getNodeMgr() *node.Manager {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nodeMgr
+}
+
+func (s *Scheduler) SetWebUIPublicURL(u string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.webUIPublicURL = strings.TrimRight(strings.TrimSpace(u), "/")
+}
+
+func (s *Scheduler) getWSMgr() *workspace.Manager {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.wsMgr
+}
+
+func (s *Scheduler) getWebUIURL() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.webUIPublicURL
+}
+
+func (s *Scheduler) getMessenger() Messenger {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.messenger
+}
+
+func (s *Scheduler) AuthHealth() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(s.authErrors))
+	for k, v := range s.authErrors {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Scheduler) QueueStatus(ctx context.Context) QueueSnapshot {
+	maxConc := s.store.GetSettingInt(ctx, "max_concurrent_runs", 1)
+	s.semMu.Lock()
+	active := 0
+	for _, n := range s.activeSlotsByNode {
+		active += n
+	}
+	s.semMu.Unlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var list []ThreadQueueInfo
+	for tid, tc := range s.threads {
+		if tc.running || tc.waitReason != "" {
+			list = append(list, ThreadQueueInfo{
+				ThreadID:        tid,
+				Running:         tc.running,
+				WaitingApproval: tc.waitingApproval,
+				ActiveAgent:     tc.activeAgent,
+				ActiveRunID:     tc.activeRunID,
+				WaitReason:      tc.waitReason,
+			})
+		}
+	}
+	return QueueSnapshot{
+		ActiveSlots:   active,
+		MaxConcurrent: maxConc,
+		Threads:       list,
+	}
+}
+
+// HandleHumanMessage processes an incoming human message (command or task/interruption) inside a thread.
+func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, discordMsgID string) error {
+	trimmed := strings.TrimSpace(content)
+	if strings.HasPrefix(trimmed, "!") {
+		return s.handleCommand(ctx, threadID, trimmed)
+	}
+
+	th, err := s.store.GetThread(ctx, threadID)
+	if err != nil {
+		return err
+	}
+	ch, err := s.store.GetChannel(ctx, th.ChannelID)
+	if err != nil {
+		return err
+	}
+
+	msg, inserted, err := s.store.InsertMessage(ctx, store.Message{
+		ThreadID:     threadID,
+		AuthorType:   "human",
+		AuthorID:     "human",
+		Kind:         "speech",
+		Content:      content,
+		DiscordMsgID: discordMsgID,
+	})
+	if err != nil {
+		return err
+	}
+	if !inserted {
+		return nil
+	}
+
+	if strings.TrimSpace(th.NodeID) == "" {
+		_ = s.store.UpdateThreadStatus(ctx, threadID, "paused")
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, "⚠️ 该存量 Thread 的执行节点归属不明，已暂停执行，请在 WebUI 为其绑定执行节点后继续。")
+		}
+		return nil
+	}
+	if th.Status == "outcome_unknown" {
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, "⚠️ 上一回合执行节点断线，目前处于「执行结果未知（`outcome_unknown`）」状态，已记录您的消息并暂停自动调度；请核实远端状态后发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续），也可在 WebUI 处理。")
+		}
+		return nil
+	}
+
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		return nil
+	}
+	tc := s.getOrCreateThreadLocked(threadID)
+	if tc.running {
+		s.mu.Unlock()
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, "已收到，本回合结束后优先处理；如需立刻打断请发 `!stop`")
+		}
+		return nil
+	}
+	// Idle thread: mark running immediately under lock to prevent races.
+	budget := s.effectiveTurnBudget(ctx, th, ch)
+	if th.Status == "waiting_human" || th.Status == "done" || th.Status == "stopped" || th.Status == "paused" || (budget > 0 && th.TurnsUsed >= budget) {
+		_ = s.store.ResetThreadTurns(ctx, threadID)
+	}
+
+	enabledAgents, err := s.store.ListAgents(ctx, true)
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	targetAgent := s.matchTargetAgent(ctx, content, enabledAgents, ch.DefaultAgentID)
+	if targetAgent.ID == "" {
+		s.mu.Unlock()
+		return fmt.Errorf("no enabled agent available for channel %s", ch.ID)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	tc.running = true
+	tc.cancel = cancel
+	tc.doneCh = make(chan struct{})
+	tc.consecutiveAgentID = ""
+	tc.consecutiveCount = 0
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runChain(runCtx, threadID, targetAgent.ID, msg.ID)
+	}()
+	return nil
+}
+
+func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string) error {
+	fields := strings.Fields(cmdLine)
+	if len(fields) == 0 {
+		return nil
+	}
+	cmd := strings.ToLower(fields[0])
+	th, err := s.store.GetThread(ctx, threadID)
+	if err != nil {
+		return err
+	}
+
+	switch cmd {
+	case "!stop":
+		stopped := s.StopThread(ctx, threadID)
+		if m := s.getMessenger(); m != nil {
+			if stopped {
+				_ = m.SendSystemMessage(ctx, th, "已触发 `!stop`，正在终止当前回合及子进程组。")
+			} else {
+				_ = m.SendSystemMessage(ctx, th, "当前没有运行中或排队中的回合。")
+			}
+		}
+	case "!status":
+		ch, _ := s.store.GetChannel(ctx, th.ChannelID)
+		budget := s.effectiveTurnBudget(ctx, th, ch)
+		snap := s.QueueStatus(ctx)
+		s.mu.Lock()
+		bypassOn := false
+		if tc := s.threads[threadID]; tc != nil {
+			bypassOn = tc.bypassApproval
+		}
+		s.mu.Unlock()
+		bypassTag := ""
+		if bypassOn {
+			bypassTag = " | Bypass: `开启`"
+		}
+		nodeLabel := strings.TrimSpace(th.NodeID)
+		if nodeLabel == "" {
+			nodeLabel = "未绑定/未知"
+		}
+		var info string
+		for _, ti := range snap.Threads {
+			if ti.ThreadID == threadID {
+				state := "运行中"
+				if ti.WaitingApproval {
+					state = "等待人类审批"
+				} else if ti.WaitReason != "" {
+					state = "排队中（" + ti.WaitReason + "）"
+				}
+				info = fmt.Sprintf("状态: `%s` | 节点: `%s` | 轮次: `%d/%d` | 当前 Agent: `%s` | 调度: `%s` | 全局槽位: `%d/%d`%s",
+					th.Status, nodeLabel, th.TurnsUsed, budget, ti.ActiveAgent, state, snap.ActiveSlots, snap.MaxConcurrent, bypassTag)
+				break
+			}
+		}
+		if info == "" {
+			info = fmt.Sprintf("状态: `%s` | 节点: `%s` | 轮次: `%d/%d` | 当前空闲 | 全局槽位: `%d/%d`%s",
+				th.Status, nodeLabel, th.TurnsUsed, budget, snap.ActiveSlots, snap.MaxConcurrent, bypassTag)
+		}
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, info)
+		}
+	case "!retry":
+		err := s.RetryUnknownThread(ctx, threadID)
+		if m := s.getMessenger(); m != nil {
+			switch {
+			case errors.Is(err, store.ErrNoUnknownOutcome):
+				_ = m.SendSystemMessage(ctx, th, "当前 Thread 不处于「执行结果未知（`outcome_unknown`）」状态，无需重试。")
+			case err != nil:
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("重试失败：%v", err))
+			default:
+				_ = m.SendSystemMessage(ctx, th, "已确认重新执行上一次中断回合。")
+			}
+		}
+	case "!confirm":
+		err := s.ResolveUnknownThread(ctx, threadID)
+		if m := s.getMessenger(); m != nil {
+			switch {
+			case errors.Is(err, store.ErrNoUnknownOutcome):
+				_ = m.SendSystemMessage(ctx, th, "当前 Thread 不处于「执行结果未知（`outcome_unknown`）」状态。")
+			case err != nil:
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("确认失败：%v", err))
+			default:
+				_ = m.SendSystemMessage(ctx, th, "已将未知回合标记为已确认生效，可继续发送新指令。")
+			}
+		}
+	case "!bypass":
+		arg := ""
+		if len(fields) > 1 {
+			arg = strings.ToLower(strings.TrimSpace(fields[1]))
+		}
+		s.mu.Lock()
+		tc, ok := s.threads[threadID]
+		if !ok {
+			tc = &threadCtrl{}
+			s.threads[threadID] = tc
+		}
+		switch arg {
+		case "on", "1", "true", "enable":
+			tc.bypassApproval = true
+		case "off", "0", "false", "disable":
+			tc.bypassApproval = false
+		case "":
+			tc.bypassApproval = !tc.bypassApproval
+		default:
+			s.mu.Unlock()
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, "用法：`!bypass`（切换）、`!bypass on`（开启免审批全放行）、`!bypass off`（恢复审批）")
+			}
+			return nil
+		}
+		enabled := tc.bypassApproval
+		s.mu.Unlock()
+		if m := s.getMessenger(); m != nil {
+			if enabled {
+				_ = m.SendSystemMessage(ctx, th, "⚡ 已开启当前子区 **Bypass 免审批模式**：可写角色的工具与命令将直接放行（`plan` 只读角色仍禁止修改文件）。发送 `!bypass off` 可恢复审批。")
+			} else {
+				_ = m.SendSystemMessage(ctx, th, "🛡️ 已关闭当前子区 **Bypass 免审批模式**，高风险操作将恢复人类审批。")
+			}
+		}
+	case "!reset":
+		if err := s.ResetThread(ctx, threadID); err != nil {
+			return err
+		}
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, "上下文已重置（`reset_seq` 已推进，Session 已清空），后续仅看到重置后的新消息。")
+			if cur, err := s.store.GetThread(ctx, threadID); err == nil && cur.Status == "outcome_unknown" {
+				_ = m.SendSystemMessage(ctx, th, "ℹ️ 该 Thread 处于「执行结果未知（`outcome_unknown`）」状态，重置不会解除该保护；请继续发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续）。")
+			}
+		}
+	case "!remember":
+		note := strings.TrimSpace(strings.TrimPrefix(cmdLine, fields[0]))
+		wsMgr := s.getWSMgr()
+		if note == "" || wsMgr == nil {
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, "用法：`!remember <要沉淀到本频道长期记忆的规则/经验>`")
+			}
+			return nil
+		}
+		if err := wsMgr.AppendChannelMemory(th.ChannelID, note, workspace.DefaultMemoryMax); err != nil {
+			return err
+		}
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("已写入频道长期记忆（`MEMORY.md`）：`%s`，新回合将自动生效。", note))
+		}
+	default:
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, "可用命令：`!stop`（停止当前回合）、`!status`（查看状态、节点与排队原因）、`!bypass`（切换免审批全放行）、`!reset`（清空当前会话上下文）、`!retry`（确认重试断线未知回合）、`!confirm`（确认未知回合已生效并解锁）、`!remember <内容>`（沉淀项目长期记忆）。")
+		}
+	}
+	return nil
+}
+
+// RetryUnknownThread confirms re-running the last 'outcome_unknown' turn for a thread.
+// All preconditions (bound node online, agent runtime available, agent enabled) are
+// validated BEFORE the outcome_unknown guard is lifted, so a failed precondition
+// keeps the thread protected and the retry can be attempted again later.
+func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) error {
+	th, err := s.store.GetThread(ctx, threadID)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(th.NodeID) == "" {
+		return errors.New("thread execution node is unknown; bind a node before retrying")
+	}
+	ch, err := s.store.GetChannel(ctx, th.ChannelID)
+	if err != nil {
+		return err
+	}
+	enabledAgents, err := s.store.ListAgents(ctx, true)
+	if err != nil {
+		return err
+	}
+
+	// Peek the unknown run without mutating state so agent/runtime preconditions
+	// can be checked while the thread is still guarded.
+	peek, err := s.store.LatestUnknownOutcomeRun(ctx, threadID)
+	if err != nil {
+		return err
+	}
+	target := findAgentByID(peek.AgentID, enabledAgents)
+	if target.ID == "" {
+		target = findAgentByIDOrFirst(ch.DefaultAgentID, enabledAgents)
+	}
+	if target.ID == "" {
+		return fmt.Errorf("no enabled agent available for channel %s", ch.ID)
+	}
+
+	// The bound node must be online and host the agent's runtime; otherwise the
+	// retry would immediately fail and strand the thread without its guard.
+	if nm := s.getNodeMgr(); nm != nil {
+		exec, nErr := nm.Get(th.NodeID)
+		if nErr != nil {
+			return fmt.Errorf("执行节点 %s 当前离线，无法重试未知回合（Thread 保持 outcome_unknown）: %w", th.NodeID, nErr)
+		}
+		if _, ok := exec.Runtime(target.Runtime); !ok {
+			return fmt.Errorf("执行节点 %s 未配置 Runtime %q，无法重试未知回合（Thread 保持 outcome_unknown）", th.NodeID, target.Runtime)
+		}
+	} else if _, ok := s.runtimes[target.Runtime]; !ok {
+		return fmt.Errorf("runtime %q is not configured, cannot retry", target.Runtime)
+	}
+
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		return errors.New("scheduler is shutting down")
+	}
+	tc := s.getOrCreateThreadLocked(threadID)
+	if tc.running {
+		s.mu.Unlock()
+		return errors.New("thread is currently running")
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	tc.running = true
+	tc.cancel = cancel
+	tc.doneCh = make(chan struct{})
+	tc.consecutiveAgentID = ""
+	tc.consecutiveCount = 0
+	s.mu.Unlock()
+
+	clearRunning := func() {
+		cancel()
+		s.mu.Lock()
+		if tc := s.threads[threadID]; tc != nil {
+			tc.running = false
+			tc.cancel = nil
+			if tc.doneCh != nil {
+				close(tc.doneCh)
+				tc.doneCh = nil
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	run, err := s.store.ResolveUnknownOutcome(ctx, threadID, "open", "retried")
+	if err != nil {
+		clearRunning()
+		return err
+	}
+
+	// Re-resolve the target from the authoritative run; agents may have changed
+	// between the pre-check and the atomic resolve.
+	target = findAgentByID(run.AgentID, enabledAgents)
+	if target.ID == "" {
+		target = findAgentByIDOrFirst(ch.DefaultAgentID, enabledAgents)
+	}
+	if target.ID == "" {
+		// The guard is already lifted; leave the thread open so the next human
+		// message can drive a fresh turn once an agent is available again.
+		clearRunning()
+		return fmt.Errorf("no enabled agent available for channel %s", ch.ID)
+	}
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runChain(runCtx, threadID, target.ID, run.TriggerMsgID)
+	}()
+	return nil
+}
+
+// ResolveUnknownThread marks an 'outcome_unknown' thread as resolved so normal messages can proceed.
+// The unknown turn's trigger message is marked as seen in the same transaction so the
+// next turn does not replay the original instruction as a pending task.
+func (s *Scheduler) ResolveUnknownThread(ctx context.Context, threadID string) error {
+	s.mu.Lock()
+	tc := s.getOrCreateThreadLocked(threadID)
+	if tc.running {
+		s.mu.Unlock()
+		return errors.New("thread is currently running")
+	}
+	s.mu.Unlock()
+
+	if _, err := s.store.ConfirmUnknownOutcome(ctx, threadID, "open"); err != nil {
+		return err
+	}
+	// Leave an explicit note in the thread history so the next turn (including
+	// session-rebuild paths that replay recent speech) knows the interrupted
+	// turn was confirmed handled and must not be executed again.
+	_, _, _ = s.store.InsertMessage(ctx, store.Message{
+		ThreadID:   threadID,
+		AuthorType: "system",
+		AuthorID:   "system",
+		Kind:       "speech",
+		Content:    "（系统提示）上一回合因执行节点断线结果未知，已由人类确认为「已生效/已处理」。请勿重复执行该回合的原始指令；如需继续请基于后续新消息推进。",
+	})
+	return nil
+}
+
+// StopThread cancels any active/queued/waiting turn for the given thread.
+func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
+	s.mu.Lock()
+	tc, ok := s.threads[threadID]
+	if !ok || !tc.running {
+		s.mu.Unlock()
+		return false
+	}
+	cancel := tc.cancel
+	rt := tc.activeRuntime
+	sid := tc.activeSessionID
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if rt != nil && sid != "" {
+		_ = rt.Cancel(sid)
+	}
+	// Never downgrade an 'outcome_unknown' guard to 'stopped': the remote turn
+	// may still have executed, so the thread must keep waiting for !retry/!confirm.
+	if th, err := s.store.GetThread(context.Background(), threadID); err == nil && th.Status == "outcome_unknown" {
+		return true
+	}
+	_ = s.store.UpdateThreadStatus(context.Background(), threadID, "stopped")
+	return true
+}
+
+// ResetThread stops any active turn first, waits for it to settle, then advances reset_seq and clears sessions.
+func (s *Scheduler) ResetThread(ctx context.Context, threadID string) error {
+	s.StopThread(ctx, threadID)
+
+	s.mu.Lock()
+	tc := s.threads[threadID]
+	var doneCh chan struct{}
+	if tc != nil && tc.running {
+		doneCh = tc.doneCh
+	}
+	s.mu.Unlock()
+
+	if doneCh != nil {
+		select {
+		case <-doneCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	if _, err := s.store.ResetThreadSeq(ctx, threadID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if tc := s.threads[threadID]; tc != nil {
+		tc.consecutiveAgentID = ""
+		tc.consecutiveCount = 0
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// Shutdown gracefully stops all active turns and waits up to ctx deadline.
+func (s *Scheduler) Shutdown(ctx context.Context) {
+	s.logger.Info("scheduler shutdown started", "component", "scheduler")
+	s.mu.Lock()
+	s.shuttingDown = true
+	var active []*threadCtrl
+	for _, tc := range s.threads {
+		if tc.running {
+			active = append(active, tc)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, tc := range active {
+		if tc.cancel != nil {
+			tc.cancel()
+		}
+		if tc.activeRuntime != nil && tc.activeSessionID != "" {
+			_ = tc.activeRuntime.Cancel(tc.activeSessionID)
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		s.logger.Info("scheduler shutdown complete", "component", "scheduler")
+	case <-ctx.Done():
+		s.logger.Warn("scheduler shutdown timed out with active runs",
+			"component", "scheduler", "active_runs", len(active))
+	}
+}
+
+func (s *Scheduler) getOrCreateThreadLocked(threadID string) *threadCtrl {
+	tc, ok := s.threads[threadID]
+	if !ok {
+		tc = &threadCtrl{}
+		s.threads[threadID] = tc
+	}
+	return tc
+}
+
+func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, agentID, nodeID string) error {
+	nid := node.NormalizeNodeID(nodeID)
+	for {
+		maxConc := s.store.GetSettingInt(ctx, "max_concurrent_runs", 1)
+		s.semMu.Lock()
+		if s.activeSlotsByNode[nid] < maxConc {
+			s.activeSlotsByNode[nid]++
+			s.semMu.Unlock()
+			s.mu.Lock()
+			tc.waitReason = ""
+			s.mu.Unlock()
+			s.logger.Debug("execution slot acquired",
+				"component", "scheduler", "thread_id", threadID, "agent_id", agentID, "node_id", nid)
+			return nil
+		}
+		ch := s.semNotify
+		s.semMu.Unlock()
+
+		s.mu.Lock()
+		firstWait := tc.waitReason == ""
+		tc.waitReason = "正在等待同一节点上的其他任务完成"
+		s.mu.Unlock()
+		if firstWait {
+			s.logger.Info("run waiting for execution slot",
+				"component", "scheduler", "thread_id", threadID, "agent_id", agentID, "node_id", nid)
+		}
+
+		select {
+		case <-ctx.Done():
+			s.mu.Lock()
+			tc.waitReason = ""
+			s.mu.Unlock()
+			return ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
+func (s *Scheduler) releaseSlot(nodeID string) {
+	nid := node.NormalizeNodeID(nodeID)
+	s.semMu.Lock()
+	if s.activeSlotsByNode[nid] > 0 {
+		s.activeSlotsByNode[nid]--
+	}
+	close(s.semNotify)
+	s.semNotify = make(chan struct{})
+	s.semMu.Unlock()
+}
+
+func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, triggerMsgID int64) {
+	defer func() {
+		s.mu.Lock()
+		if tc := s.threads[threadID]; tc != nil {
+			tc.running = false
+			tc.waitingApproval = false
+			tc.activeAgent = ""
+			tc.activeRunID = ""
+			tc.activeSessionID = ""
+			tc.activeRuntime = nil
+			tc.waitReason = ""
+			if tc.doneCh != nil {
+				close(tc.doneCh)
+				tc.doneCh = nil
+			}
+		}
+		s.mu.Unlock()
+	}()
+
+	nextAgentID := agentID
+	curTriggerID := triggerMsgID
+	curHandoffNote := ""
+
+	for nextAgentID != "" {
+		if ctx.Err() != nil {
+			return
+		}
+		th, err := s.store.GetThread(ctx, threadID)
+		if err != nil {
+			return
+		}
+		if strings.TrimSpace(th.NodeID) == "" {
+			_ = s.store.UpdateThreadStatus(ctx, th.ID, "paused")
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, "⚠️ 该存量 Thread 的执行节点归属不明，已暂停执行，请在 WebUI 为其绑定执行节点后继续。")
+			}
+			return
+		}
+		if th.Status == "outcome_unknown" {
+			return
+		}
+		ch, err := s.store.GetChannel(ctx, th.ChannelID)
+		if err != nil {
+			return
+		}
+		agent, err := s.store.GetAgent(ctx, nextAgentID)
+		if err != nil || !agent.Enabled {
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("目标 Agent (%s) 不可用，已暂停。", nextAgentID))
+			}
+			return
+		}
+
+		// Budget check
+		budget := s.effectiveTurnBudget(ctx, th, ch)
+		if budget > 0 && th.TurnsUsed >= budget {
+			_ = s.store.UpdateThreadStatus(ctx, th.ID, "waiting_human")
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("本 Thread 已达到轮次预算上限（%d/%d），请人类介入或发消息重置预算。", th.TurnsUsed, budget))
+			}
+			return
+		}
+
+		s.mu.Lock()
+		tc := s.threads[threadID]
+		tc.activeAgent = agent.Name
+		s.mu.Unlock()
+
+		if err := s.acquireSlot(ctx, tc, threadID, agent.ID, th.NodeID); err != nil {
+			return
+		}
+
+		outcome := s.executeSingleTurn(ctx, tc, th, ch, agent, curTriggerID, curHandoffNote)
+		s.releaseSlot(th.NodeID)
+
+		if outcome.stop {
+			return
+		}
+		nextAgentID = outcome.nextAgentID
+		curHandoffNote = outcome.handoffNote
+		if outcome.nextTriggerID > 0 {
+			curTriggerID = outcome.nextTriggerID
+		}
+	}
+}
+
+type turnOutcome struct {
+	stop          bool
+	nextAgentID   string
+	nextTriggerID int64
+	handoffNote   string
+}
+
+func (s *Scheduler) executeSingleTurn(
+	ctx context.Context,
+	tc *threadCtrl,
+	th store.Thread,
+	ch store.Channel,
+	agent store.Agent,
+	triggerMsgID int64,
+	handoffNote string,
+) turnOutcome {
+	enabledAgents, err := s.store.ListAgents(ctx, true)
+	if err != nil {
+		return turnOutcome{stop: true}
+	}
+	agentNames := make(map[string]string, len(enabledAgents))
+	for _, a := range enabledAgents {
+		agentNames[a.ID] = a.Name
+	}
+
+	var rt runtime.Runtime
+	var ok bool
+	nodeID := strings.TrimSpace(th.NodeID)
+	if nm := s.getNodeMgr(); nm != nil {
+		if nodeID == "" {
+			_ = s.store.UpdateThreadStatus(context.Background(), th.ID, "paused")
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, "⚠️ 该存量 Thread 的执行节点归属不明，已暂停执行，请在 WebUI 为其绑定执行节点后继续。")
+			}
+			return turnOutcome{stop: true}
+		}
+		exec, nErr := nm.Get(nodeID)
+		if nErr != nil {
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("执行节点 `%s` 当前离线，无法执行本回合（请检查该机器上的 `agent-channel worker` 是否运行）。", nodeID))
+			}
+			return turnOutcome{stop: true}
+		}
+		rt, ok = exec.Runtime(agent.Runtime)
+	} else {
+		rt, ok = s.runtimes[agent.Runtime]
+	}
+	if !ok {
+		if m := s.getMessenger(); m != nil {
+			dispNode := nodeID
+			if dispNode == "" {
+				dispNode = store.DefaultNodeID
+			}
+			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("节点 `%s` 未配置 Runtime `%s`，无法执行。", dispNode, agent.Runtime))
+		}
+		return turnOutcome{stop: true}
+	}
+
+	memoryText := ""
+	if wsMgr := s.getWSMgr(); wsMgr != nil {
+		memoryText, _ = wsMgr.ReadChannelMemory(ch.ID, workspace.DefaultMemoryMax)
+	}
+	sysPrompt := prompt.AssembleSystemPrompt(agent, enabledAgents, ch.ChannelPrompt, memoryText)
+	pHash := prompt.ComputePromptHash(sysPrompt)
+
+	sess, sessErr := s.store.GetSession(ctx, agent.ID, th.ID)
+	needRebuild := sessErr != nil || sess.RuntimeSessionID == "" || sess.PromptHash != pHash
+
+	var runtimeSID string
+	var turnPrompt string
+	var maxSeenID int64
+
+	if !needRebuild {
+		if resumer, ok := rt.(runtime.SessionResumer); ok {
+			resumedID, rErr := resumer.ResumeSession(ctx, sess.RuntimeSessionID, agent, th, sysPrompt)
+			if rErr == nil && resumedID != "" {
+				runtimeSID = resumedID
+			} else {
+				needRebuild = true
+			}
+		} else {
+			needRebuild = true
+		}
+	}
+
+	if needRebuild {
+		recent, _ := s.store.ListRecentSpeechSince(ctx, th.ID, th.ResetSeq, 20)
+		histText, maxID := prompt.BuildRebuildHistory(recent, agentNames, 20, 8000)
+		maxSeenID = maxID
+
+		sid, eErr := rt.EnsureSession(ctx, agent, th, sysPrompt)
+		if eErr != nil {
+			s.logger.Warn("runtime session setup failed",
+				"component", "scheduler",
+				"thread_id", th.ID,
+				"agent_id", agent.ID,
+				"runtime", agent.Runtime,
+				"err", eErr,
+			)
+			return s.handleTurnError(ctx, th, agent, triggerMsgID, false, eErr)
+		}
+		runtimeSID = sid
+		budget := s.effectiveTurnBudget(ctx, th, ch)
+		if histText != "" {
+			turnPrompt = fmt.Sprintf("以下是本 Thread 近期上下文：\n\n%s\n\n[系统: 本轮已用 %d/%d 步]\n请基于以上最新进展继续你的工作。", histText, th.TurnsUsed+1, budget)
+		} else {
+			turnPrompt = fmt.Sprintf("[系统: 本轮已用 %d/%d 步]\n请开始处理。", th.TurnsUsed+1, budget)
+		}
+	} else {
+		budget := s.effectiveTurnBudget(ctx, th, ch)
+		afterID := sess.LastSeenMsgID
+		if th.ResetSeq > afterID {
+			afterID = th.ResetSeq
+		}
+		unseen, _ := s.store.ListMessagesSince(ctx, th.ID, afterID, "")
+		incText, maxID := prompt.BuildIncrementalPrompt(unseen, agentNames, th.TurnsUsed+1, budget)
+		maxSeenID = maxID
+		if incText == "" {
+			incText = fmt.Sprintf("[系统: 本轮已用 %d/%d 步]\n请继续。", th.TurnsUsed+1, budget)
+		}
+		turnPrompt = incText
+	}
+	agent = agentForDisplay(rt, runtimeSID, agent)
+	if strings.TrimSpace(handoffNote) != "" {
+		turnPrompt = handoffNote + "\n\n" + turnPrompt
+	}
+
+	rawReply, resolvedSID, usageJSON, runID, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false)
+	if err != nil {
+		return s.handleTurnError(ctx, th, agent, triggerMsgID, false, err)
+	}
+	if resolvedSID != "" {
+		runtimeSID = resolvedSID
+	}
+
+	// Clear auth health on success
+	s.mu.Lock()
+	delete(s.authErrors, agent.Runtime)
+	s.mu.Unlock()
+
+	newTurns, _ := s.store.IncrementThreadTurns(ctx, th.ID)
+	th.TurnsUsed = newTurns
+
+	agentMsg, _, _ := s.store.InsertMessage(ctx, store.Message{
+		ThreadID:   th.ID,
+		AuthorType: "agent",
+		AuthorID:   agent.ID,
+		Kind:       "speech",
+		Content:    rawReply,
+	})
+	if agentMsg.ID > maxSeenID {
+		maxSeenID = agentMsg.ID
+	}
+	_ = s.store.UpsertSession(ctx, store.Session{
+		AgentID:          agent.ID,
+		ThreadID:         th.ID,
+		RuntimeSessionID: runtimeSID,
+		PromptHash:       pHash,
+		LastSeenMsgID:    maxSeenID,
+	})
+
+	// Check human preemption BEFORE parsing/repair so interruptions always win.
+	if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, triggerMsgID); ok {
+		cleanText, _, _, _ := prompt.ParseAction(rawReply)
+		if m := s.getMessenger(); m != nil && strings.TrimSpace(cleanText) != "" {
+			_, _ = m.SendAgentSpeech(ctx, th, agent, cleanText, "↳ 收到人类新指示，已切换处理")
+		}
+		_ = s.store.CompleteRun(ctx, runID, "done", "preempted", "", usageJSON, time.Now().Unix(), 0)
+		_ = s.store.ResetThreadTurns(ctx, th.ID)
+		s.mu.Lock()
+		tc.consecutiveAgentID = ""
+		tc.consecutiveCount = 0
+		s.mu.Unlock()
+		return turnOutcome{nextAgentID: preemptAgent.ID, nextTriggerID: nextTrig}
+	}
+
+	cleanText, act, badge, parsedOK := prompt.ParseAction(rawReply)
+	if !parsedOK {
+		// Trigger 1 repair turn
+		repairPrompt := "你的上一条发言缺少合法动作块，请仅输出一个合规的 ```action 代码块，例如：\n```action\n{\"action\":\"handoff\",\"to\":\"规划者\",\"summary\":\"补充动作\"}\n```"
+		repairReply, rSID, _, _, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true)
+		if rSID != "" {
+			runtimeSID = rSID
+		}
+		if rErr != nil && errors.Is(rErr, node.ErrTurnOutcomeUnknown) && ctx.Err() == nil {
+			_ = s.store.CompleteRun(context.Background(), runID, "done", "repair_unknown", "", usageJSON, time.Now().Unix(), 0)
+			return s.handleTurnError(ctx, th, agent, triggerMsgID, true, rErr)
+		}
+		// Check preemption again after repair turn
+		if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, triggerMsgID); ok {
+			if m := s.getMessenger(); m != nil && strings.TrimSpace(cleanText) != "" {
+				_, _ = m.SendAgentSpeech(ctx, th, agent, cleanText, "↳ 收到人类新指示，已切换处理")
+			}
+			_ = s.store.CompleteRun(ctx, runID, "done", "preempted", "", usageJSON, time.Now().Unix(), 0)
+			_ = s.store.ResetThreadTurns(ctx, th.ID)
+			return turnOutcome{nextAgentID: preemptAgent.ID, nextTriggerID: nextTrig}
+		}
+		if rErr == nil {
+			_, act, badge, parsedOK = prompt.ParseAction(repairReply)
+		}
+	}
+
+	if !parsedOK {
+		if m := s.getMessenger(); m != nil {
+			_, _ = m.SendAgentSpeech(ctx, th, agent, cleanText, "↳ 动作块缺失，转交默认规划者")
+			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("Agent「%s」补回合后仍未输出合法动作块，已强制转交默认 Agent。", agent.Name))
+		}
+		_ = s.store.CompleteRun(ctx, runID, "done", "repair_failed", "", usageJSON, time.Now().Unix(), 0)
+		if ch.DefaultAgentID != "" && ch.DefaultAgentID != agent.ID {
+			return turnOutcome{nextAgentID: ch.DefaultAgentID}
+		}
+		return turnOutcome{stop: true}
+	}
+
+	if m := s.getMessenger(); m != nil {
+		if _, sErr := m.SendAgentSpeech(ctx, th, agent, cleanText, badge); sErr != nil {
+			s.logger.Warn("send agent speech failed",
+				"component", "scheduler",
+				"thread_id", th.ID,
+				"run_id", runID,
+				"agent_id", agent.ID,
+				"err", logging.Redact(sErr.Error()),
+			)
+		}
+	}
+	_ = s.store.CompleteRun(ctx, runID, "done", act.Action, "", usageJSON, time.Now().Unix(), 0)
+
+	switch act.Action {
+	case "report":
+		_ = s.store.UpdateThreadStatus(ctx, th.ID, "done")
+		s.handleGitReportPush(ctx, th, ch, runID)
+		return turnOutcome{stop: true}
+
+	case "ask":
+		_ = s.store.UpdateThreadStatus(ctx, th.ID, "waiting_human")
+		return turnOutcome{stop: true}
+
+	case "silent":
+		_ = s.store.UpdateThreadStatus(ctx, th.ID, "open")
+		return turnOutcome{stop: true}
+
+	case "continue":
+		return s.routeSelfTurn(ctx, tc, th, ch, agent)
+
+	case "handoff":
+		target := findAgentByName(act.To, enabledAgents)
+		if target.ID == "" {
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("handoff 目标「%s」不存在或未启用，已转交默认 Agent。", act.To))
+			}
+			if ch.DefaultAgentID != "" && ch.DefaultAgentID != agent.ID {
+				return turnOutcome{nextAgentID: ch.DefaultAgentID}
+			}
+			return turnOutcome{stop: true}
+		}
+		if target.ID == agent.ID {
+			return s.routeSelfTurn(ctx, tc, th, ch, agent)
+		}
+		s.mu.Lock()
+		tc.consecutiveAgentID = target.ID
+		tc.consecutiveCount = 1
+		s.mu.Unlock()
+		return turnOutcome{
+			nextAgentID: target.ID,
+			handoffNote: s.buildHandoffGitNote(ctx, th, ch),
+		}
+	}
+
+	return turnOutcome{stop: true}
+}
+
+func (s *Scheduler) collectDiff(ctx context.Context, nodeID, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error) {
+	if nm := s.getNodeMgr(); nm != nil {
+		exec, err := nm.Get(nodeID)
+		if err != nil {
+			return workspace.DiffSummary{}, err
+		}
+		return exec.CollectDiff(ctx, wsPath, baseRef, maxBytes)
+	}
+	return workspace.CollectDiff(ctx, wsPath, baseRef, maxBytes)
+}
+
+func (s *Scheduler) pushBranch(ctx context.Context, nodeID, wsPath, branchName string) error {
+	if nm := s.getNodeMgr(); nm != nil {
+		exec, err := nm.Get(nodeID)
+		if err != nil {
+			return err
+		}
+		return exec.PushBranch(ctx, wsPath, branchName)
+	}
+	return workspace.PushBranch(ctx, wsPath, branchName)
+}
+
+func (s *Scheduler) buildHandoffGitNote(ctx context.Context, th store.Thread, _ store.Channel) string {
+	if th.WorkspaceType != "worktree" || th.WorkspacePath == "" || strings.TrimSpace(th.NodeID) == "" {
+		return ""
+	}
+	diff, err := s.collectDiff(ctx, th.NodeID, th.WorkspacePath, th.BaseRef, 64*1024)
+	if err != nil {
+		return ""
+	}
+	var parts []string
+	if diff.DirtyStatus != "" {
+		parts = append(parts, "git status:\n"+diff.DirtyStatus)
+	}
+	if diff.Commits != "" {
+		parts = append(parts, "commits:\n"+diff.Commits)
+	}
+	if diff.Stat != "" {
+		parts = append(parts, "diff --stat:\n"+diff.Stat)
+	}
+	if len(parts) == 0 {
+		return "[系统交棒附注] 当前工作区相对基准分支暂无代码变更。"
+	}
+	return "[系统交棒附注 - 工作区变更现状]\n" + strings.Join(parts, "\n\n")
+}
+
+func (s *Scheduler) routeSelfTurn(ctx context.Context, tc *threadCtrl, th store.Thread, ch store.Channel, agent store.Agent) turnOutcome {
+	s.mu.Lock()
+	if tc.consecutiveAgentID == agent.ID {
+		tc.consecutiveCount++
+	} else {
+		tc.consecutiveAgentID = agent.ID
+		tc.consecutiveCount = 1
+	}
+	count := tc.consecutiveCount
+	s.mu.Unlock()
+
+	if count >= 4 {
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("Agent「%s」连续运行已达上限（%d 次），强制转交默认 Agent。", agent.Name, count))
+		}
+		if ch.DefaultAgentID != "" && ch.DefaultAgentID != agent.ID {
+			s.mu.Lock()
+			tc.consecutiveAgentID = ch.DefaultAgentID
+			tc.consecutiveCount = 1
+			s.mu.Unlock()
+			return turnOutcome{nextAgentID: ch.DefaultAgentID}
+		}
+		return turnOutcome{stop: true}
+	}
+	return turnOutcome{nextAgentID: agent.ID}
+}
+
+func (s *Scheduler) checkHumanPreemption(ctx context.Context, th store.Thread, ch store.Channel, enabled []store.Agent, triggerMsgID int64) (store.Agent, int64, bool) {
+	afterID := triggerMsgID
+	if th.ResetSeq > afterID {
+		afterID = th.ResetSeq
+	}
+	msgs, err := s.store.ListMessagesSince(ctx, th.ID, afterID, "human")
+	if err != nil || len(msgs) == 0 {
+		return store.Agent{}, 0, false
+	}
+
+	// Merge batch: pick last explicit mention (role <@&id> or @Name/@ID) across all queued human messages.
+	var picked store.Agent
+	for _, msg := range msgs {
+		if m := s.explicitTargetAgent(ctx, msg.Content, enabled); m.ID != "" {
+			picked = m
+		}
+	}
+	if picked.ID == "" {
+		picked = findAgentByIDOrFirst(ch.DefaultAgentID, enabled)
+	}
+	return picked, msgs[len(msgs)-1].ID, picked.ID != ""
+}
+
+func (s *Scheduler) handleGitReportPush(ctx context.Context, th store.Thread, ch store.Channel, runID string) {
+	if th.WorkspaceType != "worktree" || th.BranchName == "" || strings.TrimSpace(th.NodeID) == "" {
+		return
+	}
+	diff, diffErr := s.collectDiff(ctx, th.NodeID, th.WorkspacePath, th.BaseRef, 256*1024)
+
+	var summaryParts []string
+	if diffErr == nil {
+		if diff.Commits != "" {
+			summaryParts = append(summaryParts, "**提交记录**：\n```\n"+diff.Commits+"\n```")
+		}
+		if diff.Stat != "" {
+			summaryParts = append(summaryParts, "**变更统计**：\n```\n"+diff.Stat+"\n```")
+		}
+		// Inline diff block only for small, clean changes (<= 35 lines & <= 1400 bytes)
+		if !diff.Truncated && diff.LineCount > 0 && diff.LineCount <= 35 && len(diff.Patch) <= 1400 {
+			summaryParts = append(summaryParts, "```diff\n"+strings.TrimSpace(diff.Patch)+"\n```")
+		}
+	}
+	if baseURL := s.getWebUIURL(); baseURL != "" {
+		summaryParts = append(summaryParts, fmt.Sprintf("🔎 WebUI Diff 审阅：%s/#diff/%s", baseURL, th.ID))
+	}
+	if len(summaryParts) > 0 {
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, strings.Join(summaryParts, "\n"))
+		}
+	}
+
+	if diffErr == nil && diff.Dirty {
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("提醒：工作区仍有未提交改动，已跳过推送：\n```\n%s\n```", diff.DirtyStatus))
+		}
+		return
+	}
+	if strings.TrimSpace(ch.RepoURL) == "" {
+		return
+	}
+
+	shouldPush := ch.AutoPushBranch
+	if !shouldPush && s.coord != nil {
+		timeout := time.Duration(s.store.GetSettingInt(ctx, "approval_timeout_min", 5)) * time.Minute
+		ok, status, _ := s.coord.Request(ctx, runID, th.ID, fmt.Sprintf("推送分支 `%s` 至远端仓库", th.BranchName), timeout)
+		if !ok {
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("分支 `%s` 未推送（审批状态：%s）。", th.BranchName, status))
+			}
+			return
+		}
+		shouldPush = true
+	}
+	if shouldPush {
+		if err := s.pushBranch(ctx, th.NodeID, th.WorkspacePath, th.BranchName); err != nil {
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("推送分支 `%s` 失败：%v", th.BranchName, err))
+			}
+		} else if m := s.getMessenger(); m != nil {
+			msg := fmt.Sprintf("分支 `%s` 已推送至远端。", th.BranchName)
+			if cmp := workspace.GitHubCompareURL(ch.RepoURL, th.BaseRef, th.BranchName); cmp != "" {
+				msg += fmt.Sprintf("\n🔗 GitHub Compare：%s", cmp)
+			}
+			_ = m.SendSystemMessage(ctx, th, msg)
+		}
+	}
+}
+
+func (s *Scheduler) runRuntimeWithProgress(
+	ctx context.Context,
+	tc *threadCtrl,
+	th store.Thread,
+	agent store.Agent,
+	rt runtime.Runtime,
+	sessionID string,
+	turnPrompt string,
+	triggerMsgID int64,
+	isRepair bool,
+) (reply, resolvedSID, usageJSON, runID string, err error) {
+	runID = fmt.Sprintf("run-%d", time.Now().UnixNano())
+	startedAt := time.Now()
+	logw := newRunLogWriter(s.logDir, runID, th, agent, triggerMsgID, isRepair, startedAt, s.logger)
+	defer logw.close()
+	logPath := logw.path
+
+	_ = s.store.CreateRun(ctx, store.Run{
+		ID:           runID,
+		ThreadID:     th.ID,
+		AgentID:      agent.ID,
+		TriggerMsgID: triggerMsgID,
+		IsRepair:     isRepair,
+		Status:       "running",
+		StartedAt:    startedAt.Unix(),
+		LogPath:      logPath,
+	})
+	s.logger.Info("run started",
+		"component", "scheduler",
+		"thread_id", th.ID,
+		"run_id", runID,
+		"agent_id", agent.ID,
+		"agent_name", agent.Name,
+		"runtime", agent.Runtime,
+		"is_repair", isRepair,
+		"trigger_msg_id", triggerMsgID,
+	)
+
+	// Pauseable timeout timer
+	timeoutMin := s.store.GetSettingInt(ctx, "turn_timeout_min", 15)
+	timeoutDur := time.Duration(timeoutMin) * time.Minute
+	turnCtx, cancelTurn := context.WithCancel(ctx)
+	defer cancelTurn()
+
+	var pauseMu sync.Mutex
+	paused := false
+	remaining := timeoutDur
+	lastTick := time.Now()
+	timedOut := false
+
+	stopTicker := make(chan struct{})
+	go func() {
+		tk := time.NewTicker(500 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopTicker:
+				return
+			case now := <-tk.C:
+				pauseMu.Lock()
+				if !paused {
+					remaining -= now.Sub(lastTick)
+					if remaining <= 0 {
+						timedOut = true
+						pauseMu.Unlock()
+						cancelTurn()
+						return
+					}
+				}
+				lastTick = now
+				pauseMu.Unlock()
+			}
+		}
+	}()
+	defer close(stopTicker)
+
+	s.mu.Lock()
+	tc.activeRunID = runID
+	tc.activeSessionID = sessionID
+	tc.activeRuntime = rt
+	s.mu.Unlock()
+
+	turnCtx = runtime.WithTurnMeta(turnCtx, runtime.TurnMeta{
+		RunID: runID,
+		IsBypass: func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return tc.bypassApproval
+		},
+		OnApprovalWait: func(waiting bool) {
+			pauseMu.Lock()
+			now := time.Now()
+			if !paused && waiting {
+				remaining -= now.Sub(lastTick)
+			}
+			paused = waiting
+			lastTick = now
+			pauseMu.Unlock()
+
+			s.mu.Lock()
+			tc.waitingApproval = waiting
+			if waiting {
+				tc.waitReason = "等待人类审批"
+			} else {
+				tc.waitReason = ""
+			}
+			s.mu.Unlock()
+			if waiting {
+				s.logger.Info("run waiting for approval",
+					"component", "scheduler",
+					"thread_id", th.ID,
+					"run_id", runID,
+					"agent_id", agent.ID,
+					"runtime", agent.Runtime,
+				)
+				_ = s.store.UpdateRunStatus(context.Background(), runID, "waiting_approval", 0)
+			} else {
+				s.logger.Info("run approval resolved",
+					"component", "scheduler",
+					"thread_id", th.ID,
+					"run_id", runID,
+					"agent_id", agent.ID,
+					"runtime", agent.Runtime,
+				)
+				_ = s.store.UpdateRunStatus(context.Background(), runID, "running", 0)
+			}
+		},
+	})
+
+	pg := newTurnProgress(s, tc, th, agent)
+	onEvent := func(ev runtime.Event) {
+		logw.event(ev)
+		switch ev.Kind {
+		case "session_id":
+			resolvedSID = ev.Text
+			s.mu.Lock()
+			tc.activeSessionID = ev.Text
+			s.mu.Unlock()
+		case "usage":
+			usageJSON = ev.Text
+		case "tool", "plan", "text", "notice":
+			if isRepair {
+				return
+			}
+			pg.onEvent(ev)
+		}
+	}
+
+	reply, err = rt.RunTurn(turnCtx, sessionID, turnPrompt, onEvent)
+	durMs := time.Since(startedAt).Milliseconds()
+
+	pg.stop()
+
+	pauseMu.Lock()
+	isTimedOut := timedOut
+	pauseMu.Unlock()
+
+	if err != nil {
+		status := "failed"
+		errMsg := err.Error()
+		retErr := err
+		if isTimedOut {
+			errMsg = "turn timeout"
+			retErr = fmt.Errorf("单回合已超时（%d 分钟），可在系统设置中调大单回合超时时间", timeoutMin)
+		} else if errors.Is(err, runtime.ErrAuthRequired) {
+			errMsg = "auth_required"
+		} else if errors.Is(err, node.ErrTurnOutcomeUnknown) && ctx.Err() == nil {
+			status = "outcome_unknown"
+		} else if ctx.Err() != nil {
+			s.mu.Lock()
+			shutting := s.shuttingDown
+			s.mu.Unlock()
+			if shutting {
+				status = "interrupted"
+			} else {
+				status = "cancelled"
+			}
+		}
+		_ = s.store.CompleteRun(context.Background(), runID, status, "", errMsg, usageJSON, time.Now().Unix(), durMs)
+		logw.finish(status, errMsg, durMs)
+		s.logger.Info("run finished",
+			"component", "scheduler",
+			"thread_id", th.ID,
+			"run_id", runID,
+			"agent_id", agent.ID,
+			"runtime", agent.Runtime,
+			"status", status,
+			"duration_ms", durMs,
+			"timed_out", isTimedOut,
+			"error", logging.Redact(errMsg),
+		)
+		return "", resolvedSID, usageJSON, runID, retErr
+	}
+
+	if isRepair {
+		_ = s.store.CompleteRun(context.Background(), runID, "done", "repair", "", usageJSON, time.Now().Unix(), durMs)
+	}
+	logw.finish("done", "", durMs)
+	s.logger.Info("run finished",
+		"component", "scheduler",
+		"thread_id", th.ID,
+		"run_id", runID,
+		"agent_id", agent.ID,
+		"runtime", agent.Runtime,
+		"status", "done",
+		"duration_ms", durMs,
+		"timed_out", isTimedOut,
+	)
+	return reply, resolvedSID, usageJSON, runID, nil
+}
+
+// agentForDisplay returns a copy of agent whose Model carries the model the
+// runtime session confirmed, for display purposes (e.g. the Discord speaker
+// label). Runtimes that cannot confirm a concrete model keep the explicitly
+// configured agent.Model.
+func agentForDisplay(rt runtime.Runtime, sessionID string, agent store.Agent) store.Agent {
+	mr, ok := rt.(runtime.ModelReporter)
+	if !ok {
+		return agent
+	}
+	m := strings.TrimSpace(mr.ConfirmedModel(sessionID))
+	if m == "" || strings.EqualFold(m, "default") {
+		return agent
+	}
+	agent.Model = m
+	return agent
+}
+
+func (s *Scheduler) effectiveTurnBudget(ctx context.Context, th store.Thread, ch store.Channel) int {
+	if ch.TurnBudget > 0 {
+		return ch.TurnBudget
+	}
+	if globalBudget := s.store.GetSettingInt(ctx, "turn_budget", 0); globalBudget > 0 {
+		return globalBudget
+	}
+	return th.TurnBudget
+}
+
+func (s *Scheduler) handleTurnError(ctx context.Context, th store.Thread, agent store.Agent, _ int64, _ bool, err error) turnOutcome {
+	if errors.Is(err, node.ErrTurnOutcomeUnknown) && ctx.Err() == nil {
+		_ = s.store.UpdateThreadStatus(context.Background(), th.ID, "outcome_unknown")
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 执行节点 `%s` 在回合执行期间断开连接，未能确认远端是否已执行完成（状态已置为 `outcome_unknown`）。为避免重复执行副作用，已暂停自动重试；请核实远端状态后发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续），也可在 WebUI 处理。", th.NodeID))
+		}
+		return turnOutcome{stop: true}
+	}
+	if errors.Is(err, runtime.ErrAuthRequired) {
+		s.mu.Lock()
+		_, alreadyAlerted := s.authErrors[agent.Runtime]
+		s.authErrors[agent.Runtime] = err.Error()
+		s.mu.Unlock()
+
+		if !alreadyAlerted {
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("%s 登录已过期，请在 daemon 机器上重新登录。", agent.Runtime))
+			}
+		}
+		return turnOutcome{stop: true}
+	}
+	if ctx.Err() != nil {
+		s.mu.Lock()
+		shutting := s.shuttingDown
+		s.mu.Unlock()
+		if !shutting {
+			_ = s.store.UpdateThreadStatus(context.Background(), th.ID, "stopped")
+		}
+		return turnOutcome{stop: true}
+	}
+	if m := s.getMessenger(); m != nil {
+		_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("执行回合失败：%v", err))
+	}
+	return turnOutcome{stop: true}
+}
+
+// MatchMentionedAgent finds the first enabled @AgentName in content, falling back to defaultAgentID.
+func MatchMentionedAgent(content string, enabled []store.Agent, defaultAgentID string) store.Agent {
+	if a := MatchExplicitMention(content, enabled); a.ID != "" {
+		return a
+	}
+	return findAgentByIDOrFirst(defaultAgentID, enabled)
+}
+
+var mentionRe = regexp.MustCompile(`@([^\s@，。！？,.:;!?]+)`)
+
+// roleMentionRe matches Discord native role mentions (<@&ROLE_ID>) preserved in message content.
+var roleMentionRe = regexp.MustCompile(`<@&(\d+)>`)
+
+// matchTargetAgent resolves the dispatch target for a human message:
+// native role mention first, then @Name/@ID text mention, then the channel default agent.
+func (s *Scheduler) matchTargetAgent(ctx context.Context, content string, enabled []store.Agent, defaultAgentID string) store.Agent {
+	if a := s.explicitTargetAgent(ctx, content, enabled); a.ID != "" {
+		return a
+	}
+	return findAgentByIDOrFirst(defaultAgentID, enabled)
+}
+
+// explicitTargetAgent returns the agent explicitly targeted by content, or a zero Agent.
+func (s *Scheduler) explicitTargetAgent(ctx context.Context, content string, enabled []store.Agent) store.Agent {
+	if a := s.matchRoleMentionAgent(ctx, content, enabled); a.ID != "" {
+		return a
+	}
+	return MatchExplicitMention(content, enabled)
+}
+
+// matchRoleMentionAgent resolves the first <@&roleID> mention mapped to an enabled agent.
+func (s *Scheduler) matchRoleMentionAgent(ctx context.Context, content string, enabled []store.Agent) store.Agent {
+	for _, m := range roleMentionRe.FindAllStringSubmatch(content, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		agentID, err := s.store.GetAgentIDByRole(ctx, m[1])
+		if err != nil {
+			continue
+		}
+		if a := findAgentByID(agentID, enabled); a.ID != "" {
+			return a
+		}
+	}
+	return store.Agent{}
+}
+
+// MatchExplicitMention returns the first enabled agent explicitly mentioned with @Name.
+func MatchExplicitMention(content string, enabled []store.Agent) store.Agent {
+	matches := mentionRe.FindAllStringSubmatch(content, -1)
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		name := strings.TrimSpace(m[1])
+		if a := findAgentByName(name, enabled); a.ID != "" {
+			return a
+		}
+	}
+	// Also handle "@Name" immediately followed by text without spaces
+	for _, a := range enabled {
+		if a.Name != "" && strings.Contains(content, "@"+a.Name) {
+			return a
+		}
+	}
+	return store.Agent{}
+}
+
+func findAgentByName(name string, agents []store.Agent) store.Agent {
+	for _, a := range agents {
+		if a.Name == name || strings.EqualFold(a.ID, name) {
+			return a
+		}
+	}
+	return store.Agent{}
+}
+
+func findAgentByID(id string, agents []store.Agent) store.Agent {
+	for _, a := range agents {
+		if a.ID == id {
+			return a
+		}
+	}
+	return store.Agent{}
+}
+
+func findAgentByIDOrFirst(id string, agents []store.Agent) store.Agent {
+	for _, a := range agents {
+		if a.ID == id {
+			return a
+		}
+	}
+	if len(agents) > 0 {
+		return agents[0]
+	}
+	return store.Agent{}
+}

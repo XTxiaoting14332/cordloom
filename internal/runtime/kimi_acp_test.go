@@ -1,0 +1,547 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"cordloom/internal/approval"
+	"cordloom/internal/store"
+)
+
+// fakeKimiScript emulates `kimi acp` (ACP JSON-RPC over stdio) closely
+// enough to exercise session config, permission requests, resume, cancel,
+// crash recovery and auth failures. Interesting traffic is appended to the
+// file named by FAKE_KIMI_DUMP.
+const fakeKimiScript = `#!/usr/bin/env python3
+import sys, json, os
+
+mode = os.environ.get("FAKE_KIMI_MODE", "ok")
+dump_path = os.environ.get("FAKE_KIMI_DUMP")
+marker = os.path.join(os.getcwd(), ".fake_kimi_state")
+seq = 0
+last_sid = None
+pending_perm = {}
+
+CONFIG = [
+  {"type": "select", "id": "model", "name": "Model", "category": "model",
+   "currentValue": "kimi-code/kimi-for-coding",
+   "options": [{"value": "kimi-code/kimi-for-coding", "name": "Kimi For Coding"}]},
+  {"type": "select", "id": "thinking", "name": "Thinking", "category": "thought_level",
+   "currentValue": "high",
+   "options": [{"value": "low"}, {"value": "high"}, {"value": "max"}]},
+  {"type": "select", "id": "mode", "name": "Mode", "category": "mode",
+   "currentValue": "default",
+   "options": [{"value": "default"}, {"value": "plan"}, {"value": "auto"}, {"value": "yolo"}]},
+]
+
+def dump(rec):
+    if dump_path:
+        with open(dump_path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+def send(rec):
+    sys.stdout.write(json.dumps(rec) + "\n")
+    sys.stdout.flush()
+
+def result(mid, res):
+    send({"jsonrpc": "2.0", "id": mid, "result": res})
+
+def session_result(sid):
+    return {"sessionId": sid, "configOptions": CONFIG,
+            "modes": {"currentModeId": "default",
+                      "availableModes": [{"id": "default"}, {"id": "plan"},
+                                         {"id": "auto"}, {"id": "yolo"}]}}
+
+def text_turn(mid, tag):
+    global seq
+    seq += 1
+    send({"jsonrpc": "2.0", "method": "session/update",
+          "params": {"sessionId": last_sid, "update": {
+              "sessionUpdate": "agent_message_chunk",
+              "content": {"type": "text", "text": "%s-%d" % (tag, seq)}}}})
+    send({"jsonrpc": "2.0", "method": "session/update",
+          "params": {"sessionId": last_sid, "update": {
+              "sessionUpdate": "usage_update",
+              "used": 11, "size": 100}}})
+    result(mid, {"stopReason": "end_turn",
+                 "usage": {"inputTokens": 7, "outputTokens": 3}})
+
+def once_or(marker_name):
+    p = os.path.join(os.getcwd(), marker_name)
+    if os.path.exists(p):
+        return True
+    with open(p, "w") as f:
+        f.write("1")
+    return False
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+
+    # Response to a session/request_permission we issued.
+    if m is None and mid is not None and mid in pending_perm:
+        pmid = pending_perm.pop(mid)
+        outcome = (msg.get("result") or {}).get("outcome") or {}
+        dump({"permission": outcome})
+        text_turn(pmid, "perm")
+        continue
+
+    if m == "initialize":
+        result(mid, {"protocolVersion": 1,
+                     "agentCapabilities": {"loadSession": True,
+                                           "sessionCapabilities": {"resume": {}},
+                                           "promptCapabilities": {"image": True}},
+                     "agentInfo": {"name": "Kimi Code CLI", "version": "2.10.0"}})
+    elif m == "session/new":
+        seq += 1
+        last_sid = "sess-%d-%d" % (os.getpid(), seq)
+        dump({"session/new": msg.get("params")})
+        result(mid, session_result(last_sid))
+    elif m == "session/resume":
+        dump({"session/resume": msg.get("params")})
+        last_sid = (msg.get("params") or {}).get("sessionId")
+        result(mid, session_result(last_sid))
+    elif m == "session/set_mode":
+        dump({"set_mode": (msg.get("params") or {}).get("modeId")})
+        result(mid, {})
+    elif m == "session/set_config_option":
+        p = msg.get("params") or {}
+        cid = p.get("configId")
+        val = p.get("value")
+        dump({"set_config_option": {"configId": cid, "value": val}})
+        if cid == "model" and val:
+            CONFIG[0]["currentValue"] = val
+        result(mid, {"configOptions": CONFIG})
+    elif m == "session/set_model":
+        val = (msg.get("params") or {}).get("modelId")
+        dump({"set_model": val})
+        if val:
+            CONFIG[0]["currentValue"] = val
+        result(mid, {})
+    elif m == "session/prompt":
+        last_sid = (msg.get("params") or {}).get("sessionId")
+        dump({"prompt": (msg.get("params") or {}).get("prompt")})
+        if mode == "auth":
+            send({"jsonrpc": "2.0", "id": mid,
+                  "error": {"code": -32000,
+                            "message": "Authentication required: subscription does not have access"}})
+        elif mode == "hang" or (mode == "hang-once" and not once_or(".fake_kimi_hung")):
+            pass
+        elif mode == "crash" or (mode == "crash-once" and not once_or(".fake_kimi_crashed")):
+            sys.stdout.flush()
+            os._exit(1)
+        elif mode == "perm":
+            pid = "perm-%d" % seq
+            seq += 1
+            pending_perm[pid] = mid
+            send({"jsonrpc": "2.0", "id": pid,
+                  "method": "session/request_permission",
+                  "params": {
+                      "sessionId": last_sid,
+                      "toolCall": {"toolCallId": "tc1", "kind": "execute",
+                                   "title": "run_command",
+                                   "rawInput": {"command": "rm -rf build/"},
+                                   "locations": []},
+                      "options": [
+                          {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+                          {"optionId": "allow_always", "kind": "allow_always", "name": "Always allow"},
+                          {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}]}})
+        else:
+            text_turn(mid, "pong")
+    sys.stdout.flush()
+`
+
+func writeFakeKimi(t *testing.T) string {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "fake_kimi.py")
+	if err := os.WriteFile(script, []byte(fakeKimiScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return script
+}
+
+func kimiTestOptions(script, dump string, coord *approval.Coordinator) ACPOptions {
+	return ACPOptions{
+		Command:          "python3",
+		Args:             []string{script},
+		ModeMap:          map[string]string{"plan": "plan", "accept-edits": "default", "auto": "auto"},
+		ThinkingConfigID: "thinking",
+		Coordinator:      coord,
+		MaxIdleProcs:     func() int { return 4 },
+		IdleTimeout:      func() time.Duration { return 5 * time.Minute },
+		ApprovalTimeout:  func() time.Duration { return 10 * time.Second },
+	}
+}
+
+func kimiDumpRecords(t *testing.T, path string) []map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(line), &m) == nil {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func kimiNewStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+	return st
+}
+
+func TestKimiACPSessionConfigAndTwoTurns(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakeKimi(t)
+	dump := filepath.Join(t.TempDir(), "kimi.jsonl")
+	t.Setenv("FAKE_KIMI_DUMP", dump)
+
+	rt := NewACPRuntime(kimiTestOptions(script, dump, nil))
+	t.Cleanup(rt.Shutdown)
+
+	agent := store.Agent{ID: "k", Name: "Kimi", Mode: "accept-edits",
+		Model: "kimi-code/kimi-for-coding", Effort: "high"}
+	th := store.Thread{ID: "th-k", WorkspacePath: ws}
+
+	sid, err := rt.EnsureSession(ctx, agent, th, "you are kimi agent")
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if sid == "" {
+		t.Fatal("empty session id")
+	}
+
+	recs := kimiDumpRecords(t, dump)
+	var sawNew, sawMode, sawModel, sawThinking bool
+	for _, r := range recs {
+		if p, ok := r["session/new"].(map[string]any); ok {
+			sawNew = true
+			if p["cwd"] != ws {
+				t.Fatalf("session/new cwd = %v, want %s", p["cwd"], ws)
+			}
+			meta, _ := p["_meta"].(map[string]any)
+			sp, _ := meta["systemPrompt"].(map[string]any)
+			if sp["append"] != "you are kimi agent" {
+				t.Fatalf("systemPrompt.append missing: %v", p["_meta"])
+			}
+		}
+		if r["set_mode"] == "default" {
+			sawMode = true
+		}
+		if co, ok := r["set_config_option"].(map[string]any); ok {
+			if co["configId"] == "model" && co["value"] == "kimi-code/kimi-for-coding" {
+				sawModel = true
+			}
+			if co["configId"] == "thinking" && co["value"] == "high" {
+				sawThinking = true
+			}
+		}
+	}
+	if !sawNew || !sawMode || !sawModel || !sawThinking {
+		t.Fatalf("missing config calls: new=%v mode=%v model=%v thinking=%v recs=%v",
+			sawNew, sawMode, sawModel, sawThinking, recs)
+	}
+
+	// session/new consumes seq 1, so turns reply pong-2 / pong-3.
+	reply1, err := rt.RunTurn(ctx, sid, "hi", nil)
+	if err != nil || reply1 != "pong-2" {
+		t.Fatalf("turn1: reply=%q err=%v", reply1, err)
+	}
+	reply2, err := rt.RunTurn(ctx, sid, "again", nil)
+	if err != nil || reply2 != "pong-3" {
+		t.Fatalf("turn2: reply=%q err=%v", reply2, err)
+	}
+}
+
+// PrefixInitPrompt prepends initPrompt to the first session/prompt only,
+// for ACP servers (kimi) that ignore _meta.systemPrompt.append.
+func TestKimiACPPrefixInitPrompt(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakeKimi(t)
+	dump := filepath.Join(t.TempDir(), "kimi.jsonl")
+	t.Setenv("FAKE_KIMI_DUMP", dump)
+
+	opts := kimiTestOptions(script, dump, nil)
+	opts.PrefixInitPrompt = true
+	rt := NewACPRuntime(opts)
+	t.Cleanup(rt.Shutdown)
+
+	agent := store.Agent{ID: "k", Mode: "accept-edits"}
+	th := store.Thread{ID: "th-prefix", WorkspacePath: ws}
+	sid, err := rt.EnsureSession(ctx, agent, th, "ROLE-X")
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if _, err := rt.RunTurn(ctx, sid, "hi", nil); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	if _, err := rt.RunTurn(ctx, sid, "again", nil); err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+
+	var texts []string
+	for _, r := range kimiDumpRecords(t, dump) {
+		if blocks, ok := r["prompt"].([]any); ok {
+			for _, b := range blocks {
+				if bm, ok := b.(map[string]any); ok {
+					if tx, ok := bm["text"].(string); ok {
+						texts = append(texts, tx)
+					}
+				}
+			}
+		}
+	}
+	if len(texts) != 2 {
+		t.Fatalf("expected 2 prompt texts, got %v", texts)
+	}
+	if texts[0] != "ROLE-X\n\nhi" {
+		t.Fatalf("first prompt not prefixed: %q", texts[0])
+	}
+	if texts[1] != "again" {
+		t.Fatalf("second prompt unexpectedly prefixed: %q", texts[1])
+	}
+}
+
+func decidePendingApproval(t *testing.T, st *store.Store, coord *approval.Coordinator,
+	threadID, decision string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		app, err := st.GetPendingApprovalByThread(context.Background(), threadID)
+		if err == nil && app != nil {
+			if _, err := coord.Decide(context.Background(), app.ID, decision); err != nil {
+				t.Fatalf("decide %s: %v", decision, err)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("no pending approval appeared for thread %s", threadID)
+}
+
+func TestKimiACPRequestPermissionAllowAndReject(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		decision string
+		wantOpt  string
+	}{
+		{"allow", "approved", "approved", "allow_once"},
+		{"reject", "rejected", "rejected", "reject_once"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := t.TempDir()
+			script := writeFakeKimi(t)
+			dump := filepath.Join(t.TempDir(), "kimi.jsonl")
+			t.Setenv("FAKE_KIMI_MODE", "perm")
+			t.Setenv("FAKE_KIMI_DUMP", dump)
+
+			st := kimiNewStore(t)
+			coord := approval.NewCoordinator(st, nil)
+			rt := NewACPRuntime(kimiTestOptions(script, dump, coord))
+			t.Cleanup(rt.Shutdown)
+
+			agent := store.Agent{ID: "k", Mode: "accept-edits"}
+			th := store.Thread{ID: "th-" + tc.name, WorkspacePath: ws}
+			sid, err := rt.EnsureSession(ctx, agent, th, "")
+			if err != nil {
+				t.Fatalf("ensure: %v", err)
+			}
+
+			metaCtx := WithTurnMeta(ctx, TurnMeta{RunID: "run-" + tc.name})
+			type res struct {
+				reply string
+				err   error
+			}
+			ch := make(chan res, 1)
+			go func() {
+				r, e := rt.RunTurn(metaCtx, sid, "delete build dir", nil)
+				ch <- res{r, e}
+			}()
+			decidePendingApproval(t, st, coord, th.ID, tc.decision)
+			select {
+			case r := <-ch:
+				if r.err != nil {
+					t.Fatalf("runturn: %v", r.err)
+				}
+				if !strings.HasPrefix(r.reply, "perm-") {
+					t.Fatalf("unexpected reply %q", r.reply)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("runturn did not finish after approval decision")
+			}
+
+			// ACP outcome shape: {"outcome": {"outcome":"selected","optionId":"..."}}
+			found := false
+			for _, rec := range kimiDumpRecords(t, dump) {
+				raw, _ := json.Marshal(rec["permission"])
+				if strings.Contains(string(raw), tc.wantOpt) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected permission optionId %q, recs=%v", tc.wantOpt,
+					kimiDumpRecords(t, dump))
+			}
+		})
+	}
+}
+
+func TestKimiACPCancelRerunResumeAndCrash(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakeKimi(t)
+	dump := filepath.Join(t.TempDir(), "kimi.jsonl")
+
+	t.Run("cancel then rerun", func(t *testing.T) {
+		t.Setenv("FAKE_KIMI_MODE", "hang-once")
+		t.Setenv("FAKE_KIMI_DUMP", dump)
+		rt := NewACPRuntime(kimiTestOptions(script, dump, nil))
+		t.Cleanup(rt.Shutdown)
+		agent := store.Agent{ID: "k", Mode: "auto"}
+		th := store.Thread{ID: "th-hang", WorkspacePath: ws}
+		sid, err := rt.EnsureSession(ctx, agent, th, "")
+		if err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		cctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		defer cancel()
+		if _, err := rt.RunTurn(cctx, sid, "hang", nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected deadline, got %v", err)
+		}
+		reply, err := rt.RunTurn(ctx, sid, "again", nil)
+		if err != nil || reply != "pong-1" {
+			t.Fatalf("rerun after cancel: reply=%q err=%v", reply, err)
+		}
+	})
+
+	t.Run("crash then resume", func(t *testing.T) {
+		t.Setenv("FAKE_KIMI_MODE", "crash-once")
+		t.Setenv("FAKE_KIMI_DUMP", dump)
+		rt := NewACPRuntime(kimiTestOptions(script, dump, nil))
+		t.Cleanup(rt.Shutdown)
+		agent := store.Agent{ID: "k", Mode: "auto"}
+		th := store.Thread{ID: "th-crash", WorkspacePath: ws}
+		sid, err := rt.EnsureSession(ctx, agent, th, "")
+		if err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		if _, err := rt.RunTurn(ctx, sid, "boom", nil); err == nil {
+			t.Fatal("expected crash error")
+		}
+		// Fresh runtime instance simulates daemon restart: session/resume.
+		rt2 := NewACPRuntime(kimiTestOptions(script, dump, nil))
+		t.Cleanup(rt2.Shutdown)
+		sid2, err := rt2.ResumeSession(ctx, sid, agent, th, "")
+		if err != nil {
+			t.Fatalf("resume: %v", err)
+		}
+		reply, err := rt2.RunTurn(ctx, sid2, "recover", nil)
+		if err != nil || reply != "pong-1" {
+			t.Fatalf("post-resume turn: reply=%q err=%v", reply, err)
+		}
+		var sawResume bool
+		for _, rec := range kimiDumpRecords(t, dump) {
+			if _, ok := rec["session/resume"]; ok {
+				sawResume = true
+			}
+		}
+		if !sawResume {
+			t.Fatal("expected session/resume call")
+		}
+	})
+}
+
+func TestKimiACPAuthRequired(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakeKimi(t)
+	dump := filepath.Join(t.TempDir(), "kimi.jsonl")
+	t.Setenv("FAKE_KIMI_MODE", "auth")
+	t.Setenv("FAKE_KIMI_DUMP", dump)
+
+	rt := NewACPRuntime(kimiTestOptions(script, dump, nil))
+	t.Cleanup(rt.Shutdown)
+	agent := store.Agent{ID: "k", Mode: "auto"}
+	th := store.Thread{ID: "th-auth", WorkspacePath: ws}
+	sid, err := rt.EnsureSession(ctx, agent, th, "")
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if _, err := rt.RunTurn(ctx, sid, "hi", nil); !errors.Is(err, ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired, got %v", err)
+	}
+}
+
+func TestKimiACPConfirmedModel(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakeKimi(t)
+	dump := filepath.Join(t.TempDir(), "kimi.jsonl")
+	t.Setenv("FAKE_KIMI_DUMP", dump)
+
+	rt := NewACPRuntime(kimiTestOptions(script, dump, nil))
+	t.Cleanup(rt.Shutdown)
+
+	// Agent with explicit model+effort: set_config_option response carries
+	// configOptions whose model currentValue confirms the selection.
+	agent := store.Agent{ID: "k1", Name: "Kimi", Mode: "accept-edits",
+		Model: "kimi-code/kimi-for-coding", Effort: "high"}
+	sid, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-1", WorkspacePath: ws}, "")
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if got := rt.ConfirmedModel(sid); got != "kimi-code/kimi-for-coding" {
+		t.Fatalf("expected confirmed model, got %q", got)
+	}
+
+	// Agent without model: session/new configOptions disclose the server
+	// default, which is the runtime-confirmed model.
+	agent2 := store.Agent{ID: "k2", Name: "Kimi2", Mode: "plan"}
+	sid2, err := rt.EnsureSession(ctx, agent2, store.Thread{ID: "th-2", WorkspacePath: ws}, "")
+	if err != nil {
+		t.Fatalf("ensure2: %v", err)
+	}
+	if got := rt.ConfirmedModel(sid2); got != "kimi-code/kimi-for-coding" {
+		t.Fatalf("expected session-disclosed default model, got %q", got)
+	}
+
+	// Resuming with a switched model re-applies config and re-confirms the new model.
+	agent3 := store.Agent{ID: "k3", Name: "Kimi3", Mode: "auto",
+		Model: "kimi-code/kimi-k2", Effort: "low"}
+	if _, err := rt.ResumeSession(ctx, sid2, agent3, store.Thread{ID: "th-2", WorkspacePath: ws}, ""); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if got := rt.ConfirmedModel(sid2); got != "kimi-code/kimi-k2" {
+		t.Fatalf("expected confirmed model after resume switch, got %q", got)
+	}
+	if got := rt.ConfirmedModel("missing"); got != "" {
+		t.Fatalf("expected empty for unknown session, got %q", got)
+	}
+}

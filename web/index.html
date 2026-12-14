@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>cordloom · Console</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      (function () {
+        var saved = null;
+        try { saved = localStorage.getItem('ac-theme'); } catch (e) {}
+        var dark = saved ? saved === 'dark' : false;
+        if (dark) document.documentElement.classList.add('dark');
+        else document.documentElement.classList.remove('dark');
+      })();
+    </script>
+  </head>
+  <body class="bg-[#F6F9FC] text-[#0A2540] dark:bg-[#0B1120] dark:text-slate-100 antialiased selection:bg-[#635BFF]/20 selection:text-[#635BFF]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

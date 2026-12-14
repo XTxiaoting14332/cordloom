@@ -1,0 +1,774 @@
+package scheduler
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"cordloom/internal/approval"
+	"cordloom/internal/config"
+	"cordloom/internal/runtime"
+	"cordloom/internal/store"
+	"cordloom/internal/workspace"
+)
+
+type recordedEvent struct {
+	kind    string
+	agent   string
+	model   string
+	content string
+	badge   string
+}
+
+type fakeMessenger struct {
+	mu     sync.Mutex
+	events []recordedEvent
+	seq    int
+}
+
+func (f *fakeMessenger) SendProgress(_ context.Context, _ store.Thread, a store.Agent, text string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seq++
+	f.events = append(f.events, recordedEvent{kind: "progress", agent: a.Name, model: a.Model, content: text})
+	return fmt.Sprintf("prog-%d", f.seq), nil
+}
+func (f *fakeMessenger) EditProgress(_ context.Context, _ store.Thread, _ store.Agent, _, _ string) error {
+	return nil
+}
+func (f *fakeMessenger) DeleteProgress(_ context.Context, _ store.Thread, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, recordedEvent{kind: "delete_progress"})
+	return nil
+}
+func (f *fakeMessenger) SendAgentSpeech(_ context.Context, _ store.Thread, a store.Agent, clean, badge string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seq++
+	f.events = append(f.events, recordedEvent{kind: "speech", agent: a.Name, model: a.Model, content: clean, badge: badge})
+	return fmt.Sprintf("speech-%d", f.seq), nil
+}
+func (f *fakeMessenger) SendSystemMessage(_ context.Context, _ store.Thread, text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, recordedEvent{kind: "system", content: text})
+	return nil
+}
+func (f *fakeMessenger) hasSystem(substr string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, e := range f.events {
+		if e.kind == "system" && strings.Contains(e.content, substr) {
+			return true
+		}
+	}
+	return false
+}
+func (f *fakeMessenger) speeches() []recordedEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []recordedEvent
+	for _, e := range f.events {
+		if e.kind == "speech" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func setupSchedulerTest(t *testing.T, handler runtime.MockHandler) (*store.Store, *Scheduler, *fakeMessenger, *runtime.MockRuntime) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	cfg := &config.Config{
+		Defaults: config.Defaults{
+			MaxConcurrentRuns:  1,
+			MaxIdleACPProcs:    1,
+			TurnBudget:         12,
+			TurnTimeoutMin:     15,
+			ApprovalTimeoutMin: 5,
+			ACPIdleTimeoutMin:  10,
+		},
+		SeedChannels: []config.SeedChannel{
+			{DiscordChannelID: "dc-1", Name: "dev"},
+		},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, store.Thread{
+		ID:              "th-1",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-1",
+		Title:           "task",
+		WorkspacePath:   t.TempDir(),
+		WorkspaceType:   "empty",
+		Status:          "open",
+		TurnBudget:      12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mockRT := runtime.NewMockRuntime(handler)
+	fm := &fakeMessenger{}
+	coord := approval.NewCoordinator(st, nil)
+	sched := New(st, map[string]runtime.Runtime{"mock": mockRT}, coord, fm, t.TempDir())
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sched.Shutdown(c)
+	})
+	return st, sched, fm, mockRT
+}
+
+func waitIdle(t *testing.T, sched *Scheduler, threadID string) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		sched.mu.Lock()
+		tc := sched.threads[threadID]
+		running := tc != nil && tc.running
+		sched.mu.Unlock()
+		if !running {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("thread %s did not become idle in time", threadID)
+}
+
+func TestReviewLoopRepairSelfHandoffAndBudget(t *testing.T) {
+	ctx := context.Background()
+	var step int
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		if strings.Contains(prompt, "缺少合法动作块") {
+			return "```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"repair\"}\n```", nil
+		}
+		step++
+		switch {
+		case agent.ID == "planner" && step == 1:
+			// First reply misses action block -> triggers repair -> hands off to executor
+			return "已拆解任务，交给执行者。", nil
+		case agent.ID == "executor":
+			return "代码已写完。\n```action\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"请审查\"}\n```", nil
+		case agent.ID == "reviewer":
+			return "测试通过。\n```action\n{\"action\":\"handoff\",\"to\":\"规划者\",\"summary\":\"审查通过\"}\n```", nil
+		default:
+			return "全部完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+		}
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "实现一个功能", "m-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "done" || th.TurnsUsed != 4 {
+		t.Fatalf("expected thread done with 4 turns, got status=%s turns=%d", th.Status, th.TurnsUsed)
+	}
+	runs, _ := st.ListRuns(ctx, "th-1", 20)
+	var repairFound bool
+	for _, r := range runs {
+		if r.IsRepair {
+			repairFound = true
+		}
+	}
+	if !repairFound {
+		t.Fatalf("expected a repair run recorded")
+	}
+	if len(fm.speeches()) != 4 {
+		t.Fatalf("expected 4 speeches (repair hidden), got %d", len(fm.speeches()))
+	}
+}
+
+func TestHumanPreemptionMergesAndOverridesReport(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			close(started)
+			<-release
+			// Even though planner outputs report, human interruption must preempt it!
+			return "我本来准备 report 了\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+		}
+		return "执行者已按新指示完成。\n```action\n{\"action\":\"ask\",\"summary\":\"确认\"}\n```", nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "开始任务", "m-10"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	// Send two consecutive human interruptions: first mentions @执行者, second has no mention
+	_ = sched.HandleHumanMessage(ctx, "th-1", "@执行者 先改 A", "m-11")
+	_ = sched.HandleHumanMessage(ctx, "th-1", "顺便加单测", "m-12")
+	close(release)
+
+	waitIdle(t, sched, "th-1")
+
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "waiting_human" {
+		t.Fatalf("expected executor ask -> waiting_human, got %s", th.Status)
+	}
+	if !fm.hasSystem("已收到，本回合结束后优先处理") {
+		t.Fatalf("expected preemption notice")
+	}
+	sp := fm.speeches()
+	if len(sp) != 2 || sp[1].agent != "执行者" {
+		t.Fatalf("expected second speech from 执行者, got %+v", sp)
+	}
+}
+
+func TestConsecutiveLimitAndPromptHashRebuild(t *testing.T) {
+	ctx := context.Background()
+	var seenSysPrompts []string
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, initPrompt, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "executor" {
+			return "继续\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"self\"}\n```", nil
+		}
+		seenSysPrompts = append(seenSysPrompts, initPrompt)
+		return "规划者收尾\n```action\n{\"action\":\"report\",\"summary\":\"ok\"}\n```", nil
+	})
+
+	// Trigger executor directly; self-handoff loop must stop at 4 and fall back to planner.
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 自循环测试", "m-20"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	if !fm.hasSystem("连续运行已达上限") {
+		t.Fatalf("expected consecutive limit notice")
+	}
+
+	// Update planner role_prompt in DB -> next human message must rebuild session with new system prompt.
+	p, _ := st.GetAgent(ctx, "planner")
+	p.RolePrompt = "新版超级规划者"
+	_ = st.UpdateAgent(ctx, p)
+	_ = sched.HandleHumanMessage(ctx, "th-1", "@规划者 再来一次", "m-21")
+	waitIdle(t, sched, "th-1")
+
+	if len(seenSysPrompts) < 2 || !strings.Contains(seenSysPrompts[len(seenSysPrompts)-1], "新版超级规划者") {
+		t.Fatalf("expected prompt_hash mismatch to rebuild session with updated prompt, got %+v", seenSysPrompts)
+	}
+}
+
+func TestStopResetAndAuthCircuitBreaker(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{})
+	st, sched, fm, _ := setupSchedulerTest(t, func(tCtx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "executor" {
+			return "", fmt.Errorf("%w: token expired", runtime.ErrAuthRequired)
+		}
+		close(started)
+		<-tCtx.Done()
+		return "", tCtx.Err()
+	})
+
+	_ = sched.HandleHumanMessage(ctx, "th-1", "阻塞运行", "m-30")
+	<-started
+
+	// !reset while running must stop first then advance reset_seq
+	if err := sched.HandleHumanMessage(ctx, "th-1", "!reset", "m-31"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.ResetSeq == 0 {
+		t.Fatalf("expected reset_seq > 0 after !reset")
+	}
+
+	// Auth error alert sent once, not spammed twice
+	_ = sched.HandleHumanMessage(ctx, "th-1", "@执行者 触发认证错误1", "m-32")
+	waitIdle(t, sched, "th-1")
+	_ = sched.HandleHumanMessage(ctx, "th-1", "@执行者 触发认证错误2", "m-33")
+	waitIdle(t, sched, "th-1")
+
+	authAlerts := 0
+	fm.mu.Lock()
+	for _, e := range fm.events {
+		if e.kind == "system" && strings.Contains(e.content, "登录已过期") {
+			authAlerts++
+		}
+	}
+	fm.mu.Unlock()
+	if authAlerts != 1 {
+		t.Fatalf("expected exactly 1 deduplicated auth alert, got %d", authAlerts)
+	}
+	if health := sched.AuthHealth(); health["mock"] == "" {
+		t.Fatalf("expected AuthHealth to report mock auth error")
+	}
+}
+
+func TestRememberHandoffDiffAndReportReview(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	for _, c := range [][]string{
+		{"git", "init", "-b", "main"},
+		{"git", "config", "user.email", "t@example.com"},
+		{"git", "config", "user.name", "Test"},
+	} {
+		cmd := exec.Command(c[0], c[1:]...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v %s", c, err, out)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n"), 0o644)
+	for _, c := range [][]string{{"git", "add", "."}, {"git", "commit", "-m", "init"}} {
+		cmd := exec.Command(c[0], c[1:]...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v %s", c, err, out)
+		}
+	}
+
+	wsRoot := t.TempDir()
+	wsMgr := workspace.NewManager(wsRoot)
+	prep, err := wsMgr.Prepare(ctx, "th-git", store.Channel{ID: "ch-1", RepoPath: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var reviewerPrompt string
+	var plannerInit string
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, th store.Thread, initPrompt, prompt string, _ func(runtime.Event)) (string, error) {
+		switch agent.ID {
+		case "executor":
+			_ = os.WriteFile(filepath.Join(th.WorkspacePath, "main.go"), []byte("package main\n\nfunc Hello() {}\n"), 0o644)
+			for _, c := range [][]string{{"git", "add", "main.go"}, {"git", "commit", "-m", "add hello"}} {
+				cmd := exec.Command(c[0], c[1:]...)
+				cmd.Dir = th.WorkspacePath
+				if out, err := cmd.CombinedOutput(); err != nil {
+					return "", fmt.Errorf("%v: %v %s", c, err, out)
+				}
+			}
+			return "实现完毕。\n```action\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"请检查\"}\n```", nil
+		case "reviewer":
+			reviewerPrompt = prompt
+			return "审查通过。\n```action\n{\"action\":\"handoff\",\"to\":\"规划者\",\"summary\":\"通过\"}\n```", nil
+		default:
+			plannerInit = initPrompt
+			return "已验收。\n```action\n{\"action\":\"report\",\"summary\":\"完成\"}\n```", nil
+		}
+	})
+	sched.SetWorkspaceManager(wsMgr)
+	sched.SetWebUIPublicURL("http://100.64.0.1:8787")
+
+	_ = st.CreateThread(ctx, store.Thread{
+		ID:              "th-git",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-git",
+		Title:           "git task",
+		WorkspacePath:   prep.WorkspacePath,
+		WorkspaceType:   prep.WorkspaceType,
+		BranchName:      prep.BranchName,
+		BaseRef:         prep.BaseRef,
+		Status:          "open",
+		TurnBudget:      12,
+	})
+
+	// 1. Test !remember writes MEMORY.md
+	if err := sched.HandleHumanMessage(ctx, "th-git", "!remember 提交前务必运行 go test -race", "m-100"); err != nil {
+		t.Fatal(err)
+	}
+	if !fm.hasSystem("已写入频道长期记忆") {
+		t.Fatalf("expected !remember confirmation")
+	}
+
+	// 2. Run executor -> reviewer -> planner(report)
+	if err := sched.HandleHumanMessage(ctx, "th-git", "@执行者 新增 Hello 函数", "m-101"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-git")
+
+	if !strings.Contains(plannerInit, "提交前务必运行 go test -race") {
+		t.Fatalf("expected channel memory injected into system prompt, got: %s", plannerInit)
+	}
+	if !strings.Contains(reviewerPrompt, "[系统交棒附注 - 工作区变更现状]") || !strings.Contains(reviewerPrompt, "main.go") {
+		t.Fatalf("expected handoff git diff --stat injected into reviewer prompt, got: %s", reviewerPrompt)
+	}
+	if !fm.hasSystem("```diff") || !fm.hasSystem("http://100.64.0.1:8787/#diff/th-git") {
+		t.Fatalf("expected inline diff block and WebUI diff URL on report")
+	}
+}
+
+func TestBypassCommandToggleAndTurnMeta(t *testing.T) {
+	ctx := context.Background()
+	var sawBypass bool
+	_, sched, fm, _ := setupSchedulerTest(t, func(runCtx context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		meta := runtime.TurnMetaFromContext(runCtx)
+		if meta.IsBypass != nil {
+			sawBypass = meta.IsBypass()
+		}
+		return "done\n```action\n{\"action\":\"report\",\"summary\":\"ok\"}\n```", nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "!bypass on", "m-b1"); err != nil {
+		t.Fatal(err)
+	}
+	if !fm.hasSystem("已开启当前子区 **Bypass 免审批模式**") {
+		t.Fatalf("expected bypass enabled system message")
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "!status", "m-b2"); err != nil {
+		t.Fatal(err)
+	}
+	if !fm.hasSystem("Bypass: `开启`") {
+		t.Fatalf("expected !status to show Bypass enabled")
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "run something", "m-b3"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	if !sawBypass {
+		t.Fatalf("expected TurnMeta.IsBypass() to return true when !bypass on is active")
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "!bypass off", "m-b4"); err != nil {
+		t.Fatal(err)
+	}
+	if !fm.hasSystem("已关闭当前子区 **Bypass 免审批模式**") {
+		t.Fatalf("expected bypass disabled system message")
+	}
+}
+
+func TestTurnBudgetResetAndDynamicSetting(t *testing.T) {
+	ctx := context.Background()
+	var calls int
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		calls++
+		if calls <= 2 {
+			if agent.ID == "planner" {
+				return "转交执行者\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"step\"}\n```", nil
+			}
+			return "转交规划者\n```action\n{\"action\":\"handoff\",\"to\":\"规划者\",\"summary\":\"step\"}\n```", nil
+		}
+		return "继续完成\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+	})
+
+	// Lower global turn_budget to 2; existing thread th-1 (created with TurnBudget=12) should immediately use 2.
+	if err := st.SetSettings(ctx, map[string]string{"turn_budget": "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "开始任务", "m-tb1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	if !fm.hasSystem("已达到轮次预算上限（2/2）") {
+		t.Fatalf("expected budget limit message (2/2)")
+	}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "waiting_human" || th.TurnsUsed != 2 {
+		t.Fatalf("expected status=waiting_human turns=2, got status=%s turns=%d", th.Status, th.TurnsUsed)
+	}
+
+	// Simulate an older thread stuck in status='open' with turns_used == budget.
+	if err := st.UpdateThreadStatus(ctx, "th-1", "open"); err != nil {
+		t.Fatal(err)
+	}
+	// Raising global turn_budget should reflect immediately in !status.
+	if err := st.SetSettings(ctx, map[string]string{"turn_budget": "24"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "!status", "m-tb2"); err != nil {
+		t.Fatal(err)
+	}
+	if !fm.hasSystem("轮次: `2/24`") {
+		t.Fatalf("expected !status to reflect updated global turn_budget 24")
+	}
+
+	// Lower back to 2 while status is still 'open' and turns_used is 2: sending human message must reset budget and run.
+	if err := st.SetSettings(ctx, map[string]string{"turn_budget": "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "继续", "m-tb3"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	if calls != 3 {
+		t.Fatalf("expected human message to reset budget and execute turn 3, got calls=%d", calls)
+	}
+	th, _ = st.GetThread(ctx, "th-1")
+	if th.Status != "done" || th.TurnsUsed != 1 {
+		t.Fatalf("expected thread done with 1 turn after reset, got status=%s turns=%d", th.Status, th.TurnsUsed)
+	}
+}
+
+func latestRunAgentID(t *testing.T, st *store.Store, threadID string) string {
+	t.Helper()
+	runs, err := st.ListRuns(context.Background(), threadID, 1)
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("no runs for %s: %v", threadID, err)
+	}
+	return runs[0].AgentID
+}
+
+func reportHandler(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+	return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+}
+
+func TestRoleMentionRoutesToMappedAgent(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, reportHandler)
+	if err := st.UpsertAgentRole(ctx, store.AgentRole{RoleID: "111111111111111111", AgentID: "executor", GuildID: "g-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "<@&111111111111111111> 帮我实现一个功能", "m-role-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	if got := latestRunAgentID(t, st, "th-1"); got != "executor" {
+		t.Fatalf("expected executor run, got %s", got)
+	}
+}
+
+func TestRoleMentionDisabledAgentFallsBackToDefault(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, reportHandler)
+	ex, err := st.GetAgent(ctx, "executor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex.Enabled = false
+	if err := st.UpdateAgent(ctx, ex); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertAgentRole(ctx, store.AgentRole{RoleID: "222222222222222222", AgentID: "executor", GuildID: "g-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "<@&222222222222222222> 帮我实现一个功能", "m-role-2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	if got := latestRunAgentID(t, st, "th-1"); got != "planner" {
+		t.Fatalf("expected fallback to default planner, got %s", got)
+	}
+}
+
+func TestRoleMentionPrecedenceAndFallback(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, reportHandler)
+	// Native role mention beats a text @mention in the same message.
+	if err := st.UpsertAgentRole(ctx, store.AgentRole{RoleID: "333333333333333333", AgentID: "reviewer", GuildID: "g-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "<@&333333333333333333> @执行者 请审查", "m-role-3"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	if got := latestRunAgentID(t, st, "th-1"); got != "reviewer" {
+		t.Fatalf("expected reviewer (role wins), got %s", got)
+	}
+
+	// Unmapped role falls back to text mention, then to channel default.
+	if err := sched.HandleHumanMessage(ctx, "th-1", "<@&999999999999999999> @执行者 改一下", "m-role-4"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	if got := latestRunAgentID(t, st, "th-1"); got != "executor" {
+		t.Fatalf("expected executor via text mention fallback, got %s", got)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "<@&999999999999999999> 普通任务", "m-role-5"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	if got := latestRunAgentID(t, st, "th-1"); got != "planner" {
+		t.Fatalf("expected default planner, got %s", got)
+	}
+}
+
+func TestRoleMentionPreemptionPicksLastExplicit(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, reportHandler)
+	if err := st.UpsertAgentRole(ctx, store.AgentRole{RoleID: "444444444444444444", AgentID: "executor", GuildID: "g-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.InsertMessage(ctx, store.Message{ThreadID: "th-1", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "@规划者 先做 A", DiscordMsgID: "pm-1"}); err != nil {
+		t.Fatal(err)
+	}
+	m2, _, err := st.InsertMessage(ctx, store.Message{ThreadID: "th-1", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "<@&444444444444444444> 改由执行者", DiscordMsgID: "pm-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled, err := st.ListAgents(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, lastID, ok := sched.checkHumanPreemption(ctx, th, ch, enabled, 0)
+	if !ok || agent.ID != "executor" {
+		t.Fatalf("expected executor picked, got %q ok=%v", agent.ID, ok)
+	}
+	if lastID != m2.ID {
+		t.Fatalf("expected last msg id %d, got %d", m2.ID, lastID)
+	}
+}
+
+type stubModelReporter struct {
+	runtime.Runtime
+	model string
+}
+
+func (s stubModelReporter) ConfirmedModel(string) string { return s.model }
+
+func TestAgentForDisplayPrefersConfirmedModel(t *testing.T) {
+	ag := store.Agent{ID: "a1", Model: "cfg-model"}
+
+	got := agentForDisplay(stubModelReporter{model: "confirmed-model"}, "sid", ag)
+	if got.Model != "confirmed-model" {
+		t.Fatalf("expected confirmed model, got %q", got.Model)
+	}
+	for _, placeholder := range []string{"", "  ", "default", "DEFAULT"} {
+		got = agentForDisplay(stubModelReporter{model: placeholder}, "sid", ag)
+		if got.Model != "cfg-model" {
+			t.Fatalf("placeholder %q should keep configured model, got %q", placeholder, got.Model)
+		}
+	}
+	got = agentForDisplay(runtime.NewMockRuntime(nil), "sid", ag)
+	if got.Model != "cfg-model" {
+		t.Fatalf("non-reporter runtime should keep configured model, got %q", got.Model)
+	}
+}
+
+func TestSchedulerPassesConfirmedModelToMessenger(t *testing.T) {
+	ctx := context.Background()
+	_, sched, fm, mockRT := setupSchedulerTest(t, func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"ok\"}\n```", nil
+	})
+	sched.runtimes["mock"] = stubModelReporter{Runtime: mockRT, model: "confirmed-x"}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "做点事", "m-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	var sawProgress, sawSpeech bool
+	for _, e := range fm.events {
+		if e.kind == "progress" && e.model == "confirmed-x" {
+			sawProgress = true
+		}
+		if e.kind == "speech" && e.model == "confirmed-x" {
+			sawSpeech = true
+		}
+		if (e.kind == "progress" || e.kind == "speech") && e.model != "confirmed-x" {
+			t.Fatalf("unexpected model %q on %s event", e.model, e.kind)
+		}
+	}
+	if !sawProgress || !sawSpeech {
+		t.Fatalf("expected confirmed model on progress and speech events, events=%+v", fm.events)
+	}
+}
+
+type switchingModelReporter struct {
+	*runtime.MockRuntime
+	mu     sync.Mutex
+	models map[string]string
+}
+
+func (s *switchingModelReporter) EnsureSession(ctx context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+	sid, err := s.MockRuntime.EnsureSession(ctx, agent, thread, initPrompt)
+	if err == nil {
+		s.mu.Lock()
+		s.models[sid] = agent.Model
+		s.mu.Unlock()
+	}
+	return sid, err
+}
+
+func (s *switchingModelReporter) ResumeSession(ctx context.Context, sessionID string, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+	sid, err := s.MockRuntime.ResumeSession(ctx, sessionID, agent, thread, initPrompt)
+	if err == nil {
+		s.mu.Lock()
+		s.models[sid] = agent.Model
+		s.mu.Unlock()
+	}
+	return sid, err
+}
+
+func (s *switchingModelReporter) ConfirmedModel(sessionID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.models[sessionID]
+}
+
+func TestSchedulerNextTurnReflectsSwitchedModel(t *testing.T) {
+	ctx := context.Background()
+	st, sched, fm, mockRT := setupSchedulerTest(t, func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return "回复。\n```action\n{\"action\":\"report\",\"summary\":\"ok\"}\n```", nil
+	})
+	sched.runtimes["mock"] = &switchingModelReporter{
+		MockRuntime: mockRT,
+		models:      make(map[string]string),
+	}
+
+	ag, err := st.GetAgent(ctx, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag.Model = "model-1"
+	if err := st.UpdateAgent(ctx, ag); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "第一轮", "m-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	ag.Model = "model-2"
+	if err := st.UpdateAgent(ctx, ag); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "第二轮", "m-2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	var turn1Prog, turn1Speech, turn2Prog, turn2Speech bool
+	for _, e := range fm.events {
+		switch {
+		case e.kind == "progress" && e.model == "model-1":
+			turn1Prog = true
+		case e.kind == "speech" && e.model == "model-1":
+			turn1Speech = true
+		case e.kind == "progress" && e.model == "model-2":
+			turn2Prog = true
+		case e.kind == "speech" && e.model == "model-2":
+			turn2Speech = true
+		}
+	}
+	if !turn1Prog || !turn1Speech || !turn2Prog || !turn2Speech {
+		t.Fatalf("expected turn1=model-1 and turn2=model-2 across progress/speech, events=%+v", fm.events)
+	}
+}

@@ -1,0 +1,26 @@
+# Build artifacts
+bin/
+/cordloom
+
+# Local runtime config & data
+config.toml
+worker.toml
+*.db
+*.db-wal
+*.db-shm
+*.log
+logs/
+workspaces/
+self-test/
+.cordloom-inbox/
+
+# Frontend dependencies & build cache
+web/node_modules/
+web/dist/
+web/tsconfig.tsbuildinfo
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp

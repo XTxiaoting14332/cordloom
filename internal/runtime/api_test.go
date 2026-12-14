@@ -1,0 +1,322 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"cordloom/internal/store"
+)
+
+func TestAPIRuntimeOpenAIToolLoopAndPlanReadOnly(t *testing.T) {
+	ws := t.TempDir()
+	var turnCount atomic.Int32
+
+	var seenOpenAIEffort string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer sk-test" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"invalid_api_key"}}`))
+			return
+		}
+		reqBytes, _ := io.ReadAll(r.Body)
+		var reqObj map[string]any
+		_ = json.Unmarshal(reqBytes, &reqObj)
+		if eff, _ := reqObj["reasoning_effort"].(string); eff != "" {
+			seenOpenAIEffort = eff
+		}
+		n := turnCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":   "tc_1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "write_file",
+								"arguments": `{"path":"hello.txt","content":"from-openai"}`,
+							},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		if n == 2 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":   "tc_2",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "run_command",
+								"arguments": `{"command":"cat hello.txt"}`,
+							},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": "wrote hello.txt",
+				},
+			}},
+			"usage": map[string]any{"total_tokens": 42},
+		})
+	}))
+	defer srv.Close()
+
+	rt := NewAPIRuntime(APIRuntimeOptions{
+		Provider: "openai",
+		ConfigFn: func(context.Context, string) ProviderConfig {
+			return ProviderConfig{APIKey: "sk-test", BaseURL: srv.URL}
+		},
+	})
+	th := store.Thread{ID: "th-oai", WorkspacePath: ws}
+	ag := store.Agent{ID: "oai", Name: "OAI", Runtime: "openai", Mode: "accept-edits", Model: "gpt-4o", Effort: "high"}
+	sid, err := rt.EnsureSession(context.Background(), ag, th, "system instructions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var toolCount int
+	var usageSeen string
+	out, err := rt.RunTurn(context.Background(), sid, "write hello.txt", func(ev Event) {
+		if ev.Kind == "tool" {
+			toolCount++
+		} else if ev.Kind == "usage" {
+			usageSeen = ev.Text
+		}
+	})
+	if err != nil {
+		t.Fatalf("openai RunTurn failed: %v", err)
+	}
+	if out != "wrote hello.txt" || toolCount != 2 || !strings.Contains(usageSeen, "42") || seenOpenAIEffort != "high" {
+		t.Fatalf("unexpected openai result: out=%q tools=%d usage=%q effort=%q", out, toolCount, usageSeen, seenOpenAIEffort)
+	}
+	data, err := os.ReadFile(filepath.Join(ws, "hello.txt"))
+	if err != nil || string(data) != "from-openai" {
+		t.Fatalf("expected file written in workspace, got err=%v data=%q", err, string(data))
+	}
+
+	// Plan mode must reject write_file even if executed directly
+	msg, isErr := rt.execTool(context.Background(), store.Agent{Mode: "plan"}, th, apiToolCall{
+		Name:     "write_file",
+		ArgsJSON: `{"path":"blocked.txt","content":"no"}`,
+	}, nil)
+	if !isErr || !strings.Contains(msg, "只读") {
+		t.Fatalf("expected plan mode write rejection, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// 401 maps to ErrAuthRequired
+	rtBad := NewAPIRuntime(APIRuntimeOptions{
+		Provider: "openai",
+		ConfigFn: func(context.Context, string) ProviderConfig {
+			return ProviderConfig{APIKey: "bad", BaseURL: srv.URL}
+		},
+	})
+	sidBad, _ := rtBad.EnsureSession(context.Background(), ag, th, "")
+	if _, err := rtBad.RunTurn(context.Background(), sidBad, "hi", nil); !errors.Is(err, ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired on 401, got %v", err)
+	}
+}
+
+func TestAPIRuntimeAnthropicAndGemini(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "note.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Anthropic mock
+	var antTurn atomic.Int32
+	var seenAntThinking string
+	antSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" || r.Header.Get("x-api-key") != "ant-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		reqBytes, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(reqBytes), `"budget_tokens":16384`) {
+			seenAntThinking = "16384"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if antTurn.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"content": []map[string]any{{
+					"type":  "tool_use",
+					"id":    "tu_1",
+					"name":  "read_file",
+					"input": map[string]any{"path": "note.txt"},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"content": []map[string]any{{"type": "text", "text": "ant done"}},
+			"usage":   map[string]any{"input_tokens": 5, "output_tokens": 3},
+		})
+	}))
+	defer antSrv.Close()
+
+	antRT := NewAPIRuntime(APIRuntimeOptions{
+		Provider: "anthropic",
+		ConfigFn: func(context.Context, string) ProviderConfig {
+			return ProviderConfig{APIKey: "ant-key", BaseURL: antSrv.URL}
+		},
+	})
+	sidA, _ := antRT.EnsureSession(context.Background(), store.Agent{Mode: "plan", Effort: "high"}, store.Thread{ID: "t1", WorkspacePath: ws}, "sys")
+	outA, err := antRT.RunTurn(context.Background(), sidA, "read note", nil)
+	if err != nil || outA != "ant done" || seenAntThinking != "16384" {
+		t.Fatalf("anthropic RunTurn failed: out=%q thinking=%q err=%v", outA, seenAntThinking, err)
+	}
+
+	// Gemini mock
+	var gemTurn atomic.Int32
+	var seenGemLevel string
+	gemSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/v1beta/models/") || r.Header.Get("x-goog-api-key") != "gem-key" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		reqBytes, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(reqBytes), `"thinkingLevel":"HIGH"`) {
+			seenGemLevel = "HIGH"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if gemTurn.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{{
+					"content": map[string]any{
+						"parts": []map[string]any{{
+							"functionCall": map[string]any{
+								"name": "list_dir",
+								"args": map[string]any{"path": "."},
+							},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []map[string]any{{
+				"content": map[string]any{
+					"parts": []map[string]any{{"text": "gem done"}},
+				},
+			}},
+			"usageMetadata": map[string]any{"totalTokenCount": 9},
+		})
+	}))
+	defer gemSrv.Close()
+
+	gemRT := NewAPIRuntime(APIRuntimeOptions{
+		Provider: "gemini",
+		ConfigFn: func(context.Context, string) ProviderConfig {
+			return ProviderConfig{APIKey: "gem-key", BaseURL: gemSrv.URL}
+		},
+	})
+	sidG, _ := gemRT.EnsureSession(context.Background(), store.Agent{Mode: "plan", Effort: "high"}, store.Thread{ID: "t2", WorkspacePath: ws}, "sys")
+	outG, err := gemRT.RunTurn(context.Background(), sidG, "list dir", nil)
+	if err != nil || outG != "gem done" || seenGemLevel != "HIGH" {
+		t.Fatalf("gemini RunTurn failed: out=%q level=%q err=%v", outG, seenGemLevel, err)
+	}
+}
+
+func TestAPIRuntimePerAgentCredentials(t *testing.T) {
+	ws := t.TempDir()
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sk-agent-1" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "from-endpoint-1"}}},
+		})
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sk-agent-2" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "from-endpoint-2"}}},
+		})
+	}))
+	defer srv2.Close()
+
+	rt := NewAPIRuntime(APIRuntimeOptions{Provider: "openai"})
+	th := store.Thread{ID: "th-multi", WorkspacePath: ws}
+
+	ag1 := store.Agent{ID: "oai-1", Name: "OAI1", Runtime: "openai", Mode: "plan", APIBaseURL: srv1.URL, APIKey: "sk-agent-1"}
+	ag2 := store.Agent{ID: "oai-2", Name: "OAI2", Runtime: "openai", Mode: "plan", APIBaseURL: srv2.URL, APIKey: "sk-agent-2"}
+
+	s1, _ := rt.EnsureSession(context.Background(), ag1, th, "")
+	s2, _ := rt.EnsureSession(context.Background(), ag2, th, "")
+
+	o1, err := rt.RunTurn(context.Background(), s1, "hi", nil)
+	if err != nil || o1 != "from-endpoint-1" {
+		t.Fatalf("agent 1 expected from-endpoint-1, got %q err=%v", o1, err)
+	}
+	o2, err := rt.RunTurn(context.Background(), s2, "hi", nil)
+	if err != nil || o2 != "from-endpoint-2" {
+		t.Fatalf("agent 2 expected from-endpoint-2, got %q err=%v", o2, err)
+	}
+}
+
+func TestAPIRuntimeConfirmedModel(t *testing.T) {
+	rt := NewAPIRuntime(APIRuntimeOptions{Provider: "openai"})
+	th := store.Thread{ID: "th-model", WorkspacePath: t.TempDir()}
+	ctx := context.Background()
+
+	sidConfigured, err := rt.EnsureSession(ctx, store.Agent{Model: "gpt-4o-mini"}, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rt.ConfirmedModel(sidConfigured); got != "gpt-4o-mini" {
+		t.Fatalf("expected configured model, got %q", got)
+	}
+
+	sidDefault, err := rt.EnsureSession(ctx, store.Agent{}, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rt.ConfirmedModel(sidDefault); got != "gpt-4o" {
+		t.Fatalf("expected provider default model, got %q", got)
+	}
+
+	sidPlaceholder, err := rt.EnsureSession(ctx, store.Agent{Model: "DEFAULT"}, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rt.ConfirmedModel(sidPlaceholder); got != "gpt-4o" {
+		t.Fatalf("expected placeholder model to resolve to provider default, got %q", got)
+	}
+
+	if got := rt.ConfirmedModel("missing-session"); got != "" {
+		t.Fatalf("expected empty for unknown session, got %q", got)
+	}
+}

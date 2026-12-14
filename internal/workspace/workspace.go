@@ -1,0 +1,737 @@
+package workspace
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"cordloom/internal/store"
+)
+
+const (
+	InboxDirName     = ".agent-channel-inbox"
+	DefaultMemoryMax = 4096
+	setupTimeout     = 2 * time.Minute
+)
+
+var unsafeFilenameRe = regexp.MustCompile(`[^a-zA-Z0-9._\-\p{Han}]`)
+
+type PrepareResult struct {
+	WorkspacePath string
+	WorkspaceType string // "empty" | "worktree" | "dir"
+	BranchName    string
+	BaseRef       string
+}
+
+type LocalPathInfo struct {
+	Path    string `json:"path"`
+	Exists  bool   `json:"exists"`
+	IsDir   bool   `json:"is_dir"`
+	Mode    string `json:"mode"` // "empty" | "worktree" | "dir" | "invalid"
+	BaseRef string `json:"base_ref,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// InspectLocalPath checks whether rawPath is a valid local directory and whether it can run in
+// git worktree mode or should fall back to direct local directory ("dir") mode.
+func InspectLocalPath(ctx context.Context, rawPath string) LocalPathInfo {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return LocalPathInfo{
+			Mode:   "empty",
+			Reason: "未设置本地路径，将使用隔离空目录",
+		}
+	}
+	cleaned := filepath.Clean(trimmed)
+	info, err := os.Stat(cleaned)
+	if err != nil {
+		reason := err.Error()
+		if os.IsNotExist(err) {
+			reason = "路径不存在"
+		}
+		return LocalPathInfo{
+			Path:   cleaned,
+			Exists: false,
+			IsDir:  false,
+			Mode:   "invalid",
+			Reason: reason,
+		}
+	}
+	if !info.IsDir() {
+		return LocalPathInfo{
+			Path:   cleaned,
+			Exists: true,
+			IsDir:  false,
+			Mode:   "invalid",
+			Reason: "路径不是目录",
+		}
+	}
+	if ref, err := resolveLocalBaseRef(ctx, cleaned); err == nil {
+		return LocalPathInfo{
+			Path:    cleaned,
+			Exists:  true,
+			IsDir:   true,
+			Mode:    "worktree",
+			BaseRef: ref,
+			Reason:  fmt.Sprintf("Git 仓库（基准 %s），将以隔离 Worktree 模式运行，支持 Diff 与自动推送", ref),
+		}
+	}
+	if _, err := runGit(ctx, cleaned, "rev-parse", "--is-inside-work-tree"); err == nil {
+		return LocalPathInfo{
+			Path:   cleaned,
+			Exists: true,
+			IsDir:  true,
+			Mode:   "dir",
+			Reason: "空 Git 仓库（尚无提交），将自动降级为本地目录直连模式（无 Diff 与自动推送）",
+		}
+	}
+	return LocalPathInfo{
+		Path:   cleaned,
+		Exists: true,
+		IsDir:  true,
+		Mode:   "dir",
+		Reason: "普通本地目录（非 Git 仓库），将以本地目录直连模式运行（无 Diff 与自动推送）",
+	}
+}
+
+type DiffSummary struct {
+	Stat        string `json:"stat"`
+	Commits     string `json:"commits"`
+	Patch       string `json:"patch"`
+	LineCount   int    `json:"line_count"`
+	Truncated   bool   `json:"truncated"`
+	Dirty       bool   `json:"dirty"`
+	DirtyStatus string `json:"dirty_status"`
+}
+
+// Manager handles per-thread workspaces, git worktrees, setup hooks, diff collection, and channel memory.
+type Manager struct {
+	root      string
+	repoLocks sync.Map // repoKey -> *sync.Mutex
+	memMu     sync.Mutex
+}
+
+func NewManager(root string) *Manager {
+	return &Manager{root: root}
+}
+
+func (m *Manager) lockRepo(key string) func() {
+	v, _ := m.repoLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// Prepare creates the workspace directory (empty or git worktree), syncs copy_files, and runs setup_cmd.
+func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel) (PrepareResult, error) {
+	if err := os.MkdirAll(m.root, 0o755); err != nil {
+		return PrepareResult{}, fmt.Errorf("create workspace root: %w", err)
+	}
+	wsPath := filepath.Join(m.root, threadID)
+
+	if strings.TrimSpace(ch.RepoPath) == "" && strings.TrimSpace(ch.RepoURL) == "" {
+		if err := os.MkdirAll(wsPath, 0o755); err != nil {
+			return PrepareResult{}, fmt.Errorf("create empty workspace: %w", err)
+		}
+		if err := runSetupCmd(ctx, wsPath, ch.SetupCmd); err != nil {
+			return PrepareResult{}, err
+		}
+		return PrepareResult{
+			WorkspacePath: wsPath,
+			WorkspaceType: "empty",
+		}, nil
+	}
+
+	shortID := shortThreadID(threadID)
+	branchName := "agent-thread-" + shortID
+	var baseRef string
+
+	if strings.TrimSpace(ch.RepoPath) != "" {
+		repoPath := filepath.Clean(strings.TrimSpace(ch.RepoPath))
+		info, err := os.Stat(repoPath)
+		if err != nil {
+			return PrepareResult{}, fmt.Errorf("repo_path %s: %w", repoPath, err)
+		}
+		if !info.IsDir() {
+			return PrepareResult{}, fmt.Errorf("repo_path %s is not a directory", repoPath)
+		}
+
+		unlock := m.lockRepo("path:" + repoPath)
+		defer unlock()
+
+		ref, err := resolveLocalBaseRef(ctx, repoPath)
+		if err != nil {
+			// Fallback to direct local directory mode when repo_path is not a Git repository
+			// or is an initialized repository without any commits yet.
+			if err := runSetupCmd(ctx, repoPath, ch.SetupCmd); err != nil {
+				return PrepareResult{}, err
+			}
+			return PrepareResult{
+				WorkspacePath: repoPath,
+				WorkspaceType: "dir",
+			}, nil
+		}
+		if _, err := runGit(ctx, repoPath, "worktree", "add", wsPath, "-b", branchName, ref); err != nil {
+			return PrepareResult{}, fmt.Errorf("git worktree add from repo_path: %w", err)
+		}
+		baseRef = normalizeBaseRef(ctx, repoPath, ref)
+	} else {
+		unlock := m.lockRepo("url:" + ch.RepoURL)
+		defer unlock()
+
+		sum := sha256.Sum256([]byte(ch.RepoURL))
+		bareDir := filepath.Join(m.root, "_repos", hex.EncodeToString(sum[:8])+".git")
+		if _, err := os.Stat(bareDir); os.IsNotExist(err) {
+			if err := os.MkdirAll(filepath.Dir(bareDir), 0o755); err != nil {
+				return PrepareResult{}, err
+			}
+			if _, err := runGit(ctx, "", "clone", "--bare", ch.RepoURL, bareDir); err != nil {
+				return PrepareResult{}, fmt.Errorf("git clone --bare: %w", err)
+			}
+		}
+		if _, err := runGit(ctx, bareDir, "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+			if _, err2 := runGit(ctx, bareDir, "fetch", "--prune"); err2 != nil {
+				return PrepareResult{}, fmt.Errorf("git fetch: %w", err)
+			}
+		}
+		ref, err := resolveBareBaseRef(ctx, bareDir)
+		if err != nil {
+			return PrepareResult{}, err
+		}
+		if _, err := runGit(ctx, bareDir, "worktree", "add", wsPath, "-b", branchName, ref); err != nil {
+			return PrepareResult{}, fmt.Errorf("git worktree add from repo_url: %w", err)
+		}
+		baseRef = normalizeBaseRef(ctx, bareDir, ref)
+	}
+
+	if err := EnsureInboxExcluded(ctx, wsPath); err != nil {
+		return PrepareResult{}, fmt.Errorf("exclude inbox in git: %w", err)
+	}
+	if strings.TrimSpace(ch.RepoPath) != "" && strings.TrimSpace(ch.CopyFiles) != "" {
+		if err := syncCopyFiles(ch.RepoPath, wsPath, ch.CopyFiles); err != nil {
+			return PrepareResult{}, fmt.Errorf("sync copy_files: %w", err)
+		}
+	}
+	if err := runSetupCmd(ctx, wsPath, ch.SetupCmd); err != nil {
+		return PrepareResult{}, err
+	}
+
+	return PrepareResult{
+		WorkspacePath: wsPath,
+		WorkspaceType: "worktree",
+		BranchName:    branchName,
+		BaseRef:       baseRef,
+	}, nil
+}
+
+func syncCopyFiles(srcRoot, dstRoot, copyFiles string) error {
+	parts := strings.FieldsFunc(copyFiles, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r' || r == ';'
+	})
+	for _, raw := range parts {
+		rel := strings.TrimSpace(raw)
+		if rel == "" {
+			continue
+		}
+		srcAbs, err := ValidatePathInWorkspace(srcRoot, rel)
+		if err != nil {
+			return fmt.Errorf("invalid copy_files entry %q: %w", rel, err)
+		}
+		info, err := os.Stat(srcAbs)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue // optional file not present in repo_path
+			}
+			return err
+		}
+		if info.IsDir() {
+			continue
+		}
+		dstAbs, err := ValidatePathInWorkspace(dstRoot, rel)
+		if err != nil {
+			return fmt.Errorf("invalid dst copy_files entry %q: %w", rel, err)
+		}
+		if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
+			return err
+		}
+		if err := copyFileContents(srcAbs, dstAbs, info.Mode().Perm()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyFileContents(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	_, err = io.Copy(out, in)
+	return err
+}
+
+func runSetupCmd(ctx context.Context, wsPath, setupCmd string) error {
+	cmdStr := strings.TrimSpace(setupCmd)
+	if cmdStr == "" {
+		return nil
+	}
+	runCtx, cancel := context.WithTimeout(ctx, setupTimeout)
+	defer cancel()
+
+	cmd := exec.Command("sh", "-c", cmdStr)
+	cmd.Dir = wsPath
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.Stdout = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start setup_cmd: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("setup_cmd failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		}
+		return nil
+	case <-runCtx.Done():
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-done
+		return fmt.Errorf("setup_cmd timeout: %w", runCtx.Err())
+	}
+}
+
+// CollectDiff inspects commits and unified diff relative to baseRef (falling back to working tree diff if needed).
+func CollectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int) (DiffSummary, error) {
+	if maxPatchBytes <= 0 {
+		maxPatchBytes = 256 * 1024
+	}
+	var out DiffSummary
+	dirty, porcelain, err := CheckDirty(ctx, wsPath)
+	if err != nil {
+		return out, err
+	}
+	out.Dirty = dirty
+	out.DirtyStatus = porcelain
+
+	ref := strings.TrimSpace(baseRef)
+	if ref == "" {
+		ref = "HEAD~1"
+		if _, err := runGit(ctx, wsPath, "rev-parse", "--verify", ref); err != nil {
+			ref = "HEAD"
+		}
+	}
+
+	if commits, err := runGit(ctx, wsPath, "log", "--oneline", ref+"..HEAD"); err == nil {
+		out.Commits = strings.TrimSpace(commits)
+	}
+	if stat, err := runGit(ctx, wsPath, "diff", "--stat", ref+"...HEAD"); err == nil {
+		out.Stat = strings.TrimSpace(stat)
+	}
+	if patch, err := runGit(ctx, wsPath, "diff", ref+"...HEAD"); err == nil {
+		out.Patch = patch
+	}
+
+	// Fallback to working tree diff if branch has no committed diff yet.
+	if strings.TrimSpace(out.Patch) == "" && dirty {
+		if stat, err := runGit(ctx, wsPath, "diff", "--stat", "HEAD"); err == nil && strings.TrimSpace(stat) != "" {
+			out.Stat = strings.TrimSpace(stat)
+		}
+		if patch, err := runGit(ctx, wsPath, "diff", "HEAD"); err == nil {
+			out.Patch = patch
+		}
+	}
+
+	if out.Patch != "" {
+		out.LineCount = strings.Count(out.Patch, "\n")
+		if !strings.HasSuffix(out.Patch, "\n") {
+			out.LineCount++
+		}
+		if len(out.Patch) > maxPatchBytes {
+			cut := out.Patch[:maxPatchBytes]
+			if idx := strings.LastIndex(cut, "\n"); idx > 0 {
+				cut = cut[:idx+1]
+			}
+			out.Patch = cut
+			out.Truncated = true
+		}
+	}
+	return out, nil
+}
+
+// GitHubCompareURL derives a GitHub compare URL from repoURL, baseRef, and branchName.
+func GitHubCompareURL(repoURL, baseRef, branchName string) string {
+	u := strings.TrimSpace(repoURL)
+	base := strings.TrimSpace(baseRef)
+	branch := strings.TrimSpace(branchName)
+	if u == "" || base == "" || branch == "" {
+		return ""
+	}
+	var ownerRepo string
+	switch {
+	case strings.HasPrefix(u, "https://github.com/"):
+		ownerRepo = strings.TrimPrefix(u, "https://github.com/")
+	case strings.HasPrefix(u, "http://github.com/"):
+		ownerRepo = strings.TrimPrefix(u, "http://github.com/")
+	case strings.HasPrefix(u, "git@github.com:"):
+		ownerRepo = strings.TrimPrefix(u, "git@github.com:")
+	case strings.HasPrefix(u, "ssh://git@github.com/"):
+		ownerRepo = strings.TrimPrefix(u, "ssh://git@github.com/")
+	default:
+		return ""
+	}
+	ownerRepo = strings.TrimSuffix(strings.Trim(ownerRepo, "/"), ".git")
+	if strings.Count(ownerRepo, "/") != 1 {
+		return ""
+	}
+	return fmt.Sprintf("https://github.com/%s/compare/%s...%s", ownerRepo, url.PathEscape(base), url.PathEscape(branch))
+}
+
+// --- Project Memory (MEMORY.md) ---
+
+func (m *Manager) MemoryPath(channelID string) string {
+	cleaned := unsafeFilenameRe.ReplaceAllString(strings.TrimSpace(channelID), "_")
+	if cleaned == "" {
+		cleaned = "default"
+	}
+	return filepath.Join(m.root, "_memory", cleaned+".md")
+}
+
+func (m *Manager) ReadChannelMemory(channelID string, maxBytes int) (string, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMemoryMax
+	}
+	m.memMu.Lock()
+	defer m.memMu.Unlock()
+	b, err := os.ReadFile(m.MemoryPath(channelID))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	if len(b) > maxBytes {
+		b = b[len(b)-maxBytes:]
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+func (m *Manager) WriteChannelMemory(channelID, content string) error {
+	m.memMu.Lock()
+	defer m.memMu.Unlock()
+	p := m.MemoryPath(channelID)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	trimmed := strings.TrimSpace(content)
+	if trimmed != "" {
+		trimmed += "\n"
+	}
+	return os.WriteFile(p, []byte(trimmed), 0o644)
+}
+
+func (m *Manager) AppendChannelMemory(channelID, note string, maxBytes int) error {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMemoryMax
+	}
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return fmt.Errorf("empty memory note")
+	}
+	m.memMu.Lock()
+	defer m.memMu.Unlock()
+	p := m.MemoryPath(channelID)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	existing, err := os.ReadFile(p)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	line := fmt.Sprintf("- [%s] %s", time.Now().Format("2006-01-02"), note)
+	var lines []string
+	for _, l := range strings.Split(strings.TrimSpace(string(existing)), "\n") {
+		if strings.TrimSpace(l) != "" {
+			lines = append(lines, l)
+		}
+	}
+	lines = append(lines, line)
+	joined := strings.Join(lines, "\n") + "\n"
+	for len(joined) > maxBytes && len(lines) > 1 {
+		lines = lines[1:]
+		joined = strings.Join(lines, "\n") + "\n"
+	}
+	return os.WriteFile(p, []byte(joined), 0o644)
+}
+
+// EnsureInboxExcluded writes .agent-channel-inbox/ into the repository's info/exclude file.
+func EnsureInboxExcluded(ctx context.Context, wsPath string) error {
+	commonDir, err := runGit(ctx, wsPath, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return err
+	}
+	commonDir = strings.TrimSpace(commonDir)
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(wsPath, commonDir)
+	}
+	excludePath := filepath.Join(commonDir, "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+		return err
+	}
+	existing, _ := os.ReadFile(excludePath)
+	entry := InboxDirName + "/"
+	for _, line := range strings.Split(string(existing), "\n") {
+		if strings.TrimSpace(line) == entry {
+			return nil
+		}
+	}
+	f, err := os.OpenFile(excludePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
+		_, _ = f.WriteString("\n")
+	}
+	_, err = f.WriteString(entry + "\n")
+	return err
+}
+
+// InboxPath prepares a sanitized attachment path inside .agent-channel-inbox/ with message ID prefix.
+func InboxPath(wsPath, discordMsgID, origName string) (absPath, relPath string, err error) {
+	base := filepath.Base(strings.TrimSpace(origName))
+	if base == "" || base == "." || base == ".." {
+		base = "attachment"
+	}
+	sanitized := unsafeFilenameRe.ReplaceAllString(base, "_")
+	sanitized = strings.TrimLeft(sanitized, ".")
+	if sanitized == "" {
+		sanitized = "attachment"
+	}
+	if len(sanitized) > 120 {
+		ext := filepath.Ext(sanitized)
+		if len(ext) > 20 {
+			ext = ""
+		}
+		sanitized = sanitized[:120-len(ext)] + ext
+	}
+	prefix := unsafeFilenameRe.ReplaceAllString(discordMsgID, "")
+	if prefix == "" {
+		prefix = "msg"
+	}
+	fileName := prefix + "_" + sanitized
+	inboxDir := filepath.Join(wsPath, InboxDirName)
+	if err := os.MkdirAll(inboxDir, 0o755); err != nil {
+		return "", "", err
+	}
+	absPath = filepath.Join(inboxDir, fileName)
+	relPath = filepath.ToSlash(filepath.Join(InboxDirName, fileName))
+	return absPath, relPath, nil
+}
+
+// ValidatePathInWorkspace resolves symlinks up to the nearest existing ancestor directory
+// so creating new files or nested subdirectories works while symlink escapes are blocked.
+func ValidatePathInWorkspace(wsPath, targetPath string) (string, error) {
+	wsReal, err := filepath.EvalSymlinks(wsPath)
+	if err != nil {
+		return "", fmt.Errorf("eval workspace path: %w", err)
+	}
+	wsReal = filepath.Clean(wsReal)
+
+	candidate := targetPath
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(wsReal, candidate)
+	}
+	candidate = filepath.Clean(candidate)
+
+	cur := candidate
+	var tail []string
+	for {
+		_, statErr := os.Lstat(cur)
+		if statErr == nil {
+			break
+		}
+		if !os.IsNotExist(statErr) {
+			return "", fmt.Errorf("stat ancestor %s: %w", cur, statErr)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("no existing ancestor for %s", candidate)
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
+
+	evalAncestor, err := filepath.EvalSymlinks(cur)
+	if err != nil {
+		return "", fmt.Errorf("eval ancestor %s: %w", cur, err)
+	}
+	parts := append([]string{evalAncestor}, tail...)
+	resolved := filepath.Clean(filepath.Join(parts...))
+
+	rel, err := filepath.Rel(wsReal, resolved)
+	if err != nil {
+		return "", fmt.Errorf("rel path: %w", err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q escapes workspace %q", targetPath, wsReal)
+	}
+	return resolved, nil
+}
+
+// CheckDirty returns true and porcelain output if a git workspace has uncommitted changes.
+func CheckDirty(ctx context.Context, wsPath string) (bool, string, error) {
+	out, err := runGit(ctx, wsPath, "status", "--porcelain")
+	if err != nil {
+		return false, "", err
+	}
+	trimmed := strings.TrimSpace(out)
+	return trimmed != "", trimmed, nil
+}
+
+// PushBranch pushes an agent-thread-* branch to origin. Refuses non-thread branches.
+func PushBranch(ctx context.Context, wsPath, branchName string) error {
+	if !strings.HasPrefix(branchName, "agent-thread-") {
+		return fmt.Errorf("refusing to push non-thread branch %q", branchName)
+	}
+	_, err := runGit(ctx, wsPath, "push", "-u", "origin", branchName)
+	return err
+}
+
+// Cleanup removes a workspace cleanly using git worktree remove + prune when applicable.
+// Direct local directory workspaces ("dir") and any path outside m.root are never removed.
+func (m *Manager) Cleanup(ctx context.Context, wsPath, wsType string) error {
+	if wsType == "dir" || strings.TrimSpace(wsPath) == "" {
+		return nil
+	}
+	if !m.isManagedPath(wsPath) {
+		return nil
+	}
+	if wsType == "worktree" {
+		if commonDir, err := runGit(ctx, wsPath, "rev-parse", "--git-common-dir"); err == nil {
+			commonDir = strings.TrimSpace(commonDir)
+			if !filepath.IsAbs(commonDir) {
+				commonDir = filepath.Join(wsPath, commonDir)
+			}
+			_, _ = runGit(ctx, commonDir, "worktree", "remove", "--force", wsPath)
+			_, _ = runGit(ctx, commonDir, "worktree", "prune")
+		}
+	}
+	return os.RemoveAll(wsPath)
+}
+
+func (m *Manager) isManagedPath(wsPath string) bool {
+	if strings.TrimSpace(m.root) == "" || strings.TrimSpace(wsPath) == "" {
+		return false
+	}
+	rootAbs, err := filepath.Abs(m.root)
+	if err != nil {
+		return false
+	}
+	targetAbs, err := filepath.Abs(wsPath)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(rootAbs, targetAbs)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	// If both root and target exist on disk, also verify after resolving symlinks.
+	if rootReal, err1 := filepath.EvalSymlinks(rootAbs); err1 == nil {
+		if targetReal, err2 := filepath.EvalSymlinks(targetAbs); err2 == nil {
+			relReal, err3 := filepath.Rel(rootReal, targetReal)
+			if err3 != nil || relReal == "." || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func resolveLocalBaseRef(ctx context.Context, repoPath string) (string, error) {
+	// Require HEAD to resolve to a real commit first; an unborn branch in a freshly `git init`
+	// repo succeeds on `symbolic-ref --short HEAD` but cannot be used for `git worktree add`.
+	if _, err := runGit(ctx, repoPath, "rev-parse", "--verify", "HEAD"); err != nil {
+		return "", fmt.Errorf("cannot resolve base ref in %s", repoPath)
+	}
+	if out, err := runGit(ctx, repoPath, "symbolic-ref", "--short", "HEAD"); err == nil {
+		if ref := strings.TrimSpace(out); ref != "" {
+			return ref, nil
+		}
+	}
+	return "HEAD", nil
+}
+
+func resolveBareBaseRef(ctx context.Context, bareDir string) (string, error) {
+	if out, err := runGit(ctx, bareDir, "symbolic-ref", "refs/remotes/origin/HEAD"); err == nil {
+		if ref := strings.TrimSpace(out); ref != "" {
+			return ref, nil
+		}
+	}
+	for _, candidate := range []string{"refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master", "HEAD"} {
+		if _, err := runGit(ctx, bareDir, "rev-parse", "--verify", candidate); err == nil {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("cannot resolve base ref in bare repo %s", bareDir)
+}
+
+func normalizeBaseRef(ctx context.Context, repoDir, ref string) string {
+	cleaned := strings.TrimSpace(ref)
+	cleaned = strings.TrimPrefix(cleaned, "refs/remotes/origin/")
+	cleaned = strings.TrimPrefix(cleaned, "refs/heads/")
+	if cleaned == "" || cleaned == "HEAD" {
+		if sha, err := runGit(ctx, repoDir, "rev-parse", "--short", "HEAD"); err == nil {
+			return strings.TrimSpace(sha)
+		}
+	}
+	return cleaned
+}
+
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
+
+func shortThreadID(id string) string {
+	cleaned := unsafeFilenameRe.ReplaceAllString(id, "")
+	if len(cleaned) > 12 {
+		return cleaned[:12]
+	}
+	if cleaned == "" {
+		return "thread"
+	}
+	return cleaned
+}

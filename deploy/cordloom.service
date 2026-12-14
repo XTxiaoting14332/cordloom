@@ -1,0 +1,25 @@
+[Unit]
+Description=cordloom multi-agent Discord relay daemon
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cordloom
+Group=cordloom
+WorkingDirectory=/opt/cordloom
+ExecStart=/opt/cordloom/cordloom -config /opt/cordloom/config.toml
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+
+# Memory limits tuned for 1 GB RAM hosts
+MemoryHigh=768M
+MemoryMax=950M
+OOMPolicy=continue
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,193 @@
+<p align="center">
+  <img src="web/public/favicon.svg" width="64" height="64" alt="cordloom logo" />
+</p>
+
+<h1 align="center">cordloom</h1>
+
+<p align="center">
+  <a href="https://github.com/XTxiaoting14332/cordloom/actions/workflows/ci.yml"><img src="https://github.com/XTxiaoting14332/cordloom/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/XTxiaoting14332/cordloom/releases"><img src="https://img.shields.io/github/v/release/XTxiaoting14332/cordloom?include_prereleases" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
+  <img src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white" alt="Go 1.26+" />
+  <img src="https://img.shields.io/badge/WebUI-React-61DAFB?logo=react&logoColor=black" alt="React WebUI" />
+</p>
+
+[English README](README.md)
+
+`cordloom` 是一个用于将 Discord 频道与 Thread 接入本地或远程编程 Agent 的 Go 守护进程。单二进制部署，内置 WebUI 与 SQLite 存储，针对 1GB 内存的 Linux 主机进行了内存控制优化。
+
+## 功能概览
+
+- **频道与工作区映射**：在已绑定的 Discord 频道中发送消息后，自动创建 Thread、初始化独立的 git worktree，并调度指定 Agent 执行任务。
+- **多 Agent 协作**：支持在同一服务器内配置多个角色（如 Planner、Reviewer、Executor），通过 Webhook 使用独立名称与头像回复，并支持自动同步 Discord `@身份组`。
+- **多机 Hub + Worker 架构**：由一台 Hub 节点连接 Discord，其余主机运行 `cordloom worker` 接入，支持按频道绑定到 `local` 或任意远程节点执行。
+- **多 Runtime 支持**：支持接入常见编程 CLI（`agy acp`、`codex`、`claude`、`devin`、`opencode`、`kimi acp`、`pi --mode rpc`），以及直连 OpenAI、Anthropic、Gemini API 并挂载 MCP 工具服务（`stdio` 与 Streamable HTTP）。
+- **执行进度与审批机制**：在 Discord 中实时展示工具调用记录、耗时及最新输出尾部，工具连续 2 分钟无新输出时自动告警；敏感操作通过 Discord 与 WebUI 审批确认。
+- **`plan` 模式强制只读**：在运行时与审批层拦截文件修改及写入类 shell/git 命令，即使开启 `!bypass on` 也不会突破只读限制。
+
+## 多机架构
+
+```text
+Discord
+   │
+   ▼
+cordloom (Hub) ── 本机工作区与 CLI ("local")
+   │
+   ├── ws(s)://.../api/worker/ws ──► cordloom worker (例如 gpu-box)
+   └── ws(s)://.../api/worker/ws ──► cordloom worker (例如 mac-mini)
+```
+
+每个 Discord 频道绑定一个执行节点（`local` 或指定 Worker ID）。Thread 创建后会固定到该节点，后续的 worktree、git diff、附件传输与会话恢复均在同一主机上完成。
+
+## 编译与测试
+
+环境要求：Go 1.26+、Node.js 20+。
+
+```bash
+npm --prefix web ci
+make build   # 构建 web/ 至 internal/webui/static，并编译 bin/cordloom
+make test    # 执行 typecheck、vitest、go vet 与 go test -race
+```
+
+WebUI 静态资源通过 `internal/webui/server.go` 中的 `//go:embed all:static` 嵌入二进制。修改前端代码后，请使用 `make build`（或先执行 `npm --prefix web run build`）再重新编译 Go 程序。
+
+## Discord Bot 配置与关联
+
+### 1. 创建应用并获取 `bot_token`
+
+1. 访问 [Discord Developer Portal](https://discord.com/developers/applications)，点击 **New Application** 创建应用。
+2. 进入左侧 **Bot** 页面。
+3. 点击 **Reset Token** 获取并复制 Token，填入 `config.toml` 的 `[discord].bot_token`。
+4. 关闭 **Public Bot**，避免被其他服务器邀请。
+5. 在 **Privileged Gateway Intents** 中启用 **Message Content Intent**（必需项，用于读取消息正文）并保存。
+
+### 2. 将 Bot 邀请至服务器
+
+1. 进入左侧 **OAuth2 -> URL Generator**（URL 生成器）。
+2. 在 **Scopes**（范围）中勾选 `bot`。
+3. 在下方的 **机器人权限（Bot Permissions）** 中按栏勾选：
+
+   | 所属栏目 | 中文名称 | 英文名称 | 说明 |
+   | --- | --- | --- | --- |
+   | 通用权限 | `查看频道` | `View Channels` | 必需 |
+   | 通用权限 | `管理 Webhook` | `Manage Webhooks` | 必需（用于各 Agent 独立头像与名称发言） |
+   | 通用权限 | `管理身份组` | `Manage Roles` | 可选（启用 `@Agent` 身份组自动同步时需要） |
+   | 文本权限 | `发送消息` | `Send Messages` | 必需 |
+   | 文本权限 | `创建公共子区` | `Create Public Threads` | 必需 |
+   | 文本权限 | `在子区内发送消息` | `Send Messages in Threads` | 必需 |
+   | 文本权限 | `阅读消息历史记录` | `Read Message History` | 必需 |
+   | 文本权限 | `添加反应` | `Add Reactions` | 必需（用于状态与审批回应） |
+   | 文本权限 | `管理消息` | `Manage Messages` | 可选 |
+
+4. 在浏览器中打开底部生成的邀请链接，选择目标服务器并完成授权。
+
+### 3. 获取 `human_user_id` 与 `discord_channel_id`
+
+1. 在 Discord 客户端进入 **用户设置 -> 高级**，开启 **开发者模式**。
+2. 右键点击个人头像或用户名，选择 **复制用户 ID**，填入 `[discord].human_user_id`。系统仅响应此用户的任务触发与审批操作。
+3. 右键点击目标文字频道（例如 `#dev-agents`），选择 **复制频道 ID**，填入 `[[seed_channels]].discord_channel_id`。
+   - 若为私密频道，需在 **编辑频道 -> 权限** 中将 Bot 或其身份组加入允许列表。
+
+### 4. 调整身份组层级（可选）
+
+若启用了 `Manage Roles` 以使用 `@Agent` 身份组同步，请进入 **服务器设置 -> 身份组**，将 Bot 自身的身份组拖至其管理的 Agent 身份组之上。
+
+### 5. 绑定更多频道
+
+Hub 启动后，可随时在 WebUI 的 **频道配置** 页面新增或修改频道绑定，为不同频道分别设置代码仓库路径与目标执行节点。在已绑定频道发送消息或 `@` 指定 Agent 即可创建 Thread 开始执行。
+
+## 启动 Hub
+
+请先在运行守护进程的同一系统用户下完成所需 CLI 的登录认证（如 `agy`、`codex`、`claude`、`kimi`、`pi` 等）。
+
+```bash
+cp config.example.toml config.toml
+chmod 600 config.toml
+# 填写 bot_token、human_user_id、webui_token 及 app_root
+
+./bin/cordloom -config config.toml
+```
+
+### 主要配置项说明
+
+| 配置项 | 说明 |
+| --- | --- |
+| `[discord].bot_token` | Discord Developer Portal 中生成的 Bot Token。 |
+| `[discord].human_user_id` | 你的 Discord 用户 ID，仅该用户可触发 Agent 与批准敏感操作。 |
+| `[server].webui_addr` | WebUI 监听地址（默认 `127.0.0.1:8787`，生产建议绑定内网或 Tailscale IP）。 |
+| `[server].webui_token` | WebUI 登录访问口令。 |
+| `[server].app_root` | 应用数据根目录（默认 `./data`）。启动后自动在目录下维护 `workspaces/`（各 Thread 的 git worktree）、`db/cordloom.db`（SQLite 数据库）和 `logs/`（单次运行日志）；如需拆开存放，仍可分别用 `workspace_root`、`db_path`、`log_dir` 单独覆盖。 |
+| `[server.worker_tokens]` | 可选，为各远程 `cordloom worker` 节点分配独立认证 Token。 |
+
+### Linux systemd 一键安装
+
+仓库提供了 [`deploy/install.sh`](./deploy/install.sh)，支持一键安装为系统服务或免 root 的用户级服务：
+
+```bash
+# 方式一：安装为系统服务（默认安装至 /opt/cordloom，默认以当前 sudo 用户身份运行以复用 CLI 登录态）
+sudo ./deploy/install.sh
+
+# 方式二：安装为当前用户的 systemd 服务（无需 root，默认安装至 ~/.local/share/cordloom）
+./deploy/install.sh --user
+
+# 卸载服务（保留数据目录）
+sudo ./deploy/install.sh --uninstall
+```
+
+部署建议：
+- 将 `config.toml`（权限 `0600`）与数据库目录存放在 `workspaces/` 之外。
+- 1GB 内存 Linux 主机下，系统服务模板（[`deploy/cordloom.service`](./deploy/cordloom.service)）已内置 `MemoryHigh=768M`、`MemoryMax=950M` 与 `OOMPolicy=continue`，建议配合 1-2GB Swap 使用。
+
+## 接入远程 Worker
+
+在 Hub 的 `config.toml` 中为每个远程节点配置独立 Token：
+
+```toml
+[server.worker_tokens]
+gpu-box = "replace-with-a-random-secret"
+```
+
+在远程主机上使用同一二进制启动 Worker，支持**配置文件**或**命令行参数**两种方式：
+
+**方式一：通过配置文件启动（推荐，支持写多个 `[[workers]]` 同时连多台 Hub，也可直接配合 `deploy/install.sh --config worker.toml` 安装为 systemd 服务）**
+
+```bash
+cp worker.example.toml worker.toml
+chmod 600 worker.toml
+# 填写一个或多个 [[workers]] 块中的 hub、token、node、name 与 workspace_root
+
+./bin/cordloom -config worker.toml
+# 或显式指定子命令（单 Hub 配置时可用命令行参数覆盖任意字段）：
+./bin/cordloom worker -config worker.toml
+```
+
+**方式二：直接通过命令行参数启动**
+
+```bash
+CORDLOOM_WORKER_TOKEN="replace-with-a-random-secret" \
+./bin/cordloom worker \
+  --hub ws://100.64.0.1:8787/api/worker/ws \
+  --node gpu-box \
+  --name "GPU Workstation" \
+  --workspace-root /opt/cordloom/workspaces
+```
+
+Worker 连接后会自动上报本机已安装的 CLI Runtime。随后可在 WebUI 的 **频道配置** 中为频道指定该节点，或在 **Agent 配置** 中按节点探测可用模型列表。
+
+## 权限模式
+
+| 模式 | 行为说明 |
+| --- | --- |
+| `plan` | 强制只读。即使启用 `!bypass on`，仍会拦截文件修改及写入类 shell/git 命令。直连 API + MCP 仅暴露 `readonly_tools` 中声明的工具。 |
+| `accept-edits` | 允许修改工作区内的文件，shell 及其他敏感操作需经审批（`pi` 对应 `--tools read,write,edit,grep,find,ls`）。 |
+| `auto` | Runtime 操作无需逐项审批（`pi` 使用默认工具集）。非只读 MCP 工具在所有模式下均需人工审批。 |
+
+## 运维说明
+
+- **日志管理**：通过 `[log]` 段配置（`format`：`text`/`json`/`logfmt`，`level`：`debug`/`info`/`warn`/`error`），daemon 日志会自动脱敏常见凭证；单次 Run 的完整日志位于 `log_dir/<run_id>.log`（支持 `GET /api/runs/{id}/log?tail=N`）。
+- **异常恢复**：进程非正常终止后重启时，未完成的 Run 会标记为 `interrupted`，待处理审批会标记为 `cancelled`，并在 Discord 中提示重启前未消费的消息。
+- **Worktree 清理**：手动清理过期 git worktree 时，请执行 `git worktree remove --force <path>` 及 `git worktree prune`，避免直接删除目录导致 git 元数据残留。
+
+## 开源协议
+
+本项目采用 [GNU General Public License v3.0](./LICENSE) 开源。

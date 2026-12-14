@@ -1,0 +1,561 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"cordloom/internal/approval"
+	"cordloom/internal/config"
+	"cordloom/internal/discord"
+	"cordloom/internal/logging"
+	"cordloom/internal/node"
+	"cordloom/internal/runtime"
+	"cordloom/internal/scheduler"
+	"cordloom/internal/store"
+	"cordloom/internal/webui"
+	"cordloom/internal/workspace"
+)
+
+// roleManagerProvider resolves the Discord role manager backing dc. It is a
+// variable so tests can substitute a manager on the real startup path without
+// a bot token.
+var roleManagerProvider = func(dc *discord.Client) *discord.RoleManager {
+	return dc.Roles()
+}
+
+func main() {
+	os.Exit(run())
+}
+
+// run executes the daemon and returns the process exit code. It never calls
+// os.Exit itself, so every failure after resource creation still runs the
+// deferred store cleanup and the shutdown sequence below. A non-zero return
+// keeps systemd Restart=on-failure working for startup failures too.
+func run() int {
+	return runWithArgs(os.Args[1:])
+}
+
+func runWithArgs(args []string) int {
+	if len(args) > 0 && args[0] == "worker" {
+		return runWorker(args[1:])
+	}
+	fs := flag.NewFlagSet("cordloom", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	cfgPath := fs.String("config", "config.toml", "path to TOML config file")
+	defaultRuntime := fs.String("default-runtime", "acp", "default runtime for seeded agents (acp|codex|claude|devin|opencode|kimi|pi|openai|anthropic|gemini|mock)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if config.IsWorkerConfig(*cfgPath) {
+		return runWorker([]string{"-config", *cfgPath})
+	}
+
+	// Bootstrap logger for config-load failures; replaced by the configured
+	// logger (with credential redaction) as soon as config is available.
+	bootstrap, _ := logging.NewLogger(os.Stderr, "text", "info")
+
+	cfg, err := config.Load(*cfgPath, bootstrap)
+	if err != nil {
+		bootstrap.Error("load config failed", "err", err)
+		return 1
+	}
+
+	logger, err := logging.NewLoggerWithOptions(os.Stdout, logging.Options{
+		Format: cfg.Log.Format,
+		Level:  cfg.Log.Level,
+		Color:  cfg.Log.Color,
+	})
+	if err != nil {
+		bootstrap.Error("init logger failed", "err", err)
+		return 1
+	}
+	slog.SetDefault(logger)
+	ctx := context.Background()
+
+	if err := os.MkdirAll(cfg.Server.LogDir, 0o755); err != nil {
+		logger.Error("create log_dir failed", "component", "daemon", "err", err)
+		return 1
+	}
+
+	st, err := store.Open(cfg.Server.DBPath)
+	if err != nil {
+		logger.Error("open store failed", "component", "store", "err", err)
+		return 1
+	}
+	defer func() {
+		if err := st.CheckpointAndClose(); err != nil {
+			logger.Error("close store failed", "component", "store", "err", err)
+		}
+	}()
+
+	if err := st.SeedIfEmpty(ctx, cfg, *defaultRuntime); err != nil {
+		logger.Error("seed db failed", "component", "store", "err", err)
+		return 1
+	}
+
+	if bf, err := st.BackfillLegacyThreadNodes(ctx, cfg.Server.WorkspaceRoot); err != nil {
+		logger.Error("backfill legacy thread nodes failed", "component", "store", "err", err)
+		return 1
+	} else if bf.TotalLegacy > 0 {
+		logger.Info("backfilled legacy thread nodes",
+			"component", "store",
+			"total_legacy", bf.TotalLegacy,
+			"assigned_local", bf.AssignedLocal,
+			"left_unknown", bf.LeftUnknown,
+		)
+	}
+
+	rec, err := st.RecoverOnStartup(ctx)
+	if err != nil {
+		logger.Error("startup recovery failed", "component", "store", "err", err)
+		return 1
+	}
+	if rec.InterruptedRuns > 0 || len(rec.CancelledApprovals) > 0 || len(rec.UnconsumedThreads) > 0 {
+		logger.Info("recovered unfinished state",
+			"component", "store",
+			"interrupted_runs", rec.InterruptedRuns,
+			"cancelled_approvals", len(rec.CancelledApprovals),
+			"unconsumed_threads", len(rec.UnconsumedThreads),
+		)
+	}
+
+	wsMgr := workspace.NewManager(cfg.Server.WorkspaceRoot)
+	coord := approval.NewCoordinator(st, nil)
+
+	maxIdleFn := func() int {
+		return st.GetSettingInt(context.Background(), "max_idle_acp_procs", cfg.Defaults.MaxIdleACPProcs)
+	}
+	idleTimeoutFn := func() time.Duration {
+		mins := st.GetSettingInt(context.Background(), "acp_idle_timeout_min", cfg.Defaults.ACPIdleTimeoutMin)
+		return time.Duration(mins) * time.Minute
+	}
+	approvalTimeoutFn := func() time.Duration {
+		mins := st.GetSettingInt(context.Background(), "approval_timeout_min", cfg.Defaults.ApprovalTimeoutMin)
+		return time.Duration(mins) * time.Minute
+	}
+
+	acpRT := runtime.NewACPRuntime(runtime.ACPOptions{
+		Command:         "agy",
+		Args:            []string{"acp"},
+		Coordinator:     coord,
+		MaxIdleProcs:    maxIdleFn,
+		IdleTimeout:     idleTimeoutFn,
+		ApprovalTimeout: approvalTimeoutFn,
+	})
+	devinRT := runtime.NewACPRuntime(runtime.ACPOptions{
+		Command:         "devin",
+		Args:            []string{"acp"},
+		ModeMap:         map[string]string{"plan": "plan", "accept-edits": "accept-edits", "auto": "bypass"},
+		Coordinator:     coord,
+		MaxIdleProcs:    maxIdleFn,
+		IdleTimeout:     idleTimeoutFn,
+		ApprovalTimeout: approvalTimeoutFn,
+	})
+	opencodeRT := runtime.NewACPRuntime(runtime.ACPOptions{
+		Command:         "opencode",
+		Args:            []string{"acp"},
+		ModeMap:         map[string]string{"plan": "plan", "accept-edits": "build", "auto": "build"},
+		Coordinator:     coord,
+		MaxIdleProcs:    maxIdleFn,
+		IdleTimeout:     idleTimeoutFn,
+		ApprovalTimeout: approvalTimeoutFn,
+	})
+	kimiRT := runtime.NewACPRuntime(runtime.ACPOptions{
+		Command:          "kimi",
+		Args:             []string{"acp"},
+		ModeMap:          map[string]string{"plan": "plan", "accept-edits": "default", "auto": "auto"},
+		ThinkingConfigID: "thinking",
+		// kimi acp ignores session/new _meta.systemPrompt.append (verified
+		// against kimi 2.10.0); deliver role_prompt via first-turn prefix.
+		PrefixInitPrompt: true,
+		Coordinator:      coord,
+		MaxIdleProcs:     maxIdleFn,
+		IdleTimeout:      idleTimeoutFn,
+		ApprovalTimeout:  approvalTimeoutFn,
+	})
+	piRT := runtime.NewPiRuntime(runtime.PiOptions{
+		Command:      "pi",
+		Args:         []string{"--mode", "rpc"},
+		MaxIdleProcs: maxIdleFn,
+		IdleTimeout:  idleTimeoutFn,
+	})
+	codexRT := runtime.NewCodexRuntime("codex")
+	claudeRT := runtime.NewClaudeRuntime("claude")
+	mockRT := runtime.NewMockRuntime(nil)
+
+	providerConfigFn := func(callCtx context.Context, provider string) runtime.ProviderConfig {
+		all, _ := st.GetAllSettings(callCtx)
+		var entry config.ProviderEntry
+		switch provider {
+		case "openai":
+			entry = cfg.Providers.OpenAI
+		case "anthropic":
+			entry = cfg.Providers.Anthropic
+		case "gemini":
+			entry = cfg.Providers.Gemini
+		}
+		return runtime.ResolveProviderConfig(provider, all, runtime.ProviderConfig{
+			APIKey:  entry.APIKey,
+			BaseURL: entry.BaseURL,
+		})
+	}
+
+	runtimes := map[string]runtime.Runtime{
+		"acp":       acpRT,
+		"codex":     codexRT,
+		"claude":    claudeRT,
+		"devin":     devinRT,
+		"opencode":  opencodeRT,
+		"kimi":      kimiRT,
+		"pi":        piRT,
+		"openai":    runtime.NewAPIRuntime(runtime.APIRuntimeOptions{Provider: "openai", ConfigFn: providerConfigFn, Coordinator: coord, ApprovalTimeout: approvalTimeoutFn, MCPServers: cfg.MCP.Servers}),
+		"anthropic": runtime.NewAPIRuntime(runtime.APIRuntimeOptions{Provider: "anthropic", ConfigFn: providerConfigFn, Coordinator: coord, ApprovalTimeout: approvalTimeoutFn, MCPServers: cfg.MCP.Servers}),
+		"gemini":    runtime.NewAPIRuntime(runtime.APIRuntimeOptions{Provider: "gemini", ConfigFn: providerConfigFn, Coordinator: coord, ApprovalTimeout: approvalTimeoutFn, MCPServers: cfg.MCP.Servers}),
+		"mock":      mockRT,
+	}
+
+	sharedWorkerTok := cfg.Server.EffectiveWorkerToken()
+	if sharedWorkerTok != "" {
+		if len(cfg.Server.WorkerTokens) > 0 {
+			logger.Warn("legacy shared worker_token is configured alongside worker_tokens; only nodes not in worker_tokens may use it",
+				"component", "node")
+		} else if strings.TrimSpace(cfg.Server.WorkerToken) == "" {
+			logger.Warn("worker auth falls back to webui_token; recommend configuring per-node [server.worker_tokens]",
+				"component", "node")
+		} else {
+			logger.Warn("using shared worker_token for all workers; recommend configuring per-node [server.worker_tokens]",
+				"component", "node")
+		}
+	}
+
+	localNode := node.NewLocalNode(wsMgr, runtimes)
+	nodeMgr := node.NewManagerWithAuth(localNode, coord, sharedWorkerTok, cfg.Server.WorkerTokens, logger)
+	nodeMgr.SetOnNodeOnline(func(nodeID string) {
+		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		nodeMgr.FlushPendingCleanups(cctx, st, nodeID)
+	})
+	go func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		nodeMgr.FlushPendingCleanups(cctx, st, node.LocalNodeID)
+	}()
+
+	sched := scheduler.New(st, runtimes, coord, nil, cfg.Server.LogDir)
+	sched.SetLogger(logger)
+	sched.SetWorkspaceManager(wsMgr)
+	sched.SetNodeManager(nodeMgr)
+	sched.SetWebUIPublicURL(cfg.Server.WebUIPublicURL)
+	dc, err := discord.NewClient(cfg, st, wsMgr, sched, coord, logger)
+	if err != nil {
+		logger.Error("init discord failed", "component", "discord", "err", err)
+		return 1
+	}
+	dc.SetNodeManager(nodeMgr)
+	coord.SetNotifier(dc)
+	sched.SetMessenger(dc)
+
+	if err := dc.Start(); err != nil {
+		logger.Error("start discord gateway failed", "component", "discord", "err", err)
+		_ = dc.Close()
+		return 1
+	}
+	roleMgr := roleManagerProvider(dc)
+
+	// Update any cancelled approval prompts & notify threads with unconsumed human messages.
+	for _, app := range rec.CancelledApprovals {
+		_ = dc.UpdateApprovalPrompt(ctx, app.ThreadID, app.DiscordMsgID, app.ActionDesc, "cancelled")
+	}
+	for _, th := range rec.UnconsumedThreads {
+		_ = dc.SendSystemMessage(ctx, th, "daemon 已重启恢复：检测到重启前存在尚未处理的人类消息，如需继续请重新发送指令。")
+	}
+
+	webSrv := webui.NewServer(cfg.Server.WebUIAddr, cfg.Server.WebUIToken, cfg.Server.LogDir, st, sched, coord, logger)
+	webSrv.SetWorkspaceManager(wsMgr)
+	webSrv.SetNodeManager(nodeMgr)
+	webSrv.SetProviderConfigResolver(providerConfigFn)
+	webSrv.SetModelDiscoverer(runtime.NewModelDiscoverer(runtime.ModelDiscovererOptions{
+		ProviderConfigFn: providerConfigFn,
+	}))
+	if roleMgr != nil {
+		webSrv.SetRoleManager(roleMgr)
+	}
+
+	// Listen binds synchronously: "daemon ready" is only emitted after the
+	// socket is confirmed bound, so a port conflict reports failure instead
+	// of a premature ready line. Listen/Serve failures propagate to a
+	// non-zero exit through the same cleanup sequence as signal shutdown.
+	webErr := make(chan error, 1)
+	exitCode := 0
+	if ln, err := webSrv.Listen(); err != nil {
+		logger.Error("webui server failed", "component", "webui", "err", err)
+		exitCode = 1
+	} else {
+		logger.Info("daemon ready",
+			"component", "daemon",
+			"webui_addr", cfg.Server.WebUIAddr,
+		)
+		// Kick off the startup role reconciliation only after the listener is
+		// bound: a port conflict must not trigger Discord role mutations. The
+		// pass is asynchronous, gated by role_sync_enabled inside, and tracked
+		// by the RoleManager lifecycle for bounded shutdown.
+		if roleMgr != nil {
+			roleMgr.SubmitAutoSync()
+		}
+		go func() {
+			webErr <- webSrv.Serve(ln)
+		}()
+
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(sigCh)
+
+		select {
+		case sig := <-sigCh:
+			logger.Info("received shutdown signal", "component", "daemon", "signal", sig.String())
+		case err := <-webErr:
+			if err != nil {
+				logger.Error("webui server failed", "component", "webui", "err", err)
+			} else {
+				logger.Error("webui server stopped unexpectedly", "component", "webui")
+			}
+			exitCode = 1
+		}
+	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Shut down every subsystem; a single failure must not skip the rest.
+	sched.Shutdown(shutCtx)
+	nodeMgr.Shutdown()
+	acpRT.Shutdown()
+	devinRT.Shutdown()
+	opencodeRT.Shutdown()
+	kimiRT.Shutdown()
+	piRT.Shutdown()
+	if err := webSrv.Shutdown(shutCtx); err != nil {
+		logger.Warn("webui shutdown failed", "component", "webui", "err", err)
+	}
+	// Stop accepting and bounded-wait for role sync passes before Discord and
+	// the store close, so they cannot touch the Discord API or SQLite during
+	// shutdown.
+	if roleMgr != nil {
+		roleMgr.Shutdown(5 * time.Second)
+	}
+	if err := dc.Close(); err != nil {
+		logger.Warn("discord close failed", "component", "discord", "err", err)
+	}
+
+	// If the webui goroutine had not reported yet (signal path), collect its
+	// final error now that Shutdown has run.
+	select {
+	case err := <-webErr:
+		if err != nil && exitCode == 0 {
+			logger.Error("webui server failed", "component", "webui", "err", err)
+			exitCode = 1
+		}
+	default:
+	}
+
+	logger.Info("cordloom shutdown complete", "component", "daemon", "exit_code", exitCode)
+	return exitCode
+}
+
+func normalizeHubWSURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if strings.HasPrefix(u, "https://") {
+		u = "wss://" + strings.TrimPrefix(u, "https://")
+	} else if strings.HasPrefix(u, "http://") {
+		u = "ws://" + strings.TrimPrefix(u, "http://")
+	}
+	if !strings.Contains(u, "/api/worker/ws") {
+		u = strings.TrimRight(u, "/") + "/api/worker/ws"
+	}
+	return u
+}
+
+func runWorker(args []string) int {
+	host, _ := os.Hostname()
+	fs := flag.NewFlagSet("cordloom worker", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	cfgPath := fs.String("config", "", "Optional TOML config file with [[workers]] or [worker] section")
+	hubURL := fs.String("hub", "", "Hub WebUI/WebSocket URL (e.g. ws://100.64.0.1:8787/api/worker/ws)")
+	token := fs.String("token", "", "Worker auth token (or CORDLOOM_WORKER_TOKEN env)")
+	nodeID := fs.String("node", host, "Unique worker node ID (must not be 'local')")
+	nodeName := fs.String("name", "", "Human-readable node display name (defaults to --node)")
+	wsRoot := fs.String("workspace-root", "./workspaces", "Local workspace root for worktrees")
+	maxIdleACP := fs.Int("max-idle-acp", 1, "Maximum idle ACP subprocesses")
+	acpIdleMin := fs.Int("acp-idle-timeout", 10, "Idle ACP timeout in minutes")
+	approvalMin := fs.Int("approval-timeout", 5, "Approval timeout in minutes")
+	logFormat := fs.String("log-format", "text", "Log format (text|json|logfmt)")
+	logLevel := fs.String("log-level", "info", "Log level (debug|info|warn|error)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+
+	logColor := "auto"
+	var specs []config.WorkerConfig
+	if strings.TrimSpace(*cfgPath) != "" {
+		bootstrap, _ := logging.NewLogger(os.Stderr, "text", "info")
+		wcfg, err := config.LoadWorker(*cfgPath, bootstrap)
+		if err != nil {
+			bootstrap.Error("load worker config failed", "err", err)
+			return 1
+		}
+		specs = wcfg.EffectiveWorkers()
+		if !explicit["log-format"] && wcfg.Log.Format != "" {
+			*logFormat = wcfg.Log.Format
+		}
+		if !explicit["log-level"] && wcfg.Log.Level != "" {
+			*logLevel = wcfg.Log.Level
+		}
+		if wcfg.Log.Color != "" {
+			logColor = wcfg.Log.Color
+		}
+	}
+
+	if len(specs) == 0 {
+		specs = []config.WorkerConfig{{
+			Hub:             *hubURL,
+			Token:           *token,
+			Node:            *nodeID,
+			Name:            *nodeName,
+			WorkspaceRoot:   *wsRoot,
+			MaxIdleACP:      *maxIdleACP,
+			ACPIdleTimeout:  *acpIdleMin,
+			ApprovalTimeout: *approvalMin,
+		}}
+	} else if len(specs) == 1 {
+		if explicit["hub"] {
+			specs[0].Hub = *hubURL
+		}
+		if explicit["token"] {
+			specs[0].Token = *token
+		}
+		if explicit["node"] {
+			specs[0].Node = *nodeID
+		}
+		if explicit["name"] {
+			specs[0].Name = *nodeName
+		}
+		if explicit["workspace-root"] {
+			specs[0].WorkspaceRoot = *wsRoot
+		}
+		if explicit["max-idle-acp"] {
+			specs[0].MaxIdleACP = *maxIdleACP
+		}
+		if explicit["acp-idle-timeout"] {
+			specs[0].ACPIdleTimeout = *acpIdleMin
+		}
+		if explicit["approval-timeout"] {
+			specs[0].ApprovalTimeout = *approvalMin
+		}
+	}
+
+	logger, err := logging.NewLoggerWithOptions(os.Stdout, logging.Options{
+		Format: *logFormat,
+		Level:  *logLevel,
+		Color:  logColor,
+	})
+	if err != nil {
+		logger, _ = logging.NewLogger(os.Stderr, "text", "info")
+	}
+	slog.SetDefault(logger)
+
+	envToken := os.Getenv("CORDLOOM_WORKER_TOKEN")
+	workers := make([]*node.Worker, 0, len(specs))
+	for i := range specs {
+		s := specs[i]
+		if strings.TrimSpace(s.Hub) == "" {
+			logger.Error("missing required --hub flag (or [[workers]].hub in config file)", "component", "worker")
+			for _, w := range workers {
+				w.Shutdown()
+			}
+			return 2
+		}
+		if strings.TrimSpace(s.Token) == "" {
+			s.Token = envToken
+		}
+		if strings.TrimSpace(s.Node) == "" {
+			s.Node = host
+		}
+		if strings.TrimSpace(s.WorkspaceRoot) == "" {
+			s.WorkspaceRoot = "./workspaces"
+		}
+		if s.MaxIdleACP <= 0 {
+			s.MaxIdleACP = 1
+		}
+		if s.ACPIdleTimeout <= 0 {
+			s.ACPIdleTimeout = 10
+		}
+		if s.ApprovalTimeout <= 0 {
+			s.ApprovalTimeout = 5
+		}
+		hubWS := normalizeHubWSURL(s.Hub)
+		w, err := node.NewWorker(node.WorkerConfig{
+			HubURL:          hubWS,
+			Token:           s.Token,
+			NodeID:          s.Node,
+			NodeName:        s.Name,
+			WorkspaceRoot:   s.WorkspaceRoot,
+			MaxIdleACPProcs: s.MaxIdleACP,
+			ACPIdleTimeout:  time.Duration(s.ACPIdleTimeout) * time.Minute,
+			ApprovalTimeout: time.Duration(s.ApprovalTimeout) * time.Minute,
+			Logger:          logger.With("hub", hubWS),
+		})
+		if err != nil {
+			logger.Error("init worker failed", "component", "worker", "hub", hubWS, "err", err)
+			for _, prev := range workers {
+				prev.Shutdown()
+			}
+			return 1
+		}
+		workers = append(workers, w)
+		logger.Info("worker starting",
+			"component", "worker",
+			"node_id", s.Node,
+			"hub", hubWS,
+			"workspace_root", s.WorkspaceRoot,
+		)
+	}
+	defer func() {
+		for _, w := range workers {
+			w.Shutdown()
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		sig := <-sigCh
+		logger.Info("worker received shutdown signal", "component", "worker", "signal", sig.String())
+		cancel()
+	}()
+
+	var wg sync.WaitGroup
+	for _, w := range workers {
+		wg.Add(1)
+		go func(worker *node.Worker) {
+			defer wg.Done()
+			_ = worker.Run(ctx)
+		}(w)
+	}
+	wg.Wait()
+	logger.Info("worker shutdown complete", "component", "worker")
+	return 0
+}

@@ -1,0 +1,210 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"cordloom/internal/approval"
+	"cordloom/internal/runtime"
+	"cordloom/internal/store"
+	"cordloom/internal/workspace"
+)
+
+type fakeWorkerRuntime struct {
+	coord *approval.Coordinator
+}
+
+func (f *fakeWorkerRuntime) EnsureSession(_ context.Context, agent store.Agent, thread store.Thread, _ string) (string, error) {
+	return "sess-" + agent.ID + "-" + thread.ID, nil
+}
+
+func (f *fakeWorkerRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEvent func(runtime.Event)) (string, error) {
+	if onEvent != nil {
+		onEvent(runtime.Event{Kind: "tool", Text: "Read file: README.md"})
+	}
+	if strings.Contains(prompt, "need-approval") && f.coord != nil {
+		meta := runtime.TurnMetaFromContext(ctx)
+		ok, status, err := f.coord.Request(ctx, meta.RunID, "th-remote", "rm -rf tmp", 5*time.Second)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "denied:" + status, nil
+		}
+	}
+	return "remote-reply:" + sessionID + ":" + prompt, nil
+}
+
+func (f *fakeWorkerRuntime) Cancel(_ string) error { return nil }
+
+func TestHubWorkerEndToEnd(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.CheckpointAndClose()
+
+	coord := approval.NewCoordinator(st, nil)
+	local := NewLocalNode(workspace.NewManager(filepath.Join(dir, "hub-ws")), map[string]runtime.Runtime{
+		"mock": runtime.NewMockRuntime(nil),
+	})
+	mgr := NewManager(local, coord, "secret-worker-token", nil)
+	defer mgr.Shutdown()
+
+	srv := httptest.NewServer(http.HandlerFunc(mgr.HandleWorkerWS))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	// 1. Unauthorized worker should be rejected.
+	badResp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for missing token, got %d", badResp.StatusCode)
+	}
+
+	// 2. Start valid worker.
+	workerWSRoot := filepath.Join(dir, "worker-ws")
+	repoDir := filepath.Join(dir, "worker-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := NewWorker(WorkerConfig{
+		HubURL:        wsURL,
+		Token:         "secret-worker-token",
+		NodeID:        "mac-mini",
+		NodeName:      "Mac Mini",
+		WorkspaceRoot: workerWSRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Inject fake runtime using the worker's remote coordinator.
+	w.runtimes = map[string]runtime.Runtime{
+		"mock": &fakeWorkerRuntime{coord: w.coord},
+	}
+
+	workerCtx, workerCancel := context.WithCancel(ctx)
+	workerDone := make(chan error, 1)
+	go func() {
+		workerDone <- w.Run(workerCtx)
+	}()
+
+	// Wait for worker registration.
+	deadline := time.Now().Add(5 * time.Second)
+	var exec Executor
+	for time.Now().Before(deadline) {
+		exec, err = mgr.Get("mac-mini")
+		if err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("worker failed to register: %v", err)
+	}
+
+	nodes := mgr.ListNodes()
+	if len(nodes) != 2 || nodes[0].ID != LocalNodeID || nodes[1].ID != "mac-mini" || !nodes[1].Online {
+		t.Fatalf("unexpected ListNodes: %+v", nodes)
+	}
+
+	// 3. Remote workspace inspect + prepare + inbox file.
+	insp, err := exec.InspectLocalPath(ctx, repoDir)
+	if err != nil || !insp.Exists || insp.Mode != "dir" {
+		t.Fatalf("unexpected remote inspect: %+v err=%v", insp, err)
+	}
+	prep, err := exec.PrepareWorkspace(ctx, "th-remote", store.Channel{ID: "ch-r", RepoPath: repoDir})
+	if err != nil || prep.WorkspacePath != repoDir {
+		t.Fatalf("unexpected remote prepare: %+v err=%v", prep, err)
+	}
+	rel, err := exec.WriteInboxFile(ctx, repoDir, "m-1", "note.txt", []byte("hello-inbox"))
+	if err != nil || !strings.Contains(rel, "note.txt") {
+		t.Fatalf("unexpected remote write inbox: rel=%s err=%v", rel, err)
+	}
+
+	// 4. Remote runtime session + turn with streamed events + bidirectional approval!
+	rt, ok := exec.Runtime("mock")
+	if !ok {
+		t.Fatalf("expected mock runtime on worker")
+	}
+	sid, err := rt.EnsureSession(ctx, store.Agent{ID: "exec"}, store.Thread{ID: "th-remote"}, "sys")
+	if err != nil || sid != "sess-exec-th-remote" {
+		t.Fatalf("unexpected session: %s err=%v", sid, err)
+	}
+
+	var mu sync.Mutex
+	var events []runtime.Event
+	var waited []bool
+
+	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
+		RunID: "run-r1",
+		OnApprovalWait: func(waiting bool) {
+			mu.Lock()
+			waited = append(waited, waiting)
+			mu.Unlock()
+		},
+	})
+
+	// Approve pending request asynchronously on Hub.
+	go func() {
+		for i := 0; i < 100; i++ {
+			apps, _ := st.ListApprovals(ctx, "pending", 10)
+			if len(apps) > 0 {
+				_, _ = coord.Decide(ctx, apps[0].ID, "approved")
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+
+	reply, err := rt.RunTurn(turnCtx, sid, "please need-approval", func(ev runtime.Event) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("remote RunTurn failed: %v", err)
+	}
+	if !strings.Contains(reply, "remote-reply:sess-exec-th-remote:please need-approval") {
+		t.Fatalf("unexpected reply: %s", reply)
+	}
+	mu.Lock()
+	evCount := len(events)
+	waitSeq := append([]bool(nil), waited...)
+	mu.Unlock()
+	if evCount != 1 || len(waitSeq) != 2 || !waitSeq[0] || waitSeq[1] {
+		t.Fatalf("expected 1 event and [true,false] approval wait hooks, got events=%d waited=%v", evCount, waitSeq)
+	}
+
+	// 5. Disconnect worker and verify node goes offline.
+	workerCancel()
+	<-workerDone
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, err = mgr.Get("mac-mini")
+		if errors.Is(err, ErrNodeOffline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !errors.Is(err, ErrNodeOffline) {
+		t.Fatalf("expected ErrNodeOffline after worker disconnect, got %v", err)
+	}
+}
