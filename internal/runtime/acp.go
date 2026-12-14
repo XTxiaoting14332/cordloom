@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"cordloom/internal/approval"
@@ -482,7 +481,7 @@ func (a *ACPRuntime) spawnProc(ctx context.Context, wsPath string) (*acpProc, er
 	if wsPath != "" {
 		cmd.Dir = wsPath
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

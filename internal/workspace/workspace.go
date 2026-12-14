@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"cordloom/internal/store"
@@ -298,7 +297,7 @@ func runSetupCmd(ctx context.Context, wsPath, setupCmd string) error {
 
 	cmd := exec.Command("sh", "-c", cmdStr)
 	cmd.Dir = wsPath
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	cmd.Stdout = &stderr
@@ -318,7 +317,7 @@ func runSetupCmd(ctx context.Context, wsPath, setupCmd string) error {
 		}
 		return nil
 	case <-runCtx.Done():
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		killProcGroup(cmd.Process.Pid)
 		<-done
 		return fmt.Errorf("setup_cmd timeout: %w", runCtx.Err())
 	}

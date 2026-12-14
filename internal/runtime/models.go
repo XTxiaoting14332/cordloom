@@ -14,7 +14,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -596,7 +595,7 @@ func (d *ModelDiscoverer) probeClaude(ctx context.Context) (ModelListResult, err
 
 	cmd := exec.Command(d.claudeCmd, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose")
 	cmd.Dir = tmpDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -963,7 +962,7 @@ func startProbeProc(command string, args []string, dir string) (*probeProc, func
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -1106,7 +1105,7 @@ func startPiProbeProc(command string, args []string, dir string) (*piProbeProc, 
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

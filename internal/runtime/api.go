@@ -16,7 +16,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"cordloom/internal/approval"
@@ -1169,7 +1168,7 @@ func runWorkspaceShell(ctx context.Context, wsPath, command string) (string, boo
 	if wsPath != "" {
 		cmd.Dir = wsPath
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 
 	var buf bytes.Buffer
 	cmd.Stdout = &buf

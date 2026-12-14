@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 
 	"cordloom/internal/store"
 )
@@ -138,7 +137,7 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 	cmd := exec.Command(c.command, args...)
 	cmd.Dir = sess.thread.WorkspacePath
 	cmd.Stdin = strings.NewReader(fullPrompt)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 	if sess.agent.Mode == "plan" {
 		cmd.Env = append(os.Environ(),
 			"GOCACHE=/tmp/agent-channel-gocache",

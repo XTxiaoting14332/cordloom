@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"cordloom/internal/store"
@@ -704,7 +703,7 @@ func (r *PiRuntime) spawnProc(ctx context.Context, wsPath, mode, resumeKey, init
 	if wsPath != "" {
 		cmd.Dir = wsPath
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

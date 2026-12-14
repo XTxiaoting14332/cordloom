@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 
 	"cordloom/internal/store"
 )
@@ -117,7 +116,7 @@ func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 		cmd.Dir = sess.thread.WorkspacePath
 	}
 	cmd.Stdin = strings.NewReader(prompt)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

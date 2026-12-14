@@ -7,8 +7,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"syscall"
-	"time"
 
 	"cordloom/internal/store"
 )
@@ -57,24 +55,6 @@ func TurnMetaFromContext(ctx context.Context) TurnMeta {
 		return v
 	}
 	return TurnMeta{}
-}
-
-// killProcessGroup sends SIGTERM to -pgid, waits up to 3s, then sends SIGKILL.
-func killProcessGroup(pgid int, done <-chan struct{}) {
-	if pgid <= 0 {
-		return
-	}
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
-	if done != nil {
-		select {
-		case <-done:
-			return
-		case <-time.After(3 * time.Second):
-		}
-	} else {
-		time.Sleep(3 * time.Second)
-	}
-	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 }
 
 // tuneChildOOMScore nudges OOM killer toward child processes rather than the Go daemon.
