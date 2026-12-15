@@ -157,15 +157,34 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 			IdleTimeout:     idleTimeoutFn,
 			ApprovalTimeout: approvalTimeoutFn,
 		})
+		kimiRT := runtime.NewACPRuntime(runtime.ACPOptions{
+			Command:          "kimi",
+			Args:             []string{"acp"},
+			ModeMap:          map[string]string{"plan": "plan", "accept-edits": "default", "auto": "auto"},
+			ThinkingConfigID: "thinking",
+			PrefixInitPrompt: true,
+			Coordinator:      w.coord,
+			MaxIdleProcs:     maxIdleFn,
+			IdleTimeout:      idleTimeoutFn,
+			ApprovalTimeout:  approvalTimeoutFn,
+		})
+		piRT := runtime.NewPiRuntime(runtime.PiOptions{
+			Command:      "pi",
+			Args:         []string{"--mode", "rpc"},
+			MaxIdleProcs: maxIdleFn,
+			IdleTimeout:  idleTimeoutFn,
+		})
 		w.runtimes = map[string]runtime.Runtime{
 			"acp":      acpRT,
 			"devin":    devinRT,
 			"opencode": opencodeRT,
+			"kimi":     kimiRT,
+			"pi":       piRT,
 			"codex":    runtime.NewCodexRuntime("codex"),
 			"claude":   runtime.NewClaudeRuntime("claude"),
 			"mock":     runtime.NewMockRuntime(nil),
 		}
-		w.shutdown = []func(){acpRT.Shutdown, devinRT.Shutdown, opencodeRT.Shutdown}
+		w.shutdown = []func(){acpRT.Shutdown, devinRT.Shutdown, opencodeRT.Shutdown, kimiRT.Shutdown, piRT.Shutdown}
 	}
 	return w, nil
 }

@@ -159,9 +159,9 @@ describe('AgentsView kimi/pi runtimes', () => {
     await openAgentCard('KimiBot')
     await screen.findByText(KIMI_HINT)
 
-    // Runtime SelectField is the first combobox in the drawer.
+    // Runtime SelectField is the second combobox in the drawer (after 探测机器).
     const comboboxes = screen.getAllByRole('combobox')
-    fireEvent.keyDown(comboboxes[0], { key: 'Enter' })
+    fireEvent.keyDown(comboboxes[1], { key: 'Enter' })
     const options = await screen.findAllByRole('option')
     const piOption = options.find((o) => o.textContent?.includes('pi --mode rpc'))
     expect(piOption).toBeTruthy()

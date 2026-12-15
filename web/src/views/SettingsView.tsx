@@ -1,8 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { AlertTriangle, Cpu, RefreshCw, Save, Terminal } from 'lucide-react'
 import { api } from '../api'
-import { Badge, type BadgeTone } from '../components/ui'
-import type { OverviewResponse, RuntimeInfo, SettingsMap, ToastType } from '../types'
+import { Badge, SelectField, type BadgeTone, type SelectOptionItem } from '../components/ui'
+import type { NodeInfo, OverviewResponse, RuntimeInfo, SettingsMap, ToastType } from '../types'
 
 interface SettingsViewProps {
   runtimes: RuntimeInfo[]
@@ -61,6 +61,9 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
   const [initial, setInitial] = useState<SettingsMap>({})
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [nodes, setNodes] = useState<NodeInfo[]>([])
+  const [selectedNodeId, setSelectedNodeId] = useState<string>('all')
+  const [nodeRuntimes, setNodeRuntimes] = useState<RuntimeInfo[] | null>(null)
   const [probes, setProbes] = useState<Record<string, ProbeState>>({})
   const [probingAll, setProbingAll] = useState(false)
 
@@ -77,6 +80,74 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
       })
       .finally(() => setLoading(false))
   }, [toast])
+
+  useEffect(() => {
+    if (typeof api.nodes !== 'function') return
+    let cancelled = false
+    api
+      .nodes()
+      .then((list) => {
+        if (!cancelled) setNodes(list)
+      })
+      .catch(() => {
+        // ignore if nodes endpoint is unavailable
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    if (typeof api.runtimes !== 'function') return
+    let cancelled = false
+    const targetNode = selectedNodeId && selectedNodeId !== 'all' ? selectedNodeId : undefined
+    api
+      .runtimes(targetNode)
+      .then((list) => {
+        if (!cancelled && Array.isArray(list) && list.length > 0) {
+          setNodeRuntimes(list)
+        }
+      })
+      .catch(() => {
+        // fall back to props.runtimes
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selectedNodeId])
+
+  const effectiveRuntimes = nodeRuntimes ?? runtimes
+
+  const nodeOptions: SelectOptionItem[] = useMemo(() => {
+    const items: SelectOptionItem[] = [
+      { value: 'all', label: '全部在线节点', meta: '汇总' },
+    ]
+    const seen = new Set<string>()
+    for (const n of nodes) {
+      seen.add(n.id)
+      items.push({
+        value: n.id,
+        label: n.is_local ? '本机 (Hub)' : n.name || n.id,
+        meta: n.is_local ? 'local' : n.id,
+        badge: n.online ? undefined : '离线',
+      })
+    }
+    if (!seen.has('local')) {
+      items.push({ value: 'local', label: '本机 (Hub)', meta: 'local' })
+    }
+    return items
+  }, [nodes])
+
+  const nodeNameById = useMemo(() => {
+    const m = new Map<string, string>()
+    for (const n of nodes) {
+      m.set(n.id, n.is_local ? '本机 (Hub)' : n.name || n.id)
+    }
+    if (!m.has('local')) m.set('local', '本机 (Hub)')
+    return m
+  }, [nodes])
+
+  const probeKey = (rtId: string) => `${selectedNodeId}:${rtId}`
 
   const isDirty = SETTING_FIELDS.some((f) => (values[f.key] || '') !== (initial[f.key] || ''))
 
@@ -102,24 +173,28 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
 
   async function probeOne(rt: RuntimeInfo) {
     if (!rt.available) return
-    setProbes((prev) => ({ ...prev, [rt.id]: { status: 'probing' } }))
+    const key = probeKey(rt.id)
+    const targetNode = selectedNodeId && selectedNodeId !== 'all' ? selectedNodeId : undefined
+    setProbes((prev) => ({ ...prev, [key]: { status: 'probing' } }))
     try {
       const res =
         rt.category === 'api'
           ? await api.probeRuntimeModels(rt.id, { api_base_url: '', api_key: '' })
-          : await api.runtimeModels(rt.id, true)
+          : targetNode
+            ? await api.runtimeModels(rt.id, true, targetNode)
+            : await api.runtimeModels(rt.id, true)
       if (res.error) {
-        setProbes((prev) => ({ ...prev, [rt.id]: { status: 'err', error: res.error } }))
+        setProbes((prev) => ({ ...prev, [key]: { status: 'err', error: res.error } }))
       } else {
         setProbes((prev) => ({
           ...prev,
-          [rt.id]: { status: 'ok', modelCount: res.models.length },
+          [key]: { status: 'ok', modelCount: res.models.length },
         }))
       }
     } catch (err) {
       setProbes((prev) => ({
         ...prev,
-        [rt.id]: { status: 'err', error: err instanceof Error ? err.message : '探测失败' },
+        [key]: { status: 'err', error: err instanceof Error ? err.message : '探测失败' },
       }))
     }
   }
@@ -127,7 +202,7 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
   async function probeAllAvailable() {
     setProbingAll(true)
     try {
-      const targets = runtimes.filter((r) => r.available && r.id !== 'mock')
+      const targets = effectiveRuntimes.filter((r) => r.available && r.id !== 'mock')
       await Promise.all(targets.map((r) => probeOne(r)))
     } finally {
       setProbingAll(false)
@@ -141,7 +216,7 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
     if (authErr) {
       return { tone: 'red', label: '鉴权异常', dotColor: 'bg-rose-500', detail: authErr }
     }
-    const probe = probes[rt.id]
+    const probe = probes[probeKey(rt.id)]
     if (probe?.status === 'probing') {
       return { tone: 'indigo', label: '探测中...', dotColor: 'bg-[#635BFF]' }
     }
@@ -247,29 +322,34 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
 
         {/* Runtimes inventory */}
         <div className="stripe-card overflow-hidden">
-          <div className="px-6 py-4 border-b border-[#E3E8EE] dark:border-slate-800 flex items-center justify-between gap-4">
+          <div className="px-6 py-4 border-b border-[#E3E8EE] dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <span className="h-7 w-7 rounded-lg bg-[#635BFF]/10 text-[#635BFF] dark:text-[#A5A0FF] flex items-center justify-center">
                 <Terminal className="w-4 h-4" />
               </span>
               <h2 className="text-sm font-semibold text-[#0A2540] dark:text-white">运行时可用性检测</h2>
             </div>
-            <button
-              type="button"
-              disabled={probingAll}
-              onClick={() => void probeAllAvailable()}
-              className="h-8 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#425466] dark:text-slate-200 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 hover:text-[#0A2540] dark:hover:text-white shadow-[0_1px_1px_rgba(10,37,64,0.03)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${probingAll ? 'animate-spin text-[#635BFF]' : ''}`} />
-              探测连通性
-            </button>
+            <div className="flex items-center gap-2">
+              <div className="w-44">
+                <SelectField value={selectedNodeId} onValueChange={setSelectedNodeId} options={nodeOptions} />
+              </div>
+              <button
+                type="button"
+                disabled={probingAll}
+                onClick={() => void probeAllAvailable()}
+                className="h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#425466] dark:text-slate-200 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 hover:text-[#0A2540] dark:hover:text-white shadow-[0_1px_1px_rgba(10,37,64,0.03)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${probingAll ? 'animate-spin text-[#635BFF]' : ''}`} />
+                探测连通性
+              </button>
+            </div>
           </div>
 
           <div className="divide-y divide-[#E3E8EE] dark:divide-slate-800/80">
-            {runtimes.map((rt) => {
+            {effectiveRuntimes.map((rt) => {
               const st = resolveRuntimeBadge(rt)
               const canProbe = rt.available && rt.id !== 'mock'
-              const isProbing = probes[rt.id]?.status === 'probing'
+              const isProbing = probes[probeKey(rt.id)]?.status === 'probing'
               return (
                 <div key={rt.id} className="px-6 py-4 space-y-1.5 hover:bg-[#F6F9FC]/60 dark:hover:bg-slate-800/30 transition-colors">
                   <div className="grid grid-cols-[1fr_auto] sm:grid-cols-[1fr_64px_128px_68px] items-center gap-3">
@@ -282,7 +362,21 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
                           </span>
                           <span className="font-mono text-xs text-[#697386] dark:text-slate-400 shrink-0">{rt.id}</span>
                         </div>
-                        <div className="text-[11px] font-mono text-[#8792A2] dark:text-slate-500 truncate">{rt.command}</div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[#8792A2] dark:text-slate-500">
+                          <span className="truncate">{rt.command}</span>
+                          {selectedNodeId === 'all' && rt.category === 'cli' && rt.available_nodes && rt.available_nodes.length > 0 && (
+                            <span className="inline-flex flex-wrap items-center gap-1">
+                              {rt.available_nodes.map((nid) => (
+                                <span
+                                  key={nid}
+                                  className="px-1.5 py-0.5 rounded bg-[#F6F9FC] dark:bg-slate-800 border border-[#E3E8EE] dark:border-slate-700 text-[10px] font-sans text-[#425466] dark:text-slate-300"
+                                >
+                                  {nodeNameById.get(nid) || nid}
+                                </span>
+                              ))}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
 

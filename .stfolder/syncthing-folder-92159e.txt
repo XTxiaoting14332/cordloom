@@ -1,0 +1,5 @@
+# This directory is a Syncthing folder marker.
+# Do not delete.
+
+folderID: djdrc-upii9
+created: 2026-12-15T03:59:27+08:00

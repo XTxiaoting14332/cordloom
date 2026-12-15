@@ -120,6 +120,7 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
   const [customModelInput, setCustomModelInput] = useState(false)
   const [nodes, setNodes] = useState<NodeInfo[]>([])
   const [probeNodeId, setProbeNodeId] = useState<string>('all')
+  const [nodeRuntimes, setNodeRuntimes] = useState<RuntimeInfo[] | null>(null)
   const [cliModelsCache, setCliModelsCache] = useState<Record<string, ModelListResult>>({})
   const [apiModelResult, setApiModelResult] = useState<ModelListResult | undefined>(undefined)
   const [modelsLoading, setModelsLoading] = useState(false)
@@ -167,6 +168,25 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
       cancelled = true
     }
   }, [drawerOpen])
+
+  useEffect(() => {
+    if (!drawerOpen || typeof api.runtimes !== 'function') return
+    let cancelled = false
+    const targetNode = probeNodeId && probeNodeId !== 'all' ? probeNodeId : undefined
+    api
+      .runtimes(targetNode)
+      .then((list) => {
+        if (!cancelled && Array.isArray(list) && list.length > 0) {
+          setNodeRuntimes(list)
+        }
+      })
+      .catch(() => {
+        // fall back to props.runtimes / selectedProbeNode.runtimes
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [drawerOpen, probeNodeId])
 
   async function probeModels(rtId: string, refresh: boolean, currentDraft: AgentDraft, nodeId = probeNodeId) {
     if (!rtId || rtId === 'mock') return
@@ -263,36 +283,72 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
     [nodes, probeNodeId],
   )
 
+  const effectiveRuntimes = nodeRuntimes ?? runtimes
+
   const runtimeOptions: SelectOptionItem[] = useMemo(() => {
+    const selectedNodeLabel = selectedProbeNode
+      ? selectedProbeNode.is_local
+        ? '本机 (Hub)'
+        : selectedProbeNode.name || selectedProbeNode.id
+      : probeNodeId
+    const cliGroupLabel = probeNodeId && probeNodeId !== 'all' ? `CLI · ${selectedNodeLabel}` : 'CLI 运行时'
     const groupLabel: Record<string, string> = {
-      cli: '本地 CLI',
+      cli: cliGroupLabel,
       api: '直连 API',
       builtin: '内置',
     }
-    return runtimes.map((r) => {
+    const nodeNameById = new Map<string, string>()
+    for (const n of nodes) {
+      nodeNameById.set(n.id, n.is_local ? '本机' : n.name || n.id)
+    }
+    const mapped = effectiveRuntimes.map((r) => {
       let badge: string | undefined
+      let meta = r.command
+      let isAvailOnTarget = r.available
       if (r.category === 'cli' && probeNodeId && probeNodeId !== 'all') {
         if (selectedProbeNode && !selectedProbeNode.online) {
           badge = '节点离线'
+          isAvailOnTarget = false
+        } else if (nodeRuntimes !== null) {
+          isAvailOnTarget = Boolean(r.available)
+          badge = isAvailOnTarget ? undefined : r.unavailable_label || '未安装'
         } else if (selectedProbeNode?.runtimes) {
-          badge = selectedProbeNode.runtimes.includes(r.id) ? undefined : '未安装'
+          isAvailOnTarget = selectedProbeNode.runtimes.includes(r.id)
+          badge = isAvailOnTarget ? undefined : '未安装'
         } else if (r.available_nodes) {
-          badge = r.available_nodes.includes(probeNodeId) ? undefined : '未安装'
+          isAvailOnTarget = r.available_nodes.includes(probeNodeId)
+          badge = isAvailOnTarget ? undefined : '未安装'
         } else {
-          badge = r.available ? undefined : r.unavailable_label || '未安装'
+          isAvailOnTarget = Boolean(r.available)
+          badge = isAvailOnTarget ? undefined : r.unavailable_label || '未安装'
         }
       } else {
         badge = r.available ? undefined : r.unavailable_label || '未安装'
+        if (r.category === 'cli' && r.available && r.available_nodes && r.available_nodes.length > 0 && nodes.length > 1) {
+          const labels = r.available_nodes.map((id) => nodeNameById.get(id) || id)
+          meta = `${r.command} · ${labels.join(', ')}`
+        }
       }
       return {
-        value: r.id,
-        label: r.name,
-        meta: r.command,
-        badge,
-        group: groupLabel[r.category] || '其他',
+        category: r.category,
+        isAvailOnTarget,
+        option: {
+          value: r.id,
+          label: r.name,
+          meta,
+          badge,
+          group: groupLabel[r.category] || '其他',
+        } satisfies SelectOptionItem,
       }
     })
-  }, [runtimes, probeNodeId, selectedProbeNode])
+    if (probeNodeId && probeNodeId !== 'all') {
+      const cliAvail = mapped.filter((x) => x.category === 'cli' && x.isAvailOnTarget).map((x) => x.option)
+      const cliUnavail = mapped.filter((x) => x.category === 'cli' && !x.isAvailOnTarget).map((x) => x.option)
+      const nonCli = mapped.filter((x) => x.category !== 'cli').map((x) => x.option)
+      return [...cliAvail, ...cliUnavail, ...nonCli]
+    }
+    return mapped.map((x) => x.option)
+  }, [effectiveRuntimes, nodeRuntimes, nodes, probeNodeId, selectedProbeNode])
 
   const modelOptions = useMemo(
     () =>
@@ -681,14 +737,14 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-[1.5fr_1fr] gap-4">
-            <div>
-              <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">执行运行时</label>
-              <SelectField value={draft.runtime} onValueChange={changeRuntime} options={runtimeOptions} />
-            </div>
+          <div className="grid grid-cols-1 sm:grid-cols-[1fr_1.5fr] gap-4">
             <div>
               <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">探测机器</label>
               <SelectField value={probeNodeId} onValueChange={setProbeNodeId} options={probeNodeOptions} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">执行运行时</label>
+              <SelectField value={draft.runtime} onValueChange={changeRuntime} options={runtimeOptions} />
             </div>
           </div>
 

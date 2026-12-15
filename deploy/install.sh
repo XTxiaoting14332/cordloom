@@ -252,6 +252,7 @@ EOF
 fi
 
 if [[ "$USER_MODE" -eq 1 ]]; then
+  SERVICE_PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}"
   cat > "${UNIT_PATH}" <<EOF
 [Unit]
 Description=cordloom multi-agent Discord relay daemon
@@ -261,6 +262,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${INSTALL_DIR}
+Environment="PATH=${SERVICE_PATH}"
 ExecStart=${INSTALL_DIR}/cordloom -config ${INSTALL_DIR}/config.toml
 Restart=on-failure
 RestartSec=5s
@@ -271,6 +273,11 @@ WantedBy=default.target
 EOF
 else
   RUN_GROUP="$(id -gn "${RUN_AS}")"
+  RUN_HOME="$(getent passwd "${RUN_AS}" | cut -d: -f6 || true)"
+  SERVICE_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  if [[ -n "${RUN_HOME}" ]]; then
+    SERVICE_PATH="${RUN_HOME}/.local/bin:${RUN_HOME}/.opencode/bin:${RUN_HOME}/.kimi-code/bin:${RUN_HOME}/.bun/bin:${RUN_HOME}/.cargo/bin:${RUN_HOME}/go/bin:/usr/local/go/bin:${SERVICE_PATH}"
+  fi
   chown -R "${RUN_AS}:${RUN_GROUP}" "${INSTALL_DIR}"
   chmod 0600 "${INSTALL_DIR}/config.toml"
 
@@ -285,6 +292,7 @@ Type=simple
 User=${RUN_AS}
 Group=${RUN_GROUP}
 WorkingDirectory=${INSTALL_DIR}
+Environment="PATH=${SERVICE_PATH}"
 ExecStart=${INSTALL_DIR}/cordloom -config ${INSTALL_DIR}/config.toml
 Restart=on-failure
 RestartSec=5s
