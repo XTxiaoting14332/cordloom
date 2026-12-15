@@ -726,3 +726,47 @@ func TestReplaceBindingSerializesWithSyncPass(t *testing.T) {
 	}
 	rm.Shutdown(time.Second)
 }
+
+func TestRoleSyncAdoptsExistingUnboundSameNameRole(t *testing.T) {
+	ctx := context.Background()
+	st := setupRoleSyncStore(t)
+	api := newFakeRoleAPI()
+	// Pre-populate an unbound remote role matching "规划者" (plus a bot-managed
+	// role matching "执行者" that must NOT be adopted).
+	api.addRole("g1", "r-existing-planner", "规划者", false)
+	api.addRole("g1", "r-managed-exec", "执行者", true)
+	api.roles["g1"]["r-managed-exec"].Managed = true
+	api.addRole("g1", "g1", "@everyone", false)
+
+	rm := NewRoleManager(st, api, nil)
+	res := rm.SyncGuild(ctx, "g1")
+	if res.Err != "" {
+		t.Fatalf("guild error: %s", res.Err)
+	}
+	byAg := entriesByAgent(res)
+
+	// "规划者" must adopt r-existing-planner (and flip Mentionable=true) instead of creating a duplicate.
+	if e := byAg["planner"]; e.RoleID != "r-existing-planner" || e.Action != RoleSyncUpdated {
+		t.Fatalf("planner should adopt existing role, got %+v", e)
+	}
+	if r := api.role("g1", "r-existing-planner"); r == nil || !r.Mentionable {
+		t.Fatalf("adopted role should be mentionable, got %+v", r)
+	}
+	// Count remote roles named "规划者": must be exactly 1.
+	var plannerRoleCount int
+	for _, r := range api.roles["g1"] {
+		if r.Name == "规划者" {
+			plannerRoleCount++
+		}
+	}
+	if plannerRoleCount != 1 {
+		t.Fatalf("expected 1 remote role named 规划者, got %d", plannerRoleCount)
+	}
+
+	// "执行者" must NOT adopt the bot-managed role r-managed-exec; it must create a new one.
+	if e := byAg["executor"]; e.RoleID == "r-managed-exec" || e.Action != RoleSyncCreated {
+		t.Fatalf("executor must not adopt bot-managed role, got %+v", e)
+	}
+	rm.Shutdown(time.Second)
+}
+

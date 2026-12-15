@@ -199,11 +199,16 @@ func (m *RoleManager) syncGuildLocked(ctx context.Context, guildID string, gate 
 		return res
 	}
 	// Index bindings for this guild by agent; prefer the managed one when an
-	// agent somehow has both a manual and an auto binding.
+	// agent somehow has both a manual and an auto binding. Also track every
+	// role ID already bound in this guild so we never adopt another agent's role.
 	bindByAgent := make(map[string]store.AgentRole)
+	boundRoleIDs := make(map[string]bool)
 	for _, b := range bindings {
 		if b.GuildID != guildID {
 			continue
+		}
+		if b.RoleID != "" {
+			boundRoleIDs[b.RoleID] = true
 		}
 		if cur, ok := bindByAgent[b.AgentID]; !ok || (b.Managed && !cur.Managed) {
 			bindByAgent[b.AgentID] = b
@@ -234,14 +239,104 @@ func (m *RoleManager) syncGuildLocked(ctx context.Context, guildID string, gate 
 		case bound && exists:
 			m.syncManagedRole(ctx, guildID, a, b, remote, &entry)
 		case bound && !exists:
-			// Bound role was deleted on Discord; drop the stale binding, then recreate.
-			m.createAndBind(ctx, guildID, a, &entry, RoleSyncRecreated)
+			// Bound role was deleted on Discord; adopt an unbound same-name role if
+			// one already exists, otherwise recreate and rebind.
+			if reusable := findReusableRole(remoteRoles, guildID, a.Name, boundRoleIDs); reusable != nil {
+				m.adoptAndBind(ctx, guildID, a, reusable, &entry)
+			} else {
+				m.createAndBind(ctx, guildID, a, &entry, RoleSyncRecreated)
+			}
+			if entry.RoleID != "" {
+				boundRoleIDs[entry.RoleID] = true
+			}
 		default:
-			m.createAndBind(ctx, guildID, a, &entry, RoleSyncCreated)
+			// Before creating a brand-new role, check if an unbound non-managed role
+			// with the same name already exists in this guild (e.g. from an earlier
+			// interrupted create, DB reset, or recreated agent) to avoid duplicates.
+			if reusable := findReusableRole(remoteRoles, guildID, a.Name, boundRoleIDs); reusable != nil {
+				m.adoptAndBind(ctx, guildID, a, reusable, &entry)
+			} else {
+				m.createAndBind(ctx, guildID, a, &entry, RoleSyncCreated)
+			}
+			if entry.RoleID != "" {
+				boundRoleIDs[entry.RoleID] = true
+			}
 		}
 		res.Entries = append(res.Entries, entry)
 	}
 	return res
+}
+
+// findReusableRole locates an existing unbound, non-bot-managed, non-@everyone
+// role matching agentName in the guild so sync adopts it instead of creating a
+// duplicate role. Exact name match takes precedence over case-insensitive match.
+func findReusableRole(remoteRoles []*discordgo.Role, guildID, agentName string, boundRoleIDs map[string]bool) *discordgo.Role {
+	target := strings.TrimSpace(agentName)
+	if target == "" {
+		return nil
+	}
+	var exact, ci *discordgo.Role
+	for _, r := range remoteRoles {
+		if r == nil || r.ID == "" || r.ID == guildID || r.Managed || boundRoleIDs[r.ID] {
+			continue
+		}
+		if r.Name == agentName {
+			if exact == nil || r.ID < exact.ID {
+				exact = r
+			}
+		} else if strings.EqualFold(strings.TrimSpace(r.Name), target) {
+			if ci == nil || r.ID < ci.ID {
+				ci = r
+			}
+		}
+	}
+	if exact != nil {
+		return exact
+	}
+	return ci
+}
+
+// adoptAndBind binds an already-existing unbound remote role to the agent,
+// ensuring mentionable=true and persisting the binding even if ctx cancels.
+func (m *RoleManager) adoptAndBind(ctx context.Context, guildID string, a store.Agent, remote *discordgo.Role, entry *RoleSyncEntry) {
+	action := RoleSyncUnchanged
+	params := &discordgo.RoleParams{}
+	needEdit := false
+	if remote.Name != a.Name {
+		params.Name = a.Name
+		action = RoleSyncRenamed
+		needEdit = true
+	}
+	if !remote.Mentionable {
+		t := true
+		params.Mentionable = &t
+		if action == RoleSyncUnchanged {
+			action = RoleSyncUpdated
+		}
+		needEdit = true
+	}
+	if needEdit {
+		if _, err := m.api.GuildRoleEdit(guildID, remote.ID, params, discordgo.WithContext(ctx)); err != nil {
+			entry.Action = RoleSyncError
+			entry.Err = fmt.Sprintf("edit adopted role: %v", err)
+			return
+		}
+	}
+	entry.RoleID = remote.ID
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := m.store.ReplaceAgentRoleBinding(saveCtx, a.ID, guildID, &store.AgentRole{
+		RoleID:   remote.ID,
+		AgentID:  a.ID,
+		GuildID:  guildID,
+		RoleName: a.Name,
+		Managed:  true,
+	}); err != nil {
+		entry.Action = RoleSyncError
+		entry.Err = fmt.Sprintf("save adopted binding: %v", err)
+		return
+	}
+	entry.Action = action
 }
 
 // syncManagedRole ensures a managed binding's remote role matches the agent:
@@ -302,7 +397,11 @@ func (m *RoleManager) createAndBind(ctx context.Context, guildID string, a store
 		return
 	}
 	entry.RoleID = role.ID
-	if err := m.store.ReplaceAgentRoleBinding(ctx, a.ID, guildID, &store.AgentRole{
+	// Persist using a non-cancellable bounded context so a caller disconnect or
+	// shutdown right after GuildRoleCreate never leaves an unrecorded orphan role.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := m.store.ReplaceAgentRoleBinding(saveCtx, a.ID, guildID, &store.AgentRole{
 		RoleID:   role.ID,
 		AgentID:  a.ID,
 		GuildID:  guildID,
