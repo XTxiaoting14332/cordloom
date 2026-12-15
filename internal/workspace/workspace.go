@@ -109,6 +109,7 @@ func InspectLocalPath(ctx context.Context, rawPath string) LocalPathInfo {
 type DiffSummary struct {
 	Stat        string `json:"stat"`
 	Commits     string `json:"commits"`
+	HeadSHA     string `json:"head_sha"`
 	Patch       string `json:"patch"`
 	LineCount   int    `json:"line_count"`
 	Truncated   bool   `json:"truncated"`
@@ -377,6 +378,9 @@ func CollectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int)
 	}
 	out.Dirty = dirty
 	out.DirtyStatus = porcelain
+	if head, err := runGit(ctx, wsPath, "rev-parse", "HEAD"); err == nil {
+		out.HeadSHA = strings.TrimSpace(head)
+	}
 
 	ref := strings.TrimSpace(baseRef)
 	if ref == "" {

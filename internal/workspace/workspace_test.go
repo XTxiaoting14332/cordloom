@@ -282,6 +282,13 @@ func TestCollectDiffIncludesCommittedStagedUnstagedAndUntracked(t *testing.T) {
 	if !strings.Contains(diff.Commits, "update readme") || !diff.Dirty {
 		t.Fatalf("expected commit log and dirty state, got %+v", diff)
 	}
+	head, err := runGit(ctx, res.WorkspacePath, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff.HeadSHA != strings.TrimSpace(head) {
+		t.Fatalf("expected head sha %q, got %q", strings.TrimSpace(head), diff.HeadSHA)
+	}
 }
 
 func TestCollectDiffEmptyRepositoryIncludesUntracked(t *testing.T) {

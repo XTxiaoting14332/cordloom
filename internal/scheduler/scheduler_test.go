@@ -74,6 +74,18 @@ func (f *fakeMessenger) hasSystem(substr string) bool {
 	}
 	return false
 }
+
+func (f *fakeMessenger) countSystem(substr string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	count := 0
+	for _, e := range f.events {
+		if e.kind == "system" && strings.Contains(e.content, substr) {
+			count++
+		}
+	}
+	return count
+}
 func (f *fakeMessenger) speeches() []recordedEvent {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1174,5 +1186,157 @@ func TestNodeIsolationExplicitMentionDoesNotPreemptRunningTurn(t *testing.T) {
 	}
 	if len(runs) != 1 || runs[0].AgentID != "planner" {
 		t.Fatalf("expected only the original planner run, got %+v", runs)
+	}
+}
+
+func gitOutputForSchedulerTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func commitReportFileForSchedulerTest(t *testing.T, wsPath, name, content, message string) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(wsPath, name), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitOutputForSchedulerTest(t, wsPath, "add", name)
+	gitOutputForSchedulerTest(t, wsPath, "commit", "-m", message)
+	return gitOutputForSchedulerTest(t, wsPath, "rev-parse", "--short", "HEAD")
+}
+
+func setupGitReportFixture(t *testing.T) (workspace.PrepareResult, string) {
+	t.Helper()
+	ctx := context.Background()
+	repo := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.email", "t@example.com"},
+		{"config", "user.name", "Test"},
+	} {
+		gitOutputForSchedulerTest(t, repo, args...)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitOutputForSchedulerTest(t, repo, "add", "README.md")
+	gitOutputForSchedulerTest(t, repo, "commit", "-m", "init")
+
+	wsMgr := workspace.NewManager(t.TempDir())
+	prep, err := wsMgr.Prepare(ctx, "th-report", store.Channel{ID: "ch-1", RepoPath: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = wsMgr.Cleanup(context.Background(), prep.WorkspacePath, prep.WorkspaceType)
+	})
+	sha := commitReportFileForSchedulerTest(t, prep.WorkspacePath, "report.txt", "report\n", "add report commit")
+	return prep, sha
+}
+
+func createGitReportThread(t *testing.T, st *store.Store, prep workspace.PrepareResult) {
+	t.Helper()
+	if err := st.CreateThread(context.Background(), store.Thread{
+		ID:              "th-report",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-report",
+		Title:           "git report",
+		WorkspacePath:   prep.WorkspacePath,
+		WorkspaceType:   prep.WorkspaceType,
+		BranchName:      prep.BranchName,
+		BaseRef:         prep.BaseRef,
+		Status:          "open",
+		TurnBudget:      12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func reportAction(text string) string {
+	return text + "\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```"
+}
+
+func TestGitReportSummaryDeduplicatesByHead(t *testing.T) {
+	ctx := context.Background()
+	prep, _ := setupGitReportFixture(t)
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return reportAction("完成。"), nil
+	})
+	createGitReportThread(t, st, prep)
+
+	if err := sched.HandleHumanMessage(ctx, "th-report", "第一轮", "m-report-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-report")
+	if got := fm.countSystem("**提交记录**"); got != 1 {
+		t.Fatalf("expected one commit summary after first report, got %d", got)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-report", "第二轮", "m-report-2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-report")
+	if got := fm.countSystem("**提交记录**"); got != 1 {
+		t.Fatalf("expected same HEAD report not to resend commit summary, got %d", got)
+	}
+
+	commitReportFileForSchedulerTest(t, prep.WorkspacePath, "report-2.txt", "more\n", "add second report commit")
+	if err := sched.HandleHumanMessage(ctx, "th-report", "第三轮", "m-report-3"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-report")
+	if got := fm.countSystem("**提交记录**"); got != 2 {
+		t.Fatalf("expected new HEAD to send commit summary again, got %d", got)
+	}
+}
+
+func TestGitReportSkipsCommitsAlreadyInAgentReport(t *testing.T) {
+	ctx := context.Background()
+	prep, firstSHA := setupGitReportFixture(t)
+	var callMu sync.Mutex
+	calls := 0
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		callMu.Lock()
+		calls++
+		call := calls
+		callMu.Unlock()
+		if call == 1 {
+			return reportAction(fmt.Sprintf("已提交 %s。", firstSHA)), nil
+		}
+		return reportAction("完成。"), nil
+	})
+	createGitReportThread(t, st, prep)
+
+	if err := sched.HandleHumanMessage(ctx, "th-report", "第一轮", "m-cover-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-report")
+	if got := fm.countSystem("**提交记录**"); got != 0 {
+		t.Fatalf("expected agent-covered commits not to be repeated by system, got %d", got)
+	}
+	if got := fm.countSystem("**变更统计**"); got != 1 {
+		t.Fatalf("expected non-commit diff summary to remain, got %d", got)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-report", "第二轮", "m-cover-2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-report")
+	if got := fm.countSystem("**变更统计**"); got != 1 {
+		t.Fatalf("expected same HEAD not to resend any git summary, got %d", got)
+	}
+
+	commitReportFileForSchedulerTest(t, prep.WorkspacePath, "report-2.txt", "more\n", "add second report commit")
+	if err := sched.HandleHumanMessage(ctx, "th-report", "第三轮", "m-cover-3"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-report")
+	if got := fm.countSystem("**提交记录**"); got != 1 {
+		t.Fatalf("expected uncovered new HEAD to send commit summary, got %d", got)
 	}
 }

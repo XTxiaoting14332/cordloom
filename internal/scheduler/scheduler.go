@@ -1238,7 +1238,7 @@ func (s *Scheduler) executeSingleTurn(
 	switch act.Action {
 	case "report":
 		_ = s.store.UpdateThreadStatus(ctx, th.ID, "done")
-		s.handleGitReportPush(ctx, th, ch, runID)
+		s.handleGitReportPush(ctx, th, ch, runID, cleanText)
 		return turnOutcome{stop: true}
 
 	case "ask":
@@ -1389,32 +1389,66 @@ func (s *Scheduler) checkHumanPreemption(ctx context.Context, th store.Thread, c
 	return picked, msgs[len(msgs)-1].ID, picked.ID != ""
 }
 
-func (s *Scheduler) handleGitReportPush(ctx context.Context, th store.Thread, ch store.Channel, runID string) {
+func agentTextCoversCommits(reportText, commits string) bool {
+	haystack := strings.ToLower(strings.Join(strings.Fields(reportText), " "))
+	if haystack == "" {
+		return false
+	}
+	covered := false
+	for _, line := range strings.Split(commits, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		id := strings.ToLower(fields[0])
+		subject := strings.ToLower(strings.Join(strings.Fields(strings.TrimPrefix(line, fields[0])), " "))
+		if !strings.Contains(haystack, id) && (subject == "" || !strings.Contains(haystack, subject)) {
+			return false
+		}
+		covered = true
+	}
+	return covered
+}
+
+func (s *Scheduler) handleGitReportPush(ctx context.Context, th store.Thread, ch store.Channel, runID, reportText string) {
 	if th.WorkspaceType != "worktree" || th.BranchName == "" || strings.TrimSpace(th.NodeID) == "" {
 		return
 	}
 	diff, diffErr := s.collectDiff(ctx, th.NodeID, th.WorkspacePath, th.BaseRef, 256*1024)
+	headSHA := strings.TrimSpace(diff.HeadSHA)
+	alreadyReported := false
+	if headSHA != "" {
+		if reported, err := s.store.HasThreadGitReportHead(ctx, th.ID, headSHA); err == nil {
+			alreadyReported = reported
+		}
+	}
 
 	var summaryParts []string
-	if diffErr == nil {
-		if diff.Commits != "" {
-			summaryParts = append(summaryParts, "**提交记录**：\n```\n"+diff.Commits+"\n```")
+	if !alreadyReported {
+		if diffErr == nil {
+			if diff.Commits != "" && !agentTextCoversCommits(reportText, diff.Commits) {
+				summaryParts = append(summaryParts, "**提交记录**：\n```\n"+diff.Commits+"\n```")
+			}
+			if diff.Stat != "" {
+				summaryParts = append(summaryParts, "**变更统计**：\n```\n"+diff.Stat+"\n```")
+			}
+			// Inline diff block only for small, clean changes (<= 35 lines & <= 1400 bytes)
+			if !diff.Truncated && diff.LineCount > 0 && diff.LineCount <= 35 && len(diff.Patch) <= 1400 {
+				summaryParts = append(summaryParts, "```diff\n"+strings.TrimSpace(diff.Patch)+"\n```")
+			}
 		}
-		if diff.Stat != "" {
-			summaryParts = append(summaryParts, "**变更统计**：\n```\n"+diff.Stat+"\n```")
-		}
-		// Inline diff block only for small, clean changes (<= 35 lines & <= 1400 bytes)
-		if !diff.Truncated && diff.LineCount > 0 && diff.LineCount <= 35 && len(diff.Patch) <= 1400 {
-			summaryParts = append(summaryParts, "```diff\n"+strings.TrimSpace(diff.Patch)+"\n```")
+		if baseURL := s.getWebUIURL(); baseURL != "" {
+			summaryParts = append(summaryParts, fmt.Sprintf("🔎 WebUI Diff 审阅：%s/#diff/%s", baseURL, th.ID))
 		}
 	}
-	if baseURL := s.getWebUIURL(); baseURL != "" {
-		summaryParts = append(summaryParts, fmt.Sprintf("🔎 WebUI Diff 审阅：%s/#diff/%s", baseURL, th.ID))
-	}
+	summaryHandled := len(summaryParts) == 0
 	if len(summaryParts) > 0 {
 		if m := s.getMessenger(); m != nil {
-			_ = m.SendSystemMessage(ctx, th, strings.Join(summaryParts, "\n"))
+			summaryHandled = m.SendSystemMessage(ctx, th, strings.Join(summaryParts, "\n")) == nil
 		}
+	}
+	if headSHA != "" && !alreadyReported && summaryHandled {
+		_ = s.store.MarkThreadGitReportHead(ctx, th.ID, headSHA)
 	}
 
 	if diffErr == nil && diff.Dirty {
