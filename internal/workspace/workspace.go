@@ -153,8 +153,7 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 		}, nil
 	}
 
-	shortID := shortThreadID(threadID)
-	branchName := "agent-thread-" + shortID
+	branchName := threadBranchName(threadID)
 	var baseRef string
 
 	if strings.TrimSpace(ch.RepoPath) != "" {
@@ -724,13 +723,17 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	return stdout.String(), nil
 }
 
-func shortThreadID(id string) string {
-	cleaned := unsafeFilenameRe.ReplaceAllString(id, "")
-	if len(cleaned) > 12 {
-		return cleaned[:12]
-	}
+func threadBranchName(id string) string {
+	trimmed := strings.TrimSpace(id)
+	cleaned := unsafeFilenameRe.ReplaceAllString(trimmed, "")
+	sum := sha256.Sum256([]byte(trimmed))
+	digest := hex.EncodeToString(sum[:4])
 	if cleaned == "" {
-		return "thread"
+		return "agent-thread-" + digest
 	}
-	return cleaned
+	runes := []rune(cleaned)
+	if len(runes) > 40 {
+		cleaned = string(runes[:40])
+	}
+	return "agent-thread-" + cleaned + "-" + digest
 }

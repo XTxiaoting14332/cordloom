@@ -122,6 +122,52 @@ func TestGitWorktreeConcurrentAndInboxExclude(t *testing.T) {
 	}
 }
 
+func TestBranchNamesDoNotCollideForSameTimestampPrefix(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr := NewManager(t.TempDir())
+	ch := store.Channel{ID: "ch-collision", RepoPath: repo}
+	threadIDs := []string{"th-1797330341117568007", "th-1797330342117568007"}
+	if threadIDs[0][:12] != threadIDs[1][:12] {
+		t.Fatalf("test thread IDs must share the legacy 12-character prefix")
+	}
+
+	results := make([]PrepareResult, len(threadIDs))
+	errs := make(chan error, len(threadIDs))
+	var wg sync.WaitGroup
+	for i, tid := range threadIDs {
+		wg.Add(1)
+		go func(i int, id string) {
+			defer wg.Done()
+			res, err := mgr.Prepare(ctx, id, ch)
+			if err != nil {
+				errs <- err
+				return
+			}
+			results[i] = res
+		}(i, tid)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("prepare colliding-prefix thread: %v", err)
+		}
+	}
+
+	if results[0].BranchName == "" || results[0].BranchName == results[1].BranchName {
+		t.Fatalf("expected distinct branch names, got %q and %q", results[0].BranchName, results[1].BranchName)
+	}
+	for _, res := range results {
+		if _, err := runGit(ctx, repo, "rev-parse", "--verify", "refs/heads/"+res.BranchName); err != nil {
+			t.Fatalf("expected branch %q to exist: %v", res.BranchName, err)
+		}
+		if err := mgr.Cleanup(ctx, res.WorkspacePath, res.WorkspaceType); err != nil {
+			t.Fatalf("cleanup %q: %v", res.WorkspacePath, err)
+		}
+	}
+}
+
 func TestCopyFilesSetupCmdAndCollectDiff(t *testing.T) {
 	ctx := context.Background()
 	repo := initTestRepo(t)
