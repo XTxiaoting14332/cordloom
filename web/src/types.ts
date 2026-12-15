@@ -94,7 +94,7 @@ export interface Channel {
   auto_push_branch: boolean
   channel_prompt: string
   turn_budget: number
-  workspace_mode?: 'empty' | 'worktree' | 'dir' | 'remote' | 'invalid' | 'offline' | string
+  workspace_mode?: 'empty' | 'local' | 'remote' | string
   workspace_note?: string
 }
 

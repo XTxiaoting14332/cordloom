@@ -60,16 +60,10 @@ function draftFromChannel(ch: Channel): ChannelDraft {
 
 function workspaceModeBadge(mode?: string): { label: string; tone: BadgeTone } | null {
   switch (mode) {
-    case 'worktree':
-      return { label: 'Git Worktree', tone: 'indigo' }
+    case 'local':
+      return { label: '本地路径', tone: 'neutral' }
     case 'remote':
       return { label: '远程仓库', tone: 'indigo' }
-    case 'dir':
-      return { label: '本地目录直连', tone: 'amber' }
-    case 'invalid':
-      return { label: '路径无效', tone: 'red' }
-    case 'offline':
-      return { label: '节点离线', tone: 'neutral' }
     case 'empty':
       return { label: '空工作区', tone: 'neutral' }
     default:
@@ -494,10 +488,10 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
 
                     <div className="space-y-2 text-xs text-[#425466] dark:text-slate-400">
                       <div className="flex items-center gap-2 min-w-0">
-                        {ch.workspace_mode === 'dir' ? (
-                          <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                        ) : (
+                        {ch.workspace_mode === 'remote' ? (
                           <FolderGit2 className="w-3.5 h-3.5 text-[#8792A2] shrink-0" />
+                        ) : (
+                          <Folder className="w-3.5 h-3.5 text-[#8792A2] shrink-0" />
                         )}
                         <span className="font-mono text-[11px] truncate">
                           {ch.repo_path || ch.repo_url || '未绑定仓库（空工作区）'}

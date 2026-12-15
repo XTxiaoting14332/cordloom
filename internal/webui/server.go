@@ -885,15 +885,14 @@ func (s *Server) inspectPathOnNode(ctx context.Context, nodeID, repoPath string)
 	return workspace.InspectLocalPath(ctx, repoPath), nil
 }
 
-func (s *Server) buildChannelResponse(ctx context.Context, ch store.Channel) channelResponse {
+func (s *Server) buildChannelResponse(_ context.Context, ch store.Channel) channelResponse {
 	ch.WebhookURL = discord.MaskWebhookURL(ch.WebhookURL)
 	ch.NodeID = node.NormalizeNodeID(ch.NodeID)
 	resp := channelResponse{Channel: ch}
 	switch {
 	case strings.TrimSpace(ch.RepoPath) != "":
-		info, _ := s.inspectPathOnNode(ctx, ch.NodeID, ch.RepoPath)
-		resp.WorkspaceMode = info.Mode
-		resp.WorkspaceNote = info.Reason
+		resp.WorkspaceMode = "local"
+		resp.WorkspaceNote = "本地路径，打开频道配置时按需校验"
 	case strings.TrimSpace(ch.RepoURL) != "":
 		resp.WorkspaceMode = "remote"
 		resp.WorkspaceNote = "远程仓库，将以隔离 Worktree 模式运行"
