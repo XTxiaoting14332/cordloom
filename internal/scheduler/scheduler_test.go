@@ -3,6 +3,8 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 
 	"cordloom/internal/approval"
 	"cordloom/internal/config"
+	"cordloom/internal/node"
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
 	"cordloom/internal/workspace"
@@ -762,7 +765,7 @@ func TestRoleMentionPreemptionPicksLastExplicit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	agent, lastID, ok := sched.checkHumanPreemption(ctx, th, ch, enabled, 0)
+	agent, lastID, ok := sched.checkHumanPreemption(ctx, th, ch, enabled, enabled, 0)
 	if !ok || agent.ID != "executor" {
 		t.Fatalf("expected executor picked, got %q ok=%v", agent.ID, ok)
 	}
@@ -911,5 +914,265 @@ func TestSchedulerNextTurnReflectsSwitchedModel(t *testing.T) {
 	}
 	if !turn1Prog || !turn1Speech || !turn2Prog || !turn2Speech {
 		t.Fatalf("expected turn1=model-1 and turn2=model-2 across progress/speech, events=%+v", fm.events)
+	}
+}
+
+func setAgentRuntimeForTest(t *testing.T, st *store.Store, agentID, runtimeID string) {
+	t.Helper()
+	ag, err := st.GetAgent(context.Background(), agentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag.Runtime = runtimeID
+	if err := st.UpdateAgent(context.Background(), ag); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNodeIsolationFiltersRosterAndBlocksExplicitMention(t *testing.T) {
+	ctx := context.Background()
+	var promptMu sync.Mutex
+	var initPrompts []string
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, initPrompt, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			promptMu.Lock()
+			initPrompts = append(initPrompts, initPrompt)
+			promptMu.Unlock()
+		}
+		return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+	})
+	setAgentRuntimeForTest(t, st, "reviewer", "remote-only")
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "普通任务", "m-iso-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	promptMu.Lock()
+	gotPrompt := strings.Join(initPrompts, "\n")
+	promptMu.Unlock()
+	if strings.Contains(gotPrompt, "审查者（@reviewer") || !strings.Contains(gotPrompt, "执行者（@executor") {
+		t.Fatalf("roster was not filtered by node runtime availability: %s", gotPrompt)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@审查者 请检查", "m-iso-2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("expected explicit node-external mention not to start a run, got %d runs", len(runs))
+	}
+	if !fm.hasSystem("无法参与本 Thread") {
+		t.Fatalf("expected node isolation system message, events=%+v", fm.events)
+	}
+
+	if err := st.UpsertAgentRole(ctx, store.AgentRole{RoleID: "444444444444444444", AgentID: "reviewer", GuildID: "g-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "<@&444444444444444444> 请检查", "m-iso-3"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	runs, err = st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("expected node-external role mention not to start a run, got %d runs", len(runs))
+	}
+}
+
+func TestNodeIsolationRejectsHandoffOutsideNode(t *testing.T) {
+	ctx := context.Background()
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			return "请审查。\n```action\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"请检查\"}\n```", nil
+		}
+		return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+	})
+	setAgentRuntimeForTest(t, st, "reviewer", "remote-only")
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "实现功能", "m-iso-h1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].AgentID != "planner" {
+		t.Fatalf("expected only the planner run, got %+v", runs)
+	}
+	if !fm.hasSystem("不在当前执行节点") {
+		t.Fatalf("expected node-external handoff warning, events=%+v", fm.events)
+	}
+}
+
+func TestNodeIsolationDefaultAgentCannotBypassRuntimeFilter(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, reportHandler)
+	setAgentRuntimeForTest(t, st, "reviewer", "remote-only")
+	ch, err := st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.DefaultAgentID = "reviewer"
+	if err := st.UpdateChannel(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "默认路由任务", "m-iso-d1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	if got := latestRunAgentID(t, st, "th-1"); got != "planner" {
+		t.Fatalf("expected fallback to node-local planner instead of node-external default, got %s", got)
+	}
+}
+
+func startRemoteWorkerForSchedulerTest(t *testing.T, sched *Scheduler, localRT runtime.Runtime) {
+	t.Helper()
+	local := node.NewLocalNode(workspace.NewManager(t.TempDir()), map[string]runtime.Runtime{"mock": localRT})
+	mgr := node.NewManagerWithAuth(local, nil, "tok", nil, nil)
+	srv := httptest.NewServer(http.HandlerFunc(mgr.HandleWorkerWS))
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	workerRT := runtime.NewMockRuntime(reportHandler)
+	w, err := node.NewWorker(node.WorkerConfig{
+		HubURL:        wsURL,
+		Token:         "tok",
+		NodeID:        "worker-x",
+		WorkspaceRoot: filepath.Join(t.TempDir(), "worker-ws"),
+		Runtimes:      map[string]runtime.Runtime{"remote-mock": workerRT},
+	})
+	if err != nil {
+		srv.Close()
+		mgr.Shutdown()
+		t.Fatal(err)
+	}
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- w.Run(workerCtx) }()
+	t.Cleanup(func() {
+		workerCancel()
+		select {
+		case <-workerDone:
+		case <-time.After(3 * time.Second):
+		}
+		srv.Close()
+		mgr.Shutdown()
+		w.Shutdown()
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := mgr.Get("worker-x"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("remote worker did not come online")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	sched.SetNodeManager(mgr)
+}
+
+func TestNodeIsolationRemoteThreadRejectsLocalAgent(t *testing.T) {
+	ctx := context.Background()
+	st, sched, fm, mockRT := setupSchedulerTest(t, reportHandler)
+	startRemoteWorkerForSchedulerTest(t, sched, mockRT)
+
+	if err := st.CreateAgent(ctx, store.Agent{ID: "remote-agent", Name: "远端代理", Runtime: "remote-mock", Mode: "accept-edits", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateChannel(ctx, store.Channel{ID: "ch-remote", DiscordChannelID: "dc-remote", Name: "remote", DefaultAgentID: "remote-agent", NodeID: "worker-x", TurnBudget: 12}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, store.Thread{
+		ID:              "th-remote",
+		ChannelID:       "ch-remote",
+		DiscordThreadID: "dth-remote",
+		Title:           "remote task",
+		WorkspacePath:   t.TempDir(),
+		WorkspaceType:   "empty",
+		NodeID:          "worker-x",
+		Status:          "open",
+		TurnBudget:      12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-remote", "远端普通任务", "m-iso-r1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-remote")
+	if got := latestRunAgentID(t, st, "th-remote"); got != "remote-agent" {
+		t.Fatalf("expected remote default agent to run on worker-x, got %s", got)
+	}
+
+	runsBefore, err := st.ListRuns(ctx, "th-remote", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-remote", "@规划者 请接手", "m-iso-r2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-remote")
+	runsAfter, err := st.ListRuns(ctx, "th-remote", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runsAfter) != len(runsBefore) {
+		t.Fatalf("expected local agent mention not to start a remote-thread run, before=%d after=%d", len(runsBefore), len(runsAfter))
+	}
+	if !fm.hasSystem("无法参与本 Thread") {
+		t.Fatalf("expected node isolation system message, events=%+v", fm.events)
+	}
+}
+
+func TestNodeIsolationExplicitMentionDoesNotPreemptRunningTurn(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	st, sched, fm, _ := setupSchedulerTest(t, func(tCtx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			once.Do(func() { close(started) })
+			select {
+			case <-release:
+			case <-tCtx.Done():
+				return "", tCtx.Err()
+			}
+		}
+		return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+	})
+	setAgentRuntimeForTest(t, st, "reviewer", "remote-only")
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "开始任务", "m-iso-p1"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@审查者 请接手", "m-iso-p2"); err != nil {
+		t.Fatal(err)
+	}
+	if !fm.hasSystem("无法参与本 Thread") {
+		t.Fatalf("expected node isolation system message, events=%+v", fm.events)
+	}
+	if fm.hasSystem("已收到，本回合结束后优先处理") {
+		t.Fatalf("node-external mention must not be queued as a followup, events=%+v", fm.events)
+	}
+	close(release)
+	waitIdle(t, sched, "th-1")
+
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].AgentID != "planner" {
+		t.Fatalf("expected only the original planner run, got %+v", runs)
 	}
 }

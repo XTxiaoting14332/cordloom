@@ -241,6 +241,31 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 		return nil
 	}
 
+	enabledAgents, err := s.store.ListAgents(ctx, true)
+	if err != nil {
+		return err
+	}
+	routableAgents := s.dispatchableAgents(th.NodeID, enabledAgents)
+	explicitAgent := s.explicitTargetAgent(ctx, content, enabledAgents)
+	var targetAgent store.Agent
+	if explicitAgent.ID != "" {
+		if findAgentByID(explicitAgent.ID, routableAgents).ID == "" {
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("Agent「%s」不在当前执行节点 `%s` 的可用 Runtime 列表中，无法参与本 Thread。", explicitAgent.Name, node.NormalizeNodeID(th.NodeID)))
+			}
+			return nil
+		}
+		targetAgent = explicitAgent
+	} else {
+		targetAgent = findAgentByIDOrFirst(ch.DefaultAgentID, routableAgents)
+	}
+	if targetAgent.ID == "" {
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("当前执行节点 `%s` 没有可参与本 Thread 的已启用 Agent，请检查频道默认 Agent 与节点 Runtime 配置。", node.NormalizeNodeID(th.NodeID)))
+		}
+		return fmt.Errorf("no enabled agent available for channel %s on node %s", ch.ID, node.NormalizeNodeID(th.NodeID))
+	}
+
 	s.mu.Lock()
 	if s.shuttingDown {
 		s.mu.Unlock()
@@ -259,17 +284,6 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 	budget := s.effectiveTurnBudget(ctx, th, ch)
 	if th.Status == "waiting_human" || th.Status == "done" || th.Status == "stopped" || th.Status == "paused" || (budget > 0 && th.TurnsUsed >= budget) {
 		_ = s.store.ResetThreadTurns(ctx, threadID)
-	}
-
-	enabledAgents, err := s.store.ListAgents(ctx, true)
-	if err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	targetAgent := s.matchTargetAgent(ctx, content, enabledAgents, ch.DefaultAgentID)
-	if targetAgent.ID == "" {
-		s.mu.Unlock()
-		return fmt.Errorf("no enabled agent available for channel %s", ch.ID)
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -467,9 +481,10 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 	if err != nil {
 		return err
 	}
-	target := findAgentByID(peek.AgentID, enabledAgents)
+	routableAgents := s.dispatchableAgents(th.NodeID, enabledAgents)
+	target := findAgentByID(peek.AgentID, routableAgents)
 	if target.ID == "" {
-		target = findAgentByIDOrFirst(ch.DefaultAgentID, enabledAgents)
+		target = findAgentByIDOrFirst(ch.DefaultAgentID, routableAgents)
 	}
 	if target.ID == "" {
 		return fmt.Errorf("no enabled agent available for channel %s", ch.ID)
@@ -530,9 +545,9 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 
 	// Re-resolve the target from the authoritative run; agents may have changed
 	// between the pre-check and the atomic resolve.
-	target = findAgentByID(run.AgentID, enabledAgents)
+	target = findAgentByID(run.AgentID, routableAgents)
 	if target.ID == "" {
-		target = findAgentByIDOrFirst(ch.DefaultAgentID, enabledAgents)
+		target = findAgentByIDOrFirst(ch.DefaultAgentID, routableAgents)
 	}
 	if target.ID == "" {
 		// The guard is already lifted; leave the thread open so the next human
@@ -703,6 +718,41 @@ func (s *Scheduler) getOrCreateThreadLocked(threadID string) *threadCtrl {
 	return tc
 }
 
+func filterAgentsByRuntimeAvailability(enabled []store.Agent, hasRuntime func(string) bool) []store.Agent {
+	out := make([]store.Agent, 0, len(enabled))
+	for _, a := range enabled {
+		if a.Enabled && hasRuntime(a.Runtime) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (s *Scheduler) availableAgentsOnNode(nodeID string, enabled []store.Agent) ([]store.Agent, error) {
+	if nm := s.getNodeMgr(); nm != nil {
+		exec, err := nm.Get(nodeID)
+		if err != nil {
+			return nil, err
+		}
+		return filterAgentsByRuntimeAvailability(enabled, func(runtimeID string) bool {
+			_, ok := exec.Runtime(runtimeID)
+			return ok
+		}), nil
+	}
+	return filterAgentsByRuntimeAvailability(enabled, func(runtimeID string) bool {
+		_, ok := s.runtimes[runtimeID]
+		return ok
+	}), nil
+}
+
+func (s *Scheduler) dispatchableAgents(nodeID string, enabled []store.Agent) []store.Agent {
+	available, err := s.availableAgentsOnNode(nodeID, enabled)
+	if err != nil {
+		return enabled
+	}
+	return available
+}
+
 func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, agentID, nodeID string) error {
 	nid := node.NormalizeNodeID(nodeID)
 	for {
@@ -766,7 +816,8 @@ func (s *Scheduler) startPendingHumanFollowup(threadID string, seenID int64) {
 	if err != nil {
 		return
 	}
-	target, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, seenID)
+	routableAgents := s.dispatchableAgents(th.NodeID, enabledAgents)
+	target, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, routableAgents, seenID)
 	if !ok {
 		return
 	}
@@ -892,7 +943,8 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			seenID := tc.lastPromptMsgID
 			s.mu.Unlock()
 			if enabledAgents, listErr := s.store.ListAgents(ctx, true); listErr == nil {
-				if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, seenID); ok {
+				routableAgents := s.dispatchableAgents(th.NodeID, enabledAgents)
+				if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, routableAgents, seenID); ok {
 					_ = s.store.ResetThreadTurns(ctx, th.ID)
 					s.mu.Lock()
 					tc.consecutiveAgentID = ""
@@ -941,6 +993,7 @@ func (s *Scheduler) executeSingleTurn(
 
 	var rt runtime.Runtime
 	var ok bool
+	var runtimeLookup func(string) (runtime.Runtime, bool)
 	nodeID := strings.TrimSpace(th.NodeID)
 	if nm := s.getNodeMgr(); nm != nil {
 		if nodeID == "" {
@@ -957,10 +1010,14 @@ func (s *Scheduler) executeSingleTurn(
 			}
 			return turnOutcome{stop: true}
 		}
-		rt, ok = exec.Runtime(agent.Runtime)
+		runtimeLookup = exec.Runtime
 	} else {
-		rt, ok = s.runtimes[agent.Runtime]
+		runtimeLookup = func(name string) (runtime.Runtime, bool) {
+			r, exists := s.runtimes[name]
+			return r, exists
+		}
 	}
+	rt, ok = runtimeLookup(agent.Runtime)
 	if !ok {
 		if m := s.getMessenger(); m != nil {
 			dispNode := nodeID
@@ -972,11 +1029,16 @@ func (s *Scheduler) executeSingleTurn(
 		return turnOutcome{stop: true}
 	}
 
+	routableAgents := filterAgentsByRuntimeAvailability(enabledAgents, func(runtimeID string) bool {
+		_, exists := runtimeLookup(runtimeID)
+		return exists
+	})
+
 	memoryText := ""
 	if wsMgr := s.getWSMgr(); wsMgr != nil {
 		memoryText, _ = wsMgr.ReadChannelMemory(ch.ID, workspace.DefaultMemoryMax)
 	}
-	sysPrompt := prompt.AssembleSystemPrompt(agent, enabledAgents, ch.ChannelPrompt, memoryText)
+	sysPrompt := prompt.AssembleSystemPrompt(agent, routableAgents, ch.ChannelPrompt, memoryText)
 	pHash := prompt.ComputePromptHash(sysPrompt)
 
 	sess, sessErr := s.store.GetSession(ctx, agent.ID, th.ID)
@@ -1099,7 +1161,7 @@ func (s *Scheduler) executeSingleTurn(
 	})
 
 	// Check human preemption BEFORE parsing/repair so interruptions always win.
-	if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, maxSeenID); ok {
+	if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, routableAgents, maxSeenID); ok {
 		cleanText, _, _, _ := prompt.ParseAction(rawReply)
 		if m := s.getMessenger(); m != nil && strings.TrimSpace(cleanText) != "" {
 			_, _ = m.SendAgentSpeech(ctx, th, agent, cleanText, "↳ 收到人类新指示，已切换处理")
@@ -1116,7 +1178,7 @@ func (s *Scheduler) executeSingleTurn(
 	cleanText, act, badge, parsedOK := prompt.ParseAction(rawReply)
 	if !parsedOK {
 		// Trigger 1 repair turn
-		repairPrompt := prompt.BuildActionRepairPrompt(agent, enabledAgents)
+		repairPrompt := prompt.BuildActionRepairPrompt(agent, routableAgents)
 		repairReply, rSID, _, _, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true)
 		if rSID != "" {
 			runtimeSID = rSID
@@ -1126,7 +1188,7 @@ func (s *Scheduler) executeSingleTurn(
 			return s.handleTurnError(ctx, th, agent, triggerMsgID, true, rErr)
 		}
 		// Check preemption again after repair turn
-		if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, maxSeenID); ok {
+		if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, routableAgents, maxSeenID); ok {
 			if m := s.getMessenger(); m != nil && strings.TrimSpace(cleanText) != "" {
 				_, _ = m.SendAgentSpeech(ctx, th, agent, cleanText, "↳ 收到人类新指示，已切换处理")
 			}
@@ -1145,8 +1207,8 @@ func (s *Scheduler) executeSingleTurn(
 			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("Agent「%s」补回合后仍未输出合法动作块，已强制转交默认 Agent。", agent.Name))
 		}
 		_ = s.store.CompleteRun(ctx, runID, "done", "repair_failed", "", usageJSON, time.Now().Unix(), 0)
-		if ch.DefaultAgentID != "" && ch.DefaultAgentID != agent.ID {
-			return turnOutcome{nextAgentID: ch.DefaultAgentID}
+		if fallback := findAgentByIDOrFirst(ch.DefaultAgentID, routableAgents); fallback.ID != "" && fallback.ID != agent.ID {
+			return turnOutcome{nextAgentID: fallback.ID}
 		}
 		return turnOutcome{stop: true}
 	}
@@ -1164,7 +1226,7 @@ func (s *Scheduler) executeSingleTurn(
 	}
 	_ = s.store.CompleteRun(ctx, runID, "done", act.Action, "", usageJSON, time.Now().Unix(), 0)
 
-	if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, maxSeenID); ok {
+	if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, routableAgents, maxSeenID); ok {
 		_ = s.store.ResetThreadTurns(ctx, th.ID)
 		s.mu.Lock()
 		tc.consecutiveAgentID = ""
@@ -1188,21 +1250,25 @@ func (s *Scheduler) executeSingleTurn(
 		return turnOutcome{stop: true}
 
 	case "continue":
-		return s.routeSelfTurn(ctx, tc, th, ch, agent)
+		return s.routeSelfTurn(ctx, tc, th, ch, agent, routableAgents)
 
 	case "handoff":
-		target := findAgentByName(act.To, enabledAgents)
+		target := findAgentByName(act.To, routableAgents)
 		if target.ID == "" {
-			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("handoff 目标「%s」不存在或未启用，已转交默认 Agent。", act.To))
+			reason := "不存在或未启用"
+			if unavailable := findAgentByName(act.To, enabledAgents); unavailable.ID != "" {
+				reason = fmt.Sprintf("不在当前执行节点 `%s`", node.NormalizeNodeID(th.NodeID))
 			}
-			if ch.DefaultAgentID != "" && ch.DefaultAgentID != agent.ID {
-				return turnOutcome{nextAgentID: ch.DefaultAgentID}
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("handoff 目标「%s」%s，已转交默认 Agent。", act.To, reason))
+			}
+			if fallback := findAgentByIDOrFirst(ch.DefaultAgentID, routableAgents); fallback.ID != "" && fallback.ID != agent.ID {
+				return turnOutcome{nextAgentID: fallback.ID}
 			}
 			return turnOutcome{stop: true}
 		}
 		if target.ID == agent.ID {
-			return s.routeSelfTurn(ctx, tc, th, ch, agent)
+			return s.routeSelfTurn(ctx, tc, th, ch, agent, routableAgents)
 		}
 		s.mu.Lock()
 		tc.consecutiveAgentID = target.ID
@@ -1263,7 +1329,7 @@ func (s *Scheduler) buildHandoffGitNote(ctx context.Context, th store.Thread, _ 
 	return "[系统交棒附注 - 工作区变更现状]\n" + strings.Join(parts, "\n\n")
 }
 
-func (s *Scheduler) routeSelfTurn(ctx context.Context, tc *threadCtrl, th store.Thread, ch store.Channel, agent store.Agent) turnOutcome {
+func (s *Scheduler) routeSelfTurn(ctx context.Context, tc *threadCtrl, th store.Thread, ch store.Channel, agent store.Agent, routableAgents []store.Agent) turnOutcome {
 	s.mu.Lock()
 	if tc.consecutiveAgentID == agent.ID {
 		tc.consecutiveCount++
@@ -1278,19 +1344,19 @@ func (s *Scheduler) routeSelfTurn(ctx context.Context, tc *threadCtrl, th store.
 		if m := s.getMessenger(); m != nil {
 			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("Agent「%s」连续运行已达上限（%d 次），强制转交默认 Agent。", agent.Name, count))
 		}
-		if ch.DefaultAgentID != "" && ch.DefaultAgentID != agent.ID {
+		if fallback := findAgentByIDOrFirst(ch.DefaultAgentID, routableAgents); fallback.ID != "" && fallback.ID != agent.ID {
 			s.mu.Lock()
-			tc.consecutiveAgentID = ch.DefaultAgentID
+			tc.consecutiveAgentID = fallback.ID
 			tc.consecutiveCount = 1
 			s.mu.Unlock()
-			return turnOutcome{nextAgentID: ch.DefaultAgentID}
+			return turnOutcome{nextAgentID: fallback.ID}
 		}
 		return turnOutcome{stop: true}
 	}
 	return turnOutcome{nextAgentID: agent.ID}
 }
 
-func (s *Scheduler) checkHumanPreemption(ctx context.Context, th store.Thread, ch store.Channel, enabled []store.Agent, triggerMsgID int64) (store.Agent, int64, bool) {
+func (s *Scheduler) checkHumanPreemption(ctx context.Context, th store.Thread, ch store.Channel, enabled, routable []store.Agent, triggerMsgID int64) (store.Agent, int64, bool) {
 	afterID := triggerMsgID
 	if th.ResetSeq > afterID {
 		afterID = th.ResetSeq
@@ -1302,13 +1368,23 @@ func (s *Scheduler) checkHumanPreemption(ctx context.Context, th store.Thread, c
 
 	// Merge batch: pick last explicit mention (role <@&id> or @Name/@ID) across all queued human messages.
 	var picked store.Agent
+	hasDispatchableMessage := false
 	for _, msg := range msgs {
-		if m := s.explicitTargetAgent(ctx, msg.Content, enabled); m.ID != "" {
-			picked = m
+		explicit := s.explicitTargetAgent(ctx, msg.Content, enabled)
+		if explicit.ID == "" {
+			hasDispatchableMessage = true
+			continue
+		}
+		if target := findAgentByID(explicit.ID, routable); target.ID != "" {
+			picked = target
+			hasDispatchableMessage = true
 		}
 	}
+	if !hasDispatchableMessage {
+		return store.Agent{}, 0, false
+	}
 	if picked.ID == "" {
-		picked = findAgentByIDOrFirst(ch.DefaultAgentID, enabled)
+		picked = findAgentByIDOrFirst(ch.DefaultAgentID, routable)
 	}
 	return picked, msgs[len(msgs)-1].ID, picked.ID != ""
 }
