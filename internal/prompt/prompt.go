@@ -128,6 +128,10 @@ func BuildActionRepairPrompt(agent store.Agent, teammates []store.Agent) string 
 		"示例：\n```action\n{\"action\":\"ask\",\"summary\":\"等待人类进一步说明\"}\n```", handoffHint)
 }
 
+func BuildTurnIdentity(agent store.Agent) string {
+	return fmt.Sprintf("[系统: 你是「%s」（@%s）。职责：%s]", agent.Name, agent.ID, summarizeRole(agent.RolePrompt, 160))
+}
+
 func ComputePromptHash(systemPrompt string) string {
 	sum := sha256.Sum256([]byte(systemPrompt))
 	return hex.EncodeToString(sum[:])

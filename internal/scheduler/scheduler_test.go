@@ -1340,3 +1340,73 @@ func TestGitReportSkipsCommitsAlreadyInAgentReport(t *testing.T) {
 		t.Fatalf("expected uncovered new HEAD to send commit summary, got %d", got)
 	}
 }
+
+func TestTurnPromptsIncludeAgentIdentity(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	turnPrompts := map[string][]string{}
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, turnPrompt string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		turnPrompts[agent.ID] = append(turnPrompts[agent.ID], turnPrompt)
+		mu.Unlock()
+		if agent.ID == "planner" {
+			return "交给执行者。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"实现\"}\n```", nil
+		}
+		return reportAction("完成。"), nil
+	})
+	_ = st
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 开始", "m-id-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	if err := sched.HandleHumanMessage(ctx, "th-1", "再来一轮", "m-id-2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	mu.Lock()
+	defer mu.Unlock()
+	plannerPrompts := turnPrompts["planner"]
+	if len(plannerPrompts) < 2 {
+		t.Fatalf("expected rebuild and incremental planner prompts, got %d", len(plannerPrompts))
+	}
+	for i, p := range plannerPrompts {
+		if !strings.Contains(p, "[系统: 你是「规划者」（@planner）。职责：负责理解人类需求") {
+			t.Fatalf("planner prompt %d missing identity line: %s", i, p)
+		}
+	}
+	executorPrompts := turnPrompts["executor"]
+	if len(executorPrompts) == 0 || !strings.Contains(executorPrompts[0], "[系统: 你是「执行者」（@executor）。职责：负责按规划方案") {
+		t.Fatalf("executor prompt missing identity line: %+v", executorPrompts)
+	}
+}
+
+func TestRepairPromptIncludesAgentIdentity(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var repairPrompt string
+	_, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, turnPrompt string, _ func(runtime.Event)) (string, error) {
+		if strings.Contains(turnPrompt, "缺少合法动作块") {
+			mu.Lock()
+			repairPrompt = turnPrompt
+			mu.Unlock()
+			return reportAction("已补动作。"), nil
+		}
+		return "我先检查。", nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "检查一下", "m-id-repair"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(repairPrompt, "缺少合法动作块") {
+		t.Fatalf("expected repair prompt to be captured, got %q", repairPrompt)
+	}
+	if !strings.Contains(repairPrompt, "[系统: 你是「规划者」（@planner）。职责：负责理解人类需求") {
+		t.Fatalf("repair prompt missing identity line: %s", repairPrompt)
+	}
+}

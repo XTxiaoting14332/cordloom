@@ -109,6 +109,14 @@ for line in sys.stdin:
         result(mid, session_result(last_sid))
     elif m == "session/resume":
         dump({"session/resume": msg.get("params")})
+        if mode == "resume-fail":
+            send({"jsonrpc": "2.0", "id": mid,
+                  "error": {"code": -32601, "message": "resume unsupported"}})
+        else:
+            last_sid = (msg.get("params") or {}).get("sessionId")
+            result(mid, session_result(last_sid))
+    elif m == "session/load":
+        dump({"session/load": msg.get("params")})
         last_sid = (msg.get("params") or {}).get("sessionId")
         result(mid, session_result(last_sid))
     elif m == "session/set_mode":
@@ -274,6 +282,70 @@ func TestKimiACPSessionConfigAndTwoTurns(t *testing.T) {
 	if err != nil || reply2 != "pong-3" {
 		t.Fatalf("turn2: reply=%q err=%v", reply2, err)
 	}
+}
+
+func TestACPRuntimeResumeAndLoadSendSystemPromptMeta(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakeKimi(t)
+
+	assertMeta := func(t *testing.T, dump, method string) {
+		t.Helper()
+		for _, r := range kimiDumpRecords(t, dump) {
+			params, ok := r[method].(map[string]any)
+			if !ok {
+				continue
+			}
+			meta, _ := params["_meta"].(map[string]any)
+			sp, _ := meta["systemPrompt"].(map[string]any)
+			if sp["append"] != "identity prompt" {
+				t.Fatalf("%s systemPrompt.append = %v, params=%v", method, sp["append"], params)
+			}
+			return
+		}
+		t.Fatalf("missing %s record in dump %s", method, dump)
+	}
+
+	t.Run("resume", func(t *testing.T) {
+		dump := filepath.Join(t.TempDir(), "kimi.jsonl")
+		t.Setenv("FAKE_KIMI_DUMP", dump)
+		rt := NewACPRuntime(kimiTestOptions(script, dump, nil))
+		t.Cleanup(rt.Shutdown)
+		rt2 := NewACPRuntime(kimiTestOptions(script, dump, nil))
+		t.Cleanup(rt2.Shutdown)
+
+		agent := store.Agent{ID: "k", Name: "Kimi"}
+		th := store.Thread{ID: "th-resume-meta", WorkspacePath: ws}
+		sid, err := rt.EnsureSession(ctx, agent, th, "identity prompt")
+		if err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		if _, err := rt2.ResumeSession(ctx, sid, agent, th, "identity prompt"); err != nil {
+			t.Fatalf("resume: %v", err)
+		}
+		assertMeta(t, dump, "session/resume")
+	})
+
+	t.Run("load fallback", func(t *testing.T) {
+		t.Setenv("FAKE_KIMI_MODE", "resume-fail")
+		dump := filepath.Join(t.TempDir(), "kimi.jsonl")
+		t.Setenv("FAKE_KIMI_DUMP", dump)
+		rt := NewACPRuntime(kimiTestOptions(script, dump, nil))
+		t.Cleanup(rt.Shutdown)
+		rt2 := NewACPRuntime(kimiTestOptions(script, dump, nil))
+		t.Cleanup(rt2.Shutdown)
+
+		agent := store.Agent{ID: "k", Name: "Kimi"}
+		th := store.Thread{ID: "th-load-meta", WorkspacePath: ws}
+		sid, err := rt.EnsureSession(ctx, agent, th, "identity prompt")
+		if err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		if _, err := rt2.ResumeSession(ctx, sid, agent, th, "identity prompt"); err != nil {
+			t.Fatalf("resume: %v", err)
+		}
+		assertMeta(t, dump, "session/load")
+	})
 }
 
 // PrefixInitPrompt prepends initPrompt to the first session/prompt only,

@@ -1116,9 +1116,11 @@ func (s *Scheduler) executeSingleTurn(
 		turnPrompt = incText
 	}
 	agent = agentForDisplay(rt, runtimeSID, agent)
+	identityPrefix := prompt.BuildTurnIdentity(agent)
 	if strings.TrimSpace(handoffNote) != "" {
-		turnPrompt = handoffNote + "\n\n" + turnPrompt
+		identityPrefix += "\n\n" + handoffNote
 	}
+	turnPrompt = identityPrefix + "\n\n" + turnPrompt
 	s.mu.Lock()
 	if maxSeenID > tc.lastPromptMsgID {
 		tc.lastPromptMsgID = maxSeenID
@@ -1178,7 +1180,7 @@ func (s *Scheduler) executeSingleTurn(
 	cleanText, act, badge, parsedOK := prompt.ParseAction(rawReply)
 	if !parsedOK {
 		// Trigger 1 repair turn
-		repairPrompt := prompt.BuildActionRepairPrompt(agent, routableAgents)
+		repairPrompt := prompt.BuildTurnIdentity(agent) + "\n\n" + prompt.BuildActionRepairPrompt(agent, routableAgents)
 		repairReply, rSID, _, _, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true)
 		if rSID != "" {
 			runtimeSID = rSID

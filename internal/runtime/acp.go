@@ -22,9 +22,9 @@ import (
 )
 
 type ACPOptions struct {
-	Command         string // defaults to "agy"
-	Args            []string
-	ModeMap         map[string]string // optional logical mode ("plan"|"accept-edits"|"auto") -> ACP mode/config value
+	Command string // defaults to "agy"
+	Args    []string
+	ModeMap map[string]string // optional logical mode ("plan"|"accept-edits"|"auto") -> ACP mode/config value
 	// ThinkingConfigID is the ACP configOptions id used for effort ("thought_level" for agy/devin/opencode, "thinking" for kimi).
 	ThinkingConfigID string
 	// PrefixInitPrompt delivers initPrompt by prepending it to the first
@@ -144,6 +144,17 @@ func (a *ACPRuntime) approvalTimeout() time.Duration {
 	return 5 * time.Minute
 }
 
+func acpSystemPromptMeta(initPrompt string) map[string]any {
+	if strings.TrimSpace(initPrompt) == "" {
+		return nil
+	}
+	return map[string]any{
+		"systemPrompt": map[string]any{
+			"append": initPrompt,
+		},
+	}
+}
+
 func (a *ACPRuntime) EnsureSession(ctx context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
 	proc, err := a.spawnProc(ctx, thread.WorkspacePath)
 	if err != nil {
@@ -154,12 +165,8 @@ func (a *ACPRuntime) EnsureSession(ctx context.Context, agent store.Agent, threa
 		"cwd":        thread.WorkspacePath,
 		"mcpServers": []any{},
 	}
-	if strings.TrimSpace(initPrompt) != "" {
-		params["_meta"] = map[string]any{
-			"systemPrompt": map[string]any{
-				"append": initPrompt,
-			},
-		}
+	if meta := acpSystemPromptMeta(initPrompt); meta != nil {
+		params["_meta"] = meta
 	}
 	resp, err := proc.call(ctx, "session/new", params)
 	if err != nil {
@@ -227,6 +234,9 @@ func (a *ACPRuntime) ResumeSession(ctx context.Context, sessionID string, agent 
 		"sessionId":  sessionID,
 		"cwd":        thread.WorkspacePath,
 		"mcpServers": []any{},
+	}
+	if meta := acpSystemPromptMeta(initPrompt); meta != nil {
+		params["_meta"] = meta
 	}
 	resp, rerr := proc.call(ctx, "session/resume", params)
 	if rerr != nil {
