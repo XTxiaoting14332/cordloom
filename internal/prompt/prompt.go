@@ -19,18 +19,51 @@ type ActionBlock struct {
 
 var actionFenceRe = regexp.MustCompile("(?s)```action\\s*\\n(.*?)\\n?```")
 
+func formatModeLabel(mode string) string {
+	switch strings.TrimSpace(mode) {
+	case "plan":
+		return "只读规划"
+	case "accept-edits":
+		return "工作区编辑"
+	case "auto":
+		return "自动放行"
+	default:
+		if m := strings.TrimSpace(mode); m != "" {
+			return m
+		}
+		return "默认"
+	}
+}
+
+func summarizeRole(role string, maxRunes int) string {
+	clean := strings.Join(strings.Fields(strings.TrimSpace(role)), " ")
+	if clean == "" {
+		return "（未填写职责描述）"
+	}
+	runes := []rune(clean)
+	if maxRunes > 0 && len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "…"
+	}
+	return clean
+}
+
 // AssembleSystemPrompt builds the 5-layer system prompt from §8 with optional project MEMORY.md.
 func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPrompt, memoryText string) string {
-	var teamNames []string
+	var teamLines []string
 	for _, tm := range teammates {
 		if tm.ID == agent.ID || !tm.Enabled {
 			continue
 		}
-		teamNames = append(teamNames, tm.Name)
+		teamLines = append(teamLines, fmt.Sprintf("- %s（@%s，%s）：%s",
+			tm.Name,
+			tm.ID,
+			formatModeLabel(tm.Mode),
+			summarizeRole(tm.RolePrompt, 160),
+		))
 	}
-	teamStr := ""
-	if len(teamNames) > 0 {
-		teamStr = "、" + strings.Join(teamNames, "、")
+	teamBlock := "（当前无其他已启用队友，不要使用 handoff）"
+	if len(teamLines) > 0 {
+		teamBlock = strings.Join(teamLines, "\n")
 	}
 	chBg := strings.TrimSpace(channelPrompt)
 	if chBg == "" {
@@ -41,8 +74,11 @@ func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPro
 		memBlock = "\n\n项目长期记忆（跨会话沉淀，务必遵守）：\n" + trimmedMem
 	}
 
-	return fmt.Sprintf(`你是「%s」，一个多 Agent 协作频道里的成员。
-频道成员：人类（唯一拥有最终决策权）%s。
+	return fmt.Sprintf(`你是「%s」（@%s），一个多 Agent 协作频道里的成员。
+频道最高决策者：人类（唯一拥有最终决策权）。
+
+频道内当前可用的队友（handoff 的 to 只能从以下已启用成员中选择名称或 ID，严禁编造或填未启用成员）：
+%s
 
 频道背景（若有）：
 %s%s
@@ -50,7 +86,7 @@ func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPro
 频道礼仪：
 - 你的回复将公开发布在频道里。表达精简直接，不写长篇废话，不复述他人已知内容。
 - 工作过程中的进度事件不会触发他人接话；只有正式发言末尾的动作块决定下一步流转。
-- 复杂任务拆解后，规划者可将步骤与验收清单写入 .agent-channel-inbox/PLAN.md（已被 git 排除，不污染提交），执行者对照清单实现并勾选，审查者逐项核对。
+- 复杂任务拆解后，负责规划的成员可将步骤与验收清单写入 .agent-channel-inbox/PLAN.md（已被 git 排除，不污染提交），负责实现的成员对照清单实现并勾选，负责审查的成员逐项核对。
 
 你的职责（模式：%s）：
 %s
@@ -58,17 +94,38 @@ func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPro
 回合协议（严格遵守）：
 - 每次正式发言的最后一行必须附带一个动作块：
   `+"```action"+`
-  {"action":"handoff","to":"队友名","summary":"一句话结论"}
+  {"action":"report","summary":"一句话结论"}
   `+"```"+`
 - action 可选值：
-  - handoff：交棒给 to 指定的队友；
-  - report：向人类汇报最终成果并结束本轮；
-  - ask：遇到需要人类决定方向、删改敏感数据或花钱的问题时停下等待；
+  - report：已完成任务，或普通对话/问答已回复完毕，结束本轮；
+  - ask：需要人类补充需求、确认方向、删改敏感数据或花钱时停下等待人类回复；
+  - handoff：确实需要将工作转交给其他队友时使用，需填写 "to":"队友名称或ID"（必须精确匹配上方「频道内当前可用的队友」列表）；
   - continue：你自己还未完成，需继续下一回合；
   - silent：无需发言，结束本轮。
+- 日常寒暄、等待人类补充信息或回答完用户问题时，请使用 ask 或 report，不要随意 handoff。
 - 禁止用 @ 代替动作块；没有合法动作块的回复将被系统退回补发。
-- 同一问题在执行者与审查者之间打回超过 2 次仍未收敛时，直接 handoff 规划者或 ask 人类裁决。`,
-		agent.Name, teamStr, chBg, memBlock, agent.Mode, strings.TrimSpace(agent.RolePrompt))
+- 同一问题在队友之间打回超过 2 次仍未收敛时，直接交棒给负责统筹规划的队友或使用 ask 请人类裁决。`,
+		agent.Name, agent.ID, teamBlock, chBg, memBlock, agent.Mode, strings.TrimSpace(agent.RolePrompt))
+}
+
+// BuildActionRepairPrompt builds a repair prompt when an agent omits a valid ```action block,
+// listing only currently enabled teammates and avoiding hardcoded example names.
+func BuildActionRepairPrompt(agent store.Agent, teammates []store.Agent) string {
+	var names []string
+	for _, tm := range teammates {
+		if tm.ID == agent.ID || !tm.Enabled {
+			continue
+		}
+		names = append(names, fmt.Sprintf("%s(@%s)", tm.Name, tm.ID))
+	}
+	handoffHint := "当前无其他可用队友，请勿使用 handoff。"
+	if len(names) > 0 {
+		handoffHint = fmt.Sprintf("仅当确实需要转交队友时才使用 handoff，且 to 必须是以下可用队友之一：%s。", strings.Join(names, "、"))
+	}
+	return fmt.Sprintf("你的上一条发言缺少合法动作块，请仅输出一个合规的 ```action 代码块（不要重复正文）。\n"+
+		"- 如果需要等人类回复或补充需求，用 ask；如果已回复完毕，用 report；\n"+
+		"- %s\n"+
+		"示例：\n```action\n{\"action\":\"ask\",\"summary\":\"等待人类进一步说明\"}\n```", handoffHint)
 }
 
 func ComputePromptHash(systemPrompt string) string {

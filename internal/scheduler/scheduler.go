@@ -990,7 +990,7 @@ func (s *Scheduler) executeSingleTurn(
 	cleanText, act, badge, parsedOK := prompt.ParseAction(rawReply)
 	if !parsedOK {
 		// Trigger 1 repair turn
-		repairPrompt := "你的上一条发言缺少合法动作块，请仅输出一个合规的 ```action 代码块，例如：\n```action\n{\"action\":\"handoff\",\"to\":\"规划者\",\"summary\":\"补充动作\"}\n```"
+		repairPrompt := prompt.BuildActionRepairPrompt(agent, enabledAgents)
 		repairReply, rSID, _, _, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true)
 		if rSID != "" {
 			runtimeSID = rSID
@@ -1015,7 +1015,7 @@ func (s *Scheduler) executeSingleTurn(
 
 	if !parsedOK {
 		if m := s.getMessenger(); m != nil {
-			_, _ = m.SendAgentSpeech(ctx, th, agent, cleanText, "↳ 动作块缺失，转交默认规划者")
+			_, _ = m.SendAgentSpeech(ctx, th, agent, cleanText, "↳ 动作块缺失，转交默认 Agent")
 			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("Agent「%s」补回合后仍未输出合法动作块，已强制转交默认 Agent。", agent.Name))
 		}
 		_ = s.store.CompleteRun(ctx, runID, "done", "repair_failed", "", usageJSON, time.Now().Unix(), 0)
