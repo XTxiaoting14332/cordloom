@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Page } from './api'
-import type { OverviewResponse, Thread } from './types'
+import type { OverviewResponse, Run, Thread } from './types'
 import App from './App'
 
 vi.mock('./api', () => ({
@@ -109,6 +109,7 @@ function isSpinning(btn: HTMLElement) {
 }
 
 beforeEach(() => {
+  window.location.hash = ''
   vi.clearAllMocks()
   vi.useFakeTimers()
   gate = Promise.resolve()
@@ -127,6 +128,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  window.location.hash = ''
   cleanup()
   vi.useRealTimers()
 })
@@ -338,5 +340,37 @@ describe('App global refresh ordering', () => {
     })
     expect(screen.getAllByText('THREAD-V2-OLD').length).toBeGreaterThan(0)
     expect(screen.queryAllByText('THREAD-V1-OLD')).toHaveLength(0)
+  })
+})
+
+describe('App hash routing', () => {
+  it('opens the focused run log for #runs deep links', async () => {
+    const thread = makeThread('th-deep', 'THREAD-DEEP')
+    const run: Run = {
+      id: 'run-deep',
+      thread_id: 'th-deep',
+      agent_id: 'executor',
+      trigger_msg_id: 0,
+      is_repair: false,
+      status: 'succeeded',
+      action: '',
+      error_msg: '',
+      started_at: 200,
+      ended_at: 201,
+      duration_ms: 1000,
+      token_usage: '',
+      log_path: '',
+    }
+    mockApi.threads.mockResolvedValue({ items: [thread], hasMore: false, nextCursor: '' })
+    mockApi.runs.mockResolvedValue({ items: [run], hasMore: false, nextCursor: '' })
+    mockApi.runLog.mockResolvedValue({ log: 'LOG-DEEP' })
+    window.location.hash = '#runs/th-deep/run-deep'
+
+    render(<App />)
+    for (let i = 0; i < 8; i++) await flush()
+
+    expect(screen.getByText('LOG-DEEP')).toBeTruthy()
+    expect(mockApi.runLog).toHaveBeenCalledWith('run-deep', 300, expect.anything())
+    expect(screen.getByRole('button', { name: '收起日志' })).toBeTruthy()
   })
 })

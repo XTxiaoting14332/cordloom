@@ -105,9 +105,14 @@ interface Props {
   selectedThreadId: string
   activeSubTab: WorkbenchSubTab
   toastFn?: ComponentProps<typeof WorkbenchView>['toast']
+  focusRunId?: string
+  onFocusRunHandled?: () => void
 }
 
-function renderView({ threads, selectedThreadId, activeSubTab, toastFn }: Props) {
+const noop = () => {}
+const noopAsync = async () => {}
+
+function renderView({ threads, selectedThreadId, activeSubTab, toastFn, focusRunId, onFocusRunHandled }: Props) {
   return (
     <WorkbenchView
       threads={threads}
@@ -120,13 +125,15 @@ function renderView({ threads, selectedThreadId, activeSubTab, toastFn }: Props)
       threadFilter="all"
       threadsHasMore={false}
       threadsLoadingMore={false}
-      onChangeFilter={() => {}}
-      onSelectThread={() => {}}
-      onChangeSubTab={() => {}}
-      onRefresh={async () => {}}
-      onLoadMoreThreads={() => {}}
-      onThreadRemoved={() => {}}
-      toast={toastFn ?? (() => {})}
+      onChangeFilter={noop}
+      onSelectThread={noop}
+      onChangeSubTab={noop}
+      onRefresh={noopAsync}
+      onLoadMoreThreads={noop}
+      onThreadRemoved={noop}
+      focusRunId={focusRunId}
+      onFocusRunHandled={onFocusRunHandled}
+      toast={toastFn ?? noop}
     />
   )
 }
@@ -288,6 +295,39 @@ describe('WorkbenchView async races', () => {
 
     expect(screen.queryByText('LOG-A')).toBeNull()
     expect(screen.getByText('LOG-B')).toBeTruthy()
+  })
+
+  it('opens a focused run log once and clears the focus request', async () => {
+    const run = makeRun2('run-deep')
+    mockApi.runs.mockResolvedValue({ items: [run], hasMore: false, nextCursor: '' })
+    mockApi.runLog.mockResolvedValue({ log: 'LOG-DEEP' })
+    const handled = vi.fn()
+
+    const { rerender } = render(renderView({
+      threads,
+      selectedThreadId: 'th-a',
+      activeSubTab: 'runs',
+      focusRunId: 'run-deep',
+      onFocusRunHandled: handled,
+    }))
+
+    await screen.findByText('LOG-DEEP')
+    expect(mockApi.runLog).toHaveBeenCalledWith('run-deep', 300, expect.anything())
+    expect(handled).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('button', { name: '收起日志' })).toBeTruthy()
+
+    rerender(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs', onFocusRunHandled: handled }))
+    fireEvent.click(await screen.findByRole('button', { name: '收起日志' }))
+    expect(screen.queryByText('LOG-DEEP')).toBeNull()
+    rerender(renderView({
+      threads,
+      selectedThreadId: 'th-a',
+      activeSubTab: 'runs',
+      focusRunId: 'run-deep',
+      onFocusRunHandled: handled,
+    }))
+    await screen.findByText('LOG-DEEP')
+    expect(mockApi.runLog).toHaveBeenCalledTimes(2)
   })
 
   it('ignores a stale diff response after switching threads', async () => {

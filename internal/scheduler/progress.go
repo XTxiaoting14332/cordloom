@@ -5,7 +5,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
@@ -15,9 +14,6 @@ const (
 	progressTickInterval   = 5 * time.Second
 	progressEditInterval   = 2 * time.Second
 	progressMaxRunes       = 1800
-	progressMaxSnippet     = 240
-	progressMaxToolHistory = 4
-	progressMaxToolOutput  = 240
 	progressStallThreshold = 2 * time.Minute
 )
 
@@ -29,24 +25,13 @@ const (
 	statusTimedOut = "⏱️ 已超时，正在结束"
 )
 
-type toolTraceItem struct {
-	base      string
-	label     string
-	startedAt time.Time
-	endedAt   time.Time
-}
-
 type turnProgress struct {
 	sched  *Scheduler
 	thread store.Thread
 	agent  store.Agent
-	name   string
 
 	mu           sync.Mutex
 	msgID        string
-	snippet      string
-	toolOutput   string
-	toolHistory  []toolTraceItem
 	lastKind     string
 	lastEvent    string
 	start        time.Time
@@ -67,7 +52,6 @@ func newTurnProgress(s *Scheduler, tc *threadCtrl, th store.Thread, agent store.
 		sched:        s,
 		thread:       th,
 		agent:        agent,
-		name:         agent.Name,
 		start:        now,
 		lastActivity: now,
 		stopCh:       make(chan struct{}),
@@ -90,70 +74,15 @@ func splitToolStatus(label string) (base, status string) {
 	return s, ""
 }
 
-func compactToolOutputTail(raw string) string {
-	raw = strings.ReplaceAll(raw, "\r\n", "\n")
-	raw = strings.ReplaceAll(raw, "```", "` ` `")
-	var lines []string
-	for _, ln := range strings.Split(raw, "\n") {
-		if t := strings.TrimRight(ln, " \t"); strings.TrimSpace(t) != "" {
-			lines = append(lines, t)
-		}
-	}
-	if len(lines) == 0 {
-		return ""
-	}
-	if len(lines) > 4 {
-		lines = lines[len(lines)-4:]
-	}
-	joined := strings.Join(lines, "\n")
-	if r := []rune(joined); len(r) > progressMaxToolOutput {
-		joined = "…" + string(r[len(r)-(progressMaxToolOutput-1):])
-	}
-	return joined
-}
-
 func (p *turnProgress) onEvent(ev runtime.Event) {
 	now := time.Now()
 	p.mu.Lock()
 	p.lastActivity = now
 	switch ev.Kind {
 	case "text":
-		p.snippet += ev.Text
-		if utf8.RuneCountInString(p.snippet) > progressMaxSnippet {
-			r := []rune(p.snippet)
-			p.snippet = "..." + string(r[len(r)-progressMaxSnippet:])
-		}
+		p.lastKind, p.lastEvent = "text", ""
 	case "tool":
 		p.lastKind, p.lastEvent = "tool", ev.Text
-		base, status := splitToolStatus(ev.Text)
-		isDone := status == "completed" || status == "failed" || status == "error" || status == "cancelled"
-		if n := len(p.toolHistory); n > 0 && p.toolHistory[n-1].base == base {
-			p.toolHistory[n-1].label = strings.TrimSpace(ev.Text)
-			if isDone && p.toolHistory[n-1].endedAt.IsZero() {
-				p.toolHistory[n-1].endedAt = now
-			}
-		} else {
-			if n > 0 && p.toolHistory[n-1].endedAt.IsZero() {
-				p.toolHistory[n-1].endedAt = now
-			}
-			item := toolTraceItem{
-				base:      base,
-				label:     strings.TrimSpace(ev.Text),
-				startedAt: now,
-			}
-			if isDone {
-				item.endedAt = now
-			}
-			p.toolHistory = append(p.toolHistory, item)
-			if len(p.toolHistory) > progressMaxToolHistory {
-				p.toolHistory = p.toolHistory[len(p.toolHistory)-progressMaxToolHistory:]
-			}
-			p.toolOutput = ""
-		}
-	case "tool_output":
-		if tail := compactToolOutputTail(ev.Text); tail != "" {
-			p.toolOutput = tail
-		}
 	case "plan":
 		p.lastKind, p.lastEvent = "plan", ev.Text
 	case "notice":
@@ -164,17 +93,6 @@ func (p *turnProgress) onEvent(ev runtime.Event) {
 	if need {
 		p.render(false)
 	}
-}
-
-func (p *turnProgress) setWaiting(waiting bool) {
-	p.mu.Lock()
-	if waiting {
-		p.lastKind = "waiting"
-		p.lastEvent = ""
-	}
-	p.lastActivity = time.Now()
-	p.mu.Unlock()
-	p.render(false)
 }
 
 func (p *turnProgress) tick() {
@@ -190,6 +108,18 @@ func (p *turnProgress) tick() {
 	}
 }
 
+func compactProgressLabel(raw string, maxRunes int) string {
+	joined := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	joined = strings.ReplaceAll(joined, "`", "'")
+	if maxRunes <= 0 {
+		maxRunes = 72
+	}
+	if r := []rune(joined); len(r) > maxRunes {
+		return string(r[:maxRunes-1]) + "…"
+	}
+	return joined
+}
+
 func (p *turnProgress) statusLine() string {
 	s := p.sched
 	p.mu.Lock()
@@ -198,10 +128,7 @@ func (p *turnProgress) statusLine() string {
 	start := p.start
 	lastActivity := p.lastActivity
 	running := p.running
-	snippet := p.snippet
-	toolOut := p.toolOutput
-	history := make([]toolTraceItem, len(p.toolHistory))
-	copy(history, p.toolHistory)
+	runLogURL := p.runLogURL
 	waiting := false
 	s.mu.Lock()
 	if tc := s.threads[p.thread.ID]; tc != nil {
@@ -218,72 +145,47 @@ func (p *turnProgress) statusLine() string {
 	case !running:
 		return ""
 	case waiting || kind == "waiting":
-		return statusWaiting + " " + suffix
+		line = statusWaiting + " " + suffix
 	case kind == "tool":
-		ev := strings.TrimSpace(event)
-		if ev != "" {
-			line = statusTool + " `" + ev + "` " + suffix
-		} else {
-			line = statusTool + " " + suffix
+		base, status := splitToolStatus(event)
+		label := compactProgressLabel(base, 72)
+		if label == "" {
+			label = compactProgressLabel(event, 72)
 		}
+		switch status {
+		case "failed", "error", "cancelled":
+			line = "⚠️ 工具执行失败"
+		default:
+			line = statusTool
+		}
+		if label != "" {
+			line += " `" + label + "`"
+		}
+		line += " " + suffix
 		if idle := now.Sub(lastActivity).Round(time.Second); idle >= progressStallThreshold {
 			line += "\n⚠️ 已连续 " + idle.String() + " 无新输出，疑似卡住（可发 `!stop` 中断）"
 		}
 	case kind == "plan":
-		ev := strings.TrimSpace(event)
-		if ev != "" {
-			line = statusPlan + " `" + ev + "` " + suffix
+		if label := compactProgressLabel(event, 72); label != "" {
+			line = statusPlan + " `" + label + "` " + suffix
 		} else {
 			line = statusPlan + " " + suffix
 		}
 	case kind == "notice":
-		line = "ℹ️ " + strings.TrimSpace(event) + " " + suffix
-	case kind == "text" || strings.TrimSpace(snippet) != "":
+		line = "ℹ️ " + compactProgressLabel(event, 96) + " " + suffix
+	case kind == "text":
 		line = "✍️ 正在输出 " + suffix
 	default:
 		line = statusThinking + "…" + suffix
 	}
 
-	var sections []string
-	sections = append(sections, line)
-
-	// Show recent tool steps (up to last 3 prior steps) so user can trace what already ran.
-	if len(history) > 1 {
-		var traceLines []string
-		for _, item := range history[:len(history)-1] {
-			dur := item.endedAt.Sub(item.startedAt).Round(time.Second)
-			if item.endedAt.IsZero() || dur < 0 {
-				dur = 0
-			}
-			traceLines = append(traceLines, "▸ `"+item.label+"` ("+dur.String()+")")
-		}
-		sections = append(sections, strings.Join(traceLines, "\n"))
+	if runLogURL != "" {
+		line += "\n[查看运行日志 ↗](" + runLogURL + ")"
 	}
-
-	if toolOut != "" {
-		sections = append(sections, "```text\n"+toolOut+"\n```")
-	}
-
-	out := strings.Join(sections, "\n")
-	if strings.TrimSpace(snippet) != "" {
-		if m := maxInt(progressMaxRunes-utf8.RuneCountInString(out)-1, 0); m > 0 {
-			if r := []rune(snippet); len(r) > m {
-				return out + "\n" + string(r[len(r)-m:])
-			}
-			return out + "\n" + snippet
-		}
-	}
-	if r := []rune(out); len(r) > progressMaxRunes {
+	if r := []rune(line); len(r) > progressMaxRunes {
 		return string(r[:progressMaxRunes-1]) + "…"
 	}
-	return out
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
+	return line
 }
 
 func (p *turnProgress) render(force bool) {

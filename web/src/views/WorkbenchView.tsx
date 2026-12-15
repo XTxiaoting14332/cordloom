@@ -65,6 +65,8 @@ interface WorkbenchViewProps {
   onRefresh: () => Promise<void>
   onLoadMoreThreads: () => void
   onThreadRemoved: (id: string) => void
+  focusRunId?: string
+  onFocusRunHandled?: () => void
   toast: (msg: string, type?: ToastType) => void
 }
 
@@ -140,6 +142,8 @@ export function WorkbenchView({
   onRefresh,
   onLoadMoreThreads,
   onThreadRemoved,
+  focusRunId,
+  onFocusRunHandled,
   toast,
 }: WorkbenchViewProps) {
   const [search, setSearch] = useState('')
@@ -505,28 +509,42 @@ export function WorkbenchView({
     return () => clearInterval(timer)
   }, [openLogRunId, threadRuns, logGuard])
 
+  const openRunLog = useCallback(
+    async (runId: string) => {
+      setOpenLogRunId(runId)
+      setRunLogLoading(true)
+      const req = logGuard.begin()
+      try {
+        const res = await api.runLog(runId, 300, { signal: req.signal })
+        if (req.isCurrent() && openLogRunIdRef.current === runId) {
+          setRunLogText(res.log || '(暂无日志输出)')
+        }
+      } catch (err) {
+        if (req.isCurrent() && openLogRunIdRef.current === runId) {
+          setRunLogText(err instanceof Error ? `读取日志失败: ${err.message}` : '读取日志失败')
+        }
+      } finally {
+        if (req.isCurrent()) setRunLogLoading(false)
+      }
+    },
+    [logGuard],
+  )
+
   async function toggleRunLog(runId: string) {
     if (openLogRunId === runId) {
       setOpenLogRunId('')
       setRunLogText('')
       return
     }
-    setOpenLogRunId(runId)
-    setRunLogLoading(true)
-    const req = logGuard.begin()
-    try {
-      const res = await api.runLog(runId, 300, { signal: req.signal })
-      if (req.isCurrent() && openLogRunIdRef.current === runId) {
-        setRunLogText(res.log || '(暂无日志输出)')
-      }
-    } catch (err) {
-      if (req.isCurrent() && openLogRunIdRef.current === runId) {
-        setRunLogText(err instanceof Error ? `读取日志失败: ${err.message}` : '读取日志失败')
-      }
-    } finally {
-      if (req.isCurrent()) setRunLogLoading(false)
-    }
+    await openRunLog(runId)
   }
+
+  useEffect(() => {
+    if (!focusRunId || activeSubTab !== 'runs') return
+    if (!selectedThread || selectedThread.id !== selectedThreadId) return
+    void openRunLog(focusRunId)
+    onFocusRunHandled?.()
+  }, [focusRunId, activeSubTab, selectedThread?.id, selectedThreadId, onFocusRunHandled, openRunLog])
 
   async function handleSendMessage(e: FormEvent) {
     e.preventDefault()

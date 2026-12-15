@@ -21,6 +21,7 @@ export default function App() {
   const [selectedThreadId, setSelectedThreadId] = useState('')
   const [workbenchSubTab, setWorkbenchSubTab] = useState<WorkbenchSubTab>('messages')
   const [threadFilter, setThreadFilter] = useState<ThreadFilter>('all')
+  const [focusRunId, setFocusRunId] = useState('')
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null)
   const [runtimes, setRuntimes] = useState<RuntimeInfo[]>([])
@@ -155,6 +156,8 @@ export default function App() {
     }
   }, [threadsPage])
 
+  const clearFocusRunId = useCallback(() => setFocusRunId(''), [])
+
   const removeThread = useCallback((id: string) => {
     deletedThreadIdsRef.current.add(id)
     setThreadsPage((prev) => ({
@@ -179,9 +182,22 @@ export default function App() {
     if (location.hash.startsWith('#diff/')) {
       const tid = decodeURIComponent(location.hash.slice('#diff/'.length))
       if (tid) {
+        setFocusRunId('')
         setTab('workbench')
         setSelectedThreadId(tid)
         setWorkbenchSubTab('diff')
+      }
+      return
+    }
+    if (location.hash.startsWith('#runs/')) {
+      const parts = location.hash.slice('#runs/'.length).split('/')
+      const tid = decodeURIComponent(parts[0] || '')
+      const runID = decodeURIComponent(parts[1] || '')
+      if (tid && runID) {
+        setTab('workbench')
+        setSelectedThreadId(tid)
+        setWorkbenchSubTab('runs')
+        setFocusRunId(runID)
       }
     }
   }, [])
@@ -540,6 +556,7 @@ export default function App() {
             threadFilter={threadFilter}
             onChangeFilter={setThreadFilter}
             onSelectThread={(id, subTab) => {
+              setFocusRunId('')
               setSelectedThreadId(id)
               if (subTab) setWorkbenchSubTab(subTab)
             }}
@@ -549,6 +566,8 @@ export default function App() {
             threadsLoadingMore={threadsPage.loadingMore}
             onLoadMoreThreads={loadMoreThreads}
             onThreadRemoved={removeThread}
+            focusRunId={focusRunId}
+            onFocusRunHandled={clearFocusRunId}
             toast={toast}
           />
         )}
