@@ -56,6 +56,9 @@ type threadCtrl struct {
 	doneCh             chan struct{}
 	consecutiveAgentID string
 	consecutiveCount   int
+	lastPromptMsgID    int64
+	humanPending       bool
+	resetting          bool
 }
 
 type Scheduler struct {
@@ -245,6 +248,7 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 	}
 	tc := s.getOrCreateThreadLocked(threadID)
 	if tc.running {
+		tc.humanPending = true
 		s.mu.Unlock()
 		if m := s.getMessenger(); m != nil {
 			_ = m.SendSystemMessage(ctx, th, "已收到，本回合结束后优先处理；如需立刻打断请发 `!stop`")
@@ -274,6 +278,7 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 	tc.doneCh = make(chan struct{})
 	tc.consecutiveAgentID = ""
 	tc.consecutiveCount = 0
+	tc.lastPromptMsgID = msg.ID
 	s.mu.Unlock()
 
 	s.wg.Add(1)
@@ -500,6 +505,7 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 	tc.doneCh = make(chan struct{})
 	tc.consecutiveAgentID = ""
 	tc.consecutiveCount = 0
+	tc.lastPromptMsgID = 0
 	s.mu.Unlock()
 
 	clearRunning := func() {
@@ -535,6 +541,11 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 		return fmt.Errorf("no enabled agent available for channel %s", ch.ID)
 	}
 
+	s.mu.Lock()
+	if tc := s.threads[threadID]; tc != nil {
+		tc.lastPromptMsgID = run.TriggerMsgID
+	}
+	s.mu.Unlock()
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -601,6 +612,18 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 
 // ResetThread stops any active turn first, waits for it to settle, then advances reset_seq and clears sessions.
 func (s *Scheduler) ResetThread(ctx context.Context, threadID string) error {
+	s.mu.Lock()
+	resettingTC := s.getOrCreateThreadLocked(threadID)
+	resettingTC.resetting = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if tc := s.threads[threadID]; tc != nil && tc.resetting {
+			tc.resetting = false
+		}
+		s.mu.Unlock()
+	}()
+
 	s.StopThread(ctx, threadID)
 
 	s.mu.Lock()
@@ -619,13 +642,17 @@ func (s *Scheduler) ResetThread(ctx context.Context, threadID string) error {
 		}
 	}
 
-	if _, err := s.store.ResetThreadSeq(ctx, threadID); err != nil {
+	resetSeq, err := s.store.ResetThreadSeq(ctx, threadID)
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	if tc := s.threads[threadID]; tc != nil {
 		tc.consecutiveAgentID = ""
 		tc.consecutiveCount = 0
+		tc.humanPending = false
+		tc.lastPromptMsgID = resetSeq
+		tc.resetting = false
 	}
 	s.mu.Unlock()
 	return nil
@@ -725,10 +752,67 @@ func (s *Scheduler) releaseSlot(nodeID string) {
 	s.semMu.Unlock()
 }
 
+func (s *Scheduler) startPendingHumanFollowup(threadID string, seenID int64) {
+	ctx := context.Background()
+	th, err := s.store.GetThread(ctx, threadID)
+	if err != nil || th.Status == "outcome_unknown" || strings.TrimSpace(th.NodeID) == "" {
+		return
+	}
+	ch, err := s.store.GetChannel(ctx, th.ChannelID)
+	if err != nil {
+		return
+	}
+	enabledAgents, err := s.store.ListAgents(ctx, true)
+	if err != nil {
+		return
+	}
+	target, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, seenID)
+	if !ok {
+		return
+	}
+
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		return
+	}
+	tc := s.getOrCreateThreadLocked(threadID)
+	if tc.resetting {
+		s.mu.Unlock()
+		return
+	}
+	if tc.running {
+		tc.humanPending = true
+		s.mu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	tc.running = true
+	tc.cancel = cancel
+	tc.doneCh = make(chan struct{})
+	tc.consecutiveAgentID = ""
+	tc.consecutiveCount = 0
+	tc.lastPromptMsgID = nextTrig
+	tc.humanPending = false
+	s.mu.Unlock()
+
+	_ = s.store.ResetThreadTurns(ctx, threadID)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runChain(runCtx, threadID, target.ID, nextTrig)
+	}()
+}
+
 func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, triggerMsgID int64) {
 	defer func() {
+		followup := false
+		var seenID int64
 		s.mu.Lock()
 		if tc := s.threads[threadID]; tc != nil {
+			followup = tc.humanPending
+			seenID = tc.lastPromptMsgID
+			tc.humanPending = false
 			tc.running = false
 			tc.waitingApproval = false
 			tc.activeAgent = ""
@@ -742,6 +826,9 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			}
 		}
 		s.mu.Unlock()
+		if followup && ctx.Err() == nil {
+			s.startPendingHumanFollowup(threadID, seenID)
+		}
 	}()
 
 	nextAgentID := agentID
@@ -801,6 +888,22 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 		s.releaseSlot(th.NodeID)
 
 		if outcome.stop {
+			s.mu.Lock()
+			seenID := tc.lastPromptMsgID
+			s.mu.Unlock()
+			if enabledAgents, listErr := s.store.ListAgents(ctx, true); listErr == nil {
+				if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, seenID); ok {
+					_ = s.store.ResetThreadTurns(ctx, th.ID)
+					s.mu.Lock()
+					tc.consecutiveAgentID = ""
+					tc.consecutiveCount = 0
+					s.mu.Unlock()
+					nextAgentID = preemptAgent.ID
+					curTriggerID = nextTrig
+					curHandoffNote = ""
+					continue
+				}
+			}
 			return
 		}
 		nextAgentID = outcome.nextAgentID
@@ -900,6 +1003,9 @@ func (s *Scheduler) executeSingleTurn(
 		recent, _ := s.store.ListRecentSpeechSince(ctx, th.ID, th.ResetSeq, 20)
 		histText, maxID := prompt.BuildRebuildHistory(recent, agentNames, 20, 8000)
 		maxSeenID = maxID
+		if maxSeenID < th.ResetSeq {
+			maxSeenID = th.ResetSeq
+		}
 
 		sid, eErr := rt.EnsureSession(ctx, agent, th, sysPrompt)
 		if eErr != nil {
@@ -926,8 +1032,22 @@ func (s *Scheduler) executeSingleTurn(
 			afterID = th.ResetSeq
 		}
 		unseen, _ := s.store.ListMessagesSince(ctx, th.ID, afterID, "")
-		incText, maxID := prompt.BuildIncrementalPrompt(unseen, agentNames, th.TurnsUsed+1, budget)
-		maxSeenID = maxID
+		maxSeenID = afterID
+		var promptMessages []store.Message
+		var maxID int64
+		for _, msg := range unseen {
+			if msg.ID > maxID {
+				maxID = msg.ID
+			}
+			if msg.AuthorType == "agent" && msg.AuthorID == agent.ID {
+				continue
+			}
+			promptMessages = append(promptMessages, msg)
+		}
+		if maxID > maxSeenID {
+			maxSeenID = maxID
+		}
+		incText, _ := prompt.BuildIncrementalPrompt(promptMessages, agentNames, th.TurnsUsed+1, budget)
 		if incText == "" {
 			incText = fmt.Sprintf("[系统: 本轮已用 %d/%d 步]\n请继续。", th.TurnsUsed+1, budget)
 		}
@@ -937,6 +1057,11 @@ func (s *Scheduler) executeSingleTurn(
 	if strings.TrimSpace(handoffNote) != "" {
 		turnPrompt = handoffNote + "\n\n" + turnPrompt
 	}
+	s.mu.Lock()
+	if maxSeenID > tc.lastPromptMsgID {
+		tc.lastPromptMsgID = maxSeenID
+	}
+	s.mu.Unlock()
 
 	rawReply, resolvedSID, usageJSON, runID, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false)
 	if err != nil {
@@ -954,26 +1079,27 @@ func (s *Scheduler) executeSingleTurn(
 	newTurns, _ := s.store.IncrementThreadTurns(ctx, th.ID)
 	th.TurnsUsed = newTurns
 
-	agentMsg, _, _ := s.store.InsertMessage(ctx, store.Message{
+	_, _, _ = s.store.InsertMessage(ctx, store.Message{
 		ThreadID:   th.ID,
 		AuthorType: "agent",
 		AuthorID:   agent.ID,
 		Kind:       "speech",
 		Content:    rawReply,
 	})
-	if agentMsg.ID > maxSeenID {
-		maxSeenID = agentMsg.ID
+	lastSeenMsgID := sess.LastSeenMsgID
+	if maxSeenID > lastSeenMsgID {
+		lastSeenMsgID = maxSeenID
 	}
 	_ = s.store.UpsertSession(ctx, store.Session{
 		AgentID:          agent.ID,
 		ThreadID:         th.ID,
 		RuntimeSessionID: runtimeSID,
 		PromptHash:       pHash,
-		LastSeenMsgID:    maxSeenID,
+		LastSeenMsgID:    lastSeenMsgID,
 	})
 
 	// Check human preemption BEFORE parsing/repair so interruptions always win.
-	if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, triggerMsgID); ok {
+	if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, maxSeenID); ok {
 		cleanText, _, _, _ := prompt.ParseAction(rawReply)
 		if m := s.getMessenger(); m != nil && strings.TrimSpace(cleanText) != "" {
 			_, _ = m.SendAgentSpeech(ctx, th, agent, cleanText, "↳ 收到人类新指示，已切换处理")
@@ -1000,7 +1126,7 @@ func (s *Scheduler) executeSingleTurn(
 			return s.handleTurnError(ctx, th, agent, triggerMsgID, true, rErr)
 		}
 		// Check preemption again after repair turn
-		if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, triggerMsgID); ok {
+		if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, maxSeenID); ok {
 			if m := s.getMessenger(); m != nil && strings.TrimSpace(cleanText) != "" {
 				_, _ = m.SendAgentSpeech(ctx, th, agent, cleanText, "↳ 收到人类新指示，已切换处理")
 			}
@@ -1037,6 +1163,15 @@ func (s *Scheduler) executeSingleTurn(
 		}
 	}
 	_ = s.store.CompleteRun(ctx, runID, "done", act.Action, "", usageJSON, time.Now().Unix(), 0)
+
+	if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, maxSeenID); ok {
+		_ = s.store.ResetThreadTurns(ctx, th.ID)
+		s.mu.Lock()
+		tc.consecutiveAgentID = ""
+		tc.consecutiveCount = 0
+		s.mu.Unlock()
+		return turnOutcome{nextAgentID: preemptAgent.ID, nextTriggerID: nextTrig}
+	}
 
 	switch act.Action {
 	case "report":
@@ -1372,7 +1507,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 		},
 	})
 
-	pg := newTurnProgress(s, tc, th, agent)
+	pg := newTurnProgress(s, tc, th, agent, runID)
 	onEvent := func(ev runtime.Event) {
 		logw.event(ev)
 		switch ev.Kind {

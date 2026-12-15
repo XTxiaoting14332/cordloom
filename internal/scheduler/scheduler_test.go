@@ -233,6 +233,147 @@ func TestHumanPreemptionMergesAndOverridesReport(t *testing.T) {
 	}
 }
 
+func TestHumanPreemptionSameAgentPromptIncludesQueuedMessage(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var calls int
+	var followupPrompts []string
+
+	_, sched, _, _ := setupSchedulerTest(t, func(tCtx context.Context, agent store.Agent, _ store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		if agent.ID != "planner" {
+			return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+		}
+		mu.Lock()
+		calls++
+		call := calls
+		mu.Unlock()
+		if call == 1 {
+			close(started)
+			select {
+			case <-release:
+			case <-tCtx.Done():
+				return "", tCtx.Err()
+			}
+			return "先继续处理。\n```action\n{\"action\":\"continue\",\"summary\":\"continue\"}\n```", nil
+		}
+		mu.Lock()
+		followupPrompts = append(followupPrompts, prompt)
+		mu.Unlock()
+		return "已按补充要求完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "开始任务", "m-same-1"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err := sched.HandleHumanMessage(ctx, "th-1", "补充：必须使用缓存", "m-same-2"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	waitIdle(t, sched, "th-1")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(followupPrompts) == 0 {
+		t.Fatalf("expected a followup planner turn")
+	}
+	if !strings.Contains(followupPrompts[0], "补充：必须使用缓存") {
+		t.Fatalf("expected queued human message in followup prompt, got %q", followupPrompts[0])
+	}
+}
+
+func TestStopDoesNotStartPendingHumanFollowup(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{})
+	var mu sync.Mutex
+	var calls int
+
+	_, sched, _, _ := setupSchedulerTest(t, func(tCtx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			mu.Lock()
+			calls++
+			first := calls == 1
+			mu.Unlock()
+			if first {
+				close(started)
+			}
+			<-tCtx.Done()
+			return "", tCtx.Err()
+		}
+		return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "开始任务", "m-stop-1"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err := sched.HandleHumanMessage(ctx, "th-1", "停止前补发的指令", "m-stop-2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "!stop", "m-stop-3"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected !stop to suppress pending followup, got %d planner calls", calls)
+	}
+}
+
+func TestStartPendingHumanFollowupDeliversPostCompletionMessage(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var calls int
+	var followupPrompts []string
+
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			mu.Lock()
+			calls++
+			if calls > 1 {
+				followupPrompts = append(followupPrompts, prompt)
+			}
+			mu.Unlock()
+		}
+		return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "开始任务", "m-post-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	if _, _, err := st.InsertMessage(ctx, store.Message{
+		ThreadID:   "th-1",
+		AuthorType: "human",
+		AuthorID:   "human",
+		Kind:       "speech",
+		Content:    "窗口期补发的指令",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := st.GetSession(ctx, "planner", "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched.startPendingHumanFollowup("th-1", sess.LastSeenMsgID)
+	waitIdle(t, sched, "th-1")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(followupPrompts) == 0 {
+		t.Fatalf("expected pending human followup to start a planner turn")
+	}
+	if !strings.Contains(followupPrompts[0], "窗口期补发的指令") {
+		t.Fatalf("expected post-completion message in followup prompt, got %q", followupPrompts[0])
+	}
+}
+
 func TestConsecutiveLimitAndPromptHashRebuild(t *testing.T) {
 	ctx := context.Background()
 	var seenSysPrompts []string

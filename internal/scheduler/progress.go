@@ -54,10 +54,15 @@ type turnProgress struct {
 	lastEdit     time.Time
 	running      bool
 	stopCh       chan struct{}
+	runLogURL    string
 }
 
-func newTurnProgress(s *Scheduler, tc *threadCtrl, th store.Thread, agent store.Agent) *turnProgress {
+func newTurnProgress(s *Scheduler, tc *threadCtrl, th store.Thread, agent store.Agent, runID string) *turnProgress {
 	now := time.Now()
+	runLogURL := ""
+	if base := s.getWebUIURL(); base != "" && runID != "" {
+		runLogURL = base + "/#runs/" + th.ID + "/" + runID
+	}
 	p := &turnProgress{
 		sched:        s,
 		thread:       th,
@@ -66,6 +71,7 @@ func newTurnProgress(s *Scheduler, tc *threadCtrl, th store.Thread, agent store.
 		start:        now,
 		lastActivity: now,
 		stopCh:       make(chan struct{}),
+		runLogURL:    runLogURL,
 	}
 	p.running = true
 	s.mu.Lock()
