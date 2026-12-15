@@ -121,18 +121,23 @@ chmod 600 config.toml
 
 ### Linux systemd 一键安装
 
-仓库提供了 [`deploy/install.sh`](./deploy/install.sh)，支持一键安装为系统服务或免 root 的用户级服务：
+无需克隆仓库即可直接安装（自动按 CPU 架构从 GitHub Releases 下载对应二进制并校验 SHA256）：
 
 ```bash
-# 方式一：安装为系统服务（默认安装至 /opt/cordloom，默认以当前 sudo 用户身份运行以复用 CLI 登录态）
-sudo ./deploy/install.sh
+# 方式一：安装为系统服务（默认安装至 /opt/cordloom，以当前 sudo 用户身份运行以复用 CLI 登录态）
+curl -fsSL https://cordloom.n1ghtw1nd.com/install.sh | sudo bash
 
 # 方式二：安装为当前用户的 systemd 服务（无需 root，默认安装至 ~/.local/share/cordloom）
-./deploy/install.sh --user
+curl -fsSL https://cordloom.n1ghtw1nd.com/install.sh | bash -s -- --user
+
+# 方式三：安装为远程 Worker 节点（自动生成 [[workers]] 配置模板）
+curl -fsSL https://cordloom.n1ghtw1nd.com/install.sh | sudo bash -s -- --worker
 
 # 卸载服务（保留数据目录）
-sudo ./deploy/install.sh --uninstall
+curl -fsSL https://cordloom.n1ghtw1nd.com/install.sh | sudo bash -s -- --uninstall
 ```
+
+如果已本地克隆仓库并编译出 `bin/cordloom`，也可以直接运行 `sudo ./deploy/install.sh`。
 
 部署建议：
 - 将 `config.toml`（权限 `0600`）与数据库目录存放在 `workspaces/` 之外。

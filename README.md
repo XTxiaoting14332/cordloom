@@ -110,18 +110,23 @@ chmod 600 config.toml
 
 ### Linux Systemd Installation
 
-Use the bundled installer script (`deploy/install.sh`) to register `cordloom` as a systemd service:
+Install directly without cloning the repository (automatically downloads the matching Release binary and verifies its SHA256 checksum):
 
 ```bash
-# Option A: System-wide service installed under /opt/cordloom (runs as your sudo user by default)
-sudo ./deploy/install.sh
+# System-wide service installed under /opt/cordloom (runs as your sudo user by default)
+curl -fsSL https://cordloom.n1ghtw1nd.com/install.sh | sudo bash
 
-# Option B: Non-root user service installed under ~/.local/share/cordloom
-./deploy/install.sh --user
+# Non-root user service installed under ~/.local/share/cordloom
+curl -fsSL https://cordloom.n1ghtw1nd.com/install.sh | bash -s -- --user
+
+# Remote Worker node (initializes [[workers]] template)
+curl -fsSL https://cordloom.n1ghtw1nd.com/install.sh | sudo bash -s -- --worker
 
 # Uninstall service (keeps data directory)
-sudo ./deploy/install.sh --uninstall
+curl -fsSL https://cordloom.n1ghtw1nd.com/install.sh | sudo bash -s -- --uninstall
 ```
+
+Or run `./deploy/install.sh` directly from a local clone (uses `./bin/cordloom` when present).
 
 Deployment notes:
 - Keep `config.toml` (`0600`) and the database directory outside `workspaces/`.
