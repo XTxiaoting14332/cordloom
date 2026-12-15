@@ -168,6 +168,142 @@ func TestBranchNamesDoNotCollideForSameTimestampPrefix(t *testing.T) {
 	}
 }
 
+func TestPrepareFailureRollbackAndRetry(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	root := t.TempDir()
+	mgr := NewManager(root)
+	threadID := "th-setup-fails"
+	branchName := threadBranchName(threadID)
+	wsPath := filepath.Join(root, threadID)
+
+	if _, err := mgr.Prepare(ctx, threadID, store.Channel{
+		ID: "ch-fail", RepoPath: repo, SetupCmd: "echo partial > marker; exit 1",
+	}); err == nil {
+		t.Fatalf("expected setup_cmd failure")
+	}
+	if _, err := os.Stat(wsPath); !os.IsNotExist(err) {
+		t.Fatalf("expected failed workspace removed, stat err=%v", err)
+	}
+	if _, err := runGit(ctx, repo, "rev-parse", "--verify", "refs/heads/"+branchName); err == nil {
+		t.Fatalf("expected failed branch %q removed", branchName)
+	}
+
+	res, err := mgr.Prepare(ctx, threadID, store.Channel{
+		ID: "ch-fail", RepoPath: repo, SetupCmd: "echo ready > .setup-ok",
+	})
+	if err != nil {
+		t.Fatalf("expected retry with same thread ID to succeed: %v", err)
+	}
+	if res.BranchName != branchName {
+		t.Fatalf("expected retry branch %q, got %q", branchName, res.BranchName)
+	}
+	if err := mgr.Cleanup(ctx, res.WorkspacePath, res.WorkspaceType); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrepareWorktreeAddFailurePreservesPreexistingBranch(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	root := t.TempDir()
+	mgr := NewManager(root)
+	threadID := "th-branch-conflict"
+	branchName := threadBranchName(threadID)
+	wsPath := filepath.Join(root, threadID)
+
+	if _, err := runGit(ctx, repo, "branch", branchName, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wsPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsPath, "stale.txt"), []byte("stale\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Prepare(ctx, threadID, store.Channel{ID: "ch-conflict", RepoPath: repo}); err == nil {
+		t.Fatalf("expected worktree add failure for preexisting branch")
+	}
+	if _, err := os.Stat(wsPath); !os.IsNotExist(err) {
+		t.Fatalf("expected failed worktree path removed, stat err=%v", err)
+	}
+	if _, err := runGit(ctx, repo, "rev-parse", "--verify", "refs/heads/"+branchName); err != nil {
+		t.Fatalf("expected preexisting branch %q preserved: %v", branchName, err)
+	}
+}
+
+func TestCollectDiffIncludesCommittedStagedUnstagedAndUntracked(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr := NewManager(t.TempDir())
+	res, err := mgr.Prepare(ctx, "th-diff-mixed", store.Channel{ID: "ch-diff", RepoPath: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Cleanup(ctx, res.WorkspacePath, res.WorkspaceType) }()
+
+	if err := os.WriteFile(filepath.Join(res.WorkspacePath, "README.md"), []byte("hello\nworld\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][]string{{"git", "add", "README.md"}, {"git", "commit", "-m", "update readme"}} {
+		cmd := exec.Command(c[0], c[1:]...)
+		cmd.Dir = res.WorkspacePath
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v %s", c, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(res.WorkspacePath, "README.md"), []byte("hello\nworld\nunstaged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(res.WorkspacePath, "staged.txt"), []byte("staged content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, res.WorkspacePath, "add", "staged.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(res.WorkspacePath, "notes.txt"), []byte("untracked content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	diff, err := CollectDiff(ctx, res.WorkspacePath, res.BaseRef, 64*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"+world", "+unstaged", "+staged content", "+untracked content"} {
+		if !strings.Contains(diff.Patch, want) {
+			t.Fatalf("expected patch to contain %q, got:\n%s", want, diff.Patch)
+		}
+	}
+	for _, want := range []string{"README.md", "staged.txt", "notes.txt"} {
+		if !strings.Contains(diff.Stat, want) {
+			t.Fatalf("expected stat to contain %q, got:\n%s", want, diff.Stat)
+		}
+	}
+	if !strings.Contains(diff.Commits, "update readme") || !diff.Dirty {
+		t.Fatalf("expected commit log and dirty state, got %+v", diff)
+	}
+}
+
+func TestCollectDiffEmptyRepositoryIncludesUntracked(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	cmd := exec.Command("git", "init", "-b", "main")
+	cmd.Dir = repo
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "new.txt"), []byte("new content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diff, err := CollectDiff(ctx, repo, "", 64*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(diff.Patch, "+new content") {
+		t.Fatalf("expected untracked patch in empty repository, got:\n%s", diff.Patch)
+	}
+}
+
 func TestCopyFilesSetupCmdAndCollectDiff(t *testing.T) {
 	ctx := context.Background()
 	repo := initTestRepo(t)

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -117,9 +118,10 @@ type DiffSummary struct {
 
 // Manager handles per-thread workspaces, git worktrees, setup hooks, diff collection, and channel memory.
 type Manager struct {
-	root      string
-	repoLocks sync.Map // repoKey -> *sync.Mutex
-	memMu     sync.Mutex
+	root       string
+	repoLocks  sync.Map // repoKey -> *sync.Mutex
+	memMu      sync.Mutex
+	worktreeMu sync.Mutex
 }
 
 func NewManager(root string) *Manager {
@@ -145,6 +147,7 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 			return PrepareResult{}, fmt.Errorf("create empty workspace: %w", err)
 		}
 		if err := runSetupCmd(ctx, wsPath, ch.SetupCmd); err != nil {
+			_ = os.RemoveAll(wsPath)
 			return PrepareResult{}, err
 		}
 		return PrepareResult{
@@ -155,6 +158,22 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 
 	branchName := threadBranchName(threadID)
 	var baseRef string
+	worktreeAdded := false
+	worktreeRepoDir := ""
+	rollbackWorktree := func() {
+		if !worktreeAdded {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		m.worktreeMu.Lock()
+		_, _ = runGit(cleanupCtx, worktreeRepoDir, "worktree", "remove", "--force", wsPath)
+		_ = os.RemoveAll(wsPath)
+		_, _ = runGit(cleanupCtx, worktreeRepoDir, "worktree", "prune")
+		m.worktreeMu.Unlock()
+		_, _ = runGit(cleanupCtx, worktreeRepoDir, "branch", "-D", branchName)
+		worktreeAdded = false
+	}
 
 	if strings.TrimSpace(ch.RepoPath) != "" {
 		repoPath := filepath.Clean(strings.TrimSpace(ch.RepoPath))
@@ -181,9 +200,18 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 				WorkspaceType: "dir",
 			}, nil
 		}
-		if _, err := runGit(ctx, repoPath, "worktree", "add", wsPath, "-b", branchName, ref); err != nil {
-			return PrepareResult{}, fmt.Errorf("git worktree add from repo_path: %w", err)
+		m.worktreeMu.Lock()
+		_, addErr := runGit(ctx, repoPath, "worktree", "add", wsPath, "-b", branchName, ref)
+		if addErr != nil {
+			_ = os.RemoveAll(wsPath)
+			_, _ = runGit(ctx, repoPath, "worktree", "prune")
 		}
+		m.worktreeMu.Unlock()
+		if addErr != nil {
+			return PrepareResult{}, fmt.Errorf("git worktree add from repo_path: %w", addErr)
+		}
+		worktreeAdded = true
+		worktreeRepoDir = repoPath
 		baseRef = normalizeBaseRef(ctx, repoPath, ref)
 	} else {
 		unlock := m.lockRepo("url:" + ch.RepoURL)
@@ -208,21 +236,33 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 		if err != nil {
 			return PrepareResult{}, err
 		}
-		if _, err := runGit(ctx, bareDir, "worktree", "add", wsPath, "-b", branchName, ref); err != nil {
-			return PrepareResult{}, fmt.Errorf("git worktree add from repo_url: %w", err)
+		m.worktreeMu.Lock()
+		_, addErr := runGit(ctx, bareDir, "worktree", "add", wsPath, "-b", branchName, ref)
+		if addErr != nil {
+			_ = os.RemoveAll(wsPath)
+			_, _ = runGit(ctx, bareDir, "worktree", "prune")
 		}
+		m.worktreeMu.Unlock()
+		if addErr != nil {
+			return PrepareResult{}, fmt.Errorf("git worktree add from repo_url: %w", addErr)
+		}
+		worktreeAdded = true
+		worktreeRepoDir = bareDir
 		baseRef = normalizeBaseRef(ctx, bareDir, ref)
 	}
 
 	if err := EnsureInboxExcluded(ctx, wsPath); err != nil {
+		rollbackWorktree()
 		return PrepareResult{}, fmt.Errorf("exclude inbox in git: %w", err)
 	}
 	if strings.TrimSpace(ch.RepoPath) != "" && strings.TrimSpace(ch.CopyFiles) != "" {
 		if err := syncCopyFiles(ch.RepoPath, wsPath, ch.CopyFiles); err != nil {
+			rollbackWorktree()
 			return PrepareResult{}, fmt.Errorf("sync copy_files: %w", err)
 		}
 	}
 	if err := runSetupCmd(ctx, wsPath, ch.SetupCmd); err != nil {
+		rollbackWorktree()
 		return PrepareResult{}, err
 	}
 
@@ -322,7 +362,10 @@ func runSetupCmd(ctx context.Context, wsPath, setupCmd string) error {
 	}
 }
 
-// CollectDiff inspects commits and unified diff relative to baseRef (falling back to working tree diff if needed).
+// CollectDiff inspects commits and a unified diff relative to baseRef. The patch is
+// the net diff from the merge base to the current working tree, so committed,
+// staged, and unstaged tracked changes are all included. Untracked files are
+// appended as synthetic new-file diffs because plain git diff does not cover them.
 func CollectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int) (DiffSummary, error) {
 	if maxPatchBytes <= 0 {
 		maxPatchBytes = 256 * 1024
@@ -346,21 +389,32 @@ func CollectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int)
 	if commits, err := runGit(ctx, wsPath, "log", "--oneline", ref+"..HEAD"); err == nil {
 		out.Commits = strings.TrimSpace(commits)
 	}
-	if stat, err := runGit(ctx, wsPath, "diff", "--stat", ref+"...HEAD"); err == nil {
+
+	diffBase := ref
+	if mergeBase, err := runGit(ctx, wsPath, "merge-base", ref, "HEAD"); err == nil && strings.TrimSpace(mergeBase) != "" {
+		diffBase = strings.TrimSpace(mergeBase)
+	} else if _, err := runGit(ctx, wsPath, "rev-parse", "--verify", ref); err != nil {
+		diffBase = "HEAD"
+	}
+	if stat, err := runGit(ctx, wsPath, "diff", "--stat", diffBase, "--"); err == nil {
 		out.Stat = strings.TrimSpace(stat)
 	}
-	if patch, err := runGit(ctx, wsPath, "diff", ref+"...HEAD"); err == nil {
+	if patch, err := runGit(ctx, wsPath, "diff", diffBase, "--"); err == nil {
 		out.Patch = patch
 	}
 
-	// Fallback to working tree diff if branch has no committed diff yet.
-	if strings.TrimSpace(out.Patch) == "" && dirty {
-		if stat, err := runGit(ctx, wsPath, "diff", "--stat", "HEAD"); err == nil && strings.TrimSpace(stat) != "" {
-			out.Stat = strings.TrimSpace(stat)
+	untrackedStat, untrackedPatch := collectUntrackedDiffs(ctx, wsPath)
+	if untrackedStat != "" {
+		if out.Stat != "" {
+			out.Stat += "\n"
 		}
-		if patch, err := runGit(ctx, wsPath, "diff", "HEAD"); err == nil {
-			out.Patch = patch
+		out.Stat += untrackedStat
+	}
+	if untrackedPatch != "" {
+		if out.Patch != "" && !strings.HasSuffix(out.Patch, "\n") {
+			out.Patch += "\n"
 		}
+		out.Patch += untrackedPatch
 	}
 
 	if out.Patch != "" {
@@ -378,6 +432,60 @@ func CollectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int)
 		}
 	}
 	return out, nil
+}
+
+func collectUntrackedDiffs(ctx context.Context, wsPath string) (statOut, patchOut string) {
+	raw, err := runGit(ctx, wsPath, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil || raw == "" {
+		return "", ""
+	}
+	var paths []string
+	for _, item := range strings.Split(raw, "\x00") {
+		if item != "" {
+			paths = append(paths, item)
+		}
+	}
+	sort.Strings(paths)
+	var stats, patches []string
+	for _, rel := range paths {
+		stat, patch, err := diffUntrackedFile(ctx, wsPath, rel)
+		if err != nil {
+			continue
+		}
+		if strings.TrimSpace(stat) != "" {
+			stats = append(stats, strings.TrimSpace(stat))
+		}
+		if patch != "" {
+			patches = append(patches, patch)
+		}
+	}
+	return strings.Join(stats, "\n"), strings.Join(patches, "")
+}
+
+func diffUntrackedFile(ctx context.Context, wsPath, rel string) (string, string, error) {
+	cmd := exec.CommandContext(ctx, "git", "diff", "--no-index", "--stat", "--", "/dev/null", rel)
+	cmd.Dir = wsPath
+	var statOut bytes.Buffer
+	cmd.Stdout = &statOut
+	statErr := cmd.Run()
+
+	cmd = exec.CommandContext(ctx, "git", "diff", "--no-index", "--", "/dev/null", rel)
+	cmd.Dir = wsPath
+	var patchOut bytes.Buffer
+	cmd.Stdout = &patchOut
+	patchErr := cmd.Run()
+	// git diff --no-index exits 1 when differences exist, which is the expected case here.
+	if patchErr != nil {
+		if exitErr, ok := patchErr.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
+			return "", "", patchErr
+		}
+	}
+	if statErr != nil {
+		if exitErr, ok := statErr.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
+			return "", "", statErr
+		}
+	}
+	return statOut.String(), patchOut.String(), nil
 }
 
 // GitHubCompareURL derives a GitHub compare URL from repoURL, baseRef, and branchName.
@@ -629,14 +737,17 @@ func (m *Manager) Cleanup(ctx context.Context, wsPath, wsType string) error {
 		return nil
 	}
 	if wsType == "worktree" {
+		m.worktreeMu.Lock()
 		if commonDir, err := runGit(ctx, wsPath, "rev-parse", "--git-common-dir"); err == nil {
 			commonDir = strings.TrimSpace(commonDir)
 			if !filepath.IsAbs(commonDir) {
 				commonDir = filepath.Join(wsPath, commonDir)
 			}
 			_, _ = runGit(ctx, commonDir, "worktree", "remove", "--force", wsPath)
+			_ = os.RemoveAll(wsPath)
 			_, _ = runGit(ctx, commonDir, "worktree", "prune")
 		}
+		m.worktreeMu.Unlock()
 	}
 	return os.RemoveAll(wsPath)
 }
