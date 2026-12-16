@@ -87,6 +87,21 @@ CREATE TABLE IF NOT EXISTS thread_git_reports (
     PRIMARY KEY(thread_id, head_sha)
 );
 
+CREATE TABLE IF NOT EXISTS thread_batches (
+    id             TEXT PRIMARY KEY,
+    thread_id      TEXT NOT NULL,
+    goal           TEXT NOT NULL DEFAULT '',
+    scope          TEXT NOT NULL DEFAULT '',
+    acceptance     TEXT NOT NULL DEFAULT '',
+    owner_agent_id TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'active',
+    progress       TEXT NOT NULL DEFAULT '',
+    progress_at    INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_thread_batches_thread ON thread_batches(thread_id, status, created_at DESC, id DESC);
+
 CREATE TABLE IF NOT EXISTS messages (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     thread_id      TEXT NOT NULL,
@@ -121,7 +136,8 @@ CREATE TABLE IF NOT EXISTS runs (
     ended_at       INTEGER NOT NULL DEFAULT 0,
     duration_ms    INTEGER NOT NULL DEFAULT 0,
     token_usage    TEXT NOT NULL DEFAULT '',
-    log_path       TEXT NOT NULL DEFAULT ''
+    log_path       TEXT NOT NULL DEFAULT '',
+    batch_id       TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
@@ -915,12 +931,12 @@ func (s *Store) LatestUnknownOutcomeRun(ctx context.Context, threadID string) (R
 	var r Run
 	var isRepair int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path
+		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id
 		FROM runs
 		WHERE thread_id = ? AND status = 'outcome_unknown'
 		ORDER BY started_at DESC, id DESC
 		LIMIT 1
-	`, threadID).Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath)
+	`, threadID).Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath, &r.BatchID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, ErrNoUnknownOutcome
 	}
@@ -967,12 +983,12 @@ func (s *Store) resolveUnknownOutcome(ctx context.Context, threadID, newThreadSt
 	var latest Run
 	var isRepair int
 	err = tx.QueryRowContext(ctx, `
-		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path
+		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id
 		FROM runs
 		WHERE thread_id = ? AND status = 'outcome_unknown'
 		ORDER BY started_at DESC, id DESC
 		LIMIT 1
-	`, threadID).Scan(&latest.ID, &latest.ThreadID, &latest.AgentID, &latest.TriggerMsgID, &isRepair, &latest.Status, &latest.Action, &latest.ErrorMsg, &latest.StartedAt, &latest.EndedAt, &latest.DurationMs, &latest.TokenUsage, &latest.LogPath)
+	`, threadID).Scan(&latest.ID, &latest.ThreadID, &latest.AgentID, &latest.TriggerMsgID, &isRepair, &latest.Status, &latest.Action, &latest.ErrorMsg, &latest.StartedAt, &latest.EndedAt, &latest.DurationMs, &latest.TokenUsage, &latest.LogPath, &latest.BatchID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Run{}, err
 	}
@@ -1222,6 +1238,7 @@ func (s *Store) DeleteThread(ctx context.Context, threadID string) error {
 		"DELETE FROM sessions WHERE thread_id = ?",
 		"DELETE FROM messages WHERE thread_id = ?",
 		"DELETE FROM thread_git_reports WHERE thread_id = ?",
+		"DELETE FROM thread_batches WHERE thread_id = ?",
 	} {
 		if _, err := tx.ExecContext(ctx, q, threadID); err != nil {
 			return err
@@ -1251,6 +1268,90 @@ func (s *Store) MarkThreadGitReportHead(ctx context.Context, threadID, head stri
 		INSERT OR IGNORE INTO thread_git_reports(thread_id, head_sha, reported_at) VALUES(?, ?, ?)
 	`, threadID, head, time.Now().Unix())
 	return err
+}
+
+// --- Thread batches ---
+
+const threadBatchCols = "id, thread_id, goal, scope, acceptance, owner_agent_id, status, progress, progress_at, created_at, updated_at"
+
+func scanThreadBatch(row rowScanner) (ThreadBatch, error) {
+	var b ThreadBatch
+	err := row.Scan(&b.ID, &b.ThreadID, &b.Goal, &b.Scope, &b.Acceptance,
+		&b.OwnerAgentID, &b.Status, &b.Progress, &b.ProgressAt, &b.CreatedAt, &b.UpdatedAt)
+	return b, err
+}
+
+func (s *Store) CreateThreadBatch(ctx context.Context, b ThreadBatch) error {
+	now := time.Now().Unix()
+	if b.CreatedAt == 0 {
+		b.CreatedAt = now
+	}
+	if b.UpdatedAt == 0 {
+		b.UpdatedAt = now
+	}
+	if b.Status == "" {
+		b.Status = "active"
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO thread_batches(id, thread_id, goal, scope, acceptance, owner_agent_id, status, progress, progress_at, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, b.ID, b.ThreadID, b.Goal, b.Scope, b.Acceptance, b.OwnerAgentID, b.Status, b.Progress, b.ProgressAt, b.CreatedAt, b.UpdatedAt)
+	return err
+}
+
+func (s *Store) GetThreadBatch(ctx context.Context, id string) (ThreadBatch, error) {
+	b, err := scanThreadBatch(s.db.QueryRowContext(ctx,
+		"SELECT "+threadBatchCols+" FROM thread_batches WHERE id = ?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return b, ErrNotFound
+	}
+	return b, err
+}
+
+// ActiveThreadBatch returns the most recently created 'active' batch for the
+// thread, or ErrNotFound when the thread has no open batch.
+func (s *Store) ActiveThreadBatch(ctx context.Context, threadID string) (ThreadBatch, error) {
+	b, err := scanThreadBatch(s.db.QueryRowContext(ctx, `
+		SELECT `+threadBatchCols+` FROM thread_batches
+		WHERE thread_id = ? AND status = 'active'
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1
+	`, threadID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return b, ErrNotFound
+	}
+	return b, err
+}
+
+// UpdateThreadBatchProgress records the latest explicit progress note for a
+// batch. It does not infer step completion; callers persist evidence text.
+func (s *Store) UpdateThreadBatchProgress(ctx context.Context, id, progress string) error {
+	now := time.Now().Unix()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE thread_batches SET progress = ?, progress_at = ?, updated_at = ?
+		WHERE id = ?
+	`, progress, now, now, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) SetThreadBatchStatus(ctx context.Context, id, status string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE thread_batches SET status = ?, updated_at = ?
+		WHERE id = ?
+	`, status, time.Now().Unix(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // --- Messages ---
@@ -1423,9 +1524,9 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 
 func (s *Store) CreateRun(ctx context.Context, r Run) error {
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO runs(id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, r.ID, r.ThreadID, r.AgentID, r.TriggerMsgID, boolToInt(r.IsRepair), r.Status, r.Action, r.ErrorMsg, r.StartedAt, r.EndedAt, r.DurationMs, r.TokenUsage, r.LogPath)
+		INSERT INTO runs(id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, r.ID, r.ThreadID, r.AgentID, r.TriggerMsgID, boolToInt(r.IsRepair), r.Status, r.Action, r.ErrorMsg, r.StartedAt, r.EndedAt, r.DurationMs, r.TokenUsage, r.LogPath, r.BatchID)
 	return err
 }
 
@@ -1433,9 +1534,9 @@ func (s *Store) GetRun(ctx context.Context, id string) (Run, error) {
 	var r Run
 	var isRepair int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path
+		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id
 		FROM runs WHERE id = ?
-	`, id).Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath)
+	`, id).Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath, &r.BatchID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -1466,7 +1567,7 @@ func (s *Store) ListRunsPage(ctx context.Context, threadID string, before *RunCu
 		limit = 50
 	}
 	query := `
-		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path
+		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id
 		FROM runs
 	`
 	var clauses []string
@@ -1494,7 +1595,7 @@ func (s *Store) ListRunsPage(ctx context.Context, threadID string, before *RunCu
 	for rows.Next() {
 		var r Run
 		var isRepair int
-		if err := rows.Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath); err != nil {
+		if err := rows.Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath, &r.BatchID); err != nil {
 			return nil, false, err
 		}
 		r.IsRepair = isRepair != 0
@@ -1525,6 +1626,36 @@ func (s *Store) CompleteRun(ctx context.Context, id, status, action, errMsg, tok
 		WHERE id=?
 	`, status, action, errMsg, tokenUsage, endedAt, durationMs, id)
 	return err
+}
+
+// ListRunsByBatch returns runs associated with a batch, newest first.
+// Runs predating batch tracking have batch_id = ” and never match.
+func (s *Store) ListRunsByBatch(ctx context.Context, batchID string, limit int) ([]Run, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id
+		FROM runs
+		WHERE batch_id = ?
+		ORDER BY started_at DESC, id DESC
+		LIMIT ?
+	`, batchID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Run
+	for rows.Next() {
+		var r Run
+		var isRepair int
+		if err := rows.Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath, &r.BatchID); err != nil {
+			return nil, err
+		}
+		r.IsRepair = isRepair != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // --- Approvals ---
@@ -1796,6 +1927,7 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"agents", "api_key", "ALTER TABLE agents ADD COLUMN api_key TEXT NOT NULL DEFAULT ''"},
 		{"agent_roles", "managed", "ALTER TABLE agent_roles ADD COLUMN managed INTEGER NOT NULL DEFAULT 0"},
 		{"agent_roles", "role_name", "ALTER TABLE agent_roles ADD COLUMN role_name TEXT NOT NULL DEFAULT ''"},
+		{"runs", "batch_id", "ALTER TABLE runs ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))

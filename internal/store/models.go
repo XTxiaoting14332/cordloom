@@ -104,6 +104,25 @@ type Run struct {
 	DurationMs   int64  `json:"duration_ms"`
 	TokenUsage   string `json:"token_usage"`
 	LogPath      string `json:"log_path"`
+	BatchID      string `json:"batch_id"` // "" for runs predating batch tracking
+}
+
+// ThreadBatch is a planner-issued unit of work on a thread. Progress is the
+// latest explicit note recorded by the owning agent; step completion is judged
+// from recorded evidence (progress text plus associated runs), not from this
+// row alone.
+type ThreadBatch struct {
+	ID           string `json:"id"`
+	ThreadID     string `json:"thread_id"`
+	Goal         string `json:"goal"`
+	Scope        string `json:"scope"`
+	Acceptance   string `json:"acceptance"`
+	OwnerAgentID string `json:"owner_agent_id"`
+	Status       string `json:"status"` // "active"|"done"|"cancelled"
+	Progress     string `json:"progress"`
+	ProgressAt   int64  `json:"progress_at"`
+	CreatedAt    int64  `json:"created_at"`
+	UpdatedAt    int64  `json:"updated_at"`
 }
 
 type Approval struct {
