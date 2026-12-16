@@ -62,3 +62,55 @@ func TestAssembleAndHash(t *testing.T) {
 		t.Fatalf("unexpected repair prompt: %s", repair)
 	}
 }
+
+func TestParseActionBatch(t *testing.T) {
+	raw := "批次已下发。\n\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"做批次\",\"batch\":{\"goal\":\"实现X\",\"scope\":\"internal/store\",\"acceptance\":\"go test\",\"progress\":\"已拆解\",\"status\":\" DONE \"}}\n```"
+	_, act, _, ok := ParseAction(raw)
+	if !ok || act == nil || act.Batch == nil {
+		t.Fatalf("expected batch parsed: %+v ok=%v", act, ok)
+	}
+	b := act.Batch
+	if b.Goal != "实现X" || b.Scope != "internal/store" || b.Acceptance != "go test" ||
+		b.Progress != "已拆解" || b.Status != "done" {
+		t.Fatalf("batch fields not normalized: %+v", b)
+	}
+
+	// Empty batch object collapses to nil.
+	_, act2, _, ok2 := ParseAction("```action\n{\"action\":\"report\",\"batch\":{}}\n```")
+	if !ok2 || act2 == nil || act2.Batch != nil {
+		t.Fatalf("expected empty batch to collapse: %+v ok=%v", act2, ok2)
+	}
+
+	// Old action blocks without batch still parse.
+	_, act3, _, ok3 := ParseAction("```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```")
+	if !ok3 || act3 == nil || act3.Batch != nil {
+		t.Fatalf("legacy action block broke: %+v ok=%v", act3, ok3)
+	}
+}
+
+func TestBuildBatchContext(t *testing.T) {
+	b := store.ThreadBatch{
+		ID:           "batch-1",
+		ThreadID:     "th-1",
+		Goal:         "实现批次持久化",
+		Scope:        "internal/store",
+		Acceptance:   "go test ./internal/store",
+		OwnerAgentID: "executor",
+		Progress:     "步骤1完成",
+	}
+	got := BuildBatchContext(b, "执行者")
+	for _, want := range []string{"当前批次「实现批次持久化」", "负责人：执行者", "范围：internal/store", "验收：go test ./internal/store", "最近进度：步骤1完成"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("batch context missing %q: %s", want, got)
+		}
+	}
+
+	// Empty optional fields are omitted; empty goal yields no block.
+	minimal := BuildBatchContext(store.ThreadBatch{Goal: "仅目标"}, "")
+	if strings.Contains(minimal, "范围") || strings.Contains(minimal, "最近进度") || !strings.Contains(minimal, "负责人：") {
+		t.Fatalf("unexpected minimal batch context: %s", minimal)
+	}
+	if BuildBatchContext(store.ThreadBatch{}, "x") != "" {
+		t.Fatal("expected empty goal to produce no batch context")
+	}
+}

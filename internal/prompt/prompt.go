@@ -11,10 +11,22 @@ import (
 	"cordloom/internal/store"
 )
 
+// ActionBatch carries optional batch fields on handoff/report actions.
+// Goal+Scope+Acceptance create a new batch (handoff only); Progress appends to
+// the active batch; Status "done"|"cancelled" closes it (report = acceptance).
+type ActionBatch struct {
+	Goal       string `json:"goal,omitempty"`
+	Scope      string `json:"scope,omitempty"`
+	Acceptance string `json:"acceptance,omitempty"`
+	Progress   string `json:"progress,omitempty"`
+	Status     string `json:"status,omitempty"`
+}
+
 type ActionBlock struct {
-	Action  string `json:"action"`
-	To      string `json:"to,omitempty"`
-	Summary string `json:"summary,omitempty"`
+	Action  string       `json:"action"`
+	To      string       `json:"to,omitempty"`
+	Summary string       `json:"summary,omitempty"`
+	Batch   *ActionBatch `json:"batch,omitempty"`
 }
 
 var actionFenceRe = regexp.MustCompile("(?s)```action\\s*\\n(.*?)\\n?```")
@@ -97,11 +109,12 @@ func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPro
   {"action":"report","summary":"一句话结论"}
   `+"```"+`
 - action 可选值：
-  - report：已完成任务，或普通对话/问答已回复完毕，结束本轮；
+  - report：已完成任务，或普通对话/问答已回复完毕，结束本轮；验收批次时附 "batch":{"status":"done"}；
   - ask：需要人类补充需求、确认方向、删改敏感数据或花钱时停下等待人类回复；
-  - handoff：确实需要将工作转交给其他队友时使用，需填写 "to":"队友名称或ID"（必须精确匹配上方「频道内当前可用的队友」列表）；
+  - handoff：确实需要将工作转交给其他队友时使用，需填写 "to":"队友名称或ID"（必须精确匹配上方「频道内当前可用的队友」列表）；可附 "batch":{"goal":"批次目标","scope":"修改范围","acceptance":"验收条件","progress":"进度说明"} 创建新批次（自动接管并取消旧活动批次），或仅带 "progress"/"status" 向当前活动批次追加进度或标记 done|cancelled；
   - continue：你自己还未完成，需继续下一回合；
   - silent：无需发言，结束本轮。
+- 批次协作（可选）：接手者每轮都会在提示词中看到当前批次的目标、范围、验收条件与最近进度；普通回合结束不会关闭批次。
 - 日常寒暄、等待人类补充信息或回答完用户问题时，请使用 ask 或 report，不要随意 handoff。
 - 禁止用 @ 代替动作块；没有合法动作块的回复将被系统退回补发。
 - 同一问题在队友之间打回超过 2 次仍未收敛时，直接交棒给负责统筹规划的队友或使用 ask 请人类裁决。`,
@@ -130,6 +143,33 @@ func BuildActionRepairPrompt(agent store.Agent, teammates []store.Agent) string 
 
 func BuildTurnIdentity(agent store.Agent) string {
 	return fmt.Sprintf("[系统: 你是「%s」（@%s）。职责：%s]", agent.Name, agent.ID, summarizeRole(agent.RolePrompt, 160))
+}
+
+// BuildBatchContext renders the active batch block injected into every turn
+// prompt so the owning agent sees goal/scope/acceptance/latest progress even
+// after a daemon restart or session rebuild.
+func BuildBatchContext(b store.ThreadBatch, ownerName string) string {
+	goal := strings.TrimSpace(b.Goal)
+	if goal == "" {
+		return ""
+	}
+	owner := strings.TrimSpace(ownerName)
+	if owner == "" {
+		owner = b.OwnerAgentID
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[系统: 当前批次「%s」（负责人：%s）", goal, owner)
+	if scope := strings.TrimSpace(b.Scope); scope != "" {
+		fmt.Fprintf(&sb, "\n范围：%s", scope)
+	}
+	if acceptance := strings.TrimSpace(b.Acceptance); acceptance != "" {
+		fmt.Fprintf(&sb, "\n验收：%s", acceptance)
+	}
+	if progress := strings.TrimSpace(b.Progress); progress != "" {
+		fmt.Fprintf(&sb, "\n最近进度：%s", progress)
+	}
+	sb.WriteString("]")
+	return sb.String()
 }
 
 func ComputePromptHash(systemPrompt string) string {
@@ -218,6 +258,17 @@ func ParseAction(raw string) (cleanText string, act *ActionBlock, badge string, 
 	parsed.Action = strings.ToLower(strings.TrimSpace(parsed.Action))
 	parsed.To = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(parsed.To), "@"))
 	parsed.Summary = strings.TrimSpace(parsed.Summary)
+	if parsed.Batch != nil {
+		parsed.Batch.Goal = strings.TrimSpace(parsed.Batch.Goal)
+		parsed.Batch.Scope = strings.TrimSpace(parsed.Batch.Scope)
+		parsed.Batch.Acceptance = strings.TrimSpace(parsed.Batch.Acceptance)
+		parsed.Batch.Progress = strings.TrimSpace(parsed.Batch.Progress)
+		parsed.Batch.Status = strings.ToLower(strings.TrimSpace(parsed.Batch.Status))
+		if parsed.Batch.Goal == "" && parsed.Batch.Scope == "" && parsed.Batch.Acceptance == "" &&
+			parsed.Batch.Progress == "" && parsed.Batch.Status == "" {
+			parsed.Batch = nil
+		}
+	}
 
 	switch parsed.Action {
 	case "handoff":

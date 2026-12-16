@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1408,5 +1409,289 @@ func TestRepairPromptIncludesAgentIdentity(t *testing.T) {
 	}
 	if !strings.Contains(repairPrompt, "[系统: 你是「规划者」（@planner）。职责：负责理解人类需求") {
 		t.Fatalf("repair prompt missing identity line: %s", repairPrompt)
+	}
+}
+
+func TestHandoffBatchLifecycleAndAcceptance(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	prompts := map[string][]string{}
+	calls := map[string]int{}
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, turnPrompt string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		prompts[agent.ID] = append(prompts[agent.ID], turnPrompt)
+		calls[agent.ID]++
+		n := calls[agent.ID]
+		mu.Unlock()
+		switch {
+		case agent.ID == "planner" && n == 1:
+			return "下发批次一。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"做批次一\",\"batch\":{\"goal\":\"实现批次交接\",\"scope\":\"internal/scheduler\",\"acceptance\":\"go test ./internal/scheduler\",\"progress\":\"已拆解为两批\"}}\n```", nil
+		case agent.ID == "executor":
+			return "第一批完成。\n```action\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"请审查\",\"batch\":{\"progress\":\"步骤1完成，已提交abc123\"}}\n```", nil
+		case agent.ID == "reviewer":
+			return reportAction("审查通过。"), nil
+		case agent.ID == "planner" && n == 2:
+			return "验收通过。\n```action\n{\"action\":\"report\",\"summary\":\"批次一验收\",\"batch\":{\"status\":\"done\"}}\n```", nil
+		default:
+			return reportAction("ok"), nil
+		}
+	})
+	_ = st
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 开始批次一", "m-b1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	batch, err := st.ActiveThreadBatch(ctx, "th-1")
+	if err != nil {
+		t.Fatalf("expected active batch: %v", err)
+	}
+	if batch.Goal != "实现批次交接" || batch.Scope != "internal/scheduler" ||
+		batch.Acceptance != "go test ./internal/scheduler" || batch.OwnerAgentID != "executor" ||
+		batch.Progress != "步骤1完成，已提交abc123" {
+		t.Fatalf("batch fields mismatch: %+v", batch)
+	}
+
+	mu.Lock()
+	execPrompt := prompts["executor"][0]
+	revPrompt := prompts["reviewer"][0]
+	mu.Unlock()
+	for _, want := range []string{"当前批次「实现批次交接」", "负责人：执行者", "范围：internal/scheduler", "验收：go test ./internal/scheduler", "最近进度：已拆解为两批"} {
+		if !strings.Contains(execPrompt, want) {
+			t.Fatalf("executor prompt missing %q:\n%s", want, execPrompt)
+		}
+	}
+	if !strings.Contains(revPrompt, "最近进度：步骤1完成，已提交abc123") {
+		t.Fatalf("reviewer prompt missing updated progress:\n%s", revPrompt)
+	}
+
+	// Runs started after batch creation carry batch_id; the planner run that
+	// created the batch predates it and stays unbatched.
+	runs, err := st.ListRunsByBatch(ctx, batch.ID, 20)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("expected 2 batched runs, got %+v err=%v", runs, err)
+	}
+	for _, r := range runs {
+		if r.BatchID != batch.ID {
+			t.Fatalf("run missing batch link: %+v", r)
+		}
+	}
+	allRuns, err := st.ListRuns(ctx, "th-1", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plannerRun *store.Run
+	for i := range allRuns {
+		if allRuns[i].AgentID == "planner" {
+			plannerRun = &allRuns[i]
+		}
+	}
+	if plannerRun == nil || plannerRun.BatchID != "" {
+		t.Fatalf("planner run should predate batch, got %+v", plannerRun)
+	}
+
+	// Reviewer report without batch fields keeps the batch active.
+	got, _ := st.GetThreadBatch(ctx, batch.ID)
+	if got.Status != "active" {
+		t.Fatalf("plain report must not close batch, got %q", got.Status)
+	}
+
+	// Planner accepts with explicit status=done.
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 验收批次一", "m-b2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	if _, err := st.ActiveThreadBatch(ctx, "th-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected batch closed, got %v", err)
+	}
+	got, _ = st.GetThreadBatch(ctx, batch.ID)
+	if got.Status != "done" {
+		t.Fatalf("expected batch done, got %q", got.Status)
+	}
+
+	// Next turn: no batch context injected, new run unbatched.
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 再来一轮", "m-b3"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	mu.Lock()
+	lastPlannerPrompt := prompts["planner"][len(prompts["planner"])-1]
+	mu.Unlock()
+	if strings.Contains(lastPlannerPrompt, "当前批次") {
+		t.Fatalf("prompt should not contain closed batch:\n%s", lastPlannerPrompt)
+	}
+	allRuns, _ = st.ListRuns(ctx, "th-1", 5)
+	if len(allRuns) == 0 || allRuns[0].BatchID != "" {
+		t.Fatalf("expected newest run unbatched, got %+v", allRuns)
+	}
+}
+
+func TestNewBatchCancelsPrevious(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			return "批次二。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"批次二\",\"batch\":{\"goal\":\"第二批\"}}\n```", nil
+		}
+		return reportAction("ok"), nil
+	})
+
+	// Seed an existing active batch, then let planner open a new one.
+	if err := st.CreateThreadBatch(ctx, store.ThreadBatch{
+		ID: "batch-old", ThreadID: "th-1", Goal: "旧批次", OwnerAgentID: "executor",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 开批次二", "m-nb"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	old, err := st.GetThreadBatch(ctx, "batch-old")
+	if err != nil || old.Status != "cancelled" {
+		t.Fatalf("expected old batch cancelled, got %+v err=%v", old, err)
+	}
+	act, err := st.ActiveThreadBatch(ctx, "th-1")
+	if err != nil || act.Goal != "第二批" || act.OwnerAgentID != "executor" {
+		t.Fatalf("expected new active batch, got %+v err=%v", act, err)
+	}
+}
+
+func TestResetCancelsActiveBatch(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	plannerCalls := 0
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID != "planner" {
+			return reportAction("ok"), nil
+		}
+		mu.Lock()
+		plannerCalls++
+		n := plannerCalls
+		mu.Unlock()
+		if n == 1 {
+			return "批次。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"批次\",\"batch\":{\"goal\":\"将被重置取消\"}}\n```", nil
+		}
+		return reportAction("ok"), nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 批次", "m-rb"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	batch, err := st.ActiveThreadBatch(ctx, "th-1")
+	if err != nil {
+		t.Fatalf("expected active batch before reset: %v", err)
+	}
+
+	if err := sched.ResetThread(ctx, "th-1"); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if _, err := st.ActiveThreadBatch(ctx, "th-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected no active batch after reset, got %v", err)
+	}
+	got, _ := st.GetThreadBatch(ctx, batch.ID)
+	if got.Status != "cancelled" {
+		t.Fatalf("expected batch cancelled after reset, got %q", got.Status)
+	}
+
+	// Post-reset run must not be tagged with the cancelled batch.
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 重置后继续", "m-rb2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	runs, _ := st.ListRuns(ctx, "th-1", 5)
+	if len(runs) == 0 || runs[0].BatchID != "" {
+		t.Fatalf("expected post-reset run unbatched, got %+v", runs)
+	}
+}
+
+func TestRunRecordWrittenBeforeRuntimeTurn(t *testing.T) {
+	ctx := context.Background()
+	var st *store.Store
+	var sched *Scheduler
+	var mu sync.Mutex
+	calls := map[string]int{}
+	type runObs struct {
+		found   bool
+		runID   string
+		batchID string
+	}
+	var obs runObs
+	st, sched, _, _ = setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		calls[agent.ID]++
+		n := calls[agent.ID]
+		mu.Unlock()
+		if agent.ID == "planner" && n == 1 {
+			return "批次。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"批次\",\"batch\":{\"goal\":\"运行记录先行\"}}\n```", nil
+		}
+		if agent.ID == "executor" && n == 2 {
+			// Second executor turn: the in-flight run must already be recorded.
+			runs, err := st.ListRuns(ctx, "th-1", 20)
+			if err == nil {
+				for _, r := range runs {
+					if r.AgentID == "executor" && r.Status == "running" {
+						mu.Lock()
+						obs = runObs{found: true, runID: r.ID, batchID: r.BatchID}
+						mu.Unlock()
+					}
+				}
+			}
+			return reportAction("完成。"), nil
+		}
+		if agent.ID == "executor" {
+			return "继续。\n```action\n{\"action\":\"continue\",\"summary\":\"下一步\"}\n```", nil
+		}
+		return reportAction("ok"), nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 开批次", "m-rr"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !obs.found {
+		t.Fatal("expected a running executor run visible inside its own turn")
+	}
+	batch, err := st.ActiveThreadBatch(ctx, "th-1")
+	if err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+	if obs.batchID != batch.ID {
+		t.Fatalf("in-flight run batch_id = %q, want %q", obs.batchID, batch.ID)
+	}
+	done, err := st.GetRun(ctx, obs.runID)
+	if err != nil || done.Status != "done" || done.BatchID != batch.ID {
+		t.Fatalf("completed run lost batch link: %+v err=%v", done, err)
+	}
+}
+
+func TestRunRecordFailureAbortsBeforeRuntime(t *testing.T) {
+	ctx := context.Background()
+	turnCalled := false
+	st, sched, _, mockRT := setupSchedulerTest(t, func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		turnCalled = true
+		return "x", nil
+	})
+
+	agent := store.Agent{ID: "executor", Name: "执行者", Runtime: "mock"}
+	th := store.Thread{ID: "th-1", ChannelID: "ch-1", NodeID: store.DefaultNodeID}
+	sid, err := mockRT.EnsureSession(ctx, agent, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close the DB so CreateRun fails; the runtime turn must never start.
+	if err := st.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, err = sched.runRuntimeWithProgress(ctx, &threadCtrl{}, th, agent, mockRT, sid, "prompt", 0, false)
+	if err == nil || !strings.Contains(err.Error(), "record run") {
+		t.Fatalf("expected run-record failure, got %v", err)
+	}
+	if turnCalled {
+		t.Fatal("runtime turn ran even though the run record could not be written")
 	}
 }

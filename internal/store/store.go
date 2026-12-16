@@ -1281,6 +1281,9 @@ func scanThreadBatch(row rowScanner) (ThreadBatch, error) {
 	return b, err
 }
 
+// CreateThreadBatch inserts a batch. When the new batch is 'active' it
+// atomically cancels every other active batch of the same thread, keeping the
+// single-active-batch invariant.
 func (s *Store) CreateThreadBatch(ctx context.Context, b ThreadBatch) error {
 	now := time.Now().Unix()
 	if b.CreatedAt == 0 {
@@ -1292,10 +1295,35 @@ func (s *Store) CreateThreadBatch(ctx context.Context, b ThreadBatch) error {
 	if b.Status == "" {
 		b.Status = "active"
 	}
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if b.Status == "active" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE thread_batches SET status = 'cancelled', updated_at = ?
+			WHERE thread_id = ? AND status = 'active'
+		`, now, b.ThreadID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO thread_batches(id, thread_id, goal, scope, acceptance, owner_agent_id, status, progress, progress_at, created_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, b.ID, b.ThreadID, b.Goal, b.Scope, b.Acceptance, b.OwnerAgentID, b.Status, b.Progress, b.ProgressAt, b.CreatedAt, b.UpdatedAt)
+	`, b.ID, b.ThreadID, b.Goal, b.Scope, b.Acceptance, b.OwnerAgentID, b.Status, b.Progress, b.ProgressAt, b.CreatedAt, b.UpdatedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CancelActiveThreadBatches marks every 'active' batch of the thread as
+// 'cancelled' while preserving the rows as history.
+func (s *Store) CancelActiveThreadBatches(ctx context.Context, threadID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE thread_batches SET status = 'cancelled', updated_at = ?
+		WHERE thread_id = ? AND status = 'active'
+	`, time.Now().Unix(), threadID)
 	return err
 }
 

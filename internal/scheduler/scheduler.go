@@ -661,6 +661,9 @@ func (s *Scheduler) ResetThread(ctx context.Context, threadID string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.store.CancelActiveThreadBatches(ctx, threadID); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	if tc := s.threads[threadID]; tc != nil {
 		tc.consecutiveAgentID = ""
@@ -1117,6 +1120,11 @@ func (s *Scheduler) executeSingleTurn(
 	}
 	agent = agentForDisplay(rt, runtimeSID, agent)
 	identityPrefix := prompt.BuildTurnIdentity(agent)
+	if batch, berr := s.store.ActiveThreadBatch(ctx, th.ID); berr == nil {
+		if bc := prompt.BuildBatchContext(batch, agentNames[batch.OwnerAgentID]); bc != "" {
+			identityPrefix += "\n\n" + bc
+		}
+	}
 	if strings.TrimSpace(handoffNote) != "" {
 		identityPrefix += "\n\n" + handoffNote
 	}
@@ -1240,6 +1248,7 @@ func (s *Scheduler) executeSingleTurn(
 	switch act.Action {
 	case "report":
 		_ = s.store.UpdateThreadStatus(ctx, th.ID, "done")
+		s.applyActionBatch(ctx, th, act.Batch, "")
 		s.handleGitReportPush(ctx, th, ch, runID, cleanText)
 		return turnOutcome{stop: true}
 
@@ -1272,6 +1281,7 @@ func (s *Scheduler) executeSingleTurn(
 		if target.ID == agent.ID {
 			return s.routeSelfTurn(ctx, tc, th, ch, agent, routableAgents)
 		}
+		s.applyActionBatch(ctx, th, act.Batch, target.ID)
 		s.mu.Lock()
 		tc.consecutiveAgentID = target.ID
 		tc.consecutiveCount = 1
@@ -1283,6 +1293,71 @@ func (s *Scheduler) executeSingleTurn(
 	}
 
 	return turnOutcome{stop: true}
+}
+
+// applyActionBatch persists optional batch fields from a handoff/report action.
+// ownerAgentID non-empty enables batch creation (handoff target becomes the
+// batch owner); report passes "" so only progress/status apply to the active
+// batch. A new active batch atomically cancels prior ones in the store.
+func (s *Scheduler) applyActionBatch(ctx context.Context, th store.Thread, b *prompt.ActionBatch, ownerAgentID string) {
+	if b == nil {
+		return
+	}
+	goal := strings.TrimSpace(b.Goal)
+	progress := strings.TrimSpace(b.Progress)
+	status := strings.ToLower(strings.TrimSpace(b.Status))
+	wantsStatus := status == "done" || status == "cancelled"
+	if goal == "" && progress == "" && !wantsStatus {
+		return
+	}
+
+	var batchID string
+	if goal != "" && ownerAgentID != "" {
+		nb := store.ThreadBatch{
+			ID:           fmt.Sprintf("batch-%d", time.Now().UnixNano()),
+			ThreadID:     th.ID,
+			Goal:         goal,
+			Scope:        strings.TrimSpace(b.Scope),
+			Acceptance:   strings.TrimSpace(b.Acceptance),
+			OwnerAgentID: ownerAgentID,
+			Status:       "active",
+		}
+		if err := s.store.CreateThreadBatch(ctx, nb); err != nil {
+			s.logger.Warn("create thread batch failed",
+				"component", "scheduler",
+				"thread_id", th.ID,
+				"err", logging.Redact(err.Error()),
+			)
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("批次创建失败：%v", err))
+			}
+			return
+		}
+		batchID = nb.ID
+	} else if cur, err := s.store.ActiveThreadBatch(ctx, th.ID); err == nil {
+		batchID = cur.ID
+	}
+
+	if batchID == "" {
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, "批次字段已忽略：当前 Thread 没有活动批次（新批次只能通过带 goal 的 handoff 创建）。")
+		}
+		return
+	}
+	if progress != "" {
+		if err := s.store.UpdateThreadBatchProgress(ctx, batchID, progress); err != nil {
+			s.logger.Warn("update thread batch progress failed",
+				"component", "scheduler", "thread_id", th.ID, "batch_id", batchID,
+				"err", logging.Redact(err.Error()))
+		}
+	}
+	if wantsStatus {
+		if err := s.store.SetThreadBatchStatus(ctx, batchID, status); err != nil {
+			s.logger.Warn("update thread batch status failed",
+				"component", "scheduler", "thread_id", th.ID, "batch_id", batchID,
+				"err", logging.Redact(err.Error()))
+		}
+	}
 }
 
 func (s *Scheduler) collectDiff(ctx context.Context, nodeID, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error) {
@@ -1507,7 +1582,11 @@ func (s *Scheduler) runRuntimeWithProgress(
 	defer logw.close()
 	logPath := logw.path
 
-	_ = s.store.CreateRun(ctx, store.Run{
+	batchID := ""
+	if batch, berr := s.store.ActiveThreadBatch(ctx, th.ID); berr == nil {
+		batchID = batch.ID
+	}
+	if err := s.store.CreateRun(ctx, store.Run{
 		ID:           runID,
 		ThreadID:     th.ID,
 		AgentID:      agent.ID,
@@ -1516,7 +1595,17 @@ func (s *Scheduler) runRuntimeWithProgress(
 		Status:       "running",
 		StartedAt:    startedAt.Unix(),
 		LogPath:      logPath,
-	})
+		BatchID:      batchID,
+	}); err != nil {
+		s.logger.Error("failed to record run before starting runtime",
+			"component", "scheduler",
+			"thread_id", th.ID,
+			"run_id", runID,
+			"agent_id", agent.ID,
+			"err", logging.Redact(err.Error()),
+		)
+		return "", "", "", runID, fmt.Errorf("record run %s: %w", runID, err)
+	}
 	s.logger.Info("run started",
 		"component", "scheduler",
 		"thread_id", th.ID,

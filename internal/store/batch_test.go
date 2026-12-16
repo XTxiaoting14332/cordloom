@@ -281,3 +281,43 @@ func TestDeleteThreadRemovesBatches(t *testing.T) {
 		t.Fatalf("expected batch runs removed with thread, got %+v err=%v", runs, err)
 	}
 }
+
+func TestCreateThreadBatchKeepsSingleActive(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-single")
+
+	for _, id := range []string{"batch-a", "batch-b"} {
+		if err := st.CreateThreadBatch(ctx, ThreadBatch{
+			ID: id, ThreadID: "th-single", Goal: "goal-" + id,
+		}); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+	}
+
+	old, err := st.GetThreadBatch(ctx, "batch-a")
+	if err != nil {
+		t.Fatalf("get old batch: %v", err)
+	}
+	if old.Status != "cancelled" {
+		t.Fatalf("expected prior active batch cancelled, got %q", old.Status)
+	}
+	act, err := st.ActiveThreadBatch(ctx, "th-single")
+	if err != nil || act.ID != "batch-b" {
+		t.Fatalf("expected batch-b active, got %+v err=%v", act, err)
+	}
+
+	// CancelActiveThreadBatches clears remaining active rows (!reset path).
+	if err := st.CancelActiveThreadBatches(ctx, "th-single"); err != nil {
+		t.Fatalf("cancel active: %v", err)
+	}
+	if _, err := st.ActiveThreadBatch(ctx, "th-single"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected no active batch, got %v", err)
+	}
+	for _, id := range []string{"batch-a", "batch-b"} {
+		b, err := st.GetThreadBatch(ctx, id)
+		if err != nil || b.Status != "cancelled" {
+			t.Fatalf("expected %s preserved as cancelled, got %+v err=%v", id, b, err)
+		}
+	}
+}
