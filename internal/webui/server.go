@@ -234,6 +234,7 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /api/threads/{id}/messages", s.requireAuth(http.HandlerFunc(s.handleListThreadMessages)))
 	mux.Handle("POST /api/threads/{id}/messages", s.requireAuth(http.HandlerFunc(s.handlePostThreadMessage)))
 	mux.Handle("GET /api/threads/{id}/diff", s.requireAuth(http.HandlerFunc(s.handleThreadDiff)))
+	mux.Handle("GET /api/threads/{id}/batches", s.requireAuth(http.HandlerFunc(s.handleListThreadBatches)))
 	mux.Handle("PUT /api/threads/{id}/node", s.requireAuth(http.HandlerFunc(s.handleUpdateThreadNode)))
 	mux.Handle("POST /api/threads/{id}/retry-unknown", s.requireAuth(http.HandlerFunc(s.handleRetryUnknownThread)))
 	mux.Handle("POST /api/threads/{id}/resolve-unknown", s.requireAuth(http.HandlerFunc(s.handleResolveUnknownThread)))
@@ -1135,6 +1136,39 @@ func (s *Server) handleThreadDiff(w http.ResponseWriter, r *http.Request) {
 		resp["node_error"] = nodeError
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// threadBatchWithStats embeds a batch row with its aggregated run timings.
+type threadBatchWithStats struct {
+	store.ThreadBatch
+	Stats store.BatchStats `json:"stats"`
+}
+
+func (s *Server) handleListThreadBatches(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetThread(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	batches, err := s.store.ListThreadBatches(r.Context(), id, 20)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	out := make([]threadBatchWithStats, 0, len(batches))
+	for _, b := range batches {
+		stats, err := s.store.BatchRunStats(r.Context(), b.ID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		out = append(out, threadBatchWithStats{ThreadBatch: b, Stats: stats})
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleUpdateThreadNode(w http.ResponseWriter, r *http.Request) {

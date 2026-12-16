@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -137,7 +138,8 @@ CREATE TABLE IF NOT EXISTS runs (
     duration_ms    INTEGER NOT NULL DEFAULT 0,
     token_usage    TEXT NOT NULL DEFAULT '',
     log_path       TEXT NOT NULL DEFAULT '',
-    batch_id       TEXT NOT NULL DEFAULT ''
+    batch_id       TEXT NOT NULL DEFAULT '',
+    metrics_json   TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
@@ -928,22 +930,19 @@ func (s *Store) UpdateThreadNodeID(ctx context.Context, threadID, nodeID string)
 // It does not mutate state, so callers can validate preconditions (agent,
 // node availability) before committing to a resolution.
 func (s *Store) LatestUnknownOutcomeRun(ctx context.Context, threadID string) (Run, error) {
-	var r Run
-	var isRepair int
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id
+	r, err := scanRun(s.db.QueryRowContext(ctx, `
+		SELECT `+runCols+`
 		FROM runs
 		WHERE thread_id = ? AND status = 'outcome_unknown'
 		ORDER BY started_at DESC, id DESC
 		LIMIT 1
-	`, threadID).Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath, &r.BatchID)
+	`, threadID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, ErrNoUnknownOutcome
 	}
 	if err != nil {
 		return Run{}, err
 	}
-	r.IsRepair = isRepair != 0
 	return r, nil
 }
 
@@ -981,19 +980,15 @@ func (s *Store) resolveUnknownOutcome(ctx context.Context, threadID, newThreadSt
 	}
 
 	var latest Run
-	var isRepair int
-	err = tx.QueryRowContext(ctx, `
-		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id
+	latest, err = scanRun(tx.QueryRowContext(ctx, `
+		SELECT `+runCols+`
 		FROM runs
 		WHERE thread_id = ? AND status = 'outcome_unknown'
 		ORDER BY started_at DESC, id DESC
 		LIMIT 1
-	`, threadID).Scan(&latest.ID, &latest.ThreadID, &latest.AgentID, &latest.TriggerMsgID, &isRepair, &latest.Status, &latest.Action, &latest.ErrorMsg, &latest.StartedAt, &latest.EndedAt, &latest.DurationMs, &latest.TokenUsage, &latest.LogPath, &latest.BatchID)
+	`, threadID))
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Run{}, err
-	}
-	if err == nil {
-		latest.IsRepair = isRepair != 0
 	}
 
 	if newRunStatus != "" {
@@ -1382,6 +1377,99 @@ func (s *Store) SetThreadBatchStatus(ctx context.Context, id, status string) err
 	return nil
 }
 
+// ListThreadBatches returns batches of a thread, newest first.
+func (s *Store) ListThreadBatches(ctx context.Context, threadID string, limit int) ([]ThreadBatch, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+threadBatchCols+` FROM thread_batches
+		WHERE thread_id = ?
+		ORDER BY created_at DESC, id DESC
+		LIMIT ?
+	`, threadID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ThreadBatch
+	for rows.Next() {
+		b, err := scanThreadBatch(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// BatchRunStats aggregates run timings for one batch. Runs without recorded
+// metrics still count toward RunCount, RuntimeMs, WallMs and StatusCounts;
+// stage totals only include runs that persisted metrics.
+func (s *Store) BatchRunStats(ctx context.Context, batchID string) (BatchStats, error) {
+	st := BatchStats{BatchID: batchID, StatusCounts: map[string]int{}}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT status, is_repair, started_at, ended_at, duration_ms, metrics_json
+		FROM runs WHERE batch_id = ?
+	`, batchID)
+	if err != nil {
+		return st, err
+	}
+	defer rows.Close()
+
+	var firstStart, lastEnd, firstEventTotal int64
+	for rows.Next() {
+		var status string
+		var isRepair, startedAt, endedAt, durMs int64
+		var metricsJSON string
+		if err := rows.Scan(&status, &isRepair, &startedAt, &endedAt, &durMs, &metricsJSON); err != nil {
+			return st, err
+		}
+		st.RunCount++
+		st.StatusCounts[status]++
+		if isRepair != 0 {
+			st.RepairCount++
+		}
+		st.RuntimeMs += durMs
+		if startedAt > 0 && (firstStart == 0 || startedAt < firstStart) {
+			firstStart = startedAt
+		}
+		end := endedAt
+		if end == 0 {
+			end = time.Now().Unix() // still running: wall clock extends to now
+		}
+		if end > lastEnd {
+			lastEnd = end
+		}
+		if metricsJSON == "" {
+			continue
+		}
+		var m RunMetrics
+		if err := json.Unmarshal([]byte(metricsJSON), &m); err != nil {
+			continue
+		}
+		st.QueueMs += m.QueueMs
+		st.PrepareMs += m.PrepareMs
+		st.ApprovalWaitMs += m.ApprovalWaitMs
+		st.HandoffMs += m.HandoffMs
+		if m.FirstEventMs > 0 {
+			st.FirstEventCount++
+			firstEventTotal += m.FirstEventMs
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return st, err
+	}
+	if firstStart > 0 && lastEnd > firstStart {
+		st.WallMs = (lastEnd - firstStart) * 1000
+	}
+	st.LastActivityAt = lastEnd
+	if st.FirstEventCount > 0 {
+		st.AvgFirstEventMs = firstEventTotal / int64(st.FirstEventCount)
+	}
+	return st, nil
+}
+
 // --- Messages ---
 
 // InsertMessage inserts a message. If discord_msg_id collides, returns (m, false, nil) for idempotency.
@@ -1551,24 +1639,27 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 // --- Runs ---
 
 func (s *Store) CreateRun(ctx context.Context, r Run) error {
+	metricsJSON := ""
+	if r.Metrics != nil && !r.Metrics.IsZero() {
+		if b, err := json.Marshal(r.Metrics); err == nil {
+			metricsJSON = string(b)
+		}
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO runs(id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, r.ID, r.ThreadID, r.AgentID, r.TriggerMsgID, boolToInt(r.IsRepair), r.Status, r.Action, r.ErrorMsg, r.StartedAt, r.EndedAt, r.DurationMs, r.TokenUsage, r.LogPath, r.BatchID)
+		INSERT INTO runs(id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id, metrics_json)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, r.ID, r.ThreadID, r.AgentID, r.TriggerMsgID, boolToInt(r.IsRepair), r.Status, r.Action, r.ErrorMsg, r.StartedAt, r.EndedAt, r.DurationMs, r.TokenUsage, r.LogPath, r.BatchID, metricsJSON)
 	return err
 }
 
 func (s *Store) GetRun(ctx context.Context, id string) (Run, error) {
-	var r Run
-	var isRepair int
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id
+	r, err := scanRun(s.db.QueryRowContext(ctx, `
+		SELECT `+runCols+`
 		FROM runs WHERE id = ?
-	`, id).Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath, &r.BatchID)
+	`, id))
 	if errors.Is(err, sql.ErrNoRows) {
-		return r, ErrNotFound
+		return Run{}, ErrNotFound
 	}
-	r.IsRepair = isRepair != 0
 	return r, err
 }
 
@@ -1595,7 +1686,7 @@ func (s *Store) ListRunsPage(ctx context.Context, threadID string, before *RunCu
 		limit = 50
 	}
 	query := `
-		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id
+		SELECT ` + runCols + `
 		FROM runs
 	`
 	var clauses []string
@@ -1621,12 +1712,10 @@ func (s *Store) ListRunsPage(ctx context.Context, threadID string, before *RunCu
 	defer rows.Close()
 	var out []Run
 	for rows.Next() {
-		var r Run
-		var isRepair int
-		if err := rows.Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath, &r.BatchID); err != nil {
+		r, err := scanRun(rows)
+		if err != nil {
 			return nil, false, err
 		}
-		r.IsRepair = isRepair != 0
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -1663,7 +1752,7 @@ func (s *Store) ListRunsByBatch(ctx context.Context, batchID string, limit int) 
 		limit = 50
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id
+		SELECT `+runCols+`
 		FROM runs
 		WHERE batch_id = ?
 		ORDER BY started_at DESC, id DESC
@@ -1675,15 +1764,34 @@ func (s *Store) ListRunsByBatch(ctx context.Context, batchID string, limit int) 
 	defer rows.Close()
 	var out []Run
 	for rows.Next() {
-		var r Run
-		var isRepair int
-		if err := rows.Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath, &r.BatchID); err != nil {
+		r, err := scanRun(rows)
+		if err != nil {
 			return nil, err
 		}
-		r.IsRepair = isRepair != 0
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// SetRunMetrics persists the staged timing breakdown for a completed run.
+// A zero-value metrics struct clears previously stored metrics.
+func (s *Store) SetRunMetrics(ctx context.Context, id string, m RunMetrics) error {
+	metricsJSON := ""
+	if !m.IsZero() {
+		b, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		metricsJSON = string(b)
+	}
+	res, err := s.db.ExecContext(ctx, "UPDATE runs SET metrics_json = ? WHERE id = ?", metricsJSON, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // --- Approvals ---
@@ -1930,6 +2038,27 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+// runCols is the canonical runs column list shared by every run query.
+const runCols = "id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id, metrics_json"
+
+func scanRun(row rowScanner) (Run, error) {
+	var r Run
+	var isRepair int
+	var metricsJSON string
+	err := row.Scan(&r.ID, &r.ThreadID, &r.AgentID, &r.TriggerMsgID, &isRepair, &r.Status, &r.Action, &r.ErrorMsg, &r.StartedAt, &r.EndedAt, &r.DurationMs, &r.TokenUsage, &r.LogPath, &r.BatchID, &metricsJSON)
+	if err != nil {
+		return Run{}, err
+	}
+	r.IsRepair = isRepair != 0
+	if metricsJSON != "" {
+		m := &RunMetrics{}
+		if err := json.Unmarshal([]byte(metricsJSON), m); err == nil {
+			r.Metrics = m
+		}
+	}
+	return r, nil
+}
+
 func scanThread(row rowScanner, t *Thread) error {
 	return row.Scan(
 		&t.ID, &t.ChannelID, &t.DiscordThreadID, &t.Title, &t.WorkspacePath,
@@ -1956,6 +2085,7 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"agent_roles", "managed", "ALTER TABLE agent_roles ADD COLUMN managed INTEGER NOT NULL DEFAULT 0"},
 		{"agent_roles", "role_name", "ALTER TABLE agent_roles ADD COLUMN role_name TEXT NOT NULL DEFAULT ''"},
 		{"runs", "batch_id", "ALTER TABLE runs ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''"},
+		{"runs", "metrics_json", "ALTER TABLE runs ADD COLUMN metrics_json TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))

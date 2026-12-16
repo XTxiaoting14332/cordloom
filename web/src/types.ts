@@ -136,6 +136,18 @@ export interface ThreadMessage {
   created_at: number
 }
 
+// RunMetrics mirrors store.RunMetrics: per-stage wall-clock timings in ms.
+// approval_wait_ms is a subset of runtime_ms (not additive); all other stages
+// are disjoint. Absent on runs recorded before stage metrics existed.
+export interface RunMetrics {
+  queue_ms: number
+  prepare_ms: number
+  first_event_ms: number
+  runtime_ms: number
+  approval_wait_ms: number
+  handoff_ms: number
+}
+
 export interface Run {
   id: string
   thread_id: string
@@ -150,6 +162,42 @@ export interface Run {
   duration_ms: number
   token_usage: string
   log_path: string
+  batch_id?: string
+  metrics?: RunMetrics | null
+}
+
+export interface ThreadBatch {
+  id: string
+  thread_id: string
+  goal: string
+  scope: string
+  acceptance: string
+  owner_agent_id: string
+  status: 'active' | 'done' | 'cancelled' | string
+  progress: string
+  progress_at: number
+  created_at: number
+  updated_at: number
+}
+
+export interface BatchStats {
+  batch_id: string
+  run_count: number
+  repair_count: number
+  status_counts: Record<string, number>
+  runtime_ms: number
+  queue_ms: number
+  prepare_ms: number
+  approval_wait_ms: number
+  handoff_ms: number
+  first_event_count: number
+  avg_first_event_ms: number
+  wall_ms: number
+  last_activity_at: number
+}
+
+export interface ThreadBatchWithStats extends ThreadBatch {
+  stats: BatchStats
 }
 
 export interface Approval {

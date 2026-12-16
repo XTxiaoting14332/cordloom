@@ -21,7 +21,7 @@ import {
 } from 'lucide-react'
 import { api } from '../api'
 import { DiffViewer } from '../components/DiffViewer'
-import { Badge, ConfirmDialog } from '../components/ui'
+import { Badge, ConfirmDialog, type BadgeTone } from '../components/ui'
 import { emptyPage, mergeById, mergeFirstPage, mergeNextPage, type PageState } from './pageState'
 import type {
   Agent,
@@ -32,6 +32,7 @@ import type {
   PendingCleanup,
   Run,
   Thread,
+  ThreadBatchWithStats,
   ThreadDiffResponse,
   ThreadMessage,
   ToastType,
@@ -104,6 +105,102 @@ const byRunOrder = (a: Run, b: Run) => b.started_at - a.started_at || b.id.local
 const byApprovalOrder = (a: Approval, b: Approval) => b.created_at - a.created_at || b.id.localeCompare(a.id)
 const byMsgOrder = (a: ThreadMessage, b: ThreadMessage) => a.id - b.id
 
+function batchStatusMeta(status: string): { label: string; tone: BadgeTone } {
+  switch (status) {
+    case 'active':
+      return { label: '进行中', tone: 'sky' }
+    case 'done':
+      return { label: '已完成', tone: 'emerald' }
+    case 'cancelled':
+      return { label: '已取消', tone: 'neutral' }
+    default:
+      return { label: status || '未知', tone: 'neutral' }
+  }
+}
+
+// fmtMetric renders a stage timing: undefined means the run predates metric
+// collection (—), while a measured 0 is a real "no wait" reading (0ms).
+function fmtMetric(ms?: number | null): string {
+  if (ms === undefined || ms === null) return '—'
+  if (ms <= 0) return '0ms'
+  return fmtDuration(ms)
+}
+
+const RUN_METRICS_TITLE =
+  '分阶段耗时（墙钟毫秒）：排队=等待执行槽；会话准备=批次读取/Prompt 装配/Session 恢复或重建；首个文本=RunTurn 开始到首个 text 事件；审批等待=运行内人工审批（duration_ms 的子集，不重复累计）；交棒=动作解析/发言/批次持久化/Git 交接。总耗时 duration_ms = Runtime 执行时间。'
+
+function RunStageMetrics({ run }: { run: Run }) {
+  const m = run.metrics
+  const isLive = run.status === 'running' || run.status === 'waiting_approval' || run.status === 'queued'
+  if (m == null) {
+    if (isLive) return null
+    return <div className="px-4 pb-3 text-[11px] text-[#8792A2] dark:text-slate-500">分阶段耗时：无记录（该运行早于指标采集）</div>
+  }
+  const stages: Array<[string, number]> = [
+    ['排队', m.queue_ms],
+    ['会话准备', m.prepare_ms],
+    ['首个文本', m.first_event_ms],
+    ['审批等待', m.approval_wait_ms],
+    ['交棒', m.handoff_ms],
+  ]
+  return (
+    <div className="px-4 pb-3 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-[#697386] dark:text-slate-400" title={RUN_METRICS_TITLE}>
+      {stages.map(([label, v]) => (
+        <span key={label} className="inline-flex items-baseline gap-1">
+          <span className="text-[#8792A2] dark:text-slate-500">{label}</span>
+          <span className="font-mono tabular-nums text-[#425466] dark:text-slate-300">{fmtMetric(v)}</span>
+        </span>
+      ))}
+    </div>
+  )
+}
+
+function BatchStatsCard({ batch, agentMap }: { batch: ThreadBatchWithStats; agentMap: Map<string, Agent> }) {
+  const st = batch.stats
+  const meta = batchStatusMeta(batch.status)
+  const owner = agentMap.get(batch.owner_agent_id)
+  const statusSummary = Object.entries(st.status_counts || {})
+    .map(([k, v]) => `${runStatusMeta(k).label}×${v}`)
+    .join(' · ')
+  return (
+    <div className="stripe-card px-4 py-3 space-y-2">
+      <div className="flex items-center gap-2 min-w-0">
+        <Badge tone={meta.tone} dot={batch.status === 'active'}>
+          {meta.label}
+        </Badge>
+        <span className="text-[13px] font-semibold text-[#0A2540] dark:text-slate-100 truncate" title={batch.goal}>
+          {batch.goal || batch.id}
+        </span>
+        {owner && <span className="text-[11px] text-[#697386] dark:text-slate-400 shrink-0">@{owner.name}</span>}
+        <span className="ml-auto font-mono text-[11px] text-[#8792A2] dark:text-slate-500 shrink-0">{fmtTime(batch.created_at)}</span>
+      </div>
+      {batch.progress && (
+        <div className="text-[11px] leading-relaxed text-[#697386] dark:text-slate-400 line-clamp-2">{batch.progress}</div>
+      )}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-[#697386] dark:text-slate-400" title={RUN_METRICS_TITLE}>
+        <span>
+          运行 <span className="tabular-nums text-[#425466] dark:text-slate-300">{st.run_count}</span> 次
+          {st.repair_count > 0 && <span className="text-amber-600 dark:text-amber-400">（修复 {st.repair_count}）</span>}
+        </span>
+        <span>
+          累计执行 <span className="tabular-nums text-[#425466] dark:text-slate-300">{fmtDuration(st.runtime_ms)}</span>
+        </span>
+        {st.wall_ms > 0 && (
+          <span>
+            墙钟 <span className="tabular-nums text-[#425466] dark:text-slate-300">{fmtDuration(st.wall_ms)}</span>
+          </span>
+        )}
+        <span>排队 {fmtDuration(st.queue_ms)}</span>
+        <span>准备 {fmtDuration(st.prepare_ms)}</span>
+        <span>审批 {fmtDuration(st.approval_wait_ms)}</span>
+        <span>交棒 {fmtDuration(st.handoff_ms)}</span>
+        {st.first_event_count > 0 && <span>首事件均值 {fmtDuration(st.avg_first_event_ms)}</span>}
+      </div>
+      {statusSummary && <div className="text-[10px] text-[#8792A2] dark:text-slate-500">{statusSummary}</div>}
+    </div>
+  )
+}
+
 function fmtTokenUsage(raw: string): { label: string; title: string } {
   const trimmed = raw.trim()
   if (!trimmed) return { label: '', title: '' }
@@ -159,6 +256,7 @@ export function WorkbenchView({
   const [runsPage, setRunsPage] = useState<PageState<Run>>(emptyPage())
   const [runsLoading, setRunsLoading] = useState(false)
   const threadRuns = runsPage.items
+  const [batches, setBatches] = useState<ThreadBatchWithStats[]>([])
 
   const [threadAppr, setThreadAppr] = useState<PageState<Approval>>(emptyPage())
   const [allAppr, setAllAppr] = useState<PageState<Approval>>(emptyPage())
@@ -180,6 +278,7 @@ export function WorkbenchView({
   const msgEarlierGuard = useRequestGuard()
   const runPageGuard = useRequestGuard()
   const runMoreGuard = useRequestGuard()
+  const batchGuard = useRequestGuard()
   const apprThreadGuard = useRequestGuard()
   const apprAllGuard = useRequestGuard()
   const diffGuard = useRequestGuard()
@@ -289,6 +388,20 @@ export function WorkbenchView({
     await loadThreadMessages(tid, { beforeId })
   }, [msgsPage.nextCursor, msgsPage.loadingMore, loadThreadMessages])
 
+  const loadThreadBatches = useCallback(
+    async (tid: string) => {
+      const req = batchGuard.begin()
+      try {
+        const list = await api.threadBatches(tid, { signal: req.signal })
+        if (!req.isCurrent() || activeThreadRef.current !== tid) return
+        setBatches(Array.isArray(list) ? list : [])
+      } catch {
+        if (req.isCurrent() && activeThreadRef.current === tid) setBatches([])
+      }
+    },
+    [batchGuard],
+  )
+
   const loadThreadRuns = useCallback(
     async (tid: string, opts?: { silent?: boolean }) => {
       const silent = opts?.silent === true
@@ -298,6 +411,7 @@ export function WorkbenchView({
         const page = await api.runs(tid, { limit: 100, signal: req.signal })
         if (!req.isCurrent() || activeThreadRef.current !== tid) return
         setRunsPage((prev) => mergeFirstPage(prev, page, (r) => r.id, byRunOrder))
+        void loadThreadBatches(tid)
       } catch {
         if (!silent && req.isCurrent() && activeThreadRef.current === tid) {
           setRunsPage((prev) => ({ ...prev, items: [] }))
@@ -306,7 +420,7 @@ export function WorkbenchView({
         if (req.isCurrent()) setRunsLoading(false)
       }
     },
-    [runPageGuard],
+    [runPageGuard, loadThreadBatches],
   )
 
   const loadMoreRuns = useCallback(async () => {
@@ -451,6 +565,7 @@ export function WorkbenchView({
     setMsgsPage(emptyPage())
     setRunsPage(emptyPage())
     setRunsLoading(false)
+    setBatches([])
     setThreadAppr(emptyPage())
     if (!selectedThread) return
     void loadThreadMessages(selectedThread.id)
@@ -1277,6 +1392,16 @@ export function WorkbenchView({
             {/* Runs tab */}
             <Tabs.Content value="runs" className="flex-1 overflow-y-auto p-6 focus:outline-none">
               <div className="max-w-5xl mx-auto w-full space-y-3.5">
+                {batches.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8792A2] dark:text-slate-500">
+                      批次统计
+                    </div>
+                    {batches.map((b) => (
+                      <BatchStatsCard key={b.id} batch={b} agentMap={agentMap} />
+                    ))}
+                  </div>
+                )}
                 {runsLoading ? (
                   <div className="py-12 text-center text-xs text-[#697386]">正在加载执行记录...</div>
                 ) : threadRuns.length === 0 ? (
@@ -1298,6 +1423,7 @@ export function WorkbenchView({
                               {ag?.name || run.agent_id}
                             </span>
                             {run.is_repair && <Badge tone="amber">修复轮</Badge>}
+                            {run.batch_id && <Badge tone="sky" title={run.batch_id}>批次</Badge>}
                             {run.action && <span className="font-mono text-xs text-[#697386] dark:text-slate-400">{run.action}</span>}
                           </div>
 
@@ -1321,6 +1447,8 @@ export function WorkbenchView({
                             </button>
                           </div>
                         </div>
+
+                        <RunStageMetrics run={run} />
 
                         {run.error_msg && (
                           <div className="px-4 pb-3.5 text-xs text-rose-600 dark:text-rose-400 font-mono whitespace-pre-wrap">{run.error_msg}</div>

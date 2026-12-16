@@ -16,6 +16,7 @@ import type {
   RuntimeInfo,
   SettingsMap,
   Thread,
+  ThreadBatchWithStats,
   ThreadDiffResponse,
   ThreadMessage,
   WorkspaceInspectResult,
@@ -218,6 +219,8 @@ export const api = {
     }),
   threadDiff: (id: string, opts?: { signal?: AbortSignal }) =>
     request<ThreadDiffResponse>(`/api/threads/${encodeURIComponent(id)}/diff`, { signal: opts?.signal }),
+  threadBatches: (id: string, opts?: { signal?: AbortSignal }) =>
+    request<ThreadBatchWithStats[]>(`/api/threads/${encodeURIComponent(id)}/batches`, { signal: opts?.signal }),
   stopThread: (id: string) => request<{ stopped: boolean }>(`/api/threads/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
   resetThread: (id: string) => request<{ ok: boolean }>(`/api/threads/${encodeURIComponent(id)}/reset`, { method: 'POST' }),
   updateThreadNode: (id: string, nodeId: string) =>

@@ -1687,7 +1687,7 @@ func TestRunRecordFailureAbortsBeforeRuntime(t *testing.T) {
 	if err := st.CheckpointAndClose(); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, _, err = sched.runRuntimeWithProgress(ctx, &threadCtrl{}, th, agent, mockRT, sid, "prompt", 0, false, "")
+	_, _, _, _, err = sched.runRuntimeWithProgress(ctx, &threadCtrl{}, th, agent, mockRT, sid, "prompt", 0, false, "", &turnMetrics{})
 	if err == nil || !strings.Contains(err.Error(), "record run") {
 		t.Fatalf("expected run-record failure, got %v", err)
 	}
@@ -2110,5 +2110,136 @@ func TestTimeoutThenDisconnectRequiresManualVerification(t *testing.T) {
 	}
 	if unknownRun.BatchID != batch.ID || batch.Progress != "步骤1已完成" {
 		t.Fatalf("batch link/progress lost: run=%+v batch=%+v", unknownRun, batch)
+	}
+}
+
+func findRunByAgent(runs []store.Run, agentID string, isRepair bool) *store.Run {
+	for i := range runs {
+		if runs[i].AgentID == agentID && runs[i].IsRepair == isRepair {
+			return &runs[i]
+		}
+	}
+	return nil
+}
+
+func TestRunMetricsRecordedOnSuccess(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, onEvent func(runtime.Event)) (string, error) {
+		if agent.ID == "executor" {
+			// Sleep so first_event_ms is measurable (>1ms) rather than a
+			// sub-millisecond offset that rounds to 0.
+			time.Sleep(3 * time.Millisecond)
+			onEvent(runtime.Event{Kind: "text", Text: "处理中"})
+			return reportAction("完成。"), nil
+		}
+		return reportAction("ok"), nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 做任务", "m-m1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := findRunByAgent(runs, "executor", false)
+	if run == nil {
+		t.Fatalf("expected executor run, got %+v", runs)
+	}
+	if run.Status != "done" || run.DurationMs <= 0 {
+		t.Fatalf("successful run must have positive duration_ms, got %+v", run)
+	}
+	m := run.Metrics
+	if m == nil {
+		t.Fatal("expected stage metrics on successful run")
+	}
+	if m.RuntimeMs != run.DurationMs {
+		t.Fatalf("runtime_ms %d != duration_ms %d", m.RuntimeMs, run.DurationMs)
+	}
+	if m.FirstEventMs <= 0 || m.FirstEventMs > m.RuntimeMs {
+		t.Fatalf("first_event_ms out of range: %+v (runtime %d)", m, m.RuntimeMs)
+	}
+	if m.QueueMs < 0 || m.PrepareMs < 0 || m.HandoffMs < 0 {
+		t.Fatalf("negative stage timing: %+v", m)
+	}
+}
+
+func TestRunMetricsRecordedOnRepair(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	calls := 0
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID != "executor" {
+			return reportAction("ok"), nil
+		}
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		time.Sleep(3 * time.Millisecond) // keep duration_ms measurable
+		if n == 1 {
+			return "忘了输出动作块", nil // triggers the repair turn
+		}
+		return reportAction("修复完成。"), nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 任务", "m-m2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainRun := findRunByAgent(runs, "executor", false)
+	repairRun := findRunByAgent(runs, "executor", true)
+	if mainRun == nil || repairRun == nil {
+		t.Fatalf("expected main+repair executor runs, got %+v", runs)
+	}
+	for _, r := range []*store.Run{mainRun, repairRun} {
+		if r.Status != "done" || r.DurationMs <= 0 {
+			t.Fatalf("run %s not completed with duration: %+v", r.ID, r)
+		}
+		if r.Metrics == nil || r.Metrics.RuntimeMs != r.DurationMs {
+			t.Fatalf("run %s missing/invalid metrics: %+v", r.ID, r.Metrics)
+		}
+	}
+	// Repair run prepare_ms covers the gap since the main RunTurn returned.
+	if repairRun.Metrics.PrepareMs < 0 || repairRun.Metrics.HandoffMs != 0 {
+		t.Fatalf("unexpected repair metrics: %+v", repairRun.Metrics)
+	}
+}
+
+func TestRunMetricsRecordedOnFailure(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "executor" {
+			time.Sleep(3 * time.Millisecond) // keep duration_ms measurable
+			return "", errors.New("runtime exploded")
+		}
+		return reportAction("ok"), nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 任务", "m-m3"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := findRunByAgent(runs, "executor", false)
+	if run == nil {
+		t.Fatalf("expected executor run, got %+v", runs)
+	}
+	if run.Status != "failed" || run.DurationMs <= 0 {
+		t.Fatalf("failed run must keep real duration_ms, got %+v", run)
+	}
+	if run.Metrics == nil || run.Metrics.RuntimeMs != run.DurationMs {
+		t.Fatalf("failed run missing metrics: %+v", run.Metrics)
 	}
 }

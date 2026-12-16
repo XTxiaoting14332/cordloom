@@ -601,3 +601,145 @@ func TestAgentRoleBindings(t *testing.T) {
 		t.Fatalf("role 111 should be unbound after planner delete, got %q %v", agentID, err)
 	}
 }
+
+func TestRunMetricsRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-m0", ThreadID: "th-1", AgentID: "executor", Status: "done",
+		StartedAt: 100, EndedAt: 200, DurationMs: 100000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Runs without metrics deserialize with Metrics == nil (historical rows).
+	got, err := st.GetRun(ctx, "run-m0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Metrics != nil {
+		t.Fatalf("expected nil metrics for uninstrumented run, got %+v", got.Metrics)
+	}
+
+	want := RunMetrics{QueueMs: 5, PrepareMs: 40, FirstEventMs: 800, RuntimeMs: 100000, ApprovalWaitMs: 3000, HandoffMs: 120}
+	if err := st.SetRunMetrics(ctx, "run-m0", want); err != nil {
+		t.Fatal(err)
+	}
+	for _, fetch := range []func() (Run, error){
+		func() (Run, error) { return st.GetRun(ctx, "run-m0") },
+		func() (Run, error) {
+			runs, _, err := st.ListRunsPage(ctx, "th-1", nil, 10)
+			if err != nil || len(runs) != 1 {
+				return Run{}, fmt.Errorf("list: %v", err)
+			}
+			return runs[0], nil
+		},
+	} {
+		r, err := fetch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Metrics == nil || *r.Metrics != want {
+			t.Fatalf("metrics mismatch: %+v", r.Metrics)
+		}
+	}
+
+	// A zero-value metrics write clears stored metrics.
+	if err := st.SetRunMetrics(ctx, "run-m0", RunMetrics{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = st.GetRun(ctx, "run-m0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Metrics != nil {
+		t.Fatalf("expected metrics cleared, got %+v", got.Metrics)
+	}
+
+	if err := st.SetRunMetrics(ctx, "run-missing", want); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestBatchRunStats(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if err := st.CreateThreadBatch(ctx, ThreadBatch{
+		ID: "batch-1", ThreadID: "th-1", Goal: "g", OwnerAgentID: "executor",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThreadBatch(ctx, ThreadBatch{
+		ID: "batch-2", ThreadID: "th-1", Goal: "g2", OwnerAgentID: "planner",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// batch-1: two runs with metrics + one legacy run without metrics.
+	mkRun := func(id, batchID, status string, isRepair bool, started, ended, dur int64) {
+		if err := st.CreateRun(ctx, Run{
+			ID: id, ThreadID: "th-1", AgentID: "executor", Status: status,
+			IsRepair: isRepair, StartedAt: started, EndedAt: ended,
+			DurationMs: dur, BatchID: batchID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkRun("b1-r1", "batch-1", "done", false, 1000, 1100, 90000)
+	mkRun("b1-r2", "batch-1", "done", true, 1200, 1250, 40000)
+	mkRun("b1-r3", "batch-1", "failed", false, 1300, 1350, 30000)
+	if err := st.SetRunMetrics(ctx, "b1-r1", RunMetrics{QueueMs: 100, PrepareMs: 500, FirstEventMs: 2000, RuntimeMs: 90000, HandoffMs: 300}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetRunMetrics(ctx, "b1-r2", RunMetrics{QueueMs: 50, PrepareMs: 200, RuntimeMs: 40000, ApprovalWaitMs: 10000}); err != nil {
+		t.Fatal(err)
+	}
+	// b1-r3 keeps metrics_json empty: must still count toward totals.
+
+	// batch-2: single run, still "running" (ended_at=0) -> wall clock to now.
+	mkRun("b2-r1", "batch-2", "running", false, 2000, 0, 0)
+
+	st1, err := st.BatchRunStats(ctx, "batch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st1.RunCount != 3 || st1.RepairCount != 1 {
+		t.Fatalf("run/repair counts: %+v", st1)
+	}
+	if st1.StatusCounts["done"] != 2 || st1.StatusCounts["failed"] != 1 {
+		t.Fatalf("status counts: %+v", st1.StatusCounts)
+	}
+	if st1.RuntimeMs != 160000 {
+		t.Fatalf("runtime_ms = %d, want 160000", st1.RuntimeMs)
+	}
+	if st1.QueueMs != 150 || st1.PrepareMs != 700 || st1.ApprovalWaitMs != 10000 || st1.HandoffMs != 300 {
+		t.Fatalf("stage sums: %+v", st1)
+	}
+	if st1.FirstEventCount != 1 || st1.AvgFirstEventMs != 2000 {
+		t.Fatalf("first event stats: %+v", st1)
+	}
+	if st1.WallMs != 350000 || st1.LastActivityAt != 1350 {
+		t.Fatalf("wall stats: %+v", st1)
+	}
+
+	st2, err := st.BatchRunStats(ctx, "batch-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.RunCount != 1 || st2.WallMs <= 0 || st2.LastActivityAt <= 2000 {
+		t.Fatalf("running batch stats: %+v", st2)
+	}
+
+	// ListThreadBatches returns both batches newest-first with stats available.
+	batches, err := st.ListThreadBatches(ctx, "th-1", 10)
+	if err != nil || len(batches) != 2 {
+		t.Fatalf("ListThreadBatches: len=%d err=%v", len(batches), err)
+	}
+
+	empty, err := st.BatchRunStats(ctx, "batch-none")
+	if err != nil || empty.RunCount != 0 {
+		t.Fatalf("empty stats: %+v err=%v", empty, err)
+	}
+}

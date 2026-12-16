@@ -90,21 +90,57 @@ type Session struct {
 	LastSeenMsgID    int64  `json:"last_seen_msg_id"`
 }
 
+// RunMetrics holds per-stage wall-clock timings for a run, in milliseconds.
+// Stage boundaries are disjoint so values never double-count:
+//   - queue_ms: time blocked waiting for an execution slot before the turn's
+//     run record was created.
+//   - prepare_ms: session preparation inside the turn — batch read, channel
+//     memory, system prompt assembly, session resume/ensure, and incremental
+//     prompt build, up to the RunTurn call. For repair runs this also covers
+//     the gap between the main RunTurn return and the repair RunTurn call
+//     (action parse, preemption check, repair prompt build).
+//   - runtime_ms: the RunTurn call wall time; identical to duration_ms.
+//   - first_event_ms: offset from RunTurn start to the first "text" event;
+//     0 when the runtime emitted no text event.
+//   - approval_wait_ms: cumulative time spent waiting on human approval while
+//     the runtime turn was blocked. This is a SUBSET of runtime_ms, reported
+//     for diagnosis and not additive with the other stages.
+//   - handoff_ms: post-runtime processing after the last RunTurn of the turn —
+//     action parse, agent speech send, batch persist, git report/push (which
+//     may itself wait on approval), and handoff note build.
+//
+// Runs recorded before metrics existed have Metrics == nil.
+type RunMetrics struct {
+	QueueMs        int64 `json:"queue_ms"`
+	PrepareMs      int64 `json:"prepare_ms"`
+	FirstEventMs   int64 `json:"first_event_ms"`
+	RuntimeMs      int64 `json:"runtime_ms"`
+	ApprovalWaitMs int64 `json:"approval_wait_ms"`
+	HandoffMs      int64 `json:"handoff_ms"`
+}
+
+// IsZero reports whether no stage recorded a positive duration.
+func (m RunMetrics) IsZero() bool {
+	return m.QueueMs == 0 && m.PrepareMs == 0 && m.FirstEventMs == 0 &&
+		m.RuntimeMs == 0 && m.ApprovalWaitMs == 0 && m.HandoffMs == 0
+}
+
 type Run struct {
-	ID           string `json:"id"`
-	ThreadID     string `json:"thread_id"`
-	AgentID      string `json:"agent_id"`
-	TriggerMsgID int64  `json:"trigger_msg_id"`
-	IsRepair     bool   `json:"is_repair"`
-	Status       string `json:"status"` // "queued"|"running"|"done"|"failed"|"cancelled"|"waiting_approval"|"interrupted"|"outcome_unknown"|"confirmed_done"|"retried"
-	Action       string `json:"action"`
-	ErrorMsg     string `json:"error_msg"`
-	StartedAt    int64  `json:"started_at"`
-	EndedAt      int64  `json:"ended_at"`
-	DurationMs   int64  `json:"duration_ms"`
-	TokenUsage   string `json:"token_usage"`
-	LogPath      string `json:"log_path"`
-	BatchID      string `json:"batch_id"` // "" for runs predating batch tracking
+	ID           string      `json:"id"`
+	ThreadID     string      `json:"thread_id"`
+	AgentID      string      `json:"agent_id"`
+	TriggerMsgID int64       `json:"trigger_msg_id"`
+	IsRepair     bool        `json:"is_repair"`
+	Status       string      `json:"status"` // "queued"|"running"|"done"|"failed"|"cancelled"|"waiting_approval"|"interrupted"|"outcome_unknown"|"confirmed_done"|"retried"
+	Action       string      `json:"action"`
+	ErrorMsg     string      `json:"error_msg"`
+	StartedAt    int64       `json:"started_at"`
+	EndedAt      int64       `json:"ended_at"`
+	DurationMs   int64       `json:"duration_ms"`
+	TokenUsage   string      `json:"token_usage"`
+	LogPath      string      `json:"log_path"`
+	BatchID      string      `json:"batch_id"` // "" for runs predating batch tracking
+	Metrics      *RunMetrics `json:"metrics"`  // nil for runs predating stage metrics
 }
 
 // ThreadBatch is a planner-issued unit of work on a thread. Progress is the
@@ -123,6 +159,25 @@ type ThreadBatch struct {
 	ProgressAt   int64  `json:"progress_at"`
 	CreatedAt    int64  `json:"created_at"`
 	UpdatedAt    int64  `json:"updated_at"`
+}
+
+// BatchStats aggregates run-level timings for one thread batch. Stage sums
+// cover only runs that recorded metrics; runs predating metrics contribute
+// to RunCount/RuntimeMs/WallMs but not to the stage totals.
+type BatchStats struct {
+	BatchID         string         `json:"batch_id"`
+	RunCount        int            `json:"run_count"`
+	RepairCount     int            `json:"repair_count"`
+	StatusCounts    map[string]int `json:"status_counts"`
+	RuntimeMs       int64          `json:"runtime_ms"` // sum of run duration_ms (runtime exec only)
+	QueueMs         int64          `json:"queue_ms"`
+	PrepareMs       int64          `json:"prepare_ms"`
+	ApprovalWaitMs  int64          `json:"approval_wait_ms"`
+	HandoffMs       int64          `json:"handoff_ms"`
+	FirstEventCount int            `json:"first_event_count"`
+	AvgFirstEventMs int64          `json:"avg_first_event_ms"`
+	WallMs          int64          `json:"wall_ms"` // first run start -> last run end (or now if still running)
+	LastActivityAt  int64          `json:"last_activity_at"`
 }
 
 type Approval struct {

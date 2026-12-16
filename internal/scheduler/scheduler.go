@@ -758,8 +758,11 @@ func (s *Scheduler) dispatchableAgents(nodeID string, enabled []store.Agent) []s
 	return available
 }
 
-func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, agentID, nodeID string) error {
+// acquireSlot blocks until an execution slot is free and returns how long the
+// caller waited (queue_ms metric). A zero duration means the slot was free.
+func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, agentID, nodeID string) (time.Duration, error) {
 	nid := node.NormalizeNodeID(nodeID)
+	waitStart := time.Now()
 	for {
 		maxConc := s.store.GetSettingInt(ctx, "max_concurrent_runs", 1)
 		s.semMu.Lock()
@@ -771,7 +774,7 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 			s.mu.Unlock()
 			s.logger.Debug("execution slot acquired",
 				"component", "scheduler", "thread_id", threadID, "agent_id", agentID, "node_id", nid)
-			return nil
+			return time.Since(waitStart), nil
 		}
 		ch := s.semNotify
 		s.semMu.Unlock()
@@ -790,7 +793,7 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 			s.mu.Lock()
 			tc.waitReason = ""
 			s.mu.Unlock()
-			return ctx.Err()
+			return 0, ctx.Err()
 		case <-ch:
 		}
 	}
@@ -936,11 +939,12 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 		tc.activeAgent = agent.Name
 		s.mu.Unlock()
 
-		if err := s.acquireSlot(ctx, tc, threadID, agent.ID, th.NodeID); err != nil {
+		queueWait, err := s.acquireSlot(ctx, tc, threadID, agent.ID, th.NodeID)
+		if err != nil {
 			return
 		}
 
-		outcome := s.executeSingleTurn(ctx, tc, th, ch, agent, curTriggerID, curHandoffNote)
+		outcome := s.executeSingleTurn(ctx, tc, th, ch, agent, curTriggerID, curHandoffNote, queueWait)
 		s.releaseSlot(th.NodeID)
 
 		if outcome.stop {
@@ -986,7 +990,26 @@ func (s *Scheduler) executeSingleTurn(
 	agent store.Agent,
 	triggerMsgID int64,
 	handoffNote string,
+	queueWait time.Duration,
 ) turnOutcome {
+	prepStart := time.Now()
+	mainMT := &turnMetrics{}
+	mainMT.setQueue(queueWait)
+	repairMT := &turnMetrics{}
+	var lastRuntimeEnd time.Time
+	var runID string
+	// Persist stage metrics for the main run once the turn fully settles;
+	// handoff_ms covers everything after the last RunTurn returned.
+	defer func() {
+		if runID == "" || lastRuntimeEnd.IsZero() {
+			return
+		}
+		mainMT.setHandoff(time.Since(lastRuntimeEnd))
+		if m := mainMT.snapshot(); !m.IsZero() {
+			_ = s.store.SetRunMetrics(context.Background(), runID, m)
+		}
+	}()
+
 	enabledAgents, err := s.store.ListAgents(ctx, true)
 	if err != nil {
 		return turnOutcome{stop: true}
@@ -1163,7 +1186,9 @@ func (s *Scheduler) executeSingleTurn(
 	}
 	s.mu.Unlock()
 
-	rawReply, resolvedSID, usageJSON, runID, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false, batchID)
+	mainMT.setPrepare(time.Since(prepStart))
+	rawReply, resolvedSID, usageJSON, runID, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false, batchID, mainMT)
+	lastRuntimeEnd = time.Now()
 	if err != nil {
 		return s.handleTurnError(ctx, th, agent, triggerMsgID, false, err)
 	}
@@ -1204,7 +1229,7 @@ func (s *Scheduler) executeSingleTurn(
 		if m := s.getMessenger(); m != nil && strings.TrimSpace(cleanText) != "" {
 			_, _ = m.SendAgentSpeech(ctx, th, agent, cleanText, "↳ 收到人类新指示，已切换处理")
 		}
-		_ = s.store.CompleteRun(ctx, runID, "done", "preempted", "", usageJSON, time.Now().Unix(), 0)
+		_ = s.store.CompleteRun(ctx, runID, "done", "preempted", "", usageJSON, time.Now().Unix(), mainMT.runtimeDuration())
 		_ = s.store.ResetThreadTurns(ctx, th.ID)
 		s.mu.Lock()
 		tc.consecutiveAgentID = ""
@@ -1215,14 +1240,18 @@ func (s *Scheduler) executeSingleTurn(
 
 	cleanText, act, badge, parsedOK := prompt.ParseAction(rawReply)
 	if !parsedOK {
-		// Trigger 1 repair turn
+		// Trigger 1 repair turn. prepare_ms for the repair run covers the gap
+		// since the main RunTurn returned: message/session persist, preemption
+		// check, action parse, and repair prompt build.
+		repairMT.setPrepare(time.Since(lastRuntimeEnd))
 		repairPrompt := prompt.BuildTurnIdentity(agent) + "\n\n" + prompt.BuildActionRepairPrompt(agent, routableAgents)
-		repairReply, rSID, _, _, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true, batchID)
+		repairReply, rSID, _, _, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true, batchID, repairMT)
+		lastRuntimeEnd = time.Now()
 		if rSID != "" {
 			runtimeSID = rSID
 		}
 		if rErr != nil && errors.Is(rErr, node.ErrTurnOutcomeUnknown) && ctx.Err() == nil {
-			_ = s.store.CompleteRun(context.Background(), runID, "done", "repair_unknown", "", usageJSON, time.Now().Unix(), 0)
+			_ = s.store.CompleteRun(context.Background(), runID, "done", "repair_unknown", "", usageJSON, time.Now().Unix(), mainMT.runtimeDuration())
 			return s.handleTurnError(ctx, th, agent, triggerMsgID, true, rErr)
 		}
 		// Check preemption again after repair turn
@@ -1230,7 +1259,7 @@ func (s *Scheduler) executeSingleTurn(
 			if m := s.getMessenger(); m != nil && strings.TrimSpace(cleanText) != "" {
 				_, _ = m.SendAgentSpeech(ctx, th, agent, cleanText, "↳ 收到人类新指示，已切换处理")
 			}
-			_ = s.store.CompleteRun(ctx, runID, "done", "preempted", "", usageJSON, time.Now().Unix(), 0)
+			_ = s.store.CompleteRun(ctx, runID, "done", "preempted", "", usageJSON, time.Now().Unix(), mainMT.runtimeDuration())
 			_ = s.store.ResetThreadTurns(ctx, th.ID)
 			return turnOutcome{nextAgentID: preemptAgent.ID, nextTriggerID: nextTrig}
 		}
@@ -1244,7 +1273,7 @@ func (s *Scheduler) executeSingleTurn(
 			_, _ = m.SendAgentSpeech(ctx, th, agent, cleanText, "↳ 动作块缺失，转交默认 Agent")
 			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("Agent「%s」补回合后仍未输出合法动作块，已强制转交默认 Agent。", agent.Name))
 		}
-		_ = s.store.CompleteRun(ctx, runID, "done", "repair_failed", "", usageJSON, time.Now().Unix(), 0)
+		_ = s.store.CompleteRun(ctx, runID, "done", "repair_failed", "", usageJSON, time.Now().Unix(), mainMT.runtimeDuration())
 		if fallback := findAgentByIDOrFirst(ch.DefaultAgentID, routableAgents); fallback.ID != "" && fallback.ID != agent.ID {
 			return turnOutcome{nextAgentID: fallback.ID}
 		}
@@ -1262,7 +1291,7 @@ func (s *Scheduler) executeSingleTurn(
 			)
 		}
 	}
-	_ = s.store.CompleteRun(ctx, runID, "done", act.Action, "", usageJSON, time.Now().Unix(), 0)
+	_ = s.store.CompleteRun(ctx, runID, "done", act.Action, "", usageJSON, time.Now().Unix(), mainMT.runtimeDuration())
 
 	if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, routableAgents, maxSeenID); ok {
 		_ = s.store.ResetThreadTurns(ctx, th.ID)
@@ -1637,7 +1666,11 @@ func (s *Scheduler) runRuntimeWithProgress(
 	triggerMsgID int64,
 	isRepair bool,
 	batchID string,
+	mt *turnMetrics,
 ) (reply, resolvedSID, usageJSON, runID string, err error) {
+	if mt == nil {
+		mt = &turnMetrics{}
+	}
 	runID = fmt.Sprintf("run-%d", time.Now().UnixNano())
 	startedAt := time.Now()
 	logw := newRunLogWriter(s.logDir, runID, th, agent, triggerMsgID, isRepair, startedAt, s.logger)
@@ -1730,6 +1763,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 			return tc.bypassApproval
 		},
 		OnApprovalWait: func(waiting bool) {
+			mt.onApprovalWait(waiting, time.Now())
 			pauseMu.Lock()
 			now := time.Now()
 			if !paused && waiting {
@@ -1770,8 +1804,12 @@ func (s *Scheduler) runRuntimeWithProgress(
 	})
 
 	pg := newTurnProgress(s, tc, th, agent, runID)
+	var runStart time.Time
 	onEvent := func(ev runtime.Event) {
 		logw.event(ev)
+		if ev.Kind == "text" {
+			mt.markFirstEvent(time.Now(), runStart)
+		}
 		switch ev.Kind {
 		case "session_id":
 			resolvedSID = ev.Text
@@ -1788,8 +1826,11 @@ func (s *Scheduler) runRuntimeWithProgress(
 		}
 	}
 
+	runStart = time.Now()
 	reply, err = rt.RunTurn(turnCtx, sessionID, turnPrompt, onEvent)
 	durMs := time.Since(startedAt).Milliseconds()
+	mt.setRuntime(time.Since(startedAt))
+	mt.closeApprovalWait(time.Now())
 
 	pg.stop()
 
@@ -1822,6 +1863,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 			}
 		}
 		_ = s.store.CompleteRun(context.Background(), runID, status, "", errMsg, usageJSON, time.Now().Unix(), durMs)
+		_ = s.store.SetRunMetrics(context.Background(), runID, mt.snapshot())
 		logw.finish(status, errMsg, durMs)
 		s.logger.Info("run finished",
 			"component", "scheduler",
@@ -1839,6 +1881,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 
 	if isRepair {
 		_ = s.store.CompleteRun(context.Background(), runID, "done", "repair", "", usageJSON, time.Now().Unix(), durMs)
+		_ = s.store.SetRunMetrics(context.Background(), runID, mt.snapshot())
 	}
 	logw.finish("done", "", durMs)
 	s.logger.Info("run finished",
