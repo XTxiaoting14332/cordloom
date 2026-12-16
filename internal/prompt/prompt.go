@@ -367,18 +367,30 @@ func scanJSONObject(s string, start int) (end int, ok bool) {
 }
 
 // lineStartEligible reports whether s[i] is the first non-whitespace byte on
-// its line with fewer than four leading whitespace bytes — the "standalone"
-// requirement for an unfenced action JSON. This excludes inline mentions,
-// quotes, blockquoted examples, and 4+-space indented code blocks.
+// its line with fewer than four columns of leading indentation — the
+// "standalone" requirement for an unfenced action JSON. This excludes inline
+// mentions, quotes, blockquoted examples, and indented code blocks (a tab
+// counts as a full 4-column stop).
 func lineStartEligible(s string, i int) bool {
-	n := 0
-	for j := i - 1; j >= 0 && s[j] != '\n'; j-- {
+	j := i - 1
+	for j >= 0 && s[j] != '\n' {
 		if !isSpaceByte(s[j]) {
 			return false
 		}
-		n++
+		j--
 	}
-	return n < 4
+	col := 0
+	for k := j + 1; k < i; k++ {
+		switch s[k] {
+		case ' ':
+			col++
+		case '\t':
+			col += 4 - col%4
+		default:
+			return false
+		}
+	}
+	return col < 4
 }
 
 // atLineStart reports whether s[i] is the first byte of a line (column 0).
@@ -479,30 +491,30 @@ func repairFencedActions(raw string) []actionCandidate {
 }
 
 // repairStandaloneJSONs finds every complete action JSON object standing
-// alone on its own line (first non-whitespace byte, fewer than four leading
-// whitespace bytes, outside any fenced block). Scanned in a single pass that
-// skips each object's interior so nested '{' cannot be rescanned.
+// alone on its own line (first non-whitespace byte, fewer than four columns
+// of indentation, outside any fenced block), wherever it appears in the
+// reply. Scanned in a single pass that skips each object's interior so
+// nested '{' cannot be rescanned. RepairAction decides which single
+// candidate, if any, is usable — there is no end-of-text shortcut here so
+// mixed candidates (bare JSON plus a trailing wrong-label fence) still
+// count toward ambiguity.
 func repairStandaloneJSONs(raw string) []actionCandidate {
-	trimmed := strings.TrimRight(raw, " \t\r\n")
-	if !strings.HasSuffix(trimmed, "}") {
-		return nil
-	}
 	var out []actionCandidate
 	inFence := false
-	for i := 0; i < len(trimmed); i++ {
-		if strings.HasPrefix(trimmed[i:], "```") {
+	for i := 0; i < len(raw); i++ {
+		if strings.HasPrefix(raw[i:], "```") {
 			inFence = !inFence
 			i += 2
 			continue
 		}
-		if trimmed[i] != '{' || inFence || !lineStartEligible(trimmed, i) {
+		if raw[i] != '{' || inFence || !lineStartEligible(raw, i) {
 			continue
 		}
-		end, ok := scanJSONObject(trimmed, i)
+		end, ok := scanJSONObject(raw, i)
 		if !ok {
 			continue
 		}
-		if act, badge, ok := validateActionBlock(trimmed[i:end]); ok {
+		if act, badge, ok := validateActionBlock(raw[i:end]); ok {
 			out = append(out, actionCandidate{start: i, end: end, act: act, badge: badge})
 		}
 		i = end - 1
