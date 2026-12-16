@@ -344,3 +344,160 @@ func TestFlushPendingCleanupsOnWorkerOnline(t *testing.T) {
 		t.Fatalf("expected workspace dir removed, stat err=%v", err)
 	}
 }
+
+// blockingCancelRuntime gates RunTurn like gateRuntime but also blocks
+// Cancel, keeping the hub's cancel request in flight until released.
+type blockingCancelRuntime struct {
+	*gateRuntime
+	cancelHit   chan struct{}
+	cancelBlock chan struct{}
+	once        sync.Once
+}
+
+func newBlockingCancelRuntime(reply string) *blockingCancelRuntime {
+	return &blockingCancelRuntime{
+		gateRuntime: newGateRuntime(reply),
+		cancelHit:   make(chan struct{}, 1),
+		cancelBlock: make(chan struct{}),
+	}
+}
+
+func (b *blockingCancelRuntime) Cancel(string) error {
+	select {
+	case b.cancelHit <- struct{}{}:
+	default:
+	}
+	<-b.cancelBlock
+	return nil
+}
+
+func (b *blockingCancelRuntime) unblockCancel() {
+	b.once.Do(func() { close(b.cancelBlock) })
+}
+
+func startBlockingCancelWorker(t *testing.T, mgr *Manager, wsURL string, rt runtime.Runtime) func() {
+	t.Helper()
+	w, err := NewWorker(WorkerConfig{
+		HubURL:        wsURL,
+		Token:         "tok",
+		NodeID:        "node-y",
+		WorkspaceRoot: filepath.Join(t.TempDir(), "worker-ws"),
+		Runtimes:      map[string]runtime.Runtime{"mock": rt},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- w.Run(workerCtx) }()
+	return func() {
+		workerCancel()
+		select {
+		case <-workerDone:
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+// A turn whose local context times out while the worker is still reachable
+// must surface a plain cancellation, not an unknown outcome: the cancel RPC
+// is confirmed and the remote turn is stopped.
+func TestRunTurnTimeoutWithLiveWorkerIsNotUnknown(t *testing.T) {
+	ctx := context.Background()
+	mgr, wsURL, cleanup := startTestHub(t, "tok", nil)
+	defer cleanup()
+
+	gate := newGateRuntime("late")
+	stop := startBlockingCancelWorker(t, mgr, wsURL, gate)
+	defer func() { stop(); gate.unblock() }()
+
+	waitNodeOnline(t, mgr, "node-y", nil)
+	exec, err := mgr.Get("node-y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, ok := exec.Runtime("mock")
+	if !ok {
+		t.Fatal("mock runtime not advertised")
+	}
+	sid, err := rt.EnsureSession(ctx, store.Agent{ID: "a"}, store.Thread{ID: "th"}, "sys")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	turnCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	reply, err := rt.RunTurn(turnCtx, sid, "slow", nil)
+	if err == nil {
+		t.Fatalf("expected turn error, got reply=%q", reply)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline error, got %v", err)
+	}
+	if errors.Is(err, ErrTurnOutcomeUnknown) {
+		t.Fatalf("live-worker timeout must not be outcome_unknown, got %v", err)
+	}
+	gate.unblock()
+}
+
+// Timeout followed by a worker disconnect before the cancel is confirmed:
+// the remote turn may have executed, so the outcome must be unknown.
+func TestRunTurnTimeoutThenDisconnectIsOutcomeUnknown(t *testing.T) {
+	ctx := context.Background()
+	mgr, wsURL, cleanup := startTestHub(t, "tok", nil)
+	defer cleanup()
+
+	rt := newBlockingCancelRuntime("late")
+	stop := startBlockingCancelWorker(t, mgr, wsURL, rt)
+	defer func() { stop(); rt.unblockCancel(); rt.gateRuntime.unblock() }()
+
+	rn := waitNodeOnline(t, mgr, "node-y", nil)
+	exec, err := mgr.Get("node-y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, ok := exec.Runtime("mock")
+	if !ok {
+		t.Fatal("mock runtime not advertised")
+	}
+	sid, err := remote.EnsureSession(ctx, store.Agent{ID: "a"}, store.Thread{ID: "th"}, "sys")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type turnResult struct {
+		reply string
+		err   error
+	}
+	resCh := make(chan turnResult, 1)
+	turnCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	go func() {
+		reply, err := remote.RunTurn(turnCtx, sid, "slow", nil)
+		resCh <- turnResult{reply, err}
+	}()
+
+	// Turn is in flight on the worker; local ctx times out, hub fires cancel.
+	select {
+	case <-rt.gateRuntime.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never started the gated turn")
+	}
+	select {
+	case <-rt.cancelHit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hub never sent the cancel request")
+	}
+
+	// Worker drops while the cancel is still unconfirmed.
+	rn.close()
+
+	select {
+	case res := <-resCh:
+		if !errors.Is(res.err, ErrTurnOutcomeUnknown) {
+			t.Fatalf("expected ErrTurnOutcomeUnknown, got reply=%q err=%v", res.reply, res.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunTurn did not return after disconnect")
+	}
+}

@@ -755,18 +755,25 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 	}, &resp)
 	if err != nil {
 		var inFlight *InFlightDisconnectError
-		if errors.As(err, &inFlight) && ctx.Err() == nil {
-			return "", fmt.Errorf("%w: %w", ErrTurnOutcomeUnknown, err)
-		}
+		lostContact := errors.As(err, &inFlight)
 		if ctx.Err() != nil {
 			// Propagate cancellation to the remote worker so it stops its child process.
 			cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = r.node.call(cancelCtx, methodRuntimeCancel, cancelReq{
+			cancelErr := r.node.call(cancelCtx, methodRuntimeCancel, cancelReq{
 				Runtime:   r.name,
 				SessionID: sessionID,
 				RunID:     runID,
 			}, nil)
 			cancel()
+			// When contact is lost before the cancel is confirmed — or the turn
+			// request itself died in flight — the remote side may have executed.
+			// Report the outcome as unknown so callers require manual verification
+			// instead of auto-continuing a possibly-completed turn.
+			if lostContact || errors.Is(cancelErr, ErrNodeOffline) {
+				return "", fmt.Errorf("%w: %w", ErrTurnOutcomeUnknown, err)
+			}
+		} else if lostContact {
+			return "", fmt.Errorf("%w: %w", ErrTurnOutcomeUnknown, err)
 		}
 	}
 	return resp.Reply, err

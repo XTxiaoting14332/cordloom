@@ -1295,9 +1295,14 @@ func (s *Scheduler) executeSingleTurn(
 	case "handoff":
 		target := findAgentByName(act.To, routableAgents)
 		if target.ID == "" {
-			// Persist batch progress/status before falling back so blocking
-			// evidence is not lost when the handoff target is unavailable.
-			s.applyActionBatch(ctx, th, act.Batch, "")
+			// Persist batch progress before falling back so blocking evidence is
+			// not lost — but strip status: a failed handoff must never close the
+			// batch, that decision belongs to the intended recipient.
+			if act.Batch != nil {
+				pb := *act.Batch
+				pb.Status = ""
+				s.applyActionBatch(ctx, th, &pb, "")
+			}
 			reason := "不存在或未启用"
 			if unavailable := findAgentByName(act.To, enabledAgents); unavailable.ID != "" {
 				reason = fmt.Sprintf("不在当前执行节点 `%s`", node.NormalizeNodeID(th.NodeID))
@@ -1796,13 +1801,16 @@ func (s *Scheduler) runRuntimeWithProgress(
 		status := "failed"
 		errMsg := err.Error()
 		retErr := err
-		if isTimedOut {
+		if errors.Is(err, node.ErrTurnOutcomeUnknown) && ctx.Err() == nil {
+			// A turn that timed out AND lost contact with the worker is not a
+			// clean timeout: the remote side may have executed, so it must go
+			// through manual verification instead of auto-continuation.
+			status = "outcome_unknown"
+		} else if isTimedOut {
 			errMsg = "turn timeout"
 			retErr = fmt.Errorf("单回合已超时（%d 分钟），可在系统设置中调大单回合超时时间", timeoutMin)
 		} else if errors.Is(err, runtime.ErrAuthRequired) {
 			errMsg = "auth_required"
-		} else if errors.Is(err, node.ErrTurnOutcomeUnknown) && ctx.Err() == nil {
-			status = "outcome_unknown"
 		} else if ctx.Err() != nil {
 			s.mu.Lock()
 			shutting := s.shuttingDown

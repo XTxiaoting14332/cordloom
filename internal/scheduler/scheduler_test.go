@@ -2009,7 +2009,7 @@ func TestHandoffTargetUnavailableStillPersistsProgress(t *testing.T) {
 		case agent.ID == "planner" && n == 1:
 			return "下发批次。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"批次\",\"batch\":{\"goal\":\"批次\"}}\n```", nil
 		case agent.ID == "executor":
-			return "交棒失败目标。\n```action\n{\"action\":\"handoff\",\"to\":\"不存在的家伙\",\"summary\":\"退回\",\"batch\":{\"progress\":\"阻塞证据：接口缺失\"}}\n```", nil
+			return "交棒失败目标。\n```action\n{\"action\":\"handoff\",\"to\":\"不存在的家伙\",\"summary\":\"退回\",\"batch\":{\"progress\":\"阻塞证据：接口缺失\",\"status\":\"done\"}}\n```", nil
 		default:
 			return reportAction("ok"), nil
 		}
@@ -2027,6 +2027,9 @@ func TestHandoffTargetUnavailableStillPersistsProgress(t *testing.T) {
 	if batch.Progress != "阻塞证据：接口缺失" {
 		t.Fatalf("progress lost on unavailable target: %q", batch.Progress)
 	}
+	if batch.Status != "active" {
+		t.Fatalf("failed handoff must not close the batch, got status %q", batch.Status)
+	}
 	if !fm.hasSystem("handoff 目标") {
 		t.Fatal("expected human-visible notice about unavailable handoff target")
 	}
@@ -2036,5 +2039,76 @@ func TestHandoffTargetUnavailableStillPersistsProgress(t *testing.T) {
 	mu.Unlock()
 	if len(plannerPrompts) != 2 || !strings.Contains(plannerPrompts[1], "最近进度：阻塞证据：接口缺失") {
 		t.Fatalf("fallback turn missing batch context:\n%v", plannerPrompts)
+	}
+}
+
+// A turn that times out and then loses the worker before the cancel is
+// confirmed must land in outcome_unknown — not plain timeout — so the next
+// message cannot auto-continue past possibly-executed work.
+func TestTimeoutThenDisconnectRequiresManualVerification(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	calls := map[string]int{}
+	st, sched, fm, _ := setupSchedulerTest(t, func(ctx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		calls[agent.ID]++
+		n := calls[agent.ID]
+		mu.Unlock()
+		switch {
+		case agent.ID == "planner" && n == 1:
+			return "下发批次。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"批次\",\"batch\":{\"goal\":\"远端任务\",\"progress\":\"步骤1已完成\"}}\n```", nil
+		case agent.ID == "executor" && n == 1:
+			return "继续。\n```action\n{\"action\":\"continue\",\"summary\":\"继续\"}\n```", nil
+		case agent.ID == "executor" && n == 2:
+			// Simulates the fixed remote runtime: local ctx timed out, then the
+			// worker dropped before the cancel was confirmed.
+			<-ctx.Done()
+			return "", fmt.Errorf("%w: %w", node.ErrTurnOutcomeUnknown, errors.New("node n1 disconnected while runtime.run_turn was in flight"))
+		default:
+			return reportAction("ok"), nil
+		}
+	})
+	sched.turnTimeout = 80 * time.Millisecond
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 开始", "m-td1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("expected thread outcome_unknown, got %q", th.Status)
+	}
+	if !fm.hasSystem("!retry") || !fm.hasSystem("!confirm") {
+		t.Fatal("expected manual verification instructions")
+	}
+
+	// The run records the unknown outcome (not "turn timeout") and keeps its
+	// batch link; batch and progress remain queryable.
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unknownRun *store.Run
+	for i := range runs {
+		if runs[i].Status == "outcome_unknown" {
+			unknownRun = &runs[i]
+		}
+	}
+	if unknownRun == nil {
+		t.Fatalf("expected an outcome_unknown run, got %+v", runs)
+	}
+	if unknownRun.ErrorMsg == "turn timeout" {
+		t.Fatalf("timeout+disconnect must not be recorded as plain timeout: %+v", unknownRun)
+	}
+	batch, err := st.ActiveThreadBatch(ctx, "th-1")
+	if err != nil {
+		t.Fatalf("batch should survive: %v", err)
+	}
+	if unknownRun.BatchID != batch.ID || batch.Progress != "步骤1已完成" {
+		t.Fatalf("batch link/progress lost: run=%+v batch=%+v", unknownRun, batch)
 	}
 }
