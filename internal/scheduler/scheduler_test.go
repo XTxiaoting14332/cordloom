@@ -1687,11 +1687,240 @@ func TestRunRecordFailureAbortsBeforeRuntime(t *testing.T) {
 	if err := st.CheckpointAndClose(); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, _, err = sched.runRuntimeWithProgress(ctx, &threadCtrl{}, th, agent, mockRT, sid, "prompt", 0, false)
+	_, _, _, _, err = sched.runRuntimeWithProgress(ctx, &threadCtrl{}, th, agent, mockRT, sid, "prompt", 0, false, "")
 	if err == nil || !strings.Contains(err.Error(), "record run") {
 		t.Fatalf("expected run-record failure, got %v", err)
 	}
 	if turnCalled {
 		t.Fatal("runtime turn ran even though the run record could not be written")
+	}
+}
+
+func TestContinueBatchProgressWrittenBeforeNextTurn(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	prompts := map[string][]string{}
+	calls := map[string]int{}
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, turnPrompt string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		prompts[agent.ID] = append(prompts[agent.ID], turnPrompt)
+		calls[agent.ID]++
+		n := calls[agent.ID]
+		mu.Unlock()
+		switch {
+		case agent.ID == "planner":
+			return "下发批次。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"批次\",\"batch\":{\"goal\":\"两步任务\",\"progress\":\"步骤1已完成\"}}\n```", nil
+		case agent.ID == "executor" && n == 1:
+			return "继续步骤2。\n```action\n{\"action\":\"continue\",\"summary\":\"执行步骤2\",\"batch\":{\"progress\":\"步骤2进行中：写了一半\"}}\n```", nil
+		default:
+			return reportAction("ok"), nil
+		}
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 开始", "m-cp"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	batch, err := st.ActiveThreadBatch(ctx, "th-1")
+	if err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+	if batch.Progress != "步骤2进行中：写了一半" {
+		t.Fatalf("continue progress not persisted, got %q", batch.Progress)
+	}
+	mu.Lock()
+	execPrompts := append([]string(nil), prompts["executor"]...)
+	mu.Unlock()
+	if len(execPrompts) != 2 {
+		t.Fatalf("expected 2 executor turns, got %d", len(execPrompts))
+	}
+	// The second turn's prompt is assembled after continue wrote progress, so
+	// it must already carry the updated 最近进度 line.
+	if !strings.Contains(execPrompts[1], "最近进度：步骤2进行中：写了一半") {
+		t.Fatalf("second executor turn missing fresh progress:\n%s", execPrompts[1])
+	}
+	// Its run record must be tagged with the same batch.
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var execRuns int
+	for _, r := range runs {
+		if r.AgentID == "executor" {
+			execRuns++
+			if r.BatchID != batch.ID {
+				t.Fatalf("executor run missing batch link: %+v", r)
+			}
+		}
+	}
+	if execRuns != 2 {
+		t.Fatalf("expected 2 executor runs, got %d", execRuns)
+	}
+}
+
+func TestTimeoutContinuationContext(t *testing.T) {
+	ctx := context.Background()
+	prep, _ := setupGitReportFixture(t)
+	var mu sync.Mutex
+	prompts := map[string][]string{}
+	calls := map[string]int{}
+	st, sched, fm, _ := setupSchedulerTest(t, func(ctx context.Context, agent store.Agent, th store.Thread, _, turnPrompt string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		prompts[agent.ID] = append(prompts[agent.ID], turnPrompt)
+		calls[agent.ID]++
+		n := calls[agent.ID]
+		mu.Unlock()
+		switch {
+		case agent.ID == "planner" && n == 1:
+			return "下发批次。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"两步任务\",\"batch\":{\"goal\":\"两步任务\",\"scope\":\"workspace\",\"acceptance\":\"文件齐全\",\"progress\":\"步骤1已完成并提交abc123\"}}\n```", nil
+		case agent.ID == "executor" && n == 1:
+			return "继续步骤2。\n```action\n{\"action\":\"continue\",\"summary\":\"执行步骤2\",\"batch\":{\"progress\":\"步骤2进行中\"}}\n```", nil
+		case agent.ID == "executor" && n == 2:
+			// Half-done step 2: leave an uncommitted file, then hang until the
+			// scheduler's turn timeout cancels the context.
+			if err := os.WriteFile(filepath.Join(th.WorkspacePath, "step2-half-done.txt"), []byte("partial\n"), 0o644); err != nil {
+				return "", err
+			}
+			<-ctx.Done()
+			return "", ctx.Err()
+		case agent.ID == "planner" && n == 2:
+			return reportAction("已核对，继续。"), nil
+		default:
+			return reportAction("ok"), nil
+		}
+	})
+	sched.turnTimeout = 80 * time.Millisecond
+	createGitReportThread(t, st, prep)
+
+	if err := sched.HandleHumanMessage(ctx, "th-report", "@规划者 开始两步任务", "m-to1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-report")
+
+	batch, err := st.ActiveThreadBatch(ctx, "th-report")
+	if err != nil {
+		t.Fatalf("batch should survive timeout: %v", err)
+	}
+	if batch.Progress != "步骤2进行中" {
+		t.Fatalf("batch progress lost after timeout: %q", batch.Progress)
+	}
+	runs, err := st.ListRuns(ctx, "th-report", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var timedOut *store.Run
+	for i := range runs {
+		if runs[i].ErrorMsg == "turn timeout" {
+			timedOut = &runs[i]
+		}
+	}
+	if timedOut == nil {
+		t.Fatalf("expected a timed-out run, got %+v", runs)
+	}
+	if timedOut.BatchID != batch.ID || timedOut.Status != "failed" {
+		t.Fatalf("timed-out run should be failed and batched: %+v", timedOut)
+	}
+	if !fm.hasSystem("超时") {
+		t.Fatal("expected a timeout system message")
+	}
+
+	// Human continues in the same thread: the next agent must see the timed-out
+	// run, the saved batch progress, and the uncommitted step-2 change.
+	if err := sched.HandleHumanMessage(ctx, "th-report", "@规划者 继续", "m-to2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-report")
+
+	mu.Lock()
+	plannerPrompts := append([]string(nil), prompts["planner"]...)
+	mu.Unlock()
+	if len(plannerPrompts) != 2 {
+		t.Fatalf("expected 2 planner turns, got %d", len(plannerPrompts))
+	}
+	cont := plannerPrompts[1]
+	for _, want := range []string{
+		"当前批次「两步任务」",
+		"最近进度：步骤2进行中",
+		"上一回合超时中断",
+		timedOut.ID,
+		"step2-half-done.txt",
+	} {
+		if !strings.Contains(cont, want) {
+			t.Fatalf("continuation prompt missing %q:\n%s", want, cont)
+		}
+	}
+}
+
+func TestOutcomeUnknownAdjacentToTimeoutKeepsManualFlow(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	prompts := map[string][]string{}
+	calls := map[string]int{}
+	st, sched, fm, _ := setupSchedulerTest(t, func(ctx context.Context, agent store.Agent, _ store.Thread, _, turnPrompt string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		prompts[agent.ID] = append(prompts[agent.ID], turnPrompt)
+		calls[agent.ID]++
+		n := calls[agent.ID]
+		mu.Unlock()
+		switch {
+		case agent.ID == "planner" && n == 1:
+			return "下发批次。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"批次\",\"batch\":{\"goal\":\"批次\"}}\n```", nil
+		case agent.ID == "executor" && n == 1:
+			return "继续。\n```action\n{\"action\":\"continue\",\"summary\":\"继续\"}\n```", nil
+		case agent.ID == "executor" && n == 2:
+			<-ctx.Done()
+			return "", ctx.Err()
+		case agent.ID == "planner" && n == 2:
+			return "", node.ErrTurnOutcomeUnknown
+		default:
+			return reportAction("ok"), nil
+		}
+	})
+	sched.turnTimeout = 80 * time.Millisecond
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 开始", "m-ou1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 继续", "m-ou2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("expected outcome_unknown status, got %q", th.Status)
+	}
+	if !fm.hasSystem("!retry") || !fm.hasSystem("!confirm") {
+		t.Fatal("expected manual verification instructions in system message")
+	}
+	// The batch survives both the timeout and the unknown outcome.
+	batch, err := st.ActiveThreadBatch(ctx, "th-1")
+	if err != nil {
+		t.Fatalf("batch should survive unknown outcome: %v", err)
+	}
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unknownRun *store.Run
+	for i := range runs {
+		if runs[i].Status == "outcome_unknown" {
+			unknownRun = &runs[i]
+		}
+	}
+	if unknownRun == nil || unknownRun.BatchID != batch.ID {
+		t.Fatalf("unknown-outcome run should keep batch link: %+v", runs)
+	}
+	// The turn that hit the unknown outcome still saw the adjacent timeout.
+	mu.Lock()
+	plannerPrompts := append([]string(nil), prompts["planner"]...)
+	mu.Unlock()
+	if len(plannerPrompts) != 2 || !strings.Contains(plannerPrompts[1], "上一回合超时中断") {
+		t.Fatalf("expected timeout context in post-timeout turn:\n%v", plannerPrompts)
 	}
 }

@@ -11,7 +11,7 @@ import (
 	"cordloom/internal/store"
 )
 
-// ActionBatch carries optional batch fields on handoff/report actions.
+// ActionBatch carries optional batch fields on handoff/report/continue actions.
 // Goal+Scope+Acceptance create a new batch (handoff only); Progress appends to
 // the active batch; Status "done"|"cancelled" closes it (report = acceptance).
 type ActionBatch struct {
@@ -112,9 +112,9 @@ func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPro
   - report：已完成任务，或普通对话/问答已回复完毕，结束本轮；验收批次时附 "batch":{"status":"done"}；
   - ask：需要人类补充需求、确认方向、删改敏感数据或花钱时停下等待人类回复；
   - handoff：确实需要将工作转交给其他队友时使用，需填写 "to":"队友名称或ID"（必须精确匹配上方「频道内当前可用的队友」列表）；可附 "batch":{"goal":"批次目标","scope":"修改范围","acceptance":"验收条件","progress":"进度说明"} 创建新批次（自动接管并取消旧活动批次），或仅带 "progress"/"status" 向当前活动批次追加进度或标记 done|cancelled；
-  - continue：你自己还未完成，需继续下一回合；
+  - continue：你自己还未完成，需继续下一回合；可附 "batch":{"progress":"进度说明"} 在下一回合开始前更新当前批次进度（中断接续时以此为准）；
   - silent：无需发言，结束本轮。
-- 批次协作（可选）：接手者每轮都会在提示词中看到当前批次的目标、范围、验收条件与最近进度；普通回合结束不会关闭批次。
+- 批次协作（可选）：接手者每轮都会在提示词中看到当前批次的目标、范围、验收条件与最近进度；普通回合结束不会关闭批次。若提示词提示「上一回合超时中断」，请先核对批次进度与工作区改动，确认已完成步骤后从未完成处继续，避免重复执行。
 - 日常寒暄、等待人类补充信息或回答完用户问题时，请使用 ask 或 report，不要随意 handoff。
 - 禁止用 @ 代替动作块；没有合法动作块的回复将被系统退回补发。
 - 同一问题在队友之间打回超过 2 次仍未收敛时，直接交棒给负责统筹规划的队友或使用 ask 请人类裁决。`,

@@ -71,6 +71,8 @@ type Scheduler struct {
 	webUIPublicURL string
 	logDir         string
 	logger         *slog.Logger
+	// turnTimeout overrides the configured per-turn timeout when > 0 (tests).
+	turnTimeout time.Duration
 
 	mu           sync.Mutex
 	threads      map[string]*threadCtrl
@@ -1037,6 +1039,29 @@ func (s *Scheduler) executeSingleTurn(
 		return exists
 	})
 
+	// Read the active batch once: the same snapshot feeds the turn prompt and
+	// the run record, so a failed read aborts before any runtime work starts.
+	var activeBatch *store.ThreadBatch
+	batch, berr := s.store.ActiveThreadBatch(ctx, th.ID)
+	if berr == nil {
+		b := batch
+		activeBatch = &b
+	} else if !errors.Is(berr, store.ErrNotFound) {
+		s.logger.Warn("read active batch failed",
+			"component", "scheduler",
+			"thread_id", th.ID,
+			"err", logging.Redact(berr.Error()),
+		)
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("读取当前批次失败：%v，已中止本回合以避免运行丢失批次关联。", berr))
+		}
+		return turnOutcome{stop: true}
+	}
+	batchID := ""
+	if activeBatch != nil {
+		batchID = activeBatch.ID
+	}
+
 	memoryText := ""
 	if wsMgr := s.getWSMgr(); wsMgr != nil {
 		memoryText, _ = wsMgr.ReadChannelMemory(ch.ID, workspace.DefaultMemoryMax)
@@ -1120,10 +1145,13 @@ func (s *Scheduler) executeSingleTurn(
 	}
 	agent = agentForDisplay(rt, runtimeSID, agent)
 	identityPrefix := prompt.BuildTurnIdentity(agent)
-	if batch, berr := s.store.ActiveThreadBatch(ctx, th.ID); berr == nil {
-		if bc := prompt.BuildBatchContext(batch, agentNames[batch.OwnerAgentID]); bc != "" {
+	if activeBatch != nil {
+		if bc := prompt.BuildBatchContext(*activeBatch, agentNames[activeBatch.OwnerAgentID]); bc != "" {
 			identityPrefix += "\n\n" + bc
 		}
+	}
+	if timeoutCtx := s.buildTimeoutContext(ctx, th, ch, agentNames); timeoutCtx != "" {
+		identityPrefix += "\n\n" + timeoutCtx
 	}
 	if strings.TrimSpace(handoffNote) != "" {
 		identityPrefix += "\n\n" + handoffNote
@@ -1135,7 +1163,7 @@ func (s *Scheduler) executeSingleTurn(
 	}
 	s.mu.Unlock()
 
-	rawReply, resolvedSID, usageJSON, runID, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false)
+	rawReply, resolvedSID, usageJSON, runID, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false, batchID)
 	if err != nil {
 		return s.handleTurnError(ctx, th, agent, triggerMsgID, false, err)
 	}
@@ -1189,7 +1217,7 @@ func (s *Scheduler) executeSingleTurn(
 	if !parsedOK {
 		// Trigger 1 repair turn
 		repairPrompt := prompt.BuildTurnIdentity(agent) + "\n\n" + prompt.BuildActionRepairPrompt(agent, routableAgents)
-		repairReply, rSID, _, _, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true)
+		repairReply, rSID, _, _, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true, batchID)
 		if rSID != "" {
 			runtimeSID = rSID
 		}
@@ -1261,6 +1289,7 @@ func (s *Scheduler) executeSingleTurn(
 		return turnOutcome{stop: true}
 
 	case "continue":
+		s.applyActionBatch(ctx, th, act.Batch, "")
 		return s.routeSelfTurn(ctx, tc, th, ch, agent, routableAgents)
 
 	case "handoff":
@@ -1380,6 +1409,29 @@ func (s *Scheduler) pushBranch(ctx context.Context, nodeID, wsPath, branchName s
 		return exec.PushBranch(ctx, wsPath, branchName)
 	}
 	return workspace.PushBranch(ctx, wsPath, branchName)
+}
+
+// buildTimeoutContext returns a continuation hint when the thread's latest run
+// ended in a turn timeout, so the next agent can reconcile batch progress and
+// workspace state before continuing. Empty when the latest run is not a timeout.
+func (s *Scheduler) buildTimeoutContext(ctx context.Context, th store.Thread, ch store.Channel, agentNames map[string]string) string {
+	runs, err := s.store.ListRuns(ctx, th.ID, 1)
+	if err != nil || len(runs) == 0 || runs[0].ErrorMsg != "turn timeout" {
+		return ""
+	}
+	r := runs[0]
+	agentLabel := agentNames[r.AgentID]
+	if agentLabel == "" {
+		agentLabel = r.AgentID
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[系统: 上一回合超时中断]\n- 中断运行：%s（%s，开始于 %s）",
+		r.ID, agentLabel, time.Unix(r.StartedAt, 0).Format("2006-01-02 15:04:05"))
+	if gitNote := s.buildHandoffGitNote(ctx, th, ch); gitNote != "" {
+		sb.WriteString("\n" + gitNote)
+	}
+	sb.WriteString("\n请先核对上方批次进度与工作区改动，确认已完成步骤后从未完成处继续，避免重复执行。")
+	return sb.String()
 }
 
 func (s *Scheduler) buildHandoffGitNote(ctx context.Context, th store.Thread, _ store.Channel) string {
@@ -1575,6 +1627,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 	turnPrompt string,
 	triggerMsgID int64,
 	isRepair bool,
+	batchID string,
 ) (reply, resolvedSID, usageJSON, runID string, err error) {
 	runID = fmt.Sprintf("run-%d", time.Now().UnixNano())
 	startedAt := time.Now()
@@ -1582,10 +1635,6 @@ func (s *Scheduler) runRuntimeWithProgress(
 	defer logw.close()
 	logPath := logw.path
 
-	batchID := ""
-	if batch, berr := s.store.ActiveThreadBatch(ctx, th.ID); berr == nil {
-		batchID = batch.ID
-	}
 	if err := s.store.CreateRun(ctx, store.Run{
 		ID:           runID,
 		ThreadID:     th.ID,
@@ -1620,6 +1669,9 @@ func (s *Scheduler) runRuntimeWithProgress(
 	// Pauseable timeout timer
 	timeoutMin := s.store.GetSettingInt(ctx, "turn_timeout_min", 15)
 	timeoutDur := time.Duration(timeoutMin) * time.Minute
+	if s.turnTimeout > 0 {
+		timeoutDur = s.turnTimeout
+	}
 	turnCtx, cancelTurn := context.WithCancel(ctx)
 	defer cancelTurn()
 
