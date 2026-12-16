@@ -102,6 +102,7 @@ function makeBatchStats(overrides: Partial<BatchStats>): BatchStats {
     run_count: 0,
     metrics_count: 0,
     repair_count: 0,
+    local_repairs: 0,
     status_counts: {},
     runtime_ms: 0,
     queue_ms: 0,
@@ -437,6 +438,7 @@ describe('WorkbenchView batch stats card', () => {
       makeBatchWithStats('b-zero', '全零批次', makeBatchStats({
         run_count: 2,
         metrics_count: 2,
+        local_repairs: 1,
         status_counts: { done: 2 },
         first_event_count: 1,
         avg_first_event_ms: 0,
@@ -449,6 +451,7 @@ describe('WorkbenchView batch stats card', () => {
     const card = batchCard('全零批次')
     expect(card.textContent).toContain('指标样本')
     expect(card.textContent).toContain('2/2')
+    expect(card.textContent).toContain('本地修复 1')
     // Every stage sum is a measured 0 across sampled runs: must render 0ms,
     // not the "-" that fmtDuration gives zero, nor the unknown em-dash.
     expect(card.textContent).not.toContain('—')

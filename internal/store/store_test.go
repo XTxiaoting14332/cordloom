@@ -709,7 +709,7 @@ func TestBatchRunStats(t *testing.T) {
 	// b1-r1: first event measured at 2000ms; b1-r2: first event measured at a
 	// real 0ms (seen flag set, latency rounds down) — both must count toward
 	// the first-event average. b1-r3 keeps metrics_json empty.
-	if err := st.SetRunMetrics(ctx, "b1-r1", RunMetrics{QueueMs: 100, PrepareMs: 500, FirstEventMs: 2000, FirstEventSeen: true, RuntimeMs: 90000, HandoffMs: 300}); err != nil {
+	if err := st.SetRunMetrics(ctx, "b1-r1", RunMetrics{QueueMs: 100, PrepareMs: 500, FirstEventMs: 2000, FirstEventSeen: true, RuntimeMs: 90000, HandoffMs: 300, ActionParse: "local"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SetRunMetrics(ctx, "b1-r2", RunMetrics{QueueMs: 50, PrepareMs: 200, FirstEventMs: 0, FirstEventSeen: true, RuntimeMs: 40000, ApprovalWaitMs: 10000}); err != nil {
@@ -723,8 +723,8 @@ func TestBatchRunStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st1.RunCount != 3 || st1.MetricsCount != 2 || st1.RepairCount != 1 {
-		t.Fatalf("run/metrics/repair counts: %+v", st1)
+	if st1.RunCount != 3 || st1.MetricsCount != 2 || st1.RepairCount != 1 || st1.LocalRepairs != 1 {
+		t.Fatalf("run/metrics/repair/local counts: %+v", st1)
 	}
 	if st1.StatusCounts["done"] != 2 || st1.StatusCounts["failed"] != 1 {
 		t.Fatalf("status counts: %+v", st1.StatusCounts)

@@ -114,3 +114,127 @@ func TestBuildBatchContext(t *testing.T) {
 		t.Fatal("expected empty goal to produce no batch context")
 	}
 }
+
+func TestRepairActionPositive(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string // expected action
+		to   string
+	}{
+		{
+			name: "trailing standalone action JSON",
+			raw:  "已完成实现，测试通过。\n\n{\"action\":\"report\",\"summary\":\"done\"}",
+			want: "report",
+		},
+		{
+			name: "trailing JSON with batch handoff",
+			raw:  "批次下发。\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"做批次\",\"batch\":{\"goal\":\"实现X\",\"scope\":\"internal/\",\"acceptance\":\"go test\"}}",
+			want: "handoff",
+			to:   "执行者",
+		},
+		{
+			name: "wrong case fence label",
+			raw:  "完成。\n```Action\n{\"action\":\"report\",\"summary\":\"ok\"}\n```",
+			want: "report",
+		},
+		{
+			name: "plural fence label",
+			raw:  "完成。\n```actions\n{\"action\":\"silent\"}\n```",
+			want: "silent",
+		},
+		{
+			name: "fence label with leading space",
+			raw:  "完成。\n``` action\n{\"action\":\"ask\",\"summary\":\"等确认\"}\n```",
+			want: "ask",
+		},
+		{
+			name: "JSON on fence line",
+			raw:  "完成。\n```action {\"action\":\"report\",\"summary\":\"ok\"} ```",
+			want: "report",
+		},
+		{
+			name: "unclosed action fence",
+			raw:  "完成。\n```action\n{\"action\":\"report\",\"summary\":\"ok\"}",
+			want: "report",
+		},
+		{
+			name: "reply is only the JSON",
+			raw:  "{\"action\":\"continue\",\"summary\":\"下一步\"}",
+			want: "continue",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clean, act, _, ok := RepairAction(tc.raw)
+			if !ok || act == nil {
+				t.Fatalf("expected repair to succeed for %q", tc.name)
+			}
+			if act.Action != tc.want {
+				t.Fatalf("action = %q, want %q", act.Action, tc.want)
+			}
+			if tc.to != "" && act.To != tc.to {
+				t.Fatalf("to = %q, want %q", act.To, tc.to)
+			}
+			if strings.Contains(clean, "```") || strings.Contains(clean, "{\"action\"") {
+				t.Fatalf("action source not excised from clean text: %q", clean)
+			}
+		})
+	}
+}
+
+func TestRepairActionBatchFieldsPreserved(t *testing.T) {
+	raw := "交棒。\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"请审\",\"batch\":{\"progress\":\"步骤1完成\"}}"
+	clean, act, _, ok := RepairAction(raw)
+	if !ok || act == nil || act.Batch == nil {
+		t.Fatalf("expected batch preserved: %+v ok=%v", act, ok)
+	}
+	if act.To != "审查者" || act.Batch.Progress != "步骤1完成" {
+		t.Fatalf("batch/handoff fields lost: %+v", act)
+	}
+	if !strings.Contains(clean, "交棒") {
+		t.Fatalf("body text lost: %q", clean)
+	}
+}
+
+func TestRepairActionNegative(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"plain text no action", "我觉得应该 report 一下"},
+		{"natural language intent", "任务完成了，准备汇报给大家"},
+		{"json fence is an example", "例如：\n```json\n{\"action\":\"report\",\"summary\":\"示例\"}\n```\n以上只是格式说明。"},
+		{"inline backtick quoted", "动作写法是 `{\"action\":\"report\"}` 这样的。"},
+		{"blockquoted example", "> {\"action\":\"report\",\"summary\":\"引用\"}"},
+		{"inline trailing JSON not standalone", "结果已出 {\"action\":\"report\",\"summary\":\"ok\"}"},
+		{"JSON not at end", "{\"action\":\"report\",\"summary\":\"ok\"}\n还有后续说明。"},
+		{"unknown action type", "{\"action\":\"exec\",\"summary\":\"x\"}"},
+		{"handoff missing to", "{\"action\":\"handoff\",\"summary\":\"x\"}"},
+		{"malformed JSON trailing", "{\"action\":\"report\",\"summary\":"},
+		{"two wrong-label fences ambiguous", "```Action\n{\"action\":\"report\"}\n```\n中间\n```Action\n{\"action\":\"ask\"}\n```"},
+		{"wrong-label fence plus trailing JSON ambiguous", "```Action\n{\"action\":\"report\"}\n```\n{\"action\":\"ask\",\"summary\":\"x\"}"},
+		{"truncated JSON object", "{\"action\":\"report\",\"summary\":\"ok\""},
+		{"json fence example at end", "格式如下：\n```json\n{\"action\":\"report\",\"summary\":\"示例\"}\n```"},
+		{"unclosed json fence example at end", "格式如下：\n```json\n{\"action\":\"report\",\"summary\":\"示例\"}"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, _, ok := RepairAction(tc.raw); ok {
+				t.Fatalf("expected repair to fail for %q", tc.name)
+			}
+		})
+	}
+}
+
+func TestRepairActionStandardStillPreferred(t *testing.T) {
+	// A valid standard block plus a stray trailing JSON must NOT be repaired:
+	// callers run ParseAction first, and RepairAction is only a fallback.
+	// RepairAction itself may still find the trailing JSON, so this test
+	// documents that the scheduler ordering (ParseAction -> RepairAction)
+	// keeps standard semantics authoritative.
+	raw := "```action\n{\"action\":\"report\",\"summary\":\"ok\"}\n```\n{\"action\":\"ask\",\"summary\":\"x\"}"
+	if _, _, _, ok := ParseAction(raw); !ok {
+		t.Fatal("standard parse should succeed")
+	}
+}

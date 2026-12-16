@@ -1239,6 +1239,15 @@ func (s *Scheduler) executeSingleTurn(
 	}
 
 	cleanText, act, badge, parsedOK := prompt.ParseAction(rawReply)
+	actionParse := ""
+	if parsedOK {
+		actionParse = "standard"
+	} else if rClean, rAct, rBadge, repaired := prompt.RepairAction(rawReply); repaired {
+		// Deterministic local repair: the action intent was unambiguous, so
+		// no extra runtime turn is spent on a repair prompt.
+		cleanText, act, badge, parsedOK = rClean, rAct, rBadge, true
+		actionParse = "local"
+	}
 	if !parsedOK {
 		// Trigger 1 repair turn. prepare_ms for the repair run covers the gap
 		// since the main RunTurn returned: message/session persist, preemption
@@ -1265,8 +1274,19 @@ func (s *Scheduler) executeSingleTurn(
 		}
 		if rErr == nil {
 			_, act, badge, parsedOK = prompt.ParseAction(repairReply)
+			if !parsedOK {
+				// The repair turn already ran; a deterministic local fix of
+				// its output is free and avoids the repair_failed fallback.
+				if _, rAct2, rBadge2, repaired := prompt.RepairAction(repairReply); repaired {
+					act, badge, parsedOK = rAct2, rBadge2, true
+				}
+			}
+			if parsedOK {
+				actionParse = "model"
+			}
 		}
 	}
+	mainMT.setActionParse(actionParse)
 
 	if !parsedOK {
 		if m := s.getMessenger(); m != nil {

@@ -2289,3 +2289,201 @@ func TestRunMetricsPersistedWhenAllZero(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalActionRepairSkipsModelTurn(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	calls := map[string]int{}
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		calls[agent.ID]++
+		n := calls[agent.ID]
+		mu.Unlock()
+		if agent.ID == "executor" {
+			if n > 1 {
+				t.Errorf("executor invoked %d times; local repair must not spend a model turn", n)
+			}
+			// Wrong-case fence label: ParseAction fails, RepairAction fixes it.
+			return "实现完成。\n```Action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+		}
+		return reportAction("ok"), nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 做任务", "m-lr1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	mu.Lock()
+	execCalls := calls["executor"]
+	mu.Unlock()
+	if execCalls != 1 {
+		t.Fatalf("expected exactly 1 executor runtime call, got %d", execCalls)
+	}
+
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := findRunByAgent(runs, "executor", false)
+	if run == nil {
+		t.Fatalf("expected executor run, got %+v", runs)
+	}
+	if run.Action != "report" || run.Status != "done" {
+		t.Fatalf("locally repaired action not applied: %+v", run)
+	}
+	if run.Metrics == nil || run.Metrics.ActionParse != "local" {
+		t.Fatalf("expected action_parse=local, got %+v", run.Metrics)
+	}
+	if findRunByAgent(runs, "executor", true) != nil {
+		t.Fatal("local repair must not create a repair run")
+	}
+
+	// The spoken text must have the malformed block excised.
+	for _, sp := range fm.speeches() {
+		if strings.Contains(sp.content, "```") || strings.Contains(sp.content, "{\"action\"") {
+			t.Fatalf("action source leaked into speech: %q", sp.content)
+		}
+	}
+}
+
+func TestModelRepairStillUsedWhenLocalFails(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	calls := 0
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID != "executor" {
+			return reportAction("ok"), nil
+		}
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			return "纯文本回复，没有任何动作块，也没有 JSON", nil
+		}
+		return reportAction("修复后完成。"), nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 任务", "m-lr2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	mu.Lock()
+	execCalls := calls
+	mu.Unlock()
+	if execCalls != 2 {
+		t.Fatalf("expected main+repair calls (2), got %d", execCalls)
+	}
+
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainRun := findRunByAgent(runs, "executor", false)
+	repairRun := findRunByAgent(runs, "executor", true)
+	if mainRun == nil || repairRun == nil {
+		t.Fatalf("expected main+repair runs, got %+v", runs)
+	}
+	if mainRun.Action != "report" {
+		t.Fatalf("expected report after model repair, got %+v", mainRun)
+	}
+	if mainRun.Metrics == nil || mainRun.Metrics.ActionParse != "model" {
+		t.Fatalf("expected action_parse=model, got %+v", mainRun.Metrics)
+	}
+	if repairRun.Action != "repair" {
+		t.Fatalf("expected repair run action, got %+v", repairRun)
+	}
+}
+
+func TestLocalRepairPreservesHandoffTargetAndBatch(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var reviewerPrompt string
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, turnPrompt string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch agent.ID {
+		case "planner":
+			return "批次。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"批次\",\"batch\":{\"goal\":\"本地修复批次\"}}\n```", nil
+		case "executor":
+			// Trailing standalone JSON: local repair must carry handoff target
+			// and batch progress through intact.
+			return "第一批完成。\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"请审查\",\"batch\":{\"progress\":\"本地修复进度X\"}}", nil
+		case "reviewer":
+			reviewerPrompt = turnPrompt
+			return reportAction("审查通过。"), nil
+		default:
+			return reportAction("ok"), nil
+		}
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 开批次", "m-lr3"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	runs, err := st.ListRuns(ctx, "th-1", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execRun := findRunByAgent(runs, "executor", false)
+	if execRun == nil || execRun.Action != "handoff" {
+		t.Fatalf("expected executor handoff via local repair, got %+v", execRun)
+	}
+	if execRun.Metrics == nil || execRun.Metrics.ActionParse != "local" {
+		t.Fatalf("expected action_parse=local, got %+v", execRun.Metrics)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(reviewerPrompt, "本地修复进度X") {
+		t.Fatalf("batch progress lost through local repair:\n%s", reviewerPrompt)
+	}
+}
+
+func TestLocalRepairsCountedInBatchStats(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "executor" {
+			return "完成。\n{\"action\":\"report\",\"summary\":\"done\"}", nil
+		}
+		return reportAction("ok"), nil
+	})
+
+	// Create a batch directly, then run a locally-repaired turn inside it.
+	if err := st.CreateThreadBatch(ctx, store.ThreadBatch{
+		ID: "batch-lr", ThreadID: "th-1", Goal: "统计批次", OwnerAgentID: "executor",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 任务", "m-lr4"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	// The run must be linked to the active batch to be counted.
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var execRun *store.Run
+	for i := range runs {
+		if runs[i].AgentID == "executor" && !runs[i].IsRepair {
+			execRun = &runs[i]
+		}
+	}
+	if execRun == nil {
+		t.Fatalf("expected executor run, got %+v", runs)
+	}
+	if execRun.BatchID != "batch-lr" {
+		t.Fatalf("expected run linked to batch-lr, got batch_id=%q", execRun.BatchID)
+	}
+	stats, err := st.BatchRunStats(ctx, "batch-lr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.LocalRepairs != 1 {
+		t.Fatalf("expected local_repairs=1, got %+v", stats)
+	}
+}

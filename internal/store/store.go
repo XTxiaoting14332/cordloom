@@ -1450,6 +1450,9 @@ func (s *Store) BatchRunStats(ctx context.Context, batchID string) (BatchStats, 
 			continue
 		}
 		st.MetricsCount++
+		if m.ActionParse == "local" {
+			st.LocalRepairs++
+		}
 		st.QueueMs += m.QueueMs
 		st.PrepareMs += m.PrepareMs
 		st.ApprovalWaitMs += m.ApprovalWaitMs

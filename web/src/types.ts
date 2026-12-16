@@ -149,6 +149,8 @@ export interface RunMetrics {
   runtime_ms: number
   approval_wait_ms: number
   handoff_ms: number
+  // "standard" | "local" | "model" | absent — how the action block resolved
+  action_parse?: string
 }
 
 export interface Run {
@@ -188,6 +190,7 @@ export interface BatchStats {
   run_count: number
   metrics_count: number
   repair_count: number
+  local_repairs: number
   status_counts: Record<string, number>
   runtime_ms: number
   queue_ms: number

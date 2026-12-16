@@ -188,6 +188,7 @@ function BatchStatsCard({ batch, agentMap }: { batch: ThreadBatchWithStats; agen
         <span>
           运行 <span className="tabular-nums text-[#425466] dark:text-slate-300">{st.run_count}</span> 次
           {st.repair_count > 0 && <span className="text-amber-600 dark:text-amber-400">（修复 {st.repair_count}）</span>}
+          {st.local_repairs > 0 && <span className="text-emerald-600 dark:text-emerald-400">（本地修复 {st.local_repairs}）</span>}
         </span>
         <span>
           累计执行 <span className="tabular-nums text-[#425466] dark:text-slate-300">{fmtDuration(st.runtime_ms)}</span>
@@ -1439,6 +1440,7 @@ export function WorkbenchView({
                             </span>
                             {run.is_repair && <Badge tone="amber">修复轮</Badge>}
                             {run.batch_id && <Badge tone="sky" title={run.batch_id}>批次</Badge>}
+                            {run.metrics?.action_parse === 'local' && <Badge tone="emerald" title="动作块经本地确定性修复，未额外调用模型">本地修复</Badge>}
                             {run.action && <span className="font-mono text-xs text-[#697386] dark:text-slate-400">{run.action}</span>}
                           </div>
 

@@ -112,18 +112,26 @@ type Session struct {
 //   - handoff_ms: post-runtime processing after the last RunTurn of the turn —
 //     action parse, agent speech send, batch persist, git report/push (which
 //     may itself wait on approval), and handoff note build.
+//   - action_parse: how this run's action block was resolved — "standard"
+//     (first ParseAction pass), "local" (deterministic RepairAction, no extra
+//     runtime turn), or "model" (a repair runtime turn was invoked). Empty
+//     when no valid action was produced (repair_failed, repair_unknown,
+//     preempted before parse, or runtime error). Repair run records
+//     (is_repair) leave it empty — they are the model-repair invocation
+//     itself and are counted via IsRepair.
 //
 // A persisted RunMetrics always represents collected data, even when every
 // stage rounds to 0ms. Runs recorded before metrics existed (or still
 // running) have Metrics == nil.
 type RunMetrics struct {
-	QueueMs        int64 `json:"queue_ms"`
-	PrepareMs      int64 `json:"prepare_ms"`
-	FirstEventMs   int64 `json:"first_event_ms"`
-	FirstEventSeen bool  `json:"first_event_seen"`
-	RuntimeMs      int64 `json:"runtime_ms"`
-	ApprovalWaitMs int64 `json:"approval_wait_ms"`
-	HandoffMs      int64 `json:"handoff_ms"`
+	QueueMs        int64  `json:"queue_ms"`
+	PrepareMs      int64  `json:"prepare_ms"`
+	FirstEventMs   int64  `json:"first_event_ms"`
+	FirstEventSeen bool   `json:"first_event_seen"`
+	RuntimeMs      int64  `json:"runtime_ms"`
+	ApprovalWaitMs int64  `json:"approval_wait_ms"`
+	HandoffMs      int64  `json:"handoff_ms"`
+	ActionParse    string `json:"action_parse,omitempty"`
 }
 
 type Run struct {
@@ -172,6 +180,7 @@ type BatchStats struct {
 	RunCount        int            `json:"run_count"`
 	MetricsCount    int            `json:"metrics_count"`
 	RepairCount     int            `json:"repair_count"`
+	LocalRepairs    int            `json:"local_repairs"` // runs whose action was fixed locally, saving a model call
 	StatusCounts    map[string]int `json:"status_counts"`
 	RuntimeMs       int64          `json:"runtime_ms"` // sum of run duration_ms (runtime exec only)
 	QueueMs         int64          `json:"queue_ms"`

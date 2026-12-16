@@ -242,19 +242,14 @@ func formatSpeaker(m store.Message, agentNames map[string]string) string {
 	}
 }
 
-// ParseAction extracts the last valid ```action ... ``` block, returns clean display text and badge.
-func ParseAction(raw string) (cleanText string, act *ActionBlock, badge string, ok bool) {
-	matches := actionFenceRe.FindAllStringSubmatchIndex(raw, -1)
-	if len(matches) == 0 {
-		return strings.TrimSpace(raw), nil, "", false
-	}
-
-	// Pick the last match and validate JSON.
-	last := matches[len(matches)-1]
-	jsonBody := strings.TrimSpace(raw[last[2]:last[3]])
+// validateActionBlock parses and semantically validates one action JSON
+// payload, returning the normalized block and its display badge. Shared by
+// ParseAction (standard fenced block) and RepairAction (deterministic local
+// repair) so both enforce identical action semantics.
+func validateActionBlock(jsonBody string) (*ActionBlock, string, bool) {
 	var parsed ActionBlock
 	if err := json.Unmarshal([]byte(jsonBody), &parsed); err != nil {
-		return strings.TrimSpace(raw), nil, "", false
+		return nil, "", false
 	}
 	parsed.Action = strings.ToLower(strings.TrimSpace(parsed.Action))
 	parsed.To = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(parsed.To), "@"))
@@ -271,10 +266,11 @@ func ParseAction(raw string) (cleanText string, act *ActionBlock, badge string, 
 		}
 	}
 
+	var badge string
 	switch parsed.Action {
 	case "handoff":
 		if parsed.To == "" {
-			return strings.TrimSpace(raw), nil, "", false
+			return nil, "", false
 		}
 		badge = "↳ 交棒给 " + parsed.To
 	case "report":
@@ -286,9 +282,209 @@ func ParseAction(raw string) (cleanText string, act *ActionBlock, badge string, 
 	case "silent":
 		badge = "↳ 保持静默"
 	default:
+		return nil, "", false
+	}
+	return &parsed, badge, true
+}
+
+// ParseAction extracts the last valid ```action ... ``` block, returns clean display text and badge.
+func ParseAction(raw string) (cleanText string, act *ActionBlock, badge string, ok bool) {
+	matches := actionFenceRe.FindAllStringSubmatchIndex(raw, -1)
+	if len(matches) == 0 {
+		return strings.TrimSpace(raw), nil, "", false
+	}
+
+	// Pick the last match and validate JSON.
+	last := matches[len(matches)-1]
+	act, badge, ok = validateActionBlock(strings.TrimSpace(raw[last[2]:last[3]]))
+	if !ok {
 		return strings.TrimSpace(raw), nil, "", false
 	}
 
 	cleanText = strings.TrimSpace(raw[:last[0]] + raw[last[1]:])
-	return cleanText, &parsed, badge, true
+	return cleanText, act, badge, true
+}
+
+// actionCandidate is one deterministically-repairable action source: the byte
+// range to excise from the raw reply plus the validated action it carries.
+type actionCandidate struct {
+	start, end int
+	act        *ActionBlock
+	badge      string
+}
+
+// isActionFenceLabel reports whether a code-fence label is an obvious
+// "action" misspelling: case variants and the plural form. Generic labels
+// (json, text, ...) are deliberately excluded — fenced JSON there is where
+// examples legitimately live.
+func isActionFenceLabel(label string) bool {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "action", "actions":
+		return true
+	}
+	return false
+}
+
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+// scanJSONObject returns the exclusive end offset of the JSON object opening
+// at s[start] == '{', honoring string literals and escapes. ok=false when the
+// braces never balance.
+func scanJSONObject(s string, start int) (end int, ok bool) {
+	if start >= len(s) || s[start] != '{' {
+		return 0, false
+	}
+	depth := 0
+	inStr := false
+	esc := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// lineStartEligible reports whether s[i] is the first non-whitespace byte on
+// its line — the "standalone" requirement for an unfenced trailing action
+// JSON, which excludes inline mentions, quotes and blockquoted examples.
+func lineStartEligible(s string, i int) bool {
+	for j := i - 1; j >= 0 && s[j] != '\n'; j-- {
+		if !isSpaceByte(s[j]) {
+			return false
+		}
+	}
+	return true
+}
+
+// repairFencedActions finds fenced code blocks whose label is an obvious
+// action misspelling (wrong case, plural, or JSON on the fence line) or whose
+// closing fence is missing. Content must still be a single complete JSON
+// object that passes full action validation.
+func repairFencedActions(raw string) []actionCandidate {
+	var out []actionCandidate
+	for i := 0; i+3 <= len(raw); {
+		idx := strings.Index(raw[i:], "```")
+		if idx < 0 {
+			break
+		}
+		start := i + idx
+		labelEnd := start + 3
+		for labelEnd < len(raw) && raw[labelEnd] != '\n' && raw[labelEnd] != '{' && raw[labelEnd] != '`' {
+			labelEnd++
+		}
+		if isActionFenceLabel(raw[start+3 : labelEnd]) {
+			k := labelEnd
+			for k < len(raw) && isSpaceByte(raw[k]) {
+				k++
+			}
+			if k < len(raw) && raw[k] == '{' {
+				if objEnd, ok := scanJSONObject(raw, k); ok {
+					after := objEnd
+					for after < len(raw) && isSpaceByte(raw[after]) {
+						after++
+					}
+					fenceEnd := -1
+					if strings.HasPrefix(raw[after:], "```") {
+						fenceEnd = after + 3
+					} else if strings.TrimSpace(raw[objEnd:]) == "" {
+						// Unclosed fence: the JSON must be the last content.
+						fenceEnd = len(raw)
+					}
+					if fenceEnd >= 0 {
+						if act, badge, ok := validateActionBlock(raw[k:objEnd]); ok {
+							out = append(out, actionCandidate{start: start, end: fenceEnd, act: act, badge: badge})
+						}
+						i = fenceEnd
+						continue
+					}
+				}
+			}
+		}
+		i = start + 3
+	}
+	return out
+}
+
+// repairTrailingJSON finds a single complete action JSON object standing
+// alone at the end of the reply (first non-whitespace byte on its line,
+// object ends at end of text, outside any fenced block). Anything before it
+// stays as display text.
+func repairTrailingJSON(raw string) *actionCandidate {
+	trimmed := strings.TrimRight(raw, " \t\r\n")
+	if !strings.HasSuffix(trimmed, "}") {
+		return nil
+	}
+	inFence := false
+	for i := 0; i < len(trimmed); i++ {
+		if strings.HasPrefix(trimmed[i:], "```") {
+			inFence = !inFence
+			i += 2
+			continue
+		}
+		if trimmed[i] != '{' || inFence || !lineStartEligible(trimmed, i) {
+			continue
+		}
+		end, ok := scanJSONObject(trimmed, i)
+		if !ok || end != len(trimmed) {
+			continue
+		}
+		// The first line-start object reaching EOF is the outermost trailing
+		// object; nested '{' candidates resolve to the same span.
+		if act, badge, ok := validateActionBlock(trimmed[i:end]); ok {
+			return &actionCandidate{start: i, end: len(trimmed), act: act, badge: badge}
+		}
+		return nil
+	}
+	return nil
+}
+
+// RepairAction applies deterministic local repair when ParseAction fails,
+// avoiding an extra model turn for unambiguous format errors: a fenced block
+// with a wrong action label or missing close, or a standalone action JSON at
+// the end of the reply. It never guesses intent — body examples, quoted or
+// inline JSON, ambiguous multiple candidates, and natural language all fail
+// through to the model repair turn. Exactly one validated candidate is
+// required; the returned cleanText has the action source excised.
+func RepairAction(raw string) (cleanText string, act *ActionBlock, badge string, ok bool) {
+	cands := repairFencedActions(raw)
+	if t := repairTrailingJSON(raw); t != nil {
+		contained := false
+		for _, c := range cands {
+			if t.start >= c.start && t.end <= c.end {
+				contained = true
+				break
+			}
+		}
+		if !contained {
+			cands = append(cands, *t)
+		}
+	}
+	if len(cands) != 1 {
+		return strings.TrimSpace(raw), nil, "", false
+	}
+	c := cands[0]
+	cleanText = strings.TrimSpace(raw[:c.start] + raw[c.end:])
+	return cleanText, c.act, c.badge, true
 }

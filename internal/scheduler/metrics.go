@@ -22,6 +22,7 @@ type turnMetrics struct {
 	approvalWaitActive bool
 	approvalWaitSince  time.Time
 	handoffMs          int64
+	actionParse        string
 }
 
 func (m *turnMetrics) setQueue(d time.Duration) {
@@ -42,6 +43,12 @@ func (m *turnMetrics) setRuntime(d time.Duration) {
 func (m *turnMetrics) setHandoff(d time.Duration) {
 	m.mu.Lock()
 	m.handoffMs = d.Milliseconds()
+	m.mu.Unlock()
+}
+
+func (m *turnMetrics) setActionParse(v string) {
+	m.mu.Lock()
+	m.actionParse = v
 	m.mu.Unlock()
 }
 
@@ -98,5 +105,6 @@ func (m *turnMetrics) snapshot() store.RunMetrics {
 		RuntimeMs:      m.runtimeMs,
 		ApprovalWaitMs: m.approvalWaitMs,
 		HandoffMs:      m.handoffMs,
+		ActionParse:    m.actionParse,
 	}
 }
