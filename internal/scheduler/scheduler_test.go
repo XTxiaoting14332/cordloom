@@ -1924,3 +1924,117 @@ func TestOutcomeUnknownAdjacentToTimeoutKeepsManualFlow(t *testing.T) {
 		t.Fatalf("expected timeout context in post-timeout turn:\n%v", plannerPrompts)
 	}
 }
+
+func TestReturnToPlannerPreservesBatchAndEvidence(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	prompts := map[string][]string{}
+	calls := map[string]int{}
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, turnPrompt string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		prompts[agent.ID] = append(prompts[agent.ID], turnPrompt)
+		calls[agent.ID]++
+		n := calls[agent.ID]
+		mu.Unlock()
+		switch {
+		case agent.ID == "planner" && n == 1:
+			return "下发批次。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"修复验证\",\"batch\":{\"goal\":\"修复构建验证\",\"scope\":\"internal/scheduler\",\"acceptance\":\"go test ./internal/scheduler\",\"progress\":\"初始拆解\"}}\n```", nil
+		case agent.ID == "executor":
+			// Same verification failed twice for the same reason: return to the
+			// planner with evidence, without goal so the batch is not recreated.
+			return "遇阻退回。\n```action\n{\"action\":\"handoff\",\"to\":\"规划者\",\"summary\":\"验证连续两次同因失败\",\"batch\":{\"progress\":\"验证连续两次失败：go test -run TestX 挂在 nil pointer；当前改动：未提交 scheduler.go；待决策：是否调整接口\"}}\n```", nil
+		case agent.ID == "planner" && n == 2:
+			return reportAction("收到，重新规划。"), nil
+		default:
+			return reportAction("ok"), nil
+		}
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 开始", "m-rp"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	batch, err := st.ActiveThreadBatch(ctx, "th-1")
+	if err != nil {
+		t.Fatalf("batch should stay active: %v", err)
+	}
+	if batch.Goal != "修复构建验证" || batch.OwnerAgentID != "executor" || batch.Status != "active" {
+		t.Fatalf("batch identity changed on return: %+v", batch)
+	}
+	if batch.Progress != "验证连续两次失败：go test -run TestX 挂在 nil pointer；当前改动：未提交 scheduler.go；待决策：是否调整接口" {
+		t.Fatalf("blocking evidence not persisted: %q", batch.Progress)
+	}
+
+	mu.Lock()
+	plannerPrompts := append([]string(nil), prompts["planner"]...)
+	mu.Unlock()
+	if len(plannerPrompts) != 2 {
+		t.Fatalf("expected 2 planner turns, got %d", len(plannerPrompts))
+	}
+	for _, want := range []string{"当前批次「修复构建验证」", "负责人：执行者", "最近进度：验证连续两次失败"} {
+		if !strings.Contains(plannerPrompts[1], want) {
+			t.Fatalf("planner prompt missing %q:\n%s", want, plannerPrompts[1])
+		}
+	}
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ListRuns orders newest first: the first planner run is the replan turn.
+	var plannerRun *store.Run
+	for i := range runs {
+		if runs[i].AgentID == "planner" {
+			plannerRun = &runs[i]
+			break
+		}
+	}
+	if plannerRun == nil || plannerRun.BatchID != batch.ID {
+		t.Fatalf("planner replan run should carry batch link: %+v", runs)
+	}
+}
+
+func TestHandoffTargetUnavailableStillPersistsProgress(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	prompts := map[string][]string{}
+	calls := map[string]int{}
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, turnPrompt string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		prompts[agent.ID] = append(prompts[agent.ID], turnPrompt)
+		calls[agent.ID]++
+		n := calls[agent.ID]
+		mu.Unlock()
+		switch {
+		case agent.ID == "planner" && n == 1:
+			return "下发批次。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"批次\",\"batch\":{\"goal\":\"批次\"}}\n```", nil
+		case agent.ID == "executor":
+			return "交棒失败目标。\n```action\n{\"action\":\"handoff\",\"to\":\"不存在的家伙\",\"summary\":\"退回\",\"batch\":{\"progress\":\"阻塞证据：接口缺失\"}}\n```", nil
+		default:
+			return reportAction("ok"), nil
+		}
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 开始", "m-hu"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	batch, err := st.ActiveThreadBatch(ctx, "th-1")
+	if err != nil {
+		t.Fatalf("batch should survive failed handoff: %v", err)
+	}
+	if batch.Progress != "阻塞证据：接口缺失" {
+		t.Fatalf("progress lost on unavailable target: %q", batch.Progress)
+	}
+	if !fm.hasSystem("handoff 目标") {
+		t.Fatal("expected human-visible notice about unavailable handoff target")
+	}
+	// The fallback turn (channel default = planner) still sees batch context.
+	mu.Lock()
+	plannerPrompts := append([]string(nil), prompts["planner"]...)
+	mu.Unlock()
+	if len(plannerPrompts) != 2 || !strings.Contains(plannerPrompts[1], "最近进度：阻塞证据：接口缺失") {
+		t.Fatalf("fallback turn missing batch context:\n%v", plannerPrompts)
+	}
+}

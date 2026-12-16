@@ -1295,6 +1295,9 @@ func (s *Scheduler) executeSingleTurn(
 	case "handoff":
 		target := findAgentByName(act.To, routableAgents)
 		if target.ID == "" {
+			// Persist batch progress/status before falling back so blocking
+			// evidence is not lost when the handoff target is unavailable.
+			s.applyActionBatch(ctx, th, act.Batch, "")
 			reason := "不存在或未启用"
 			if unavailable := findAgentByName(act.To, enabledAgents); unavailable.ID != "" {
 				reason = fmt.Sprintf("不在当前执行节点 `%s`", node.NormalizeNodeID(th.NodeID))
@@ -1308,6 +1311,7 @@ func (s *Scheduler) executeSingleTurn(
 			return turnOutcome{stop: true}
 		}
 		if target.ID == agent.ID {
+			s.applyActionBatch(ctx, th, act.Batch, "")
 			return s.routeSelfTurn(ctx, tc, th, ch, agent, routableAgents)
 		}
 		s.applyActionBatch(ctx, th, act.Batch, target.ID)
