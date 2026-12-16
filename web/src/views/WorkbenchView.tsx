@@ -126,6 +126,12 @@ function fmtMetric(ms?: number | null): string {
   return fmtDuration(ms)
 }
 
+// fmtBatchStage renders a batch stage sum: hasSamples=false means no run in
+// the batch persisted metrics (—), while a measured 0 sum is real (0ms).
+function fmtBatchStage(ms: number, hasSamples: boolean): string {
+  return hasSamples ? fmtMetric(ms) : '—'
+}
+
 const RUN_METRICS_TITLE =
   '分阶段耗时（墙钟毫秒）：排队=等待执行槽；会话准备=批次读取/Prompt 装配/Session 恢复或重建；首个文本=RunTurn 开始到首个 text 事件（「无文本」=运行未产出文本事件，0ms=实测亚毫秒）；审批等待=运行内人工审批（duration_ms 的子集，不重复累计）；交棒=动作解析/发言/批次持久化/Git 交接。总耗时 duration_ms = Runtime 执行时间。'
 
@@ -159,6 +165,7 @@ function BatchStatsCard({ batch, agentMap }: { batch: ThreadBatchWithStats; agen
   const st = batch.stats
   const meta = batchStatusMeta(batch.status)
   const owner = agentMap.get(batch.owner_agent_id)
+  const hasMetrics = st.metrics_count > 0
   const statusSummary = Object.entries(st.status_counts || {})
     .map(([k, v]) => `${runStatusMeta(k).label}×${v}`)
     .join(' · ')
@@ -193,13 +200,13 @@ function BatchStatsCard({ batch, agentMap }: { batch: ThreadBatchWithStats; agen
             墙钟 <span className="tabular-nums text-[#425466] dark:text-slate-300">{fmtDuration(st.wall_ms)}</span>
           </span>
         )}
-        <span>排队 {fmtDuration(st.queue_ms)}</span>
-        <span>准备 {fmtDuration(st.prepare_ms)}</span>
-        <span>审批 {fmtDuration(st.approval_wait_ms)}</span>
-        <span>交棒 {fmtDuration(st.handoff_ms)}</span>
+        <span>排队 {fmtBatchStage(st.queue_ms, hasMetrics)}</span>
+        <span>准备 {fmtBatchStage(st.prepare_ms, hasMetrics)}</span>
+        <span>审批 {fmtBatchStage(st.approval_wait_ms, hasMetrics)}</span>
+        <span>交棒 {fmtBatchStage(st.handoff_ms, hasMetrics)}</span>
         {st.first_event_count > 0 && (
           <span>
-            首事件均值 <span className="tabular-nums text-[#425466] dark:text-slate-300">{fmtDuration(st.avg_first_event_ms)}</span>
+            首事件均值 <span className="tabular-nums text-[#425466] dark:text-slate-300">{fmtMetric(st.avg_first_event_ms)}</span>
             <span className="text-[#8792A2] dark:text-slate-500">（{st.first_event_count}）</span>
           </span>
         )}

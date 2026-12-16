@@ -2,13 +2,14 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Page } from '../api'
-import type { Agent, Approval, Channel, OverviewResponse, Run, Thread, ThreadDiffResponse, ThreadMessage } from '../types'
+import type { Agent, Approval, BatchStats, Channel, OverviewResponse, Run, Thread, ThreadBatchWithStats, ThreadDiffResponse, ThreadMessage } from '../types'
 import { WorkbenchView, type WorkbenchSubTab } from './WorkbenchView'
 
 vi.mock('../api', () => ({
   api: {
     threadMessages: vi.fn(),
     runs: vi.fn(),
+    threadBatches: vi.fn(),
     approvals: vi.fn(),
     threadDiff: vi.fn(),
     runLog: vi.fn(),
@@ -95,6 +96,43 @@ function makeRun2(id: string): Run {
   }
 }
 
+function makeBatchStats(overrides: Partial<BatchStats>): BatchStats {
+  return {
+    batch_id: 'b-1',
+    run_count: 0,
+    metrics_count: 0,
+    repair_count: 0,
+    status_counts: {},
+    runtime_ms: 0,
+    queue_ms: 0,
+    prepare_ms: 0,
+    approval_wait_ms: 0,
+    handoff_ms: 0,
+    first_event_count: 0,
+    avg_first_event_ms: 0,
+    wall_ms: 0,
+    last_activity_at: 0,
+    ...overrides,
+  }
+}
+
+function makeBatchWithStats(id: string, goal: string, stats: BatchStats): ThreadBatchWithStats {
+  return {
+    id,
+    thread_id: 'th-a',
+    goal,
+    scope: '',
+    acceptance: '',
+    owner_agent_id: 'executor',
+    status: 'done',
+    progress: '',
+    progress_at: 0,
+    created_at: 1700000000,
+    updated_at: 1700000000,
+    stats,
+  }
+}
+
 const channels: Channel[] = []
 const agents: Agent[] = []
 const overview: OverviewResponse = { queue: { active_slots: 0, max_concurrent: 2 }, auth_health: {} }
@@ -143,6 +181,7 @@ const threads = [makeThread('th-a', '任务A'), makeThread('th-b', '任务B')]
 beforeEach(() => {
   vi.clearAllMocks()
   mockApi.runs.mockResolvedValue(emptyPage<Run>())
+  mockApi.threadBatches.mockResolvedValue([])
   mockApi.approvals.mockResolvedValue(emptyPage<import('../types').Approval>())
   mockApi.nodes.mockResolvedValue([])
   mockApi.cleanups.mockResolvedValue([])
@@ -382,6 +421,62 @@ describe('WorkbenchView async races', () => {
 
     expect(screen.getByText('APPR-ALL')).toBeTruthy()
     expect(screen.queryByText('APPR-THREAD')).toBeNull()
+  })
+})
+
+describe('WorkbenchView batch stats card', () => {
+  function batchCard(goal: string): HTMLElement {
+    const el = screen.getByText(goal)
+    const card = el.closest('.stripe-card')
+    if (!card) throw new Error(`no batch card for ${goal}`)
+    return card as HTMLElement
+  }
+
+  it('shows measured 0ms stage sums and a 0ms first-event average when samples exist', async () => {
+    mockApi.threadBatches.mockResolvedValue([
+      makeBatchWithStats('b-zero', '全零批次', makeBatchStats({
+        run_count: 2,
+        metrics_count: 2,
+        status_counts: { done: 2 },
+        first_event_count: 1,
+        avg_first_event_ms: 0,
+      })),
+    ])
+
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+    await screen.findByText('全零批次')
+
+    const card = batchCard('全零批次')
+    expect(card.textContent).toContain('指标样本')
+    expect(card.textContent).toContain('2/2')
+    // Every stage sum is a measured 0 across sampled runs: must render 0ms,
+    // not the "-" that fmtDuration gives zero, nor the unknown em-dash.
+    expect(card.textContent).not.toContain('—')
+    expect(card.textContent).toContain('首事件均值')
+    expect(card.textContent).toContain('0ms')
+    expect(card.textContent).toContain('（1）')
+  })
+
+  it('shows unknown for stage sums and hides first-event average when no run has metrics', async () => {
+    mockApi.threadBatches.mockResolvedValue([
+      makeBatchWithStats('b-none', '无样本批次', makeBatchStats({
+        run_count: 3,
+        metrics_count: 0,
+        status_counts: { done: 2, failed: 1 },
+      })),
+    ])
+
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+    await screen.findByText('无样本批次')
+
+    const card = batchCard('无样本批次')
+    expect(card.textContent).toContain('指标样本')
+    expect(card.textContent).toContain('0/3')
+    // No metrics samples: stage sums are unknown (em-dash), and with zero
+    // first-event samples the average must not render at all.
+    expect(card.textContent).toContain('—')
+    expect(card.textContent).not.toContain('首事件均值')
+    expect(card.textContent).not.toContain('0ms')
   })
 })
 
