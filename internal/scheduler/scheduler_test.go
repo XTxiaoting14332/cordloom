@@ -2487,3 +2487,107 @@ func TestLocalRepairsCountedInBatchStats(t *testing.T) {
 		t.Fatalf("expected local_repairs=1, got %+v", stats)
 	}
 }
+
+func TestAmbiguousActionCandidatesUseModelRepair(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	calls := 0
+	reviewerCalled := false
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch agent.ID {
+		case "executor":
+			calls++
+			if calls == 1 {
+				// Two standalone action JSONs at end of reply: ambiguous —
+				// local repair must refuse and spend a model repair turn.
+				return "{\"action\":\"report\",\"summary\":\"a\"}\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"b\"}", nil
+			}
+			return reportAction("修复后完成。"), nil
+		case "reviewer":
+			reviewerCalled = true
+			return reportAction("ok"), nil
+		default:
+			return reportAction("ok"), nil
+		}
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 任务", "m-amb1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	mu.Lock()
+	execCalls := calls
+	reviewerRan := reviewerCalled
+	mu.Unlock()
+	if execCalls != 2 {
+		t.Fatalf("expected main+repair calls (2), got %d", execCalls)
+	}
+	if reviewerRan {
+		t.Fatal("ambiguous handoff candidate must not be executed")
+	}
+
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainRun := findRunByAgent(runs, "executor", false)
+	if mainRun == nil {
+		t.Fatalf("expected executor run, got %+v", runs)
+	}
+	if mainRun.Action != "report" {
+		t.Fatalf("expected report from model repair, got %+v", mainRun)
+	}
+	if mainRun.Metrics == nil || mainRun.Metrics.ActionParse != "model" {
+		t.Fatalf("expected action_parse=model, got %+v", mainRun.Metrics)
+	}
+	if findRunByAgent(runs, "executor", true) == nil {
+		t.Fatal("expected a repair run for the ambiguous reply")
+	}
+}
+
+func TestRepairFailedNotCountedAsLocalRepair(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "executor" {
+			// Unrepairable on both the main turn and the repair turn.
+			return "没有动作块的纯文本回复", nil
+		}
+		return reportAction("ok"), nil
+	})
+
+	if err := st.CreateThreadBatch(ctx, store.ThreadBatch{
+		ID: "batch-rf", ThreadID: "th-1", Goal: "修复失败统计", OwnerAgentID: "executor",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 任务", "m-rf1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainRun := findRunByAgent(runs, "executor", false)
+	if mainRun == nil {
+		t.Fatalf("expected executor run, got %+v", runs)
+	}
+	if mainRun.Action != "repair_failed" {
+		t.Fatalf("expected repair_failed, got %+v", mainRun)
+	}
+	if mainRun.Metrics == nil || mainRun.Metrics.ActionParse == "local" {
+		t.Fatalf("repair failure must not be recorded as local repair: %+v", mainRun.Metrics)
+	}
+
+	stats, err := st.BatchRunStats(ctx, "batch-rf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.LocalRepairs != 0 {
+		t.Fatalf("expected local_repairs=0, got %+v", stats)
+	}
+}

@@ -367,75 +367,127 @@ func scanJSONObject(s string, start int) (end int, ok bool) {
 }
 
 // lineStartEligible reports whether s[i] is the first non-whitespace byte on
-// its line — the "standalone" requirement for an unfenced trailing action
-// JSON, which excludes inline mentions, quotes and blockquoted examples.
+// its line with fewer than four leading whitespace bytes — the "standalone"
+// requirement for an unfenced action JSON. This excludes inline mentions,
+// quotes, blockquoted examples, and 4+-space indented code blocks.
 func lineStartEligible(s string, i int) bool {
+	n := 0
 	for j := i - 1; j >= 0 && s[j] != '\n'; j-- {
 		if !isSpaceByte(s[j]) {
 			return false
 		}
+		n++
 	}
-	return true
+	return n < 4
+}
+
+// atLineStart reports whether s[i] is the first byte of a line (column 0).
+// Repair candidates require column-0 fences so indented code examples and
+// blockquoted fences are never treated as action blocks.
+func atLineStart(s string, i int) bool {
+	return i == 0 || s[i-1] == '\n'
+}
+
+// exampleContextRe matches wording that introduces an illustration rather
+// than a real action ("for example:", "格式如下：", ...).
+var exampleContextRe = regexp.MustCompile(`(?i)(例如|比如|示例|范例|如下|样例|写法|for example|e\.g\.|example)`)
+
+// hasExampleContext reports whether the last non-empty line before the action
+// source reads like an illustration marker, in which case the candidate is a
+// quotation of the format rather than the reply's actual action.
+func hasExampleContext(before string) bool {
+	before = strings.TrimRight(before, " \t\r\n")
+	if before == "" {
+		return false
+	}
+	line := before
+	if idx := strings.LastIndexByte(before, '\n'); idx >= 0 {
+		line = before[idx+1:]
+	}
+	return exampleContextRe.MatchString(line)
 }
 
 // repairFencedActions finds fenced code blocks whose label is an obvious
 // action misspelling (wrong case, plural, or JSON on the fence line) or whose
-// closing fence is missing. Content must still be a single complete JSON
-// object that passes full action validation.
+// closing fence is missing, and whose body is a single complete JSON object
+// passing full action validation. Only column-0 fences delimit blocks;
+// candidates are collected regardless of position — RepairAction decides
+// which single candidate, if any, is usable.
 func repairFencedActions(raw string) []actionCandidate {
 	var out []actionCandidate
+	inFence := false
 	for i := 0; i+3 <= len(raw); {
 		idx := strings.Index(raw[i:], "```")
 		if idx < 0 {
 			break
 		}
 		start := i + idx
+		i = start + 3
+		// Only column-0 fences open or close markdown blocks; indented or
+		// inline backticks are prose.
+		if !atLineStart(raw, start) {
+			continue
+		}
+		if inFence {
+			inFence = false
+			continue
+		}
 		labelEnd := start + 3
 		for labelEnd < len(raw) && raw[labelEnd] != '\n' && raw[labelEnd] != '{' && raw[labelEnd] != '`' {
 			labelEnd++
 		}
-		if isActionFenceLabel(raw[start+3 : labelEnd]) {
-			k := labelEnd
-			for k < len(raw) && isSpaceByte(raw[k]) {
-				k++
-			}
-			if k < len(raw) && raw[k] == '{' {
-				if objEnd, ok := scanJSONObject(raw, k); ok {
-					after := objEnd
-					for after < len(raw) && isSpaceByte(raw[after]) {
-						after++
+		if !isActionFenceLabel(raw[start+3 : labelEnd]) {
+			inFence = true
+			continue
+		}
+		// Action-labelled opener: extract a single complete JSON object and
+		// its closing fence (or end-of-text for an unclosed fence).
+		k := labelEnd
+		for k < len(raw) && isSpaceByte(raw[k]) {
+			k++
+		}
+		consumed := false
+		if k < len(raw) && raw[k] == '{' {
+			if objEnd, ok := scanJSONObject(raw, k); ok {
+				after := objEnd
+				for after < len(raw) && isSpaceByte(raw[after]) {
+					after++
+				}
+				fenceEnd := -1
+				if atLineStart(raw, after) && strings.HasPrefix(raw[after:], "```") {
+					fenceEnd = after + 3
+				} else if strings.TrimSpace(raw[objEnd:]) == "" {
+					// Unclosed fence: the JSON must be the last content.
+					fenceEnd = len(raw)
+				}
+				if fenceEnd >= 0 {
+					if act, badge, ok := validateActionBlock(raw[k:objEnd]); ok {
+						out = append(out, actionCandidate{start: start, end: fenceEnd, act: act, badge: badge})
 					}
-					fenceEnd := -1
-					if strings.HasPrefix(raw[after:], "```") {
-						fenceEnd = after + 3
-					} else if strings.TrimSpace(raw[objEnd:]) == "" {
-						// Unclosed fence: the JSON must be the last content.
-						fenceEnd = len(raw)
-					}
-					if fenceEnd >= 0 {
-						if act, badge, ok := validateActionBlock(raw[k:objEnd]); ok {
-							out = append(out, actionCandidate{start: start, end: fenceEnd, act: act, badge: badge})
-						}
-						i = fenceEnd
-						continue
-					}
+					i = fenceEnd
+					consumed = true
 				}
 			}
 		}
-		i = start + 3
+		if !consumed {
+			// The fence opened regardless; keep nesting state consistent so
+			// ``` inside its body is not mistaken for another opener.
+			inFence = true
+		}
 	}
 	return out
 }
 
-// repairTrailingJSON finds a single complete action JSON object standing
-// alone at the end of the reply (first non-whitespace byte on its line,
-// object ends at end of text, outside any fenced block). Anything before it
-// stays as display text.
-func repairTrailingJSON(raw string) *actionCandidate {
+// repairStandaloneJSONs finds every complete action JSON object standing
+// alone on its own line (first non-whitespace byte, fewer than four leading
+// whitespace bytes, outside any fenced block). Scanned in a single pass that
+// skips each object's interior so nested '{' cannot be rescanned.
+func repairStandaloneJSONs(raw string) []actionCandidate {
 	trimmed := strings.TrimRight(raw, " \t\r\n")
 	if !strings.HasSuffix(trimmed, "}") {
 		return nil
 	}
+	var out []actionCandidate
 	inFence := false
 	for i := 0; i < len(trimmed); i++ {
 		if strings.HasPrefix(trimmed[i:], "```") {
@@ -447,17 +499,15 @@ func repairTrailingJSON(raw string) *actionCandidate {
 			continue
 		}
 		end, ok := scanJSONObject(trimmed, i)
-		if !ok || end != len(trimmed) {
+		if !ok {
 			continue
 		}
-		// The first line-start object reaching EOF is the outermost trailing
-		// object; nested '{' candidates resolve to the same span.
 		if act, badge, ok := validateActionBlock(trimmed[i:end]); ok {
-			return &actionCandidate{start: i, end: len(trimmed), act: act, badge: badge}
+			out = append(out, actionCandidate{start: i, end: end, act: act, badge: badge})
 		}
-		return nil
+		i = end - 1
 	}
-	return nil
+	return out
 }
 
 // RepairAction applies deterministic local repair when ParseAction fails,
@@ -465,26 +515,34 @@ func repairTrailingJSON(raw string) *actionCandidate {
 // with a wrong action label or missing close, or a standalone action JSON at
 // the end of the reply. It never guesses intent — body examples, quoted or
 // inline JSON, ambiguous multiple candidates, and natural language all fail
-// through to the model repair turn. Exactly one validated candidate is
-// required; the returned cleanText has the action source excised.
+// through to the model repair turn. Exactly one validated candidate that is
+// also the reply's terminal, non-example content is required; the returned
+// cleanText has the action source excised.
 func RepairAction(raw string) (cleanText string, act *ActionBlock, badge string, ok bool) {
-	cands := repairFencedActions(raw)
-	if t := repairTrailingJSON(raw); t != nil {
-		contained := false
-		for _, c := range cands {
-			if t.start >= c.start && t.end <= c.end {
-				contained = true
-				break
-			}
-		}
-		if !contained {
-			cands = append(cands, *t)
-		}
-	}
-	if len(cands) != 1 {
+	fail := func() (string, *ActionBlock, string, bool) {
 		return strings.TrimSpace(raw), nil, "", false
 	}
-	c := cands[0]
+	fences := repairFencedActions(raw)
+	jsons := repairStandaloneJSONs(raw)
+	if len(fences)+len(jsons) != 1 {
+		return fail()
+	}
+	var c actionCandidate
+	if len(fences) == 1 {
+		c = fences[0]
+	} else {
+		c = jsons[0]
+	}
+	// The candidate must be the reply's terminal content: a valid
+	// action-looking block followed by more prose is an example, not the
+	// reply's action.
+	if strings.TrimSpace(raw[c.end:]) != "" {
+		return fail()
+	}
+	// An action source introduced by example wording is a quotation.
+	if hasExampleContext(raw[:c.start]) {
+		return fail()
+	}
 	cleanText = strings.TrimSpace(raw[:c.start] + raw[c.end:])
 	return cleanText, c.act, c.badge, true
 }
