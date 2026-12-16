@@ -138,11 +138,14 @@ export interface ThreadMessage {
 
 // RunMetrics mirrors store.RunMetrics: per-stage wall-clock timings in ms.
 // approval_wait_ms is a subset of runtime_ms (not additive); all other stages
-// are disjoint. Absent on runs recorded before stage metrics existed.
+// are disjoint. first_event_seen distinguishes "runtime emitted no text
+// event" from a measured 0ms latency. Absent on runs recorded before stage
+// metrics existed.
 export interface RunMetrics {
   queue_ms: number
   prepare_ms: number
   first_event_ms: number
+  first_event_seen: boolean
   runtime_ms: number
   approval_wait_ms: number
   handoff_ms: number
@@ -183,6 +186,7 @@ export interface ThreadBatch {
 export interface BatchStats {
   batch_id: string
   run_count: number
+  metrics_count: number
   repair_count: number
   status_counts: Record<string, number>
   runtime_ms: number

@@ -622,7 +622,7 @@ func TestRunMetricsRoundTrip(t *testing.T) {
 		t.Fatalf("expected nil metrics for uninstrumented run, got %+v", got.Metrics)
 	}
 
-	want := RunMetrics{QueueMs: 5, PrepareMs: 40, FirstEventMs: 800, RuntimeMs: 100000, ApprovalWaitMs: 3000, HandoffMs: 120}
+	want := RunMetrics{QueueMs: 5, PrepareMs: 40, FirstEventMs: 800, FirstEventSeen: true, RuntimeMs: 100000, ApprovalWaitMs: 3000, HandoffMs: 120}
 	if err := st.SetRunMetrics(ctx, "run-m0", want); err != nil {
 		t.Fatal(err)
 	}
@@ -645,7 +645,8 @@ func TestRunMetricsRoundTrip(t *testing.T) {
 		}
 	}
 
-	// A zero-value metrics write clears stored metrics.
+	// A collected all-zero breakdown persists as real metrics: it must stay
+	// distinguishable from historical rows whose metrics_json is empty.
 	if err := st.SetRunMetrics(ctx, "run-m0", RunMetrics{}); err != nil {
 		t.Fatal(err)
 	}
@@ -653,8 +654,23 @@ func TestRunMetricsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Metrics != nil {
-		t.Fatalf("expected metrics cleared, got %+v", got.Metrics)
+	if got.Metrics == nil {
+		t.Fatal("expected collected zero metrics to persist, got nil")
+	}
+	if *got.Metrics != (RunMetrics{}) {
+		t.Fatalf("expected all-zero metrics, got %+v", got.Metrics)
+	}
+	// Historical compatibility is unchanged: a run that never had SetRunMetrics
+	// called still scans back with Metrics == nil.
+	if err := st.CreateRun(ctx, Run{ID: "run-m1", ThreadID: "th-1", AgentID: "executor", Status: "done", StartedAt: 300}); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := st.GetRun(ctx, "run-m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Metrics != nil {
+		t.Fatalf("expected nil metrics for uninstrumented run, got %+v", legacy.Metrics)
 	}
 
 	if err := st.SetRunMetrics(ctx, "run-missing", want); !errors.Is(err, ErrNotFound) {
@@ -690,13 +706,15 @@ func TestBatchRunStats(t *testing.T) {
 	mkRun("b1-r1", "batch-1", "done", false, 1000, 1100, 90000)
 	mkRun("b1-r2", "batch-1", "done", true, 1200, 1250, 40000)
 	mkRun("b1-r3", "batch-1", "failed", false, 1300, 1350, 30000)
-	if err := st.SetRunMetrics(ctx, "b1-r1", RunMetrics{QueueMs: 100, PrepareMs: 500, FirstEventMs: 2000, RuntimeMs: 90000, HandoffMs: 300}); err != nil {
+	// b1-r1: first event measured at 2000ms; b1-r2: first event measured at a
+	// real 0ms (seen flag set, latency rounds down) — both must count toward
+	// the first-event average. b1-r3 keeps metrics_json empty.
+	if err := st.SetRunMetrics(ctx, "b1-r1", RunMetrics{QueueMs: 100, PrepareMs: 500, FirstEventMs: 2000, FirstEventSeen: true, RuntimeMs: 90000, HandoffMs: 300}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetRunMetrics(ctx, "b1-r2", RunMetrics{QueueMs: 50, PrepareMs: 200, RuntimeMs: 40000, ApprovalWaitMs: 10000}); err != nil {
+	if err := st.SetRunMetrics(ctx, "b1-r2", RunMetrics{QueueMs: 50, PrepareMs: 200, FirstEventMs: 0, FirstEventSeen: true, RuntimeMs: 40000, ApprovalWaitMs: 10000}); err != nil {
 		t.Fatal(err)
 	}
-	// b1-r3 keeps metrics_json empty: must still count toward totals.
 
 	// batch-2: single run, still "running" (ended_at=0) -> wall clock to now.
 	mkRun("b2-r1", "batch-2", "running", false, 2000, 0, 0)
@@ -705,8 +723,8 @@ func TestBatchRunStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st1.RunCount != 3 || st1.RepairCount != 1 {
-		t.Fatalf("run/repair counts: %+v", st1)
+	if st1.RunCount != 3 || st1.MetricsCount != 2 || st1.RepairCount != 1 {
+		t.Fatalf("run/metrics/repair counts: %+v", st1)
 	}
 	if st1.StatusCounts["done"] != 2 || st1.StatusCounts["failed"] != 1 {
 		t.Fatalf("status counts: %+v", st1.StatusCounts)
@@ -717,7 +735,9 @@ func TestBatchRunStats(t *testing.T) {
 	if st1.QueueMs != 150 || st1.PrepareMs != 700 || st1.ApprovalWaitMs != 10000 || st1.HandoffMs != 300 {
 		t.Fatalf("stage sums: %+v", st1)
 	}
-	if st1.FirstEventCount != 1 || st1.AvgFirstEventMs != 2000 {
+	// First-event average covers both seen samples including the measured 0ms:
+	// (2000 + 0) / 2 = 1000. Runs without a text event must not dilute it.
+	if st1.FirstEventCount != 2 || st1.AvgFirstEventMs != 1000 {
 		t.Fatalf("first event stats: %+v", st1)
 	}
 	if st1.WallMs != 350000 || st1.LastActivityAt != 1350 {
@@ -728,7 +748,7 @@ func TestBatchRunStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st2.RunCount != 1 || st2.WallMs <= 0 || st2.LastActivityAt <= 2000 {
+	if st2.RunCount != 1 || st2.MetricsCount != 0 || st2.WallMs <= 0 || st2.LastActivityAt <= 2000 {
 		t.Fatalf("running batch stats: %+v", st2)
 	}
 

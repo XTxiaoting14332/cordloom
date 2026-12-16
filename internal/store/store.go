@@ -1405,7 +1405,8 @@ func (s *Store) ListThreadBatches(ctx context.Context, threadID string, limit in
 
 // BatchRunStats aggregates run timings for one batch. Runs without recorded
 // metrics still count toward RunCount, RuntimeMs, WallMs and StatusCounts;
-// stage totals only include runs that persisted metrics.
+// MetricsCount reports how many runs persisted a metrics breakdown (an
+// all-zero collected breakdown counts), and stage totals only include those.
 func (s *Store) BatchRunStats(ctx context.Context, batchID string) (BatchStats, error) {
 	st := BatchStats{BatchID: batchID, StatusCounts: map[string]int{}}
 	rows, err := s.db.QueryContext(ctx, `
@@ -1448,11 +1449,12 @@ func (s *Store) BatchRunStats(ctx context.Context, batchID string) (BatchStats, 
 		if err := json.Unmarshal([]byte(metricsJSON), &m); err != nil {
 			continue
 		}
+		st.MetricsCount++
 		st.QueueMs += m.QueueMs
 		st.PrepareMs += m.PrepareMs
 		st.ApprovalWaitMs += m.ApprovalWaitMs
 		st.HandoffMs += m.HandoffMs
-		if m.FirstEventMs > 0 {
+		if m.FirstEventSeen {
 			st.FirstEventCount++
 			firstEventTotal += m.FirstEventMs
 		}
@@ -1640,7 +1642,7 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 
 func (s *Store) CreateRun(ctx context.Context, r Run) error {
 	metricsJSON := ""
-	if r.Metrics != nil && !r.Metrics.IsZero() {
+	if r.Metrics != nil {
 		if b, err := json.Marshal(r.Metrics); err == nil {
 			metricsJSON = string(b)
 		}
@@ -1774,17 +1776,15 @@ func (s *Store) ListRunsByBatch(ctx context.Context, batchID string, limit int) 
 }
 
 // SetRunMetrics persists the staged timing breakdown for a completed run.
-// A zero-value metrics struct clears previously stored metrics.
+// The write is unconditional: a collected all-zero breakdown stays
+// distinguishable from runs recorded before metrics existed (empty
+// metrics_json scans back as Metrics == nil).
 func (s *Store) SetRunMetrics(ctx context.Context, id string, m RunMetrics) error {
-	metricsJSON := ""
-	if !m.IsZero() {
-		b, err := json.Marshal(m)
-		if err != nil {
-			return err
-		}
-		metricsJSON = string(b)
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
 	}
-	res, err := s.db.ExecContext(ctx, "UPDATE runs SET metrics_json = ? WHERE id = ?", metricsJSON, id)
+	res, err := s.db.ExecContext(ctx, "UPDATE runs SET metrics_json = ? WHERE id = ?", string(b), id)
 	if err != nil {
 		return err
 	}

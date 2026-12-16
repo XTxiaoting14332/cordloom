@@ -99,9 +99,13 @@ type Session struct {
 //     prompt build, up to the RunTurn call. For repair runs this also covers
 //     the gap between the main RunTurn return and the repair RunTurn call
 //     (action parse, preemption check, repair prompt build).
-//   - runtime_ms: the RunTurn call wall time; identical to duration_ms.
-//   - first_event_ms: offset from RunTurn start to the first "text" event;
-//     0 when the runtime emitted no text event.
+//   - runtime_ms: wall-clock time of this run record's runtime phase, measured
+//     from run start bookkeeping to the RunTurn return; identical to
+//     duration_ms (both share the same end timestamp).
+//   - first_event_ms: offset from RunTurn start to the first "text" event.
+//     Meaningful only when FirstEventSeen is true; a measured 0 is a real
+//     sub-millisecond latency, distinct from FirstEventSeen=false (the
+//     runtime emitted no text event at all).
 //   - approval_wait_ms: cumulative time spent waiting on human approval while
 //     the runtime turn was blocked. This is a SUBSET of runtime_ms, reported
 //     for diagnosis and not additive with the other stages.
@@ -109,20 +113,17 @@ type Session struct {
 //     action parse, agent speech send, batch persist, git report/push (which
 //     may itself wait on approval), and handoff note build.
 //
-// Runs recorded before metrics existed have Metrics == nil.
+// A persisted RunMetrics always represents collected data, even when every
+// stage rounds to 0ms. Runs recorded before metrics existed (or still
+// running) have Metrics == nil.
 type RunMetrics struct {
 	QueueMs        int64 `json:"queue_ms"`
 	PrepareMs      int64 `json:"prepare_ms"`
 	FirstEventMs   int64 `json:"first_event_ms"`
+	FirstEventSeen bool  `json:"first_event_seen"`
 	RuntimeMs      int64 `json:"runtime_ms"`
 	ApprovalWaitMs int64 `json:"approval_wait_ms"`
 	HandoffMs      int64 `json:"handoff_ms"`
-}
-
-// IsZero reports whether no stage recorded a positive duration.
-func (m RunMetrics) IsZero() bool {
-	return m.QueueMs == 0 && m.PrepareMs == 0 && m.FirstEventMs == 0 &&
-		m.RuntimeMs == 0 && m.ApprovalWaitMs == 0 && m.HandoffMs == 0
 }
 
 type Run struct {
@@ -162,11 +163,14 @@ type ThreadBatch struct {
 }
 
 // BatchStats aggregates run-level timings for one thread batch. Stage sums
-// cover only runs that recorded metrics; runs predating metrics contribute
-// to RunCount/RuntimeMs/WallMs but not to the stage totals.
+// cover only runs that persisted metrics (MetricsCount of RunCount); runs
+// predating metrics contribute to RunCount/RuntimeMs/WallMs but not to the
+// stage totals. FirstEventCount counts runs that actually emitted a text
+// event (measured 0ms included); AvgFirstEventMs averages over those.
 type BatchStats struct {
 	BatchID         string         `json:"batch_id"`
 	RunCount        int            `json:"run_count"`
+	MetricsCount    int            `json:"metrics_count"`
 	RepairCount     int            `json:"repair_count"`
 	StatusCounts    map[string]int `json:"status_counts"`
 	RuntimeMs       int64          `json:"runtime_ms"` // sum of run duration_ms (runtime exec only)

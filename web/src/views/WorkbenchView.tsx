@@ -127,7 +127,7 @@ function fmtMetric(ms?: number | null): string {
 }
 
 const RUN_METRICS_TITLE =
-  '分阶段耗时（墙钟毫秒）：排队=等待执行槽；会话准备=批次读取/Prompt 装配/Session 恢复或重建；首个文本=RunTurn 开始到首个 text 事件；审批等待=运行内人工审批（duration_ms 的子集，不重复累计）；交棒=动作解析/发言/批次持久化/Git 交接。总耗时 duration_ms = Runtime 执行时间。'
+  '分阶段耗时（墙钟毫秒）：排队=等待执行槽；会话准备=批次读取/Prompt 装配/Session 恢复或重建；首个文本=RunTurn 开始到首个 text 事件（「无文本」=运行未产出文本事件，0ms=实测亚毫秒）；审批等待=运行内人工审批（duration_ms 的子集，不重复累计）；交棒=动作解析/发言/批次持久化/Git 交接。总耗时 duration_ms = Runtime 执行时间。'
 
 function RunStageMetrics({ run }: { run: Run }) {
   const m = run.metrics
@@ -136,19 +136,19 @@ function RunStageMetrics({ run }: { run: Run }) {
     if (isLive) return null
     return <div className="px-4 pb-3 text-[11px] text-[#8792A2] dark:text-slate-500">分阶段耗时：无记录（该运行早于指标采集）</div>
   }
-  const stages: Array<[string, number]> = [
-    ['排队', m.queue_ms],
-    ['会话准备', m.prepare_ms],
-    ['首个文本', m.first_event_ms],
-    ['审批等待', m.approval_wait_ms],
-    ['交棒', m.handoff_ms],
+  const stages: Array<[string, string]> = [
+    ['排队', fmtMetric(m.queue_ms)],
+    ['会话准备', fmtMetric(m.prepare_ms)],
+    ['首个文本', m.first_event_seen ? fmtMetric(m.first_event_ms) : '无文本'],
+    ['审批等待', fmtMetric(m.approval_wait_ms)],
+    ['交棒', fmtMetric(m.handoff_ms)],
   ]
   return (
     <div className="px-4 pb-3 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-[#697386] dark:text-slate-400" title={RUN_METRICS_TITLE}>
       {stages.map(([label, v]) => (
         <span key={label} className="inline-flex items-baseline gap-1">
           <span className="text-[#8792A2] dark:text-slate-500">{label}</span>
-          <span className="font-mono tabular-nums text-[#425466] dark:text-slate-300">{fmtMetric(v)}</span>
+          <span className="font-mono tabular-nums text-[#425466] dark:text-slate-300">{v}</span>
         </span>
       ))}
     </div>
@@ -185,6 +185,9 @@ function BatchStatsCard({ batch, agentMap }: { batch: ThreadBatchWithStats; agen
         <span>
           累计执行 <span className="tabular-nums text-[#425466] dark:text-slate-300">{fmtDuration(st.runtime_ms)}</span>
         </span>
+        <span title="已采集分阶段指标的运行数 / 批次总运行数；阶段合计仅覆盖已采集样本，历史运行显示为未知">
+          指标样本 <span className="tabular-nums text-[#425466] dark:text-slate-300">{st.metrics_count}/{st.run_count}</span>
+        </span>
         {st.wall_ms > 0 && (
           <span>
             墙钟 <span className="tabular-nums text-[#425466] dark:text-slate-300">{fmtDuration(st.wall_ms)}</span>
@@ -194,7 +197,12 @@ function BatchStatsCard({ batch, agentMap }: { batch: ThreadBatchWithStats; agen
         <span>准备 {fmtDuration(st.prepare_ms)}</span>
         <span>审批 {fmtDuration(st.approval_wait_ms)}</span>
         <span>交棒 {fmtDuration(st.handoff_ms)}</span>
-        {st.first_event_count > 0 && <span>首事件均值 {fmtDuration(st.avg_first_event_ms)}</span>}
+        {st.first_event_count > 0 && (
+          <span>
+            首事件均值 <span className="tabular-nums text-[#425466] dark:text-slate-300">{fmtDuration(st.avg_first_event_ms)}</span>
+            <span className="text-[#8792A2] dark:text-slate-500">（{st.first_event_count}）</span>
+          </span>
+        )}
       </div>
       {statusSummary && <div className="text-[10px] text-[#8792A2] dark:text-slate-500">{statusSummary}</div>}
     </div>

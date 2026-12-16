@@ -2161,6 +2161,9 @@ func TestRunMetricsRecordedOnSuccess(t *testing.T) {
 	if m.FirstEventMs <= 0 || m.FirstEventMs > m.RuntimeMs {
 		t.Fatalf("first_event_ms out of range: %+v (runtime %d)", m, m.RuntimeMs)
 	}
+	if !m.FirstEventSeen {
+		t.Fatal("expected first_event_seen for a run that emitted a text event")
+	}
 	if m.QueueMs < 0 || m.PrepareMs < 0 || m.HandoffMs < 0 {
 		t.Fatalf("negative stage timing: %+v", m)
 	}
@@ -2211,6 +2214,12 @@ func TestRunMetricsRecordedOnRepair(t *testing.T) {
 	if repairRun.Metrics.PrepareMs < 0 || repairRun.Metrics.HandoffMs != 0 {
 		t.Fatalf("unexpected repair metrics: %+v", repairRun.Metrics)
 	}
+	// Neither turn emitted a text event: seen=false must persist, distinct
+	// from a measured 0ms first event.
+	if mainRun.Metrics.FirstEventSeen || repairRun.Metrics.FirstEventSeen {
+		t.Fatalf("expected first_event_seen=false without text events: %+v / %+v",
+			mainRun.Metrics, repairRun.Metrics)
+	}
 }
 
 func TestRunMetricsRecordedOnFailure(t *testing.T) {
@@ -2241,5 +2250,42 @@ func TestRunMetricsRecordedOnFailure(t *testing.T) {
 	}
 	if run.Metrics == nil || run.Metrics.RuntimeMs != run.DurationMs {
 		t.Fatalf("failed run missing metrics: %+v", run.Metrics)
+	}
+	if run.Metrics.FirstEventSeen {
+		t.Fatal("failed run emitted no text events; first_event_seen must be false")
+	}
+}
+
+func TestRunMetricsPersistedWhenAllZero(t *testing.T) {
+	ctx := context.Background()
+	// The mock returns instantly with no events, so every stage can round to
+	// 0ms. The collected breakdown must still persist — an all-zero metrics
+	// blob is real data, not a historical row missing metrics.
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return reportAction("快。"), nil
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "跑一轮", "m-m4"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) == 0 {
+		t.Fatal("expected at least one run")
+	}
+	for _, r := range runs {
+		if r.Status != "done" {
+			continue
+		}
+		if r.Metrics == nil {
+			t.Fatalf("run %s lost collected all-zero metrics (duration_ms=%d)", r.ID, r.DurationMs)
+		}
+		if r.Metrics.RuntimeMs != r.DurationMs {
+			t.Fatalf("run %s runtime_ms %d != duration_ms %d", r.ID, r.Metrics.RuntimeMs, r.DurationMs)
+		}
 	}
 }

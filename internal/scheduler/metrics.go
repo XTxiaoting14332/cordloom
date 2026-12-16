@@ -94,6 +94,7 @@ func (m *turnMetrics) snapshot() store.RunMetrics {
 		QueueMs:        m.queueMs,
 		PrepareMs:      m.prepareMs,
 		FirstEventMs:   m.firstEventMs,
+		FirstEventSeen: m.firstEventSeen,
 		RuntimeMs:      m.runtimeMs,
 		ApprovalWaitMs: m.approvalWaitMs,
 		HandoffMs:      m.handoffMs,

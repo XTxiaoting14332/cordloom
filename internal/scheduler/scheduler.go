@@ -1005,9 +1005,9 @@ func (s *Scheduler) executeSingleTurn(
 			return
 		}
 		mainMT.setHandoff(time.Since(lastRuntimeEnd))
-		if m := mainMT.snapshot(); !m.IsZero() {
-			_ = s.store.SetRunMetrics(context.Background(), runID, m)
-		}
+		// Persist unconditionally: a collected all-zero breakdown must stay
+		// distinguishable from runs recorded before metrics existed.
+		_ = s.store.SetRunMetrics(context.Background(), runID, mainMT.snapshot())
 	}()
 
 	enabledAgents, err := s.store.ListAgents(ctx, true)
@@ -1828,9 +1828,12 @@ func (s *Scheduler) runRuntimeWithProgress(
 
 	runStart = time.Now()
 	reply, err = rt.RunTurn(turnCtx, sessionID, turnPrompt, onEvent)
-	durMs := time.Since(startedAt).Milliseconds()
-	mt.setRuntime(time.Since(startedAt))
-	mt.closeApprovalWait(time.Now())
+	// Single end timestamp for duration_ms, runtime_ms and the approval-wait
+	// close so the three can never disagree by a millisecond boundary.
+	runEnd := time.Now()
+	durMs := runEnd.Sub(startedAt).Milliseconds()
+	mt.setRuntime(runEnd.Sub(startedAt))
+	mt.closeApprovalWait(runEnd)
 
 	pg.stop()
 

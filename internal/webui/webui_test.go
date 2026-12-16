@@ -688,3 +688,118 @@ func TestWebUIStartPortConflict(t *testing.T) {
 		t.Fatal("expected Start to fail on occupied port")
 	}
 }
+
+func TestWebUIThreadBatchesEndpoint(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	cfg := &config.Config{
+		Defaults:     config.Defaults{MaxConcurrentRuns: 1, MaxIdleACPProcs: 1, TurnBudget: 12, TurnTimeoutMin: 15, ApprovalTimeoutMin: 5, ACPIdleTimeoutMin: 10},
+		SeedChannels: []config.SeedChannel{{DiscordChannelID: "dc-1", Name: "dev"}},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: "th-1", ChannelID: "ch-1", DiscordThreadID: "dth-1", Title: "t",
+		WorkspacePath: "/tmp/ws", WorkspaceType: "empty", Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThreadBatch(ctx, store.ThreadBatch{
+		ID: "batch-1", ThreadID: "th-1", Goal: "批次目标", Scope: "internal/", Acceptance: "go test",
+		OwnerAgentID: "executor", Status: "active", Progress: "进行中",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// One instrumented run + one legacy run without metrics in the batch.
+	if err := st.CreateRun(ctx, store.Run{
+		ID: "run-b1", ThreadID: "th-1", AgentID: "executor", Status: "done",
+		StartedAt: 1000, EndedAt: 1100, DurationMs: 90000, BatchID: "batch-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetRunMetrics(ctx, "run-b1", store.RunMetrics{
+		QueueMs: 10, PrepareMs: 100, FirstEventMs: 0, FirstEventSeen: true,
+		RuntimeMs: 90000, HandoffMs: 50,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, store.Run{
+		ID: "run-b2", ThreadID: "th-1", AgentID: "executor", Status: "done",
+		StartedAt: 1200, EndedAt: 1250, DurationMs: 40000, BatchID: "batch-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	coord := approval.NewCoordinator(st, nil)
+	srv := NewServer("127.0.0.1:0", "secret-tok", logDir, st, nil, coord, nil)
+	h := srv.Handler()
+
+	// Unauthenticated must fail.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/threads/th-1/batches", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rec.Code)
+	}
+
+	// Unknown thread must 404.
+	req := httptest.NewRequest(http.MethodGet, "/api/threads/th-missing/batches", nil)
+	req.Header.Set("Authorization", "Bearer secret-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing thread, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/threads/th-1/batches", nil)
+	req.Header.Set("Authorization", "Bearer secret-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var batches []struct {
+		ID     string `json:"id"`
+		Goal   string `json:"goal"`
+		Status string `json:"status"`
+		Stats  struct {
+			RunCount        int   `json:"run_count"`
+			MetricsCount    int   `json:"metrics_count"`
+			RuntimeMs       int64 `json:"runtime_ms"`
+			FirstEventCount int   `json:"first_event_count"`
+			AvgFirstEventMs int64 `json:"avg_first_event_ms"`
+		} `json:"stats"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &batches); err != nil {
+		t.Fatalf("decode response: %v body=%s", err, rec.Body.String())
+	}
+	if len(batches) != 1 {
+		t.Fatalf("expected 1 batch, got %d: %s", len(batches), rec.Body.String())
+	}
+	b := batches[0]
+	if b.ID != "batch-1" || b.Goal != "批次目标" || b.Status != "active" {
+		t.Fatalf("batch fields mismatch: %+v", b)
+	}
+	if b.Stats.RunCount != 2 || b.Stats.MetricsCount != 1 {
+		t.Fatalf("stats counts mismatch: %+v", b.Stats)
+	}
+	if b.Stats.RuntimeMs != 130000 {
+		t.Fatalf("runtime_ms = %d, want 130000", b.Stats.RuntimeMs)
+	}
+	// The instrumented run had a measured 0ms first event: it must count as a
+	// valid sample, not be dropped like an unseen event would be.
+	if b.Stats.FirstEventCount != 1 || b.Stats.AvgFirstEventMs != 0 {
+		t.Fatalf("first event stats mismatch: %+v", b.Stats)
+	}
+}
