@@ -128,6 +128,15 @@ func runWithArgs(args []string) int {
 	}
 
 	wsMgr := workspace.NewManager(cfg.Server.WorkspaceRoot)
+	// Restart recovery for DAG task worktrees: remove only provably
+	// clean trees; dirty/conflicted/unreadable ones are kept for humans.
+	if removed, kept := wsMgr.SweepTaskWorktrees(ctx); removed+kept > 0 {
+		logger.Info("swept dag task worktrees",
+			"component", "workspace",
+			"removed", removed,
+			"kept", kept,
+		)
+	}
 	coord := approval.NewCoordinator(st, nil)
 
 	maxIdleFn := func() int {

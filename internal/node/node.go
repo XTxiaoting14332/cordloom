@@ -75,6 +75,9 @@ type Executor interface {
 	PrepareTaskWorktree(ctx context.Context, req workspace.TaskWorktreeRequest) (workspace.TaskWorktree, error)
 	CommitTaskWorktree(ctx context.Context, tw workspace.TaskWorktree, message string) (workspace.TaskCommitResult, error)
 	ReleaseTaskWorktree(ctx context.Context, tw workspace.TaskWorktree) (workspace.TaskWorktreeRelease, error)
+	IntegrateTaskGraph(ctx context.Context, req workspace.IntegrationRequest) (workspace.IntegrationResult, error)
+	UpdateParentWorkspace(ctx context.Context, parentWS, expectedHEAD, targetSHA string) error
+	ReleaseIntegrationWorktree(ctx context.Context, res workspace.IntegrationResult) error
 	WriteInboxFile(ctx context.Context, wsPath, msgID, filename string, data []byte) (string, error)
 	WorkspaceVersion(ctx context.Context, wsPath string) (string, error)
 	RunCommand(ctx context.Context, wsPath, command string, timeoutSec int) (workspace.CommandResult, error)
@@ -214,6 +217,31 @@ func (l *LocalNode) CommitTaskWorktree(ctx context.Context, tw workspace.TaskWor
 		return workspace.TaskCommitResult{SHA: sha}, err
 	}
 	return workspace.TaskCommitResult{SHA: sha, Summary: summary}, nil
+}
+
+func (l *LocalNode) IntegrateTaskGraph(ctx context.Context, req workspace.IntegrationRequest) (workspace.IntegrationResult, error) {
+	if l.wsMgr == nil {
+		return workspace.IntegrationResult{}, errors.New("workspace manager not configured")
+	}
+	res, err := l.wsMgr.IntegrateTaskGraph(ctx, req)
+	if err != nil {
+		return workspace.IntegrationResult{}, err
+	}
+	return *res, nil
+}
+
+func (l *LocalNode) UpdateParentWorkspace(ctx context.Context, parentWS, expectedHEAD, targetSHA string) error {
+	if l.wsMgr == nil {
+		return errors.New("workspace manager not configured")
+	}
+	return l.wsMgr.UpdateParentWorkspace(ctx, parentWS, expectedHEAD, targetSHA)
+}
+
+func (l *LocalNode) ReleaseIntegrationWorktree(ctx context.Context, res workspace.IntegrationResult) error {
+	if l.wsMgr == nil {
+		return errors.New("workspace manager not configured")
+	}
+	return l.wsMgr.ReleaseIntegrationWorktree(ctx, &res)
 }
 
 func (l *LocalNode) ReleaseTaskWorktree(ctx context.Context, tw workspace.TaskWorktree) (workspace.TaskWorktreeRelease, error) {

@@ -206,3 +206,68 @@ func TestPrepareTaskWorktreeMergeDeps(t *testing.T) {
 		t.Fatalf("merged content = %q err=%v", b, err)
 	}
 }
+
+func TestIntegrateTaskGraphAndParentUpdate(t *testing.T) {
+	ctx := context.Background()
+	repo := initGitRepo(t)
+	baseSHA := gitCmd(t, repo, "rev-parse", "HEAD")
+	mgr := NewManager(t.TempDir())
+
+	// Two task branches on different files.
+	mk := func(taskID, file, content string) *TaskWorktree {
+		tw, err := mgr.PrepareTaskWorktree(ctx, TaskWorktreeRequest{ParentWS: repo, GraphID: "gi", TaskID: taskID})
+		if err != nil {
+			t.Fatalf("prepare %s: %v", taskID, err)
+		}
+		if err := os.WriteFile(filepath.Join(tw.Path, file), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.CommitTaskWorktree(ctx, *tw, "task "+taskID); err != nil {
+			t.Fatalf("commit %s: %v", taskID, err)
+		}
+		return tw
+	}
+	twA := mk("a", "fa.txt", "A\n")
+	twB := mk("b", "fb.txt", "B\n")
+	defer func() { _, _ = mgr.ReleaseTaskWorktree(ctx, *twA) }()
+	defer func() { _, _ = mgr.ReleaseTaskWorktree(ctx, *twB) }()
+
+	res, err := mgr.IntegrateTaskGraph(ctx, IntegrationRequest{
+		ParentWS: repo, GraphID: "gi", BaseSHA: baseSHA,
+		Branches: []string{twA.Branch, twB.Branch},
+	})
+	if err != nil {
+		t.Fatalf("integrate: %v", err)
+	}
+	if res.Status != "integrated" || res.HEAD == "" {
+		t.Fatalf("integration = %+v", res)
+	}
+
+	// Dirty parent blocks the update.
+	if err := os.WriteFile(filepath.Join(repo, "dirty.tmp"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.UpdateParentWorkspace(ctx, repo, baseSHA, res.HEAD); err == nil {
+		t.Fatal("expected dirty-parent refusal")
+	}
+	if err := os.Remove(filepath.Join(repo, "dirty.tmp")); err != nil {
+		t.Fatal(err)
+	}
+
+	// HEAD drift blocks the update.
+	gitCmd(t, repo, "commit", "--allow-empty", "-m", "drift")
+	if err := mgr.UpdateParentWorkspace(ctx, repo, baseSHA, res.HEAD); err == nil {
+		t.Fatal("expected drift refusal")
+	}
+	// Restore base for the success path.
+	gitCmd(t, repo, "reset", "--hard", baseSHA)
+	if err := mgr.UpdateParentWorkspace(ctx, repo, baseSHA, res.HEAD); err != nil {
+		t.Fatalf("parent update: %v", err)
+	}
+	if head := gitCmd(t, repo, "rev-parse", "HEAD"); head != res.HEAD {
+		t.Fatalf("parent HEAD = %q, want %q", head, res.HEAD)
+	}
+	if err := mgr.ReleaseIntegrationWorktree(ctx, res); err != nil {
+		t.Fatalf("release integration: %v", err)
+	}
+}

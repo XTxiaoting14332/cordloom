@@ -696,6 +696,25 @@ func (rn *RemoteNode) ReleaseTaskWorktree(ctx context.Context, tw workspace.Task
 	return out, err
 }
 
+func (rn *RemoteNode) IntegrateTaskGraph(ctx context.Context, req workspace.IntegrationRequest) (workspace.IntegrationResult, error) {
+	var out workspace.IntegrationResult
+	err := rn.call(ctx, methodWorkspaceIntegrate, req, &out)
+	if err != nil && strings.Contains(err.Error(), "unknown method") {
+		return out, fmt.Errorf("%w: %v", workspace.ErrTaskWorktreeUnsupported, err)
+	}
+	return out, err
+}
+
+func (rn *RemoteNode) UpdateParentWorkspace(ctx context.Context, parentWS, expectedHEAD, targetSHA string) error {
+	return rn.call(ctx, methodWorkspaceParentUpd, parentUpdateReq{
+		ParentWS: parentWS, ExpectedHEAD: expectedHEAD, TargetSHA: targetSHA,
+	}, nil)
+}
+
+func (rn *RemoteNode) ReleaseIntegrationWorktree(ctx context.Context, res workspace.IntegrationResult) error {
+	return rn.call(ctx, methodWorkspaceIntRelease, res, nil)
+}
+
 func (rn *RemoteNode) DiscoverModels(ctx context.Context, rtID string, refresh bool) (runtime.ModelListResult, error) {
 	var out runtime.ModelListResult
 	err := rn.call(ctx, methodRuntimeModels, runtimeModelsReq{Runtime: rtID, Refresh: refresh}, &out)

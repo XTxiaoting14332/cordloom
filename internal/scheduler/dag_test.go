@@ -970,7 +970,7 @@ func TestDagEngineWriteTaskWorktree(t *testing.T) {
 	if task.ResultSHA == "" || task.ResultSHA == baseSHA {
 		t.Fatalf("result_sha = %q", task.ResultSHA)
 	}
-	if task.IntegrationStatus != "pending" {
+	if task.IntegrationStatus != "integrated" {
 		t.Fatalf("integration_status = %q", task.IntegrationStatus)
 	}
 	// Branch exists in the repo with the task commit.
@@ -984,9 +984,12 @@ func TestDagEngineWriteTaskWorktree(t *testing.T) {
 	if _, err := os.Stat(task.WorkspacePath); !os.IsNotExist(err) {
 		t.Fatalf("worktree not released: %v", err)
 	}
-	// Parent HEAD untouched.
-	if head := git("rev-parse", "HEAD"); head != baseSHA {
-		t.Fatalf("parent HEAD moved to %q", head)
+	// Parent fast-forwarded to the integrated result containing the file.
+	if head := git("rev-parse", "HEAD"); head == baseSHA {
+		t.Fatal("parent HEAD did not advance after integration")
+	}
+	if out := git("show", "HEAD:task-executor.txt"); strings.TrimSpace(out) != "work" {
+		t.Fatalf("parent content = %q", out)
 	}
 	waitIdle(t, sched, "th-git")
 }
@@ -1083,8 +1086,12 @@ func TestDagEngineDependentWriteSeesArtifacts(t *testing.T) {
 	if !(tasks["t2"].StartedAt >= tasks["t1"].FinishedAt) {
 		t.Fatal("dependent did not wait for dependency")
 	}
-	if head := git("rev-parse", "HEAD"); head != baseSHA {
-		t.Fatalf("parent HEAD moved: %q", head)
+	// Integration fast-forwarded the parent to the merged result.
+	if head := git("rev-parse", "HEAD"); head == baseSHA {
+		t.Fatal("parent HEAD did not advance after integration")
+	}
+	if out := git("show", "HEAD:dep.txt"); !strings.Contains(out, "alpha+beta") {
+		t.Fatalf("parent dep.txt = %q", out)
 	}
 	waitIdle(t, sched, "th-git2")
 }
@@ -1119,6 +1126,169 @@ func TestDagEngineParallelWritesIsolated(t *testing.T) {
 	}
 	if tasks["w1"].WorkspacePath == tasks["w2"].WorkspacePath {
 		t.Fatal("write tasks shared a workspace path")
+	}
+	waitIdle(t, sched, "th-git2")
+}
+
+// TestDagEngineIntegrationMergesAndUpdatesParent verifies the full P2-2D
+// flow: two parallel write tasks on different files merge cleanly in
+// topo order, channel verification passes (none configured), and the
+// parent workspace fast-forwards to the integrated result.
+func TestDagEngineIntegrationMergesAndUpdatesParent(t *testing.T) {
+	ctx := context.Background()
+	repo, git := gitRepoForDagTest(t)
+	baseSHA := git("rev-parse", "HEAD")
+
+	handler := func(_ context.Context, agent store.Agent, th store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		name := "x"
+		if strings.Contains(prompt, "文件B") {
+			name = "b.txt"
+		} else {
+			name = "a.txt"
+		}
+		if err := os.WriteFile(filepath.Join(th.WorkspacePath, name), []byte("content-"+name+"\n"), 0o644); err != nil {
+			return "", err
+		}
+		return "done\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	seedGitThread(t, st, repo)
+	seedDagGraph(t, st, "th-git2", "g-int", "executor",
+		dagTask("i1", "executor", "执行者", "write", "创建文件A"),
+		dagTask("i2", "executor", "执行者", "write", "创建文件B"),
+	)
+	sched.launchTaskGraph(ctx, "th-git2", "g-int")
+	g := waitDagTerminal(t, st, "g-int")
+	if g.Status != "done" {
+		tasks := graphTasks(t, st, "g-int")
+		t.Fatalf("graph = %q i1=%s(%s) i2=%s(%s)", g.Status,
+			tasks["i1"].Status, tasks["i1"].Error, tasks["i2"].Status, tasks["i2"].Error)
+	}
+	tasks := graphTasks(t, st, "g-int")
+	for _, id := range []string{"i1", "i2"} {
+		if tasks[id].IntegrationStatus != "integrated" {
+			t.Fatalf("task %s integration = %q", id, tasks[id].IntegrationStatus)
+		}
+	}
+	// Parent fast-forwarded: HEAD moved past base and contains both files.
+	head := git("rev-parse", "HEAD")
+	if head == baseSHA {
+		t.Fatal("parent HEAD did not advance after integration")
+	}
+	for _, f := range []string{"a.txt", "b.txt"} {
+		cmd := exec.Command("git", "show", "HEAD:"+f)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("parent missing %s: %v %s", f, err, out)
+		}
+	}
+	waitIdle(t, sched, "th-git2")
+}
+
+// TestDagEngineIntegrationConflictPreserves verifies a same-file
+// conflict stops auto-integration: parent untouched, worktree+branches
+// preserved, tasks marked conflict, conflict fed into the summary.
+func TestDagEngineIntegrationConflictPreserves(t *testing.T) {
+	ctx := context.Background()
+	repo, git := gitRepoForDagTest(t)
+	baseSHA := git("rev-parse", "HEAD")
+
+	handler := func(_ context.Context, agent store.Agent, th store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		content := "version-A\n"
+		if strings.Contains(prompt, "版本B") {
+			content = "version-B\n"
+		}
+		if err := os.WriteFile(filepath.Join(th.WorkspacePath, "same.txt"), []byte(content), 0o644); err != nil {
+			return "", err
+		}
+		return "done\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	seedGitThread(t, st, repo)
+	seedDagGraph(t, st, "th-git2", "g-conf", "executor",
+		dagTask("c1", "executor", "执行者", "write", "写 same.txt 版本A"),
+		dagTask("c2", "executor", "执行者", "write", "写 same.txt 版本B"),
+	)
+	sched.launchTaskGraph(ctx, "th-git2", "g-conf")
+	g := waitDagTerminal(t, st, "g-conf")
+	if g.Status != "done" {
+		t.Fatalf("graph = %q", g.Status)
+	}
+	tasks := graphTasks(t, st, "g-conf")
+	for _, id := range []string{"c1", "c2"} {
+		if tasks[id].IntegrationStatus != "conflict" {
+			t.Fatalf("task %s integration = %q, want conflict", id, tasks[id].IntegrationStatus)
+		}
+	}
+	if !strings.Contains(g.Summary, "冲突") || !strings.Contains(g.Summary, "same.txt") {
+		t.Fatalf("summary missing conflict info: %q", g.Summary)
+	}
+	// Parent untouched.
+	if head := git("rev-parse", "HEAD"); head != baseSHA {
+		t.Fatalf("parent HEAD moved despite conflict: %q", head)
+	}
+	// Task branches preserved for humans.
+	for _, id := range []string{"c1", "c2"} {
+		git("rev-parse", "--verify", tasks[id].TaskBranch)
+	}
+	waitIdle(t, sched, "th-git2")
+}
+
+// TestDagEngineIntegrationVerifyGate verifies channel verification runs
+// on the merged tree and blocks the parent update on failure.
+func TestDagEngineIntegrationVerifyGate(t *testing.T) {
+	ctx := context.Background()
+	repo, git := gitRepoForDagTest(t)
+	baseSHA := git("rev-parse", "HEAD")
+
+	handler := func(_ context.Context, agent store.Agent, th store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if err := os.WriteFile(filepath.Join(th.WorkspacePath, "v.txt"), []byte("v\n"), 0o644); err != nil {
+			return "", err
+		}
+		return "done\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	// Enable a failing verify task.
+	channel, err := st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel.VerifyTasks = []store.VerifyTask{
+		{Name: "must-pass", Command: "exit 1", Enabled: true, Required: true},
+	}
+	if err := st.UpdateChannel(ctx, channel); err != nil {
+		t.Fatal(err)
+	}
+	seedGitThread(t, st, repo)
+	seedDagGraph(t, st, "th-git2", "g-ver", "executor",
+		dagTask("v1", "executor", "执行者", "write", "写文件"),
+	)
+	sched.launchTaskGraph(ctx, "th-git2", "g-ver")
+	g := waitDagTerminal(t, st, "g-ver")
+	if g.Status != "done" {
+		t.Fatalf("graph = %q", g.Status)
+	}
+	task := graphTasks(t, st, "g-ver")["v1"]
+	if task.IntegrationStatus != "verify_failed" {
+		t.Fatalf("integration = %q, want verify_failed", task.IntegrationStatus)
+	}
+	if !strings.Contains(g.Summary, "验证失败") {
+		t.Fatalf("summary missing verify failure: %q", g.Summary)
+	}
+	if head := git("rev-parse", "HEAD"); head != baseSHA {
+		t.Fatalf("parent HEAD moved despite verify failure: %q", head)
 	}
 	waitIdle(t, sched, "th-git2")
 }

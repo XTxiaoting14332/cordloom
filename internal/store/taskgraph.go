@@ -321,6 +321,23 @@ func (s *Store) SetDagTaskArtifacts(ctx context.Context, graphID, taskID, result
 	return nil
 }
 
+// SetDagTaskIntegrationStatus updates only the integration status of a
+// finished task (post-merge bookkeeping must not clobber result_sha or
+// change_summary).
+func (s *Store) SetDagTaskIntegrationStatus(ctx context.Context, graphID, taskID, status string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE dag_tasks SET integration_status = ?
+		WHERE graph_id = ? AND id = ? AND status IN ('succeeded','failed','cancelled','skipped')
+	`, status, graphID, taskID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
 // SkipDagTasks marks pending tasks skipped (dependency branch blocked).
 // Tasks not in 'pending' are untouched; the count of skipped rows is
 // returned so callers can detect races.

@@ -32,6 +32,9 @@ const (
 	methodWorkspaceTaskPrep   = "workspace.task_prepare"
 	methodWorkspaceTaskCommit = "workspace.task_commit"
 	methodWorkspaceTaskRel    = "workspace.task_release"
+	methodWorkspaceIntegrate  = "workspace.integrate"
+	methodWorkspaceParentUpd  = "workspace.parent_update"
+	methodWorkspaceIntRelease = "workspace.int_release"
 
 	methodRuntimeEnsureSession = "runtime.ensure_session"
 	methodRuntimeResumeSession = "runtime.resume_session"
@@ -88,6 +91,12 @@ type cleanupReq struct {
 type taskCommitReq struct {
 	TW      workspace.TaskWorktree `json:"tw"`
 	Message string                 `json:"message"`
+}
+
+type parentUpdateReq struct {
+	ParentWS     string `json:"parent_ws"`
+	ExpectedHEAD string `json:"expected_head"`
+	TargetSHA    string `json:"target_sha"`
 }
 
 type writeInboxReq struct {

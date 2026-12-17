@@ -678,6 +678,43 @@ func (wc *workerConn) handleReq(env Envelope) {
 		}
 		replyOK(rel)
 
+	case methodWorkspaceIntegrate:
+		var req workspace.IntegrationRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		res, err := w.wsMgr.IntegrateTaskGraph(ctx, req)
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(*res)
+
+	case methodWorkspaceParentUpd:
+		var req parentUpdateReq
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		if err := w.wsMgr.UpdateParentWorkspace(ctx, req.ParentWS, req.ExpectedHEAD, req.TargetSHA); err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(nil)
+
+	case methodWorkspaceIntRelease:
+		var res workspace.IntegrationResult
+		if err := json.Unmarshal(env.Payload, &res); err != nil {
+			replyErr(err)
+			return
+		}
+		if err := w.wsMgr.ReleaseIntegrationWorktree(ctx, &res); err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(nil)
+
 	case methodWorkspaceExec:
 		var req execReq
 		if err := json.Unmarshal(env.Payload, &req); err != nil {

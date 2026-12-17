@@ -378,3 +378,95 @@ func (m *Manager) ReleaseTaskWorktree(ctx context.Context, tw TaskWorktree) (Tas
 	_ = ahead // commits stay reachable via the kept branch
 	return rel, nil
 }
+
+// SweepTaskWorktrees is the restart-recovery pass: it walks every managed
+// DAG task/integration worktree under the root and removes only the ones
+// that are provably clean (fully committed). Dirty worktrees, merge
+// conflicts, and anything unreadable are KEPT — un-preserved artifacts
+// are never force-removed. Returns (removed, kept).
+func (m *Manager) SweepTaskWorktrees(ctx context.Context) (removed, kept int) {
+	for _, base := range []string{
+		filepath.Join(m.root, "_dag"),
+		filepath.Join(m.root, "_dag-merge"),
+	} {
+		graphs, err := os.ReadDir(base)
+		if err != nil {
+			continue
+		}
+		for _, g := range graphs {
+			if !g.IsDir() {
+				continue
+			}
+			gdir := filepath.Join(base, g.Name())
+			// _dag/<graph>/<task>; _dag-merge/<graph> is itself a worktree.
+			entries, err := os.ReadDir(gdir)
+			if err != nil {
+				kept++
+				continue
+			}
+			if len(entries) == 0 {
+				continue
+			}
+			isWorktreeDir := func(dir string) bool {
+				if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+					return false
+				}
+				_, err := repoCommonDir(ctx, dir)
+				return err == nil
+			}
+			if base == filepath.Join(m.root, "_dag-merge") || isWorktreeDir(gdir) {
+				// _dag-merge/<graph> is directly a worktree.
+				if rel, err := m.sweepOne(ctx, gdir); err == nil {
+					if rel {
+						removed++
+					} else {
+						kept++
+					}
+				} else {
+					kept++
+				}
+				continue
+			}
+			for _, task := range entries {
+				if !task.IsDir() {
+					continue
+				}
+				dir := filepath.Join(gdir, task.Name())
+				if !isWorktreeDir(dir) {
+					continue
+				}
+				if rel, err := m.sweepOne(ctx, dir); err == nil && rel {
+					removed++
+				} else {
+					kept++
+				}
+			}
+			// Drop emptied graph dirs.
+			if ents, err := os.ReadDir(gdir); err == nil && len(ents) == 0 {
+				_ = os.Remove(gdir)
+			}
+		}
+	}
+	return removed, kept
+}
+
+// sweepOne removes dir as a worktree iff it is clean; reports whether it
+// was removed. Never force-removes.
+func (m *Manager) sweepOne(ctx context.Context, dir string) (bool, error) {
+	repoDir, err := repoCommonDir(ctx, dir)
+	if err != nil {
+		return false, err
+	}
+	dirty, _, err := CheckDirty(ctx, dir)
+	if err != nil || dirty {
+		return false, nil
+	}
+	m.worktreeMu.Lock()
+	defer m.worktreeMu.Unlock()
+	if _, err := runGit(ctx, repoDir, "worktree", "remove", dir); err != nil {
+		return false, err
+	}
+	_ = os.RemoveAll(dir)
+	_, _ = runGit(ctx, repoDir, "worktree", "prune")
+	return true, nil
+}
