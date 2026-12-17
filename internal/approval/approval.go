@@ -20,11 +20,11 @@ const (
 )
 
 var (
-	deleteCmdRe    = regexp.MustCompile(`(^|\s|;|&|\|)(rm|rmdir|unlink|shred)\b|git\s+clean\b`)
-	networkCmdRe   = regexp.MustCompile(`(curl|wget)\b.*\|\s*(sh|bash|zsh)|(^|\s)(pip|pip3|npm|pnpm|yarn|apt|apt-get|apk)\s+install\b|go\s+install\b`)
-	gitRemoteRe    = regexp.MustCompile(`git\s+(push|remote|config\s+--global)\b`)
-	sudoCmdRe      = regexp.MustCompile(`(^|\s|;|&|\|)(sudo|su|chmod|chown|mkfs|dd|shutdown|reboot)\b`)
-	planMutateRe   = regexp.MustCompile(`(^|\s|;|&|\|)(sed\s+-i|tee|mv|cp|touch|patch|apply_patch)\b|git\s+(add|commit|checkout|switch|reset|revert|merge|rebase|cherry-pick|apply|am|stash|tag)\b`)
+	deleteCmdRe  = regexp.MustCompile(`(^|\s|;|&|\|)(rm|rmdir|unlink|shred)\b|git\s+clean\b`)
+	networkCmdRe = regexp.MustCompile(`(curl|wget)\b.*\|\s*(sh|bash|zsh)|(^|\s)(pip|pip3|npm|pnpm|yarn|apt|apt-get|apk)\s+install\b|go\s+install\b`)
+	gitRemoteRe  = regexp.MustCompile(`git\s+(push|remote|config\s+--global)\b`)
+	sudoCmdRe    = regexp.MustCompile(`(^|\s|;|&|\|)(sudo|su|chmod|chown|mkfs|dd|shutdown|reboot)\b`)
+	planMutateRe = regexp.MustCompile(`(^|\s|;|&|\|)(sed\s+-i|tee|mv|cp|touch|patch|apply_patch)\b|git\s+(add|commit|checkout|switch|reset|revert|merge|rebase|cherry-pick|apply|am|stash|tag)\b`)
 )
 
 // Classify evaluates risk level according to agent mode, operation kind, and target/command.

@@ -218,7 +218,7 @@ func TestSendProgressAndSpeech_UsernameIncludesModel(t *testing.T) {
 		"规划者（gpt-6.3-astra）", // multi-chunk speech chunk 1
 		"规划者（gpt-6.3-astra）", // multi-chunk speech chunk 2
 		"规划者（gpt-6.3-astra）", // huge speech attachment fallback
-		"执行者",                 // no model -> bare name
+		"执行者",                // no model -> bare name
 	}
 	if len(usernames) != len(want) {
 		t.Fatalf("expected %d webhook calls, got %v", len(want), usernames)

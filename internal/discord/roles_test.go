@@ -769,4 +769,3 @@ func TestRoleSyncAdoptsExistingUnboundSameNameRole(t *testing.T) {
 	}
 	rm.Shutdown(time.Second)
 }
-
