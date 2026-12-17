@@ -46,10 +46,11 @@ type Manager struct {
 	connSeq atomic.Int64
 	reqSeq  atomic.Int64
 
-	mu           sync.RWMutex
-	remote       map[string]*RemoteNode
-	known        map[string]NodeInfo
-	onNodeOnline func(nodeID string)
+	mu            sync.RWMutex
+	remote        map[string]*RemoteNode
+	known         map[string]NodeInfo
+	onNodeOnline  func(nodeID string)
+	onNodeOffline func(nodeID string)
 }
 
 // NewManager creates a Hub node manager with the local node pre-registered and a shared worker token.
@@ -85,6 +86,16 @@ func NewManagerWithAuth(local *LocalNode, coord *approval.Coordinator, workerTok
 func (m *Manager) SetOnNodeOnline(fn func(nodeID string)) {
 	m.mu.Lock()
 	m.onNodeOnline = fn
+	m.mu.Unlock()
+}
+
+// SetOnNodeOffline registers a callback invoked asynchronously when a
+// remote worker's connection is fully torn down (not on reconnect
+// replacement). The scheduler uses it to freeze tasks that may have
+// in-flight side effects on the lost node.
+func (m *Manager) SetOnNodeOffline(fn func(nodeID string)) {
+	m.mu.Lock()
+	m.onNodeOffline = fn
 	m.mu.Unlock()
 }
 
@@ -353,6 +364,13 @@ func (m *Manager) HandleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		k := rn.Info()
 		k.Online = false
 		m.known[info.ID] = k
+		offline := m.onNodeOffline
+		m.mu.Unlock()
+		m.logger.Info("worker disconnected", "component", "node", "node_id", info.ID, "conn_id", connID)
+		if offline != nil {
+			go offline(info.ID)
+		}
+		return
 	}
 	m.mu.Unlock()
 	m.logger.Info("worker disconnected", "component", "node", "node_id", info.ID, "conn_id", connID)
@@ -606,6 +624,9 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 			}
 			if resp.ErrorCode == errCodeOutcomeUnknown {
 				return fmt.Errorf("%w: %s", ErrTurnOutcomeUnknown, resp.Error)
+			}
+			if resp.ErrorCode == errCodeTaskWorktree {
+				return fmt.Errorf("%w: %s", workspace.ErrTaskWorktreeUnsupported, resp.Error)
 			}
 			return errors.New(resp.Error)
 		}

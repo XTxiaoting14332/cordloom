@@ -50,6 +50,13 @@ const errCodeAuthRequired = "auth_required"
 // exited mid-turn without a result). It must never be auto-retried.
 const errCodeOutcomeUnknown = "outcome_unknown"
 
+// errCodeTaskWorktree marks workspace.task_* failures where the remote
+// workspace cannot support managed task isolation (non-git dir, no
+// committed HEAD, unsafe path). The Hub maps it back to
+// workspace.ErrTaskWorktreeUnsupported so callers degrade explicitly —
+// a plain error string would be indistinguishable from a real failure.
+const errCodeTaskWorktree = "task_worktree_unsupported"
+
 // Envelope is the single JSON frame exchanged over the Hub <-> Worker WebSocket.
 type Envelope struct {
 	Type      string          `json:"type"`

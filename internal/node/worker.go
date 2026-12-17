@@ -35,7 +35,11 @@ type WorkerConfig struct {
 	MaxWarmProcs    *int
 	ACPIdleTimeout  time.Duration
 	ApprovalTimeout time.Duration
-	Logger          *slog.Logger
+	// MaxConcurrent advertises the worker's execution-slot ceiling in
+	// its hello capabilities. <=0 means "no node-specific cap" — the
+	// Hub's max_concurrent_runs remains authoritative.
+	MaxConcurrent int
+	Logger        *slog.Logger
 	// Runtimes optionally overrides the default runtime map (mainly for tests).
 	Runtimes map[string]runtime.Runtime
 }
@@ -270,13 +274,19 @@ func (w *Worker) nodeInfo() NodeInfo {
 		rts = DetectAvailableRuntimes(w.runtimes)
 	}
 	return NodeInfo{
-		ID:       w.cfg.NodeID,
-		Name:     w.cfg.NodeName,
-		Hostname: host,
-		OS:       goruntime.GOOS,
-		Arch:     goruntime.GOARCH,
-		Runtimes: rts,
-		Online:   true,
+		ID:              w.cfg.NodeID,
+		Name:            w.cfg.NodeName,
+		Hostname:        host,
+		OS:              goruntime.GOOS,
+		Arch:            goruntime.GOARCH,
+		Runtimes:        rts,
+		Online:          true,
+		ProtocolVersion: NodeProtocolVersion,
+		Capabilities: NodeCapabilities{
+			WorkspaceTaskRPC: true, // worker always runs a workspace.Manager
+			VerifyExec:       true,
+			MaxConcurrent:    max(0, w.cfg.MaxConcurrent),
+		},
 	}
 }
 
@@ -525,6 +535,8 @@ func (wc *workerConn) handleReq(env Envelope) {
 			code = errCodeAuthRequired
 		} else if errors.Is(err, runtime.ErrOutcomeUnknown) {
 			code = errCodeOutcomeUnknown
+		} else if errors.Is(err, workspace.ErrTaskWorktreeUnsupported) {
+			code = errCodeTaskWorktree
 		}
 		_ = wc.writeEnvelope(Envelope{
 			Type:      msgTypeResp,

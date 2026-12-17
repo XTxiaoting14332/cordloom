@@ -49,6 +49,34 @@ func (e *InFlightDisconnectError) Unwrap() []error {
 	return []error{ErrNodeOffline}
 }
 
+// Node protocol/capability versions. Workers that predate the capability
+// handshake report ProtocolVersion 0 and empty Capabilities — the Hub must
+// treat every capability as absent (safe degrade, never assume support).
+const (
+	// NodeProtocolVersion is the current Hub<->Worker protocol level.
+	NodeProtocolVersion = 2
+	// NodeCapabilityVersion fingerprints the capability schema itself.
+	NodeCapabilityVersion = 1
+)
+
+// NodeCapabilities declares which execution features a node supports.
+// Absence (zero value / old worker) means "unknown" — callers must not
+// assume the feature exists.
+type NodeCapabilities struct {
+	// WorkspaceTaskRPC marks support for the managed per-task worktree
+	// RPCs (workspace.task_prepare/commit/release, workspace.integrate,
+	// workspace.parent_update). DAG write tasks require it on remote
+	// nodes; without it they degrade explicitly, never silently to Hub.
+	WorkspaceTaskRPC bool `json:"workspace_task_rpc"`
+	// VerifyExec marks support for workspace.version/diff/exec — the
+	// automated verification path (P1-1/P2-2).
+	VerifyExec bool `json:"verify_exec"`
+	// MaxConcurrent is the node's own execution-slot ceiling advertised
+	// by the worker. 0 means "use hub default" — the Hub's global
+	// max_concurrent_runs remains the authoritative cap either way.
+	MaxConcurrent int `json:"max_concurrent"`
+}
+
 // NodeInfo describes an execution node (either the local Hub or a connected remote Worker).
 type NodeInfo struct {
 	ID          string   `json:"id"`
@@ -61,6 +89,10 @@ type NodeInfo struct {
 	IsLocal     bool     `json:"is_local"`
 	ConnectedAt int64    `json:"connected_at,omitempty"`
 	LastSeen    int64    `json:"last_seen,omitempty"`
+	// ProtocolVersion/Capabilities are omitted by old workers; the Hub
+	// records them verbatim so capability snapshots stay auditable.
+	ProtocolVersion int              `json:"protocol_version,omitempty"`
+	Capabilities    NodeCapabilities `json:"capabilities,omitempty"`
 }
 
 // Executor abstracts all machine-local operations (workspace + runtimes) for a single node.
@@ -143,16 +175,21 @@ func NewLocalNode(wsMgr *workspace.Manager, runtimes map[string]runtime.Runtime)
 		wsMgr:    wsMgr,
 		runtimes: runtimes,
 		info: NodeInfo{
-			ID:          LocalNodeID,
-			Name:        "本机 (Hub)",
-			Hostname:    host,
-			OS:          goruntime.GOOS,
-			Arch:        goruntime.GOARCH,
-			Runtimes:    rtNames,
-			Online:      true,
-			IsLocal:     true,
-			ConnectedAt: now,
-			LastSeen:    now,
+			ID:              LocalNodeID,
+			Name:            "本机 (Hub)",
+			Hostname:        host,
+			OS:              goruntime.GOOS,
+			Arch:            goruntime.GOARCH,
+			Runtimes:        rtNames,
+			Online:          true,
+			IsLocal:         true,
+			ConnectedAt:     now,
+			LastSeen:        now,
+			ProtocolVersion: NodeProtocolVersion,
+			Capabilities: NodeCapabilities{
+				WorkspaceTaskRPC: wsMgr != nil,
+				VerifyExec:       true,
+			},
 		},
 	}
 }
