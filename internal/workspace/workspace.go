@@ -145,11 +145,18 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 	wsPath := filepath.Join(m.root, threadID)
 
 	if strings.TrimSpace(ch.RepoPath) == "" && strings.TrimSpace(ch.RepoURL) == "" {
+		// Only a directory created by THIS call may be rolled back — a
+		// pre-existing workspace (possibly dirty or foreign) is never
+		// deleted on setup failure.
+		_, statErr := os.Stat(wsPath)
+		fresh := os.IsNotExist(statErr)
 		if err := os.MkdirAll(wsPath, 0o755); err != nil {
 			return PrepareResult{}, fmt.Errorf("create empty workspace: %w", err)
 		}
 		if err := runSetupCmd(ctx, wsPath, ch.SetupCmd); err != nil {
-			_ = os.RemoveAll(wsPath)
+			if fresh {
+				_ = os.RemoveAll(wsPath)
+			}
 			return PrepareResult{}, err
 		}
 		return PrepareResult{
@@ -162,6 +169,61 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 	var baseRef string
 	worktreeAdded := false
 	worktreeRepoDir := ""
+	// reuseExistingWorktree makes Prepare idempotent: a second call for
+	// the same thread (e.g. several DAG tasks scheduled to one node)
+	// returns the already-prepared worktree instead of failing on
+	// `worktree add -b`. It only ever reuses a worktree whose checked-out
+	// branch is exactly this thread's branch; any other occupant of
+	// wsPath — valid, dirty, or of unknown origin — is an error, never
+	// deleted. An empty leftover directory is the only thing removed.
+	reuseExistingWorktree := func() (PrepareResult, bool, error) {
+		info, err := os.Stat(wsPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return PrepareResult{}, false, nil
+			}
+			return PrepareResult{}, false, err
+		}
+		if !info.IsDir() {
+			return PrepareResult{}, false, fmt.Errorf("workspace path %s exists and is not a directory", wsPath)
+		}
+		inside, _ := runGit(ctx, wsPath, "rev-parse", "--is-inside-work-tree")
+		if strings.TrimSpace(inside) == "true" {
+			head, _ := runGit(ctx, wsPath, "symbolic-ref", "--short", "HEAD")
+			if strings.TrimSpace(head) != branchName {
+				return PrepareResult{}, false, fmt.Errorf("workspace path %s is checked out on branch %q, expected %q; refusing to overwrite", wsPath, strings.TrimSpace(head), branchName)
+			}
+			commonDir, err := runGit(ctx, wsPath, "rev-parse", "--git-common-dir")
+			if err != nil {
+				return PrepareResult{}, false, fmt.Errorf("resolve workspace git dir: %w", err)
+			}
+			commonDir = strings.TrimSpace(commonDir)
+			if !filepath.IsAbs(commonDir) {
+				commonDir = filepath.Join(wsPath, commonDir)
+			}
+			ref, err := resolveLocalBaseRef(ctx, commonDir)
+			if err != nil {
+				return PrepareResult{}, false, err
+			}
+			return PrepareResult{
+				WorkspacePath: wsPath,
+				WorkspaceType: "worktree",
+				BranchName:    branchName,
+				BaseRef:       normalizeBaseRef(ctx, commonDir, ref),
+			}, true, nil
+		}
+		entries, err := os.ReadDir(wsPath)
+		if err != nil {
+			return PrepareResult{}, false, err
+		}
+		if len(entries) == 0 {
+			// Only an empty leftover directory may be removed — it cannot
+			// hold user or agent data.
+			_ = os.RemoveAll(wsPath)
+			return PrepareResult{}, false, nil
+		}
+		return PrepareResult{}, false, fmt.Errorf("workspace path %s exists and is not a managed git worktree; refusing to delete", wsPath)
+	}
 	rollbackWorktree := func() {
 		if !worktreeAdded {
 			return
@@ -202,9 +264,16 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 				WorkspaceType: "dir",
 			}, nil
 		}
+		if res, ok, err := reuseExistingWorktree(); err != nil {
+			return PrepareResult{}, err
+		} else if ok {
+			return res, nil
+		}
 		m.worktreeMu.Lock()
 		_, addErr := runGit(ctx, repoPath, "worktree", "add", wsPath, "-b", branchName, ref)
 		if addErr != nil {
+			// wsPath did not exist (or was an empty dir removed above),
+			// so anything here is a partial creation of THIS call.
 			_ = os.RemoveAll(wsPath)
 			_, _ = runGit(ctx, repoPath, "worktree", "prune")
 		}
@@ -237,6 +306,11 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 		ref, err := resolveBareBaseRef(ctx, bareDir)
 		if err != nil {
 			return PrepareResult{}, err
+		}
+		if res, ok, err := reuseExistingWorktree(); err != nil {
+			return PrepareResult{}, err
+		} else if ok {
+			return res, nil
 		}
 		m.worktreeMu.Lock()
 		_, addErr := runGit(ctx, bareDir, "worktree", "add", wsPath, "-b", branchName, ref)

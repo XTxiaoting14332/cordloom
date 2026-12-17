@@ -225,8 +225,10 @@ func TestPrepareWorktreeAddFailurePreservesPreexistingBranch(t *testing.T) {
 	if _, err := mgr.Prepare(ctx, threadID, store.Channel{ID: "ch-conflict", RepoPath: repo}); err == nil {
 		t.Fatalf("expected worktree add failure for preexisting branch")
 	}
-	if _, err := os.Stat(wsPath); !os.IsNotExist(err) {
-		t.Fatalf("expected failed worktree path removed, stat err=%v", err)
+	// A non-empty directory that is not our managed worktree must never
+	// be deleted — it may hold user or agent data.
+	if data, err := os.ReadFile(filepath.Join(wsPath, "stale.txt")); err != nil || string(data) != "stale\n" {
+		t.Fatalf("expected preexisting directory preserved, read err=%v", err)
 	}
 	if _, err := runGit(ctx, repo, "rev-parse", "--verify", "refs/heads/"+branchName); err != nil {
 		t.Fatalf("expected preexisting branch %q preserved: %v", branchName, err)
@@ -590,5 +592,102 @@ func TestDirectDirFallbackAndCleanupGuard(t *testing.T) {
 	}
 	if info := InspectLocalPath(ctx, marker); info.Mode != "invalid" {
 		t.Fatalf("expected invalid mode for file path, got %+v", info)
+	}
+}
+
+// TestPrepareIdempotentConcurrentSameThread proves Prepare is safe to
+// call repeatedly for the same thread — several DAG tasks scheduled to
+// one node all funnel through exec.PrepareWorkspace. Concurrent callers
+// must converge on the SAME managed worktree instead of racing
+// `worktree add -b` into failures.
+func TestPrepareIdempotentConcurrentSameThread(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr := NewManager(t.TempDir())
+	ch := store.Channel{ID: "ch-idem", RepoPath: repo}
+	threadID := "th-idem"
+
+	const callers = 4
+	results := make([]PrepareResult, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = mgr.Prepare(ctx, threadID, ch)
+		}(i)
+	}
+	wg.Wait()
+	for i := range results {
+		if errs[i] != nil {
+			t.Fatalf("caller %d: %v", i, errs[i])
+		}
+		if results[i].WorkspacePath != results[0].WorkspacePath ||
+			results[i].BranchName != results[0].BranchName ||
+			results[i].WorkspaceType != "worktree" {
+			t.Fatalf("caller %d diverged: %+v vs %+v", i, results[i], results[0])
+		}
+	}
+
+	// Dirty state must survive a re-prepare: reuse returns the existing
+	// worktree and never wipes uncommitted work.
+	dirty := filepath.Join(results[0].WorkspacePath, "agent-notes.txt")
+	if err := os.WriteFile(dirty, []byte("in-progress\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	again, err := mgr.Prepare(ctx, threadID, ch)
+	if err != nil {
+		t.Fatalf("re-prepare: %v", err)
+	}
+	if again.WorkspacePath != results[0].WorkspacePath {
+		t.Fatalf("re-prepare moved workspace: %q vs %q", again.WorkspacePath, results[0].WorkspacePath)
+	}
+	if data, err := os.ReadFile(dirty); err != nil || string(data) != "in-progress\n" {
+		t.Fatalf("dirty file lost on re-prepare: %v", err)
+	}
+}
+
+// TestPrepareRejectsForeignOccupiedPath proves a directory at the
+// workspace path that is NOT this thread's managed worktree — valid,
+// dirty, or of unknown origin — is never deleted or adopted.
+func TestPrepareRejectsForeignOccupiedPath(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	root := t.TempDir()
+	mgr := NewManager(root)
+	threadID := "th-foreign"
+	wsPath := filepath.Join(root, threadID)
+
+	// Case 1: non-empty plain directory.
+	if err := os.MkdirAll(wsPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsPath, "keep.txt"), []byte("data\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Prepare(ctx, threadID, store.Channel{ID: "ch-f", RepoPath: repo}); err == nil {
+		t.Fatal("expected refusal for foreign directory")
+	}
+	if data, err := os.ReadFile(filepath.Join(wsPath, "keep.txt")); err != nil || string(data) != "data\n" {
+		t.Fatalf("foreign directory was modified: %v", err)
+	}
+
+	// Case 2: a worktree checked out on a DIFFERENT branch.
+	if err := os.RemoveAll(wsPath); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(root, "other-wt")
+	if _, err := runGit(ctx, repo, "worktree", "add", other, "-b", "other-branch", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(other, wsPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Prepare(ctx, threadID, store.Channel{ID: "ch-f", RepoPath: repo}); err == nil {
+		t.Fatal("expected refusal for foreign-branch worktree")
+	}
+	if _, err := runGit(ctx, wsPath, "rev-parse", "--abbrev-ref", "HEAD"); err != nil {
+		t.Fatalf("foreign worktree damaged: %v", err)
 	}
 }
