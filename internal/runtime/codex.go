@@ -19,6 +19,19 @@ import (
 // CodexRuntime drives `codex exec --json -` and `codex exec resume --json <id> -`.
 // Note: codex exec is non-interactive and relies on `--sandbox` isolation during runs;
 // high-risk post-turn actions such as `git push` are handled by the daemon at report time.
+//
+// Resident-protocol evaluation (codex CLI, verified via `codex --help` on the
+// installed binary): the only resident transports are `codex app-server` and
+// `codex exec-server`, both explicitly marked [experimental]. app-server is a
+// JSON-RPC daemon (TypeScript/JSON-schema bindings are generated from it,
+// i.e. the protocol is still churning) that manages threads/turns for the
+// Codex IDE/app integrations, and exec-server exposes exec over WebSocket for
+// remote environments. Neither offers a stable, documented contract for
+// third-party orchestration, and routing turns through them would change
+// session/approval/streaming semantics in ways the current exec JSONL path
+// does not have equivalents for (per-action approvals, sandbox flags,
+// turn-level JSON events). The per-turn `codex exec` CLI path is therefore
+// retained deliberately — no pseudo process pool.
 type CodexRuntime struct {
 	command string
 	seq     atomic.Int64

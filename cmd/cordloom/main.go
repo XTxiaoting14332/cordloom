@@ -196,7 +196,11 @@ func runWithArgs(args []string) int {
 		MaxWarmProcs: maxWarmFn,
 	})
 	codexRT := runtime.NewCodexRuntime("codex")
-	claudeRT := runtime.NewClaudeRuntime("claude")
+	claudeRT := runtime.NewClaudeRuntime(runtime.ClaudeOptions{
+		Command:      "claude",
+		MaxIdleProcs: maxIdleFn,
+		IdleTimeout:  idleTimeoutFn,
+	})
 	mockRT := runtime.NewMockRuntime(nil)
 
 	providerConfigFn := func(callCtx context.Context, provider string) runtime.ProviderConfig {
@@ -365,6 +369,7 @@ func runWithArgs(args []string) int {
 	opencodeRT.Shutdown()
 	kimiRT.Shutdown()
 	piRT.Shutdown()
+	claudeRT.Shutdown()
 	if mcpPool != nil {
 		mcpPool.Close()
 	}

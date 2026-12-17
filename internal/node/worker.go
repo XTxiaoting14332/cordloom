@@ -191,6 +191,11 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 			IdleTimeout:  idleTimeoutFn,
 			MaxWarmProcs: maxWarmFn,
 		})
+		claudeRT := runtime.NewClaudeRuntime(runtime.ClaudeOptions{
+			Command:      "claude",
+			MaxIdleProcs: maxIdleFn,
+			IdleTimeout:  idleTimeoutFn,
+		})
 		w.runtimes = map[string]runtime.Runtime{
 			"acp":      acpRT,
 			"devin":    devinRT,
@@ -198,10 +203,10 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 			"kimi":     kimiRT,
 			"pi":       piRT,
 			"codex":    runtime.NewCodexRuntime("codex"),
-			"claude":   runtime.NewClaudeRuntime("claude"),
+			"claude":   claudeRT,
 			"mock":     runtime.NewMockRuntime(nil),
 		}
-		w.shutdown = []func(){acpRT.Shutdown, devinRT.Shutdown, opencodeRT.Shutdown, kimiRT.Shutdown, piRT.Shutdown}
+		w.shutdown = []func(){acpRT.Shutdown, devinRT.Shutdown, opencodeRT.Shutdown, kimiRT.Shutdown, piRT.Shutdown, claudeRT.Shutdown}
 	}
 	return w, nil
 }
