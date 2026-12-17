@@ -206,6 +206,9 @@ func TestSendProgressAndSpeech_UsernameIncludesModel(t *testing.T) {
 	if _, err := c.SendAgentSpeech(ctx, th, agNoModel, "无模型回复", ""); err != nil {
 		t.Fatalf("SendAgentSpeech no-model failed: %v", err)
 	}
+	if !c.queue().waitIdle(10 * time.Second) {
+		t.Fatal("outbound queue did not drain")
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -311,6 +314,9 @@ func TestSendAgentSpeech_FormatsDiscordMarkdownAndPreservesRawAttachment(t *test
 	if _, err := c.SendAgentSpeech(ctx, th, ag, huge, "↳ 汇报完成"); err != nil {
 		t.Fatalf("SendAgentSpeech huge failed: %v", err)
 	}
+	if !c.queue().waitIdle(10 * time.Second) {
+		t.Fatal("outbound queue did not drain")
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -394,6 +400,9 @@ func TestSendAgentSpeech_UnpairedBacktickDoesNotHang(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("SendAgentSpeech hung on unpaired backtick")
+	}
+	if !c.queue().waitIdle(10 * time.Second) {
+		t.Fatal("outbound queue did not drain")
 	}
 
 	mu.Lock()

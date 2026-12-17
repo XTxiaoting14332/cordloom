@@ -40,7 +40,32 @@ type Client struct {
 	httpClient *http.Client
 	roleMgr    *RoleManager
 
-	whMu sync.Mutex // serializes per-channel webhook creation
+	whMu     sync.Mutex // serializes per-channel webhook creation
+	outqOnce sync.Once
+	outq     *outboundQueue
+	outqSize int // test override; 0 = outboundLaneQueueSize
+}
+
+// queue returns the lazily-created outbound send queue. All Messenger sends
+// are serialized per Discord thread through it: agent speech is accepted
+// asynchronously while progress/system sends wait for their result, so slow
+// Discord I/O never blocks turn completion or execution slots.
+func (c *Client) queue() *outboundQueue {
+	c.outqOnce.Do(func() {
+		c.outq = newOutboundQueue(c.logger, c.outqSize)
+	})
+	return c.outq
+}
+
+// outboundLaneKey picks the FIFO domain for a thread's outbound messages.
+func outboundLaneKey(th store.Thread) string {
+	if id := strings.TrimSpace(th.DiscordThreadID); id != "" {
+		return "t:" + id
+	}
+	if id := strings.TrimSpace(th.ID); id != "" {
+		return "th:" + id
+	}
+	return "ch:" + th.ChannelID
 }
 
 func NewClient(
@@ -103,6 +128,10 @@ func (c *Client) Start() error {
 }
 
 func (c *Client) Close() error {
+	// Drain queued outbound sends before closing the gateway session.
+	if c.outq != nil {
+		c.outq.close()
+	}
 	if c.session == nil {
 		return nil
 	}
@@ -363,44 +392,63 @@ func (c *Client) SendProgress(ctx context.Context, thread store.Thread, agent st
 	if c.session == nil {
 		return "", nil
 	}
-	whURL, err := c.ensureWebhook(ctx, thread.ChannelID)
-	if err != nil {
-		return "", err
-	}
-	return c.webhookSendWithUnarchive(ctx, thread.ChannelID, whURL, thread.DiscordThreadID, webhookUsername(agent), agent.AvatarURL, progressBody(text), suppressNotificationsFlag, "", "")
+	var msgID string
+	err := c.queue().submitSync(ctx, outboundLaneKey(thread), outboundItem{
+		desc: "progress",
+		run: func(ctx context.Context) error {
+			whURL, err := c.ensureWebhook(ctx, thread.ChannelID)
+			if err != nil {
+				return err
+			}
+			id, err := c.webhookSendWithUnarchive(ctx, thread.ChannelID, whURL, thread.DiscordThreadID, webhookUsername(agent), agent.AvatarURL, progressBody(text), suppressNotificationsFlag, "", "")
+			msgID = id
+			return err
+		},
+	})
+	return msgID, err
 }
 
 func (c *Client) EditProgress(ctx context.Context, thread store.Thread, _ store.Agent, discordMsgID, text string) error {
 	if c.session == nil || discordMsgID == "" {
 		return nil
 	}
-	whURL, err := c.ensureWebhook(ctx, thread.ChannelID)
-	if err != nil {
-		return err
-	}
-	return c.webhookEditWithUnarchive(ctx, thread.ChannelID, whURL, thread.DiscordThreadID, discordMsgID, progressBody(text))
+	return c.queue().submitSync(ctx, outboundLaneKey(thread), outboundItem{
+		desc: "progress edit",
+		run: func(ctx context.Context) error {
+			whURL, err := c.ensureWebhook(ctx, thread.ChannelID)
+			if err != nil {
+				return err
+			}
+			return c.webhookEditWithUnarchive(ctx, thread.ChannelID, whURL, thread.DiscordThreadID, discordMsgID, progressBody(text))
+		},
+	})
 }
 
 func (c *Client) DeleteProgress(ctx context.Context, thread store.Thread, discordMsgID string) error {
 	if c.session == nil || discordMsgID == "" {
 		return nil
 	}
-	whURL, err := c.ensureWebhook(ctx, thread.ChannelID)
-	if err != nil {
-		return err
-	}
-	return c.webhookDeleteWithUnarchive(ctx, thread.ChannelID, whURL, thread.DiscordThreadID, discordMsgID)
+	return c.queue().submitSync(ctx, outboundLaneKey(thread), outboundItem{
+		desc: "progress delete",
+		run: func(ctx context.Context) error {
+			whURL, err := c.ensureWebhook(ctx, thread.ChannelID)
+			if err != nil {
+				return err
+			}
+			return c.webhookDeleteWithUnarchive(ctx, thread.ChannelID, whURL, thread.DiscordThreadID, discordMsgID)
+		},
+	})
 }
 
+// SendAgentSpeech enqueues the formatted speech on the thread's outbound
+// lane and returns once it is accepted — the actual Discord send happens on
+// the lane worker, so slow webhook I/O never blocks turn completion or
+// releases of the execution slot. There is no per-message Discord ID to
+// return; callers that need IDs use SendProgress.
 func (c *Client) SendAgentSpeech(ctx context.Context, thread store.Thread, agent store.Agent, cleanText, badge string) (string, error) {
 	if c.session == nil {
 		return "", nil
 	}
-	whURL, err := c.ensureWebhook(ctx, thread.ChannelID)
-	if err != nil {
-		return "", err
-	}
-
 	rawFull := strings.TrimSpace(cleanText)
 	if badge != "" {
 		if rawFull != "" {
@@ -416,10 +464,31 @@ func (c *Client) SendAgentSpeech(ctx context.Context, thread store.Thread, agent
 	formatted := FormatDiscordMarkdownWithWorkspace(rawFull, thread.WorkspacePath)
 	chunks, attachFull := SplitDiscordMessage(formatted, 1950)
 	username := webhookUsername(agent)
+	channelID, threadID := thread.ChannelID, thread.DiscordThreadID
+	avatarURL := agent.AvatarURL
+	err := c.queue().submit(ctx, outboundLaneKey(thread), outboundItem{
+		desc: "agent speech",
+		run: func(ctx context.Context) error {
+			_, err := c.sendSpeechChunks(ctx, channelID, threadID, username, avatarURL, formatted, chunks, attachFull, badge, rawFull)
+			return err
+		},
+		result: make(chan error, 1),
+	})
+	if err != nil {
+		return "", err
+	}
+	return "", nil
+}
+
+func (c *Client) sendSpeechChunks(ctx context.Context, channelID, threadID, username, avatarURL, formatted string, chunks []string, attachFull bool, badge, rawFull string) (string, error) {
+	whURL, err := c.ensureWebhook(ctx, channelID)
+	if err != nil {
+		return "", err
+	}
 	if !attachFull {
 		var lastID string
 		for _, chunk := range chunks {
-			id, err := c.webhookSendWithUnarchive(ctx, thread.ChannelID, whURL, thread.DiscordThreadID, username, agent.AvatarURL, chunk, 0, "", "")
+			id, err := c.webhookSendWithUnarchive(ctx, channelID, whURL, threadID, username, avatarURL, chunk, 0, "", "")
 			if err != nil {
 				return lastID, err
 			}
@@ -432,7 +501,7 @@ func (c *Client) SendAgentSpeech(ctx context.Context, thread store.Thread, agent
 	if badge != "" && !strings.Contains(summary, badge) {
 		summary += "\n" + badge
 	}
-	return c.webhookSendWithUnarchive(ctx, thread.ChannelID, whURL, thread.DiscordThreadID, username, agent.AvatarURL, summary, 0, "response.md", rawFull)
+	return c.webhookSendWithUnarchive(ctx, channelID, whURL, threadID, username, avatarURL, summary, 0, "response.md", rawFull)
 }
 
 func (c *Client) SendSystemMessage(_ context.Context, thread store.Thread, text string) error {
@@ -441,18 +510,24 @@ func (c *Client) SendSystemMessage(_ context.Context, thread store.Thread, text 
 	}
 	formatted := FormatDiscordMarkdownWithWorkspace(text, thread.WorkspacePath)
 	chunks, _ := SplitDiscordMessage(formatted, 1950)
-	for _, chunk := range chunks {
-		_, err := c.session.ChannelMessageSend(thread.DiscordThreadID, chunk)
-		if isArchivedThreadErr(err) {
-			if unErr := c.unarchiveThread(thread.DiscordThreadID); unErr == nil {
-				_, err = c.session.ChannelMessageSend(thread.DiscordThreadID, chunk)
+	channelID := thread.DiscordThreadID
+	return c.queue().submitSync(context.Background(), outboundLaneKey(thread), outboundItem{
+		desc: "system message",
+		run: func(ctx context.Context) error {
+			for _, chunk := range chunks {
+				_, err := c.session.ChannelMessageSend(channelID, chunk)
+				if isArchivedThreadErr(err) {
+					if unErr := c.unarchiveThread(channelID); unErr == nil {
+						_, err = c.session.ChannelMessageSend(channelID, chunk)
+					}
+				}
+				if err != nil {
+					return err
+				}
 			}
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+			return nil
+		},
+	})
 }
 
 // --- approval.Notifier implementation ---
