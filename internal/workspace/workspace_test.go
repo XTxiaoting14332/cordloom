@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -689,5 +690,93 @@ func TestPrepareRejectsForeignOccupiedPath(t *testing.T) {
 	}
 	if _, err := runGit(ctx, wsPath, "rev-parse", "--abbrev-ref", "HEAD"); err != nil {
 		t.Fatalf("foreign worktree damaged: %v", err)
+	}
+}
+
+// TestPrepareDifferentReposSameThreadPath proves target-path
+// serialization plus repo-ownership verification: two DIFFERENT repos
+// preparing the same thread path must not race check-then-create into
+// deleting each other's worktree — exactly one wins, the loser is
+// refused, and the winner's worktree stays intact.
+func TestPrepareDifferentReposSameThreadPath(t *testing.T) {
+	ctx := context.Background()
+	repoA := initTestRepo(t)
+	repoB := initTestRepo(t)
+	root := t.TempDir()
+	mgr := NewManager(root)
+	threadID := "th-shared-path"
+	wsPath := filepath.Join(root, threadID)
+
+	// Sequential first: repoA owns the path; repoB must be refused
+	// because the existing worktree belongs to a different repository —
+	// branch name alone is NOT proof of ownership.
+	resA, err := mgr.Prepare(ctx, threadID, store.Channel{ID: "ch-a", RepoPath: repoA})
+	if err != nil {
+		t.Fatalf("repoA prepare: %v", err)
+	}
+	if _, err := mgr.Prepare(ctx, threadID, store.Channel{ID: "ch-b", RepoPath: repoB}); err == nil ||
+		!strings.Contains(err.Error(), "different repository") {
+		t.Fatalf("repoB prepare = %v, want different-repository refusal", err)
+	}
+	// repoA's worktree must be untouched.
+	if common, err := runGit(ctx, wsPath, "rev-parse", "--git-common-dir"); err != nil ||
+		!sameGitDir(strings.TrimSpace(common), filepath.Join(repoA, ".git")) {
+		t.Fatalf("winner worktree damaged: common=%q err=%v", common, err)
+	}
+	if err := mgr.Cleanup(ctx, resA.WorkspacePath, resA.WorkspaceType); err != nil {
+		t.Fatal(err)
+	}
+
+	// Concurrent: a FRESH thread id (fresh branch names, no leftover
+	// branches from the sequential phase), both repos race — the path
+	// lock serializes them and exactly one may win.
+	threadID = "th-shared-path-2"
+	wsPath = filepath.Join(root, threadID)
+	type outcome struct {
+		idx int
+		res PrepareResult
+		err error
+	}
+	out := make([]outcome, 2)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i, repo := range []string{repoA, repoB} {
+		wg.Add(1)
+		go func(i int, repo string) {
+			defer wg.Done()
+			<-start
+			res, err := mgr.Prepare(ctx, threadID, store.Channel{ID: fmt.Sprintf("ch-r%d", i), RepoPath: repo})
+			out[i] = outcome{idx: i, res: res, err: err}
+		}(i, repo)
+	}
+	close(start)
+	wg.Wait()
+
+	wins := 0
+	for _, o := range out {
+		if o.err == nil {
+			wins++
+			defer func(res PrepareResult) {
+				_ = mgr.Cleanup(ctx, res.WorkspacePath, res.WorkspaceType)
+			}(o.res)
+		} else if !strings.Contains(o.err.Error(), "different repository") {
+			t.Fatalf("loser error = %v, want different-repository refusal", o.err)
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("concurrent prepares: %d successes, want exactly 1 (%+v)", wins, out)
+	}
+	// The surviving worktree belongs to the winning repo.
+	winner := out[0]
+	if out[1].err == nil {
+		winner = out[1]
+	}
+	wantRepo := repoA
+	if winner.idx == 1 {
+		wantRepo = repoB
+	}
+	common, err := runGit(ctx, wsPath, "rev-parse", "--git-common-dir")
+	if err != nil || !sameGitDir(strings.TrimSpace(common), filepath.Join(wantRepo, ".git")) {
+		t.Fatalf("concurrent winner worktree belongs to wrong repo: common=%q err=%v", common, err)
 	}
 }

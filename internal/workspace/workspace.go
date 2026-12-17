@@ -122,6 +122,7 @@ type DiffSummary struct {
 type Manager struct {
 	root       string
 	repoLocks  sync.Map // repoKey -> *sync.Mutex
+	pathLocks  sync.Map // wsPath -> *sync.Mutex: serializes check-then-create per target dir across repos
 	memMu      sync.Mutex
 	worktreeMu sync.Mutex
 }
@@ -137,12 +138,29 @@ func (m *Manager) lockRepo(key string) func() {
 	return mu.Unlock
 }
 
+// lockPath serializes Prepare's check-then-create critical section per
+// target workspace path. repoLocks only cover same-repo callers; two
+// different repos preparing the same thread path would otherwise race
+// reuse-check → worktree-add → failure-cleanup into deleting each
+// other's worktree.
+func (m *Manager) lockPath(key string) func() {
+	v, _ := m.pathLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 // Prepare creates the workspace directory (empty or git worktree), syncs copy_files, and runs setup_cmd.
 func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel) (PrepareResult, error) {
 	if err := os.MkdirAll(m.root, 0o755); err != nil {
 		return PrepareResult{}, fmt.Errorf("create workspace root: %w", err)
 	}
 	wsPath := filepath.Join(m.root, threadID)
+	// The whole prepare — reuse check, worktree add, setup, rollback —
+	// is serialized per target path so a concurrent caller can never
+	// observe a half-created or foreign directory as "reusable".
+	unlockPath := m.lockPath(wsPath)
+	defer unlockPath()
 
 	if strings.TrimSpace(ch.RepoPath) == "" && strings.TrimSpace(ch.RepoURL) == "" {
 		// Only a directory created by THIS call may be rolled back — a
@@ -172,11 +190,16 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 	// reuseExistingWorktree makes Prepare idempotent: a second call for
 	// the same thread (e.g. several DAG tasks scheduled to one node)
 	// returns the already-prepared worktree instead of failing on
-	// `worktree add -b`. It only ever reuses a worktree whose checked-out
-	// branch is exactly this thread's branch; any other occupant of
-	// wsPath — valid, dirty, or of unknown origin — is an error, never
-	// deleted. An empty leftover directory is the only thing removed.
-	reuseExistingWorktree := func() (PrepareResult, bool, error) {
+	// `worktree add -b`. It only ever reuses a worktree whose
+	// checked-out branch is exactly this thread's branch AND whose
+	// repository is the one being prepared from (repoGitDir) — a
+	// same-named branch on a different repo is foreign. Any other
+	// occupant of wsPath — valid, dirty, or of unknown origin — is an
+	// error, never deleted. An empty leftover directory is the only
+	// thing removed. Callers hold lockPath(wsPath), so the check and
+	// the subsequent add/cleanup cannot interleave with another
+	// prepare of the same target.
+	reuseExistingWorktree := func(repoGitDir string) (PrepareResult, bool, error) {
 		info, err := os.Stat(wsPath)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -193,13 +216,16 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 			if strings.TrimSpace(head) != branchName {
 				return PrepareResult{}, false, fmt.Errorf("workspace path %s is checked out on branch %q, expected %q; refusing to overwrite", wsPath, strings.TrimSpace(head), branchName)
 			}
-			commonDir, err := runGit(ctx, wsPath, "rev-parse", "--git-common-dir")
+			commonDir, err := repoCommonDir(ctx, wsPath)
 			if err != nil {
 				return PrepareResult{}, false, fmt.Errorf("resolve workspace git dir: %w", err)
 			}
-			commonDir = strings.TrimSpace(commonDir)
-			if !filepath.IsAbs(commonDir) {
-				commonDir = filepath.Join(wsPath, commonDir)
+			wantCommon, err := repoCommonDir(ctx, repoGitDir)
+			if err != nil {
+				return PrepareResult{}, false, fmt.Errorf("resolve source repo git dir: %w", err)
+			}
+			if !sameGitDir(commonDir, wantCommon) {
+				return PrepareResult{}, false, fmt.Errorf("workspace path %s belongs to a different repository (%s != %s); refusing to reuse", wsPath, commonDir, wantCommon)
 			}
 			ref, err := resolveLocalBaseRef(ctx, commonDir)
 			if err != nil {
@@ -264,7 +290,7 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 				WorkspaceType: "dir",
 			}, nil
 		}
-		if res, ok, err := reuseExistingWorktree(); err != nil {
+		if res, ok, err := reuseExistingWorktree(repoPath); err != nil {
 			return PrepareResult{}, err
 		} else if ok {
 			return res, nil
@@ -272,8 +298,9 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 		m.worktreeMu.Lock()
 		_, addErr := runGit(ctx, repoPath, "worktree", "add", wsPath, "-b", branchName, ref)
 		if addErr != nil {
-			// wsPath did not exist (or was an empty dir removed above),
-			// so anything here is a partial creation of THIS call.
+			// wsPath was absent or an empty dir removed above, and
+			// lockPath(wsPath) excludes every other Prepare of this
+			// target — anything here is a partial creation of THIS call.
 			_ = os.RemoveAll(wsPath)
 			_, _ = runGit(ctx, repoPath, "worktree", "prune")
 		}
@@ -307,7 +334,7 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 		if err != nil {
 			return PrepareResult{}, err
 		}
-		if res, ok, err := reuseExistingWorktree(); err != nil {
+		if res, ok, err := reuseExistingWorktree(bareDir); err != nil {
 			return PrepareResult{}, err
 		} else if ok {
 			return res, nil
@@ -315,6 +342,8 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 		m.worktreeMu.Lock()
 		_, addErr := runGit(ctx, bareDir, "worktree", "add", wsPath, "-b", branchName, ref)
 		if addErr != nil {
+			// Same lockPath guarantee as the repo_path branch: only this
+			// call could have created wsPath.
 			_ = os.RemoveAll(wsPath)
 			_, _ = runGit(ctx, bareDir, "worktree", "prune")
 		}
@@ -837,6 +866,11 @@ func (m *Manager) Cleanup(ctx context.Context, wsPath, wsType string) error {
 	if !m.isManagedPath(wsPath) {
 		return nil
 	}
+	// Serialize removal against Prepare's check-then-create on the same
+	// target path — a cleanup must never delete a worktree a concurrent
+	// Prepare just created or is reusing.
+	unlockPath := m.lockPath(wsPath)
+	defer unlockPath()
 	if wsType == "worktree" {
 		m.worktreeMu.Lock()
 		if commonDir, err := runGit(ctx, wsPath, "rev-parse", "--git-common-dir"); err == nil {
@@ -919,6 +953,18 @@ func normalizeBaseRef(ctx context.Context, repoDir, ref string) string {
 		}
 	}
 	return cleaned
+}
+
+// sameGitDir compares two git common-dir paths, tolerating symlinked
+// prefixes (e.g. /tmp -> /private/tmp) that git and the OS may report
+// differently.
+func sameGitDir(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
