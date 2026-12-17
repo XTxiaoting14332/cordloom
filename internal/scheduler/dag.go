@@ -278,8 +278,40 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		}
 	}()
 
-	// Claim ready -> running with the run id before any fallible work, so
-	// every later error path can still reach a guarded terminal finish.
+	// Resolve the execution node and claim ready -> assigned atomically:
+	// the guarded UPDATE persists node, reason, capability snapshot and
+	// lease in one shot, so a task can never be claimed by two nodes and
+	// every assignment stays auditable. Assignment failure fails the task
+	// while still 'ready' — dependents skip and the graph reports why.
+	sctx := context.Background()
+	th, err := e.sched.store.GetThread(sctx, e.threadID)
+	if err != nil {
+		e.finishTask(t, "failed", "", "node assignment: load thread: "+err.Error())
+		return
+	}
+	agent, err := e.sched.store.GetAgent(sctx, t.AgentID)
+	if err != nil {
+		e.finishTask(t, "failed", "", "node assignment: load agent: "+err.Error())
+		return
+	}
+	e.sched.assignMu.Lock()
+	assign, err := e.sched.assignDagTaskNode(sctx, th, t, agent)
+	if err != nil {
+		e.sched.assignMu.Unlock()
+		e.finishTask(t, "failed", "", "node assignment: "+err.Error())
+		return
+	}
+	claimErr := e.sched.store.ClaimDagTaskNode(sctx, e.graphID, t.ID,
+		assign.nodeID, assign.reason, assign.snapshot)
+	e.sched.assignMu.Unlock()
+	if claimErr != nil {
+		return // lost the claim — graph/task moved on
+	}
+	taskNode := assign.nodeID
+
+	// Claim assigned -> running with the run id before any fallible
+	// work, so every later error path can still reach a guarded
+	// terminal finish.
 	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
 	if err := e.sched.store.StartDagTask(e.ctx, e.graphID, t.ID, runID); err != nil {
 		return // graph/task moved on (e.g. bulk cancel)
@@ -292,7 +324,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	// shared parent workspace under the wsMu access classes; a
 	// dependency merge conflict fails the task outright (degrading would
 	// silently drop the prerequisites' artifacts).
-	tw, prepErr := e.prepareTaskWorktree(t)
+	tw, sharedWS, prepErr := e.prepareTaskWorktree(t, taskNode)
 	switch {
 	case prepErr == nil:
 		// isolated
@@ -321,16 +353,16 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		}
 	}
 
-	queueWait, err := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, t.AgentID, e.nodeID)
+	queueWait, err := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, t.AgentID, taskNode)
 	_ = queueWait // slot wait is reflected in run duration; per-stage metrics land with P2-1C
 	if err != nil {
 		// acquireSlot only fails on engine cancellation; cancelGraph's bulk
 		// update moves the still-'ready' row to cancelled.
 		return
 	}
-	defer e.sched.releaseSlot(e.nodeID)
+	defer e.sched.releaseSlot(taskNode)
 
-	wsOverride := ""
+	wsOverride := sharedWS // node-local parent path for cross-node degraded tasks
 	if tw != nil {
 		wsOverride = tw.Path
 		// The worktree coordinates MUST be persisted before the turn
@@ -340,7 +372,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		// fail the task instead of running untracked.
 		if err := e.sched.store.SetDagTaskWorkspace(context.Background(), e.graphID, t.ID,
 			tw.BaseSHA, tw.Branch, tw.Path); err != nil {
-			_ = e.finishTaskWorktree(t, tw, false)
+			_ = e.finishTaskWorktree(t, tw, false, taskNode)
 			e.finishTask(t, "failed", "", "record task workspace: "+err.Error())
 			return
 		}
@@ -349,7 +381,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID)
 	}
 
-	result, runErr := e.executeTask(t, runID, wsOverride)
+	result, runErr := e.executeTask(t, runID, wsOverride, taskNode)
 
 	// Persist the task artifact: commit whatever the turn produced on
 	// its branch (successful WRITE turns only — a failed/cancelled turn
@@ -362,7 +394,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	// output and integration never sees a half-recorded result.
 	var artErr error
 	if tw != nil {
-		artErr = e.finishTaskWorktree(t, tw, runErr == nil)
+		artErr = e.finishTaskWorktree(t, tw, runErr == nil, taskNode)
 	}
 	if artErr != nil && runErr == nil {
 		runErr = artErr
@@ -373,8 +405,10 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		// The remote side may have executed the turn but the result was
 		// never observed. Like the serial path this must freeze the
 		// thread for human verification — never auto-continue or replay
-		// the graph as a normal failure.
-		e.finishTask(t, "failed", "", "outcome_unknown: "+runErr.Error())
+		// the graph as a normal failure. The task itself lands on
+		// outcome_unknown (terminal) rather than 'failed' so operators
+		// can distinguish "ran but result lost" from a clean failure.
+		e.finishTask(t, "outcome_unknown", "", "outcome_unknown: "+runErr.Error())
 		e.handleDagOutcomeUnknown(runErr)
 	case runErr != nil && e.ctx.Err() != nil:
 		e.finishTask(t, "cancelled", result, runErr.Error())
@@ -393,38 +427,68 @@ func (e *dagEngine) runTask(t store.DagTask) {
 // the fixed base and asks the task's node for a managed worktree. Write
 // dependencies' task branches are merged in (declared order) so the
 // task starts from a tree containing their artifacts; read dependencies
-// contribute results via the prompt only. Returns
-// ErrTaskWorktreeUnsupported when the workspace/node cannot isolate.
-func (e *dagEngine) prepareTaskWorktree(t store.DagTask) (*workspace.TaskWorktree, error) {
+// contribute results via the prompt only. Returns the worktree plus the
+// node-local shared workspace path to use when the task degrades (empty
+// when the task runs on the workspace node — th.WorkspacePath already
+// applies). Returns ErrTaskWorktreeUnsupported when the
+// workspace/node cannot isolate.
+func (e *dagEngine) prepareTaskWorktree(t store.DagTask, taskNode string) (*workspace.TaskWorktree, string, error) {
 	s := e.sched
 	ctx := e.ctx
 	th, err := s.store.GetThread(ctx, e.threadID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if strings.TrimSpace(th.WorkspacePath) == "" {
-		return nil, workspace.ErrTaskWorktreeUnsupported
-	}
-	exec, err := s.nodeExecutorFor(e.nodeID)
+	exec, err := s.nodeExecutorFor(taskNode)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	// Dependency artifacts: every succeeded write task reachable through
-	// the dep chain contributes its result branch — transitively, so a
-	// write→read→write chain still hands the leaf the root artifacts.
-	// Each branch carries its recorded result SHA; the node refuses to
-	// merge a branch whose tip drifted. Deps that ran degraded (no
-	// branch) contribute nothing to the tree — their text results still
-	// arrive via the prompt. On a git-backed graph a missing dependency
-	// artifact is a hard failure, never a silent skip.
-	mergeBranches, expectedHeads, err := e.dependencyMergeRefs(t)
-	if err != nil {
-		return nil, err
+	parentWS := strings.TrimSpace(th.WorkspacePath)
+	sharedWS := ""
+	var mergeBranches []string
+	var expectedHeads map[string]string
+	if taskNode != e.nodeID {
+		// Cross-node task: th.WorkspacePath is a path on the workspace
+		// node and means nothing here — prepare (or reuse) the thread
+		// workspace on the task's node so worktrees and degraded turns
+		// get a real local path. Dependency branches live in the
+		// workspace node's repo and cannot be merged remotely; their
+		// results still reach the task through the prompt.
+		ch, err := s.store.GetChannel(ctx, th.ChannelID)
+		if err != nil {
+			return nil, "", err
+		}
+		prep, err := exec.PrepareWorkspace(ctx, e.threadID, ch)
+		if err != nil {
+			return nil, "", fmt.Errorf("prepare task-node workspace: %w", err)
+		}
+		parentWS = strings.TrimSpace(prep.WorkspacePath)
+		sharedWS = parentWS
+	} else {
+		if parentWS == "" {
+			return nil, "", workspace.ErrTaskWorktreeUnsupported
+		}
+		// Dependency artifacts: every succeeded write task reachable
+		// through the dep chain contributes its result branch —
+		// transitively, so a write→read→write chain still hands the
+		// leaf the root artifacts. Each branch carries its recorded
+		// result SHA; the node refuses to merge a branch whose tip
+		// drifted. Deps that ran degraded (no branch) contribute
+		// nothing to the tree — their text results still arrive via
+		// the prompt. On a git-backed graph a missing dependency
+		// artifact is a hard failure, never a silent skip.
+		mergeBranches, expectedHeads, err = e.dependencyMergeRefs(t)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	if parentWS == "" {
+		return nil, "", workspace.ErrTaskWorktreeUnsupported
 	}
 
 	tw, err := exec.PrepareTaskWorktree(ctx, workspace.TaskWorktreeRequest{
-		ParentWS:      th.WorkspacePath,
+		ParentWS:      parentWS,
 		GraphID:       e.graphID,
 		TaskID:        t.ID,
 		BaseSHA:       e.ensureBaseSHA(),
@@ -432,9 +496,9 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask) (*workspace.TaskWorktre
 		ExpectedHeads: expectedHeads,
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return &tw, nil
+	return &tw, sharedWS, nil
 }
 
 // ensureBaseSHA resolves the graph's single fixed base commit — the
@@ -550,10 +614,10 @@ func (e *dagEngine) dependencyMergeRefs(t store.DagTask) ([]string, map[string]s
 // persistence failures are returned so the task fails instead of
 // reporting a result whose artifacts were never recorded; every
 // preservation step degrades to "kept for humans", never dropped work.
-func (e *dagEngine) finishTaskWorktree(t store.DagTask, tw *workspace.TaskWorktree, succeeded bool) error {
+func (e *dagEngine) finishTaskWorktree(t store.DagTask, tw *workspace.TaskWorktree, succeeded bool, taskNode string) error {
 	s := e.sched
 	ctx := context.Background()
-	exec, err := s.nodeExecutorFor(e.nodeID)
+	exec, err := s.nodeExecutorFor(taskNode)
 	if err != nil {
 		return fmt.Errorf("task worktree finish: %w", err)
 	}
@@ -634,7 +698,7 @@ func (e *dagEngine) finishTask(t store.DagTask, status, result, errMsg string) {
 // engine is cancelled (stop/reset/shutdown/outcome_unknown) in-flight
 // tasks must still record run/task terminal state, exactly like the
 // serial path's post-turn writes.
-func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride string) (string, error) {
+func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode string) (string, error) {
 	s := e.sched
 	ctx := e.ctx
 	sctx := context.Background()
@@ -670,7 +734,7 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride string) (stri
 	}
 	turnsUsed := reservedTurns
 
-	rt, err := s.runtimeForNode(e.nodeID, agent.Runtime)
+	rt, err := s.runtimeForNode(taskNode, agent.Runtime)
 	if err != nil {
 		return "", err
 	}
@@ -683,11 +747,11 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride string) (stri
 	for _, a := range enabledAgents {
 		agentNames[a.ID] = a.Name
 	}
-	routableAgents := s.dispatchableAgents(e.nodeID, enabledAgents)
+	routableAgents := s.dispatchableAgents(taskNode, enabledAgents)
 
 	sysPrompt := prompt.AssembleSystemPrompt(agent, routableAgents, ch.ChannelPrompt)
 	fingerprint := strings.Join([]string{
-		sysPrompt, agent.Runtime, e.nodeID, th.WorkspacePath,
+		sysPrompt, agent.Runtime, taskNode, th.WorkspacePath,
 		agent.Mode, agent.Model, agent.Effort,
 	}, "\x00")
 	pHash := prompt.ComputePromptHash(fingerprint)
@@ -1353,19 +1417,85 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 	if act == nil || act.Dispatch == nil {
 		return "", 0, fmt.Errorf("dispatch action carries no task graph")
 	}
+	// Agent resolution spans every online node, not just the thread's:
+	// tasks may be pinned or auto-scheduled onto remote workers. Per-task
+	// node hints are enforced below — thread-bound tasks still require
+	// thread-node availability, explicit pins are capability-checked
+	// against their target, and 'auto' defers to assign-time selection.
+	unionSet := routableAgents
+	if nm := s.getNodeMgr(); nm != nil {
+		if enabled, err := s.store.ListAgents(ctx, true); err == nil {
+			seen := make(map[string]bool, len(enabled))
+			unionSet = make([]store.Agent, 0, len(enabled))
+			for _, info := range nm.ListNodes() {
+				if !info.Online {
+					continue
+				}
+				avail, err := s.availableAgentsOnNode(info.ID, enabled)
+				if err != nil {
+					continue
+				}
+				for _, a := range avail {
+					if !seen[a.ID] {
+						seen[a.ID] = true
+						unionSet = append(unionSet, a)
+					}
+				}
+			}
+		}
+	}
 	resolve := func(ref string) (string, string, bool, error) {
 		ref = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ref), "@"))
-		if a := findAgentByID(ref, routableAgents); a.ID != "" {
+		if a := findAgentByID(ref, unionSet); a.ID != "" {
 			return a.ID, a.Name, a.Mode == "plan", nil
 		}
-		if a := findAgentByName(ref, routableAgents); a.ID != "" {
+		if a := findAgentByName(ref, unionSet); a.ID != "" {
 			return a.ID, a.Name, a.Mode == "plan", nil
 		}
-		return "", "", false, fmt.Errorf("agent %q is not enabled on node %s", ref, node.NormalizeNodeID(th.NodeID))
+		return "", "", false, fmt.Errorf("agent %q is not enabled on any online node", ref)
 	}
 	g, err := dag.Validate(dagSpecFromDispatch(act.Dispatch), resolve, dag.Options{})
 	if err != nil {
 		return "", 0, err
+	}
+
+	nodeHints := make(map[string]string, len(act.Dispatch.Tasks))
+	for _, dt := range act.Dispatch.Tasks {
+		nodeHints[strings.TrimSpace(dt.ID)] = normalizeNodeHint(dt.Node)
+	}
+	// Per-hint enforcement: thread-bound tasks must be servable on the
+	// thread's node; explicit pins are capability-checked now so a bad
+	// pin rejects the whole dispatch instead of failing mid-graph.
+	for _, t := range g.Tasks {
+		hint := nodeHints[t.ID]
+		switch {
+		case hint == "":
+			if findAgentByID(t.AgentID, routableAgents).ID == "" {
+				return "", 0, fmt.Errorf("task %s agent %q is not available on node %s", t.ID, t.AgentName, node.NormalizeNodeID(th.NodeID))
+			}
+		case hint != dagAutoNodeHint:
+			if cands, cerr := s.dagNodeCandidates(ctx); cerr == nil {
+				var info *node.NodeInfo
+				for i := range cands {
+					if cands[i].info.ID == hint {
+						cp := cands[i].info
+						info = &cp
+						break
+					}
+				}
+				if info == nil {
+					return "", 0, fmt.Errorf("task %s pins unknown or offline node %q", t.ID, hint)
+				}
+				agent, aerr := s.store.GetAgent(ctx, t.AgentID)
+				if aerr != nil {
+					return "", 0, aerr
+				}
+				tt := store.DagTask{ID: t.ID, Access: t.Access}
+				if cerr := checkDagNodeCapability(*info, tt, agent, node.NormalizeNodeID(th.NodeID)); cerr != nil {
+					return "", 0, fmt.Errorf("task %s: %w", t.ID, cerr)
+				}
+			}
+		}
 	}
 
 	// A newer dispatch supersedes the thread's current graph: stop its
@@ -1404,6 +1534,7 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 			AgentName: t.AgentName,
 			Access:    t.Access,
 			Deps:      marshalDeps(t.Deps),
+			NodeHint:  nodeHints[t.ID],
 			Status:    "pending",
 		})
 	}

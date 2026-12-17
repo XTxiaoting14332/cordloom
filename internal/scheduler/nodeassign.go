@@ -1,0 +1,353 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"cordloom/internal/node"
+	"cordloom/internal/store"
+)
+
+// P2-3 cross-node task assignment. Every DAG task gets a persisted node
+// decision (assigned_node + reason + capability snapshot + lease) before
+// its turn starts. Selection is deterministic:
+//
+//   - node_hint ""      → pinned to the thread's bound node (workspace
+//     locality: the parent workspace, its git repo, approvals, and
+//     verification all live there).
+//   - node_hint "<id>"  → explicit pin; the node must be online and
+//     capable or the task fails — never silently rerouted.
+//   - node_hint "auto"  → allocator: online + capable nodes only, the
+//     workspace node wins when capable, otherwise least-loaded by
+//     (active slots, active DAG tasks, node id).
+//
+// Capability gates: the agent's runtime must be reported by the node;
+// remote nodes must declare the workspace-task RPC capability (old
+// workers report nothing → excluded, never downgraded onto the Hub).
+// The local Hub node always qualifies for its own runtimes/workspace.
+
+// dagAutoNodeHint is the dispatch-spec marker requesting allocator
+// selection instead of the thread-bound node.
+const dagAutoNodeHint = "auto"
+
+// normalizeNodeHint canonicalizes the dispatch node hint. "" and
+// "auto" (case-insensitive) are keywords; anything else is an explicit
+// node id kept verbatim — capability checks at assign time produce the
+// authoritative accept/reject.
+func normalizeNodeHint(h string) string {
+	h = strings.TrimSpace(h)
+	if strings.EqualFold(h, dagAutoNodeHint) {
+		return dagAutoNodeHint
+	}
+	return h
+}
+
+// dagAssignment is the persisted outcome of one node-selection decision.
+type dagAssignment struct {
+	nodeID   string
+	reason   string
+	snapshot string
+}
+
+// nodeCandidate is one online node evaluated for a task.
+type nodeCandidate struct {
+	info       node.NodeInfo
+	activeSlot int
+	activeDag  int
+}
+
+// assignDagTaskNode resolves the execution node for a ready DAG task.
+// It never picks a node that cannot serve the task: missing runtime,
+// missing workspace-task RPC on a remote node, or an offline node all
+// produce an error (the task fails with an explicit reason surfaced to
+// the coordinator) rather than a silent wrong-node execution.
+func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t store.DagTask, agent store.Agent) (dagAssignment, error) {
+	bound := node.NormalizeNodeID(th.NodeID)
+	hint := strings.TrimSpace(t.NodeHint)
+
+	cands, err := s.dagNodeCandidates(ctx)
+	if err != nil {
+		return dagAssignment{}, err
+	}
+	byID := make(map[string]*nodeCandidate, len(cands))
+	for i := range cands {
+		byID[cands[i].info.ID] = &cands[i]
+	}
+
+	pick := func(id, reason string) (dagAssignment, error) {
+		c := byID[id]
+		if c == nil {
+			return dagAssignment{}, fmt.Errorf("node %s is not online", id)
+		}
+		if err := checkDagNodeCapability(c.info, t, agent, bound); err != nil {
+			return dagAssignment{}, fmt.Errorf("node %s cannot run task %s: %w", id, t.ID, err)
+		}
+		snap, _ := json.Marshal(c.info)
+		return dagAssignment{nodeID: id, reason: reason, snapshot: string(snap)}, nil
+	}
+
+	switch {
+	case hint != "" && hint != dagAutoNodeHint:
+		// Explicit pin: no fallback — a wrong-node silent reroute is
+		// worse than a clear failure.
+		return pick(hint, "explicit:"+hint)
+	case hint == "":
+		// Thread-bound default: the workspace node is authoritative.
+		return pick(bound, "thread_bound:"+bound)
+	default:
+		// "auto": workspace node first when capable, else least-loaded.
+		if c := byID[bound]; c != nil && checkDagNodeCapability(c.info, t, agent, bound) == nil {
+			snap, _ := json.Marshal(c.info)
+			return dagAssignment{nodeID: bound, reason: "auto:workspace_node", snapshot: string(snap)}, nil
+		}
+		var best *nodeCandidate
+		for i := range cands {
+			c := &cands[i]
+			if err := checkDagNodeCapability(c.info, t, agent, bound); err != nil {
+				continue
+			}
+			if best == nil || lessLoaded(c, best) {
+				best = c
+			}
+		}
+		if best == nil {
+			return dagAssignment{}, fmt.Errorf("no online node can run task %s (runtime %q, access %s)", t.ID, agent.Runtime, t.Access)
+		}
+		return pick(best.info.ID, "auto:least_loaded:"+best.info.ID)
+	}
+}
+
+// lessLoaded orders candidates deterministically: fewer active slots,
+// then fewer in-flight DAG tasks, then stable node id.
+func lessLoaded(a, b *nodeCandidate) bool {
+	if a.activeSlot != b.activeSlot {
+		return a.activeSlot < b.activeSlot
+	}
+	if a.activeDag != b.activeDag {
+		return a.activeDag < b.activeDag
+	}
+	return a.info.ID < b.info.ID
+}
+
+// checkDagNodeCapability reports whether a node can execute the task:
+// the agent runtime must be advertised, remote nodes must declare the
+// workspace-task RPC capability (old workers send none → excluded), and
+// WRITE tasks are restricted to the workspace node — their result
+// branches are merged by graph integration on that node, so a branch
+// committed on a foreign node could never be integrated. The local Hub
+// node always qualifies for its own runtimes/workspace.
+func checkDagNodeCapability(info node.NodeInfo, t store.DagTask, agent store.Agent, bound string) error {
+	if t.Access == "write" && info.ID != bound {
+		return fmt.Errorf("write tasks must run on the workspace node %s (task branches integrate there)", bound)
+	}
+	rt := strings.TrimSpace(agent.Runtime)
+	if rt != "" {
+		found := false
+		for _, r := range info.Runtimes {
+			if r == rt {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("runtime %q not advertised", rt)
+		}
+	}
+	if !info.IsLocal && !info.Capabilities.WorkspaceTaskRPC {
+		return fmt.Errorf("worker protocol lacks workspace task RPC (protocol_version=%d)", info.ProtocolVersion)
+	}
+	return nil
+}
+
+// dagMaxNodeMigrations bounds how many times a claimed-but-unstarted read
+// task may be requeued after its node disappears. Past the cap the task
+// goes to awaiting_human instead of bouncing between nodes forever.
+const dagMaxNodeMigrations = 3
+
+// handleNodeOffline freezes DAG tasks that were claimed by a node whose
+// connection just died. Semantics:
+//
+//   - 'running': the turn may be in flight on the lost node — possibly
+//     with remote side effects — so it becomes outcome_unknown. It is
+//     never auto-migrated or replayed; humans use !retry/!confirm/!reset.
+//   - 'assigned': the claim exists but StartDagTask (and therefore the
+//     remote turn) has not run yet. Read tasks are requeued to 'pending'
+//     for reassignment on a surviving node, attempt-capped. Write tasks
+//     are NOT auto-requeued even at this stage — conservatively they go
+//     to awaiting_human so a human confirms no worktree/branch was left
+//     behind on the dead node before the graph proceeds.
+//
+// Terminal tasks are untouched (guarded updates). Live engines are
+// woken so dependency re-evaluation observes the new statuses.
+func (s *Scheduler) handleNodeOffline(nodeID string) {
+	ctx := context.Background()
+	tasks, err := s.store.ListDagTasksForNode(ctx, nodeID)
+	if err != nil {
+		s.logger.Warn("dag node-loss scan failed",
+			"component", "scheduler", "node_id", nodeID, "err", err)
+		return
+	}
+	for _, t := range tasks {
+		reason := fmt.Sprintf("execution node %s disconnected", nodeID)
+		switch t.Status {
+		case "running":
+			if err := s.store.SetDagTaskNodeOutcome(ctx, t.GraphID, t.ID,
+				"outcome_unknown", reason+" while task was running"); err != nil && !errors.Is(err, store.ErrConflict) {
+				s.logger.Warn("dag node-loss outcome update failed",
+					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
+			}
+		case "assigned":
+			if t.Access == "read" && t.MigrateTries < dagMaxNodeMigrations {
+				if err := s.store.RequeueDagTaskNode(ctx, t.GraphID, t.ID); err != nil && !errors.Is(err, store.ErrConflict) {
+					s.logger.Warn("dag node-loss requeue failed",
+						"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
+				}
+			} else {
+				// Write tasks and over-cap read tasks wait for a human:
+				// a write task may have left a branch/worktree on the
+				// dead node that must be inspected before re-dispatch.
+				if err := s.store.SetDagTaskNodeOutcome(ctx, t.GraphID, t.ID,
+					"awaiting_human", reason+" before task started (access="+t.Access+")"); err != nil && !errors.Is(err, store.ErrConflict) {
+					s.logger.Warn("dag node-loss outcome update failed",
+						"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
+				}
+			}
+		}
+	}
+	s.wakeDagEngines()
+}
+
+// NodeLoadInfo is the per-node load snapshot exposed to the WebUI:
+// execution slots held, in-flight DAG tasks claimed by the node, and
+// serial turns currently queued for a slot on it.
+type NodeLoadInfo struct {
+	NodeID         string `json:"node_id"`
+	ActiveSlots    int    `json:"active_slots"`
+	ActiveDagTasks int    `json:"active_dag_tasks"`
+	WaitingTurns   int    `json:"waiting_turns"`
+}
+
+// NodeLoadSnapshot reports load for every node the Hub knows about
+// (online or not) so the WebUI can render capacity even for offline
+// workers. Store failures degrade to zero counts rather than failing
+// the whole observability call.
+func (s *Scheduler) NodeLoadSnapshot(ctx context.Context) ([]NodeLoadInfo, error) {
+	var ids []string
+	if nm := s.getNodeMgr(); nm != nil {
+		for _, info := range nm.ListNodes() {
+			ids = append(ids, info.ID)
+		}
+	} else {
+		ids = []string{node.LocalNodeID}
+	}
+	sort.Strings(ids)
+
+	s.semMu.Lock()
+	slots := make(map[string]int, len(s.activeSlotsByNode))
+	for k, v := range s.activeSlotsByNode {
+		slots[k] = v
+	}
+	s.semMu.Unlock()
+
+	// Waiting turns: threads parked on the per-node execution slot are
+	// queued for their bound node. Approval waits share waitReason but
+	// are not slot queue depth, so only the slot message counts.
+	s.mu.Lock()
+	var waitingIDs []string
+	for tid, tc := range s.threads {
+		if strings.HasPrefix(tc.waitReason, "正在等待同一节点") {
+			waitingIDs = append(waitingIDs, tid)
+		}
+	}
+	s.mu.Unlock()
+	waiting := make(map[string]int)
+	for _, tid := range waitingIDs {
+		if th, err := s.store.GetThread(ctx, tid); err == nil {
+			waiting[node.NormalizeNodeID(th.NodeID)]++
+		}
+	}
+
+	out := make([]NodeLoadInfo, 0, len(ids))
+	for _, id := range ids {
+		li := NodeLoadInfo{NodeID: id, ActiveSlots: slots[id], WaitingTurns: waiting[id]}
+		if n, err := s.store.CountActiveDagTasksForNode(ctx, id); err == nil {
+			li.ActiveDagTasks = n
+		}
+		out = append(out, li)
+	}
+	return out, nil
+}
+
+// wakeDagEngines nudges every live task-graph engine so dependency
+// re-evaluation and scheduling observe freshly persisted task states
+// without waiting for the poll interval.
+func (s *Scheduler) wakeDagEngines() {
+	s.mu.Lock()
+	engines := make([]*dagEngine, 0, len(s.dagEngines))
+	for _, e := range s.dagEngines {
+		engines = append(engines, e)
+	}
+	s.mu.Unlock()
+	for _, e := range engines {
+		select {
+		case e.finished <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// dagNodeCandidates enumerates online execution nodes with their current
+// load signals. Without a node manager (single-process tests) the Hub
+// local node is the only candidate, synthesized from scheduler state.
+func (s *Scheduler) dagNodeCandidates(ctx context.Context) ([]nodeCandidate, error) {
+	var infos []node.NodeInfo
+	if nm := s.getNodeMgr(); nm != nil {
+		infos = nm.ListNodes()
+	} else {
+		// No remote workers: synthesize the local candidate. Runtime
+		// advertisement mirrors runtimeForNode's local fallback — every
+		// configured runtime is considered available.
+		rts := make([]string, 0, len(s.runtimes))
+		for k := range s.runtimes {
+			rts = append(rts, k)
+		}
+		sort.Strings(rts)
+		infos = []node.NodeInfo{{
+			ID:              node.LocalNodeID,
+			Name:            "local",
+			Runtimes:        rts,
+			Online:          true,
+			IsLocal:         true,
+			ProtocolVersion: node.NodeProtocolVersion,
+			Capabilities: node.NodeCapabilities{
+				WorkspaceTaskRPC: s.getWSMgr() != nil,
+				VerifyExec:       true,
+			},
+		}}
+	}
+
+	s.semMu.Lock()
+	slots := make(map[string]int, len(s.activeSlotsByNode))
+	for k, v := range s.activeSlotsByNode {
+		slots[k] = v
+	}
+	s.semMu.Unlock()
+
+	out := make([]nodeCandidate, 0, len(infos))
+	for _, info := range infos {
+		if !info.Online {
+			continue
+		}
+		c := nodeCandidate{info: info, activeSlot: slots[info.ID]}
+		if n, err := s.store.CountActiveDagTasksForNode(ctx, info.ID); err == nil {
+			c.activeDag = n
+		}
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].info.ID < out[j].info.ID })
+	return out, nil
+}

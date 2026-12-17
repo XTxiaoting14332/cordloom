@@ -416,6 +416,7 @@ func TestDagRecoveryCancelsActiveGraphs(t *testing.T) {
 	st, _, _ := setupContextLayerTest(t, newRecRuntime(reportHandler))
 	seedDagGraph(t, st, "th-1", "g-rec", "planner",
 		dagTask("a", "planner", "规划者", "read", "任务"),
+		dagTask("b", "planner", "规划者", "read", "未开始"),
 	)
 	// Simulate a task that was mid-flight at crash.
 	if _, err := st.ListDagTasks(ctx, "g-rec"); err != nil {
@@ -442,12 +443,23 @@ func TestDagRecoveryCancelsActiveGraphs(t *testing.T) {
 	if g.Status != "cancelled" {
 		t.Fatalf("graph = %q", g.Status)
 	}
+	// A task that was RUNNING at crash may have produced remote side
+	// effects — it must surface as outcome_unknown for human verification,
+	// never silently cancelled or replayed.
 	task, err := st.GetDagTask(ctx, "g-rec", "a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if task.Status != "cancelled" || task.Error != "daemon restarted" {
-		t.Fatalf("task = %+v", task)
+	if task.Status != "outcome_unknown" || task.Error != "daemon restarted while running" {
+		t.Fatalf("running task = %+v", task)
+	}
+	// A task that never started is simply cancelled.
+	pend, err := st.GetDagTask(ctx, "g-rec", "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pend.Status != "cancelled" || pend.Error != "daemon restarted" {
+		t.Fatalf("pending task = %+v", pend)
 	}
 }
 

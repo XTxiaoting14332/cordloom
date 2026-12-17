@@ -46,6 +46,10 @@ type ActionDispatchTask struct {
 	Agent string   `json:"agent"`
 	Goal  string   `json:"goal"`
 	Deps  []string `json:"deps,omitempty"`
+	// Node optionally pins or frees the task's execution node: "" keeps
+	// the thread-bound node, "auto" lets the scheduler pick the best
+	// capable node by load, anything else is an explicit node id.
+	Node string `json:"node,omitempty"`
 }
 
 var actionFenceRe = regexp.MustCompile("(?s)```action\\s*\\n(.*?)\\n?```")
@@ -131,7 +135,7 @@ func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPro
   - report：已完成任务，或普通对话/问答已回复完毕，结束本轮；验收批次时附 "batch":{"status":"done"}；
   - ask：需要人类补充需求、确认方向、删改敏感数据或花钱时停下等待人类回复；
   - handoff：确实需要将工作转交给其他队友时使用，需填写 "to":"队友名称或ID"（必须精确匹配上方「频道内当前可用的队友」列表）；可附 "batch":{"goal":"批次目标","scope":"修改范围","acceptance":"验收条件","progress":"进度说明"} 创建新批次（自动接管并取消旧活动批次），或仅带 "progress"/"status" 向当前活动批次追加进度或标记 done|cancelled；
-  - dispatch：仅当任务可明确拆分为多个带依赖关系的子任务且确实需要并行时使用，填写 "dispatch":{"tasks":[{"id":"分析","agent":"规划者","goal":"分析影响面","deps":[]},{"id":"实现","agent":"执行者","goal":"实现方案","deps":["分析"]}]}；id 在图内唯一，deps 列出必须先成功完成的前置任务 id；非法图（重复 id、缺失/循环依赖、未知成员、超限）会被整体拒绝并退回；
+  - dispatch：仅当任务可明确拆分为多个带依赖关系的子任务且确实需要并行时使用，填写 "dispatch":{"tasks":[{"id":"分析","agent":"规划者","goal":"分析影响面","deps":[]},{"id":"实现","agent":"执行者","goal":"实现方案","deps":["分析"]}]}；id 在图内唯一，deps 列出必须先成功完成的前置任务 id；每个任务可选 "node" 字段指定执行节点（缺省固定在本 Thread 绑定节点，"auto" 由调度器按能力与负载选择，其他值为显式节点 id）；非法图（重复 id、缺失/循环依赖、未知成员、超限）会被整体拒绝并退回；
   - continue：你自己还未完成，需继续下一回合；可附 "batch":{"progress":"进度说明"} 在下一回合开始前更新当前批次进度（中断接续时以此为准）；
   - silent：无需发言，结束本轮。
 - 批次协作（可选）：接手批次、批次目标/范围/验收变化或会话重建时，提示词会注入完整批次上下文；此后仅在进度变化时收到精简进度更新，未变化内容不再重复携带。普通回合结束不会关闭批次。若提示词提示「上一回合超时中断」，请先核对批次进度与工作区改动，确认已完成步骤后从未完成处继续，避免重复执行。

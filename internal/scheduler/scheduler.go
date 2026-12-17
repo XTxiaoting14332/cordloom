@@ -84,6 +84,11 @@ type Scheduler struct {
 	semMu             sync.Mutex
 	activeSlotsByNode map[string]int
 	semNotify         chan struct{}
+	// assignMu serializes DAG node selection + claim so concurrent
+	// frontier tasks observe each other's persisted assignment when
+	// load-balancing — without it two tasks could pick the same
+	// "least loaded" node based on a stale snapshot.
+	assignMu sync.Mutex
 
 	wg sync.WaitGroup
 	// progressWG tracks in-flight turnProgress send loops so shutdown can
@@ -166,8 +171,11 @@ func (s *Scheduler) SetWorkspaceManager(m *workspace.Manager) {
 
 func (s *Scheduler) SetNodeManager(m *node.Manager) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.nodeMgr = m
+	s.mu.Unlock()
+	if m != nil {
+		m.SetOnNodeOffline(s.handleNodeOffline)
+	}
 }
 
 func (s *Scheduler) getNodeMgr() *node.Manager {
@@ -868,9 +876,21 @@ func (s *Scheduler) dispatchableAgents(nodeID string, enabled []store.Agent) []s
 // caller waited (queue_ms metric). A zero duration means the slot was free.
 func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, agentID, nodeID string) (time.Duration, error) {
 	nid := node.NormalizeNodeID(nodeID)
+	// The node's advertised ceiling (hello capabilities.max_concurrent)
+	// further bounds the Hub-wide max_concurrent_runs setting; 0 means
+	// the node declared no cap of its own.
+	nodeCap := 0
+	if nm := s.getNodeMgr(); nm != nil {
+		if exec, err := nm.Get(nid); err == nil {
+			nodeCap = exec.Info().Capabilities.MaxConcurrent
+		}
+	}
 	waitStart := time.Now()
 	for {
 		maxConc := s.store.GetSettingInt(ctx, "max_concurrent_runs", 1)
+		if nodeCap > 0 && nodeCap < maxConc {
+			maxConc = nodeCap
+		}
 		s.semMu.Lock()
 		if s.activeSlotsByNode[nid] < maxConc {
 			s.activeSlotsByNode[nid]++

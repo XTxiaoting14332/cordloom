@@ -17,17 +17,32 @@ type Status string
 const (
 	StatusPending   Status = "pending"   // created, dependencies not yet all succeeded
 	StatusReady     Status = "ready"     // all dependencies succeeded, awaiting a slot
+	StatusAssigned  Status = "assigned"  // node claimed with lease; turn not yet started
 	StatusRunning   Status = "running"   // executing on a runtime session
 	StatusSucceeded Status = "succeeded" // terminal success
 	StatusFailed    Status = "failed"    // terminal failure
 	StatusSkipped   Status = "skipped"   // terminal: a dependency failed/cancelled, never ran
 	StatusCancelled Status = "cancelled" // terminal: graph or task cancelled
+	// StatusOutcomeUnknown marks a task whose node disappeared while the
+	// task was assigned or running — remote side effects are possible and
+	// the result must be confirmed by a human before any replay.
+	StatusOutcomeUnknown Status = "outcome_unknown"
+	// StatusAwaitingHuman marks a task blocked on a human decision
+	// (e.g. write task on a lost node, migration attempts exhausted).
+	StatusAwaitingHuman Status = "awaiting_human"
+	// StatusInterrupted marks a task stopped by infrastructure teardown
+	// where no remote side effect is expected (engine shutdown paths).
+	StatusInterrupted Status = "interrupted"
 )
 
 // Terminal reports whether the status admits no further transitions.
+// outcome_unknown/awaiting_human/interrupted are terminal for graph
+// convergence: they can only be resolved by human action (!reset /
+// !confirm / a new dispatch), never by automatic retry.
 func (s Status) Terminal() bool {
 	switch s {
-	case StatusSucceeded, StatusFailed, StatusSkipped, StatusCancelled:
+	case StatusSucceeded, StatusFailed, StatusSkipped, StatusCancelled,
+		StatusOutcomeUnknown, StatusAwaitingHuman, StatusInterrupted:
 		return true
 	}
 	return false
@@ -37,13 +52,19 @@ func (s Status) Terminal() bool {
 // moves. Anything absent is rejected, which makes double-starts, terminal
 // overwrites, and summary-after-terminal impossible by construction.
 var taskTransitions = map[Status][]Status{
-	StatusPending:   {StatusReady, StatusCancelled},
-	StatusReady:     {StatusRunning, StatusCancelled},
-	StatusRunning:   {StatusSucceeded, StatusFailed, StatusCancelled},
-	StatusSucceeded: {},
-	StatusFailed:    {},
-	StatusSkipped:   {},
-	StatusCancelled: {},
+	StatusPending: {StatusReady, StatusCancelled},
+	StatusReady:   {StatusAssigned, StatusRunning, StatusFailed, StatusCancelled},
+	StatusAssigned: {StatusRunning, StatusPending, StatusFailed, StatusCancelled,
+		StatusOutcomeUnknown, StatusAwaitingHuman, StatusInterrupted},
+	StatusRunning: {StatusSucceeded, StatusFailed, StatusCancelled,
+		StatusOutcomeUnknown, StatusAwaitingHuman, StatusInterrupted},
+	StatusSucceeded:      {},
+	StatusFailed:         {},
+	StatusSkipped:        {},
+	StatusCancelled:      {},
+	StatusOutcomeUnknown: {},
+	StatusAwaitingHuman:  {},
+	StatusInterrupted:    {},
 }
 
 // CanTransition reports whether a task may move from -> to.

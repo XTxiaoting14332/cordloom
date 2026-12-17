@@ -1,0 +1,540 @@
+package scheduler
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"cordloom/internal/node"
+	"cordloom/internal/runtime"
+	"cordloom/internal/store"
+	"cordloom/internal/workspace"
+)
+
+// dagNodeWorker bundles a real node.Worker connected to a test Hub
+// manager, with controllable advertised runtimes and concurrency cap.
+type dagNodeWorker struct {
+	id      string
+	cancel  context.CancelFunc
+	done    chan error
+	manager *node.Manager
+	server  *httptest.Server
+	worker  *node.Worker
+}
+
+// startDagNodeWorkers builds a Hub node manager (local node wrapping the
+// scheduler's workspace manager + "mock" runtime) plus one real Worker
+// per spec, all registered before returning.
+func startDagNodeWorkers(t *testing.T, sched *Scheduler, wsMgr *workspace.Manager, localRT runtime.Runtime, specs ...struct {
+	id       string
+	runtimes map[string]runtime.Runtime
+	maxConc  int
+}) (*node.Manager, []*dagNodeWorker) {
+	t.Helper()
+	ctx := context.Background()
+	local := node.NewLocalNode(wsMgr, map[string]runtime.Runtime{"mock": localRT})
+	mgr := node.NewManager(local, nil, "tok", nil)
+	srv := httptest.NewServer(http.HandlerFunc(mgr.HandleWorkerWS))
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	workers := make([]*dagNodeWorker, 0, len(specs))
+	for _, spec := range specs {
+		w, err := node.NewWorker(node.WorkerConfig{
+			HubURL:          wsURL,
+			Token:           "tok",
+			NodeID:          spec.id,
+			WorkspaceRoot:   filepath.Join(t.TempDir(), "ws-"+spec.id),
+			Runtimes:        spec.runtimes,
+			MaxConcurrent:   spec.maxConc,
+			ApprovalTimeout: time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("worker %s: %v", spec.id, err)
+		}
+		wctx, wcancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- w.Run(wctx) }()
+		workers = append(workers, &dagNodeWorker{id: spec.id, cancel: wcancel, done: done, manager: mgr, server: srv, worker: w})
+	}
+	for _, w := range workers {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := mgr.Get(w.id); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("worker %s did not register", w.id)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	sched.SetNodeManager(mgr)
+	t.Cleanup(func() {
+		for _, w := range workers {
+			w.cancel()
+			select {
+			case <-w.done:
+			case <-time.After(3 * time.Second):
+			}
+			w.worker.Shutdown()
+		}
+		srv.Close()
+		mgr.Shutdown()
+	})
+	return mgr, workers
+}
+
+func seedRemoteAgent(t *testing.T, st *store.Store, id, runtimeID, mode string) {
+	t.Helper()
+	if err := st.CreateAgent(context.Background(), store.Agent{
+		ID: id, Name: id, Runtime: runtimeID, Mode: mode, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAssignDagTaskNodeThreadBoundDefault(t *testing.T) {
+	ctx := context.Background()
+	rt := newRecRuntime(reportHandler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := st.GetAgent(ctx, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := store.DagTask{ID: "t1", Access: "read"}
+
+	// No node manager: only the synthesized local candidate exists.
+	a, err := sched.assignDagTaskNode(ctx, th, task, agent)
+	if err != nil {
+		t.Fatalf("assign: %v", err)
+	}
+	if a.nodeID != node.LocalNodeID || !strings.HasPrefix(a.reason, "thread_bound:") {
+		t.Fatalf("expected thread-bound local assignment, got %+v", a)
+	}
+	if !strings.Contains(a.snapshot, `"id":"local"`) {
+		t.Fatalf("expected capability snapshot, got %q", a.snapshot)
+	}
+}
+
+func TestAssignDagTaskNodeAutoLeastLoaded(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "plan")
+
+	th, _ := st.GetThread(ctx, "th-1")
+	agent, _ := st.GetAgent(ctx, "remoter")
+	task := store.DagTask{ID: "t1", Access: "read", NodeHint: "auto"}
+
+	// Local node lacks remote-mock → auto must pick a worker. Equal load
+	// → deterministic lowest node id wins.
+	a, err := sched.assignDagTaskNode(ctx, th, task, agent)
+	if err != nil {
+		t.Fatalf("assign: %v", err)
+	}
+	if a.nodeID != "node-a" {
+		t.Fatalf("expected node-a on tie, got %s (%s)", a.nodeID, a.reason)
+	}
+
+	// Give node-a an in-flight DAG task → node-b becomes least loaded.
+	seedDagGraph(t, st, "th-1", "g-load", "planner",
+		dagTask("busy", "remoter", "remoter", "read", "占位"))
+	if err := st.MarkDagTaskReady(ctx, "g-load", "busy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ClaimDagTaskNode(ctx, "g-load", "busy", "node-a", "test", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	a2, err := sched.assignDagTaskNode(ctx, th, task, agent)
+	if err != nil {
+		t.Fatalf("assign2: %v", err)
+	}
+	if a2.nodeID != "node-b" {
+		t.Fatalf("expected load-balanced node-b, got %s (%s)", a2.nodeID, a2.reason)
+	}
+}
+
+func TestAssignDagTaskNodeExplicitPinAndCapabilityReject(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "plan")
+
+	th, _ := st.GetThread(ctx, "th-1")
+	agent, _ := st.GetAgent(ctx, "remoter")
+
+	// Explicit pin to an online capable node.
+	a, err := sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t1", Access: "read", NodeHint: "node-b"}, agent)
+	if err != nil || a.nodeID != "node-b" || !strings.HasPrefix(a.reason, "explicit:") {
+		t.Fatalf("explicit pin: %+v err=%v", a, err)
+	}
+
+	// Explicit pin to an offline node fails — never silently rerouted.
+	if _, err := sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t2", Access: "read", NodeHint: "ghost"}, agent); err == nil ||
+		!strings.Contains(err.Error(), "not online") {
+		t.Fatalf("expected offline rejection, got %v", err)
+	}
+
+	// Runtime not advertised on the pinned node → clear capability error.
+	planner, _ := st.GetAgent(ctx, "planner")
+	if _, err := sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t3", Access: "read", NodeHint: "node-b"}, planner); err == nil ||
+		!strings.Contains(err.Error(), "cannot run task") {
+		t.Fatalf("expected capability rejection, got %v", err)
+	}
+
+	// Old-protocol worker (no capability handshake) is excluded: unit
+	// level check mirrors what the allocator sees in NodeInfo.
+	old := node.NodeInfo{ID: "old", Runtimes: []string{"remote-mock"}, IsLocal: false, ProtocolVersion: 0}
+	if err := checkDagNodeCapability(old, store.DagTask{ID: "t4", Access: "read"}, agent, "local"); err == nil ||
+		!strings.Contains(err.Error(), "workspace task RPC") {
+		t.Fatalf("expected old-worker rejection, got %v", err)
+	}
+
+	// Write tasks are pinned to the workspace node even under 'auto'.
+	if _, err := sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t5", Access: "write", NodeHint: "node-b"}, agent); err == nil ||
+		!strings.Contains(err.Error(), "workspace node") {
+		t.Fatalf("expected write pin rejection, got %v", err)
+	}
+}
+
+func TestClaimDagTaskNodeAtomic(t *testing.T) {
+	ctx := context.Background()
+	st, _, _ := setupContextLayerTest(t, newRecRuntime(reportHandler))
+	seedDagGraph(t, st, "th-1", "g-claim", "planner",
+		dagTask("t1", "planner", "规划者", "read", "x"))
+
+	if err := st.MarkDagTaskReady(ctx, "g-claim", "t1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ClaimDagTaskNode(ctx, "g-claim", "t1", "node-a", "explicit", `{"id":"node-a"}`); err != nil {
+		t.Fatalf("first claim: %v", err)
+	}
+	// Second claim loses — the guarded UPDATE is the single-claim guarantee.
+	if err := st.ClaimDagTaskNode(ctx, "g-claim", "t1", "node-b", "explicit", "{}"); err == nil {
+		t.Fatal("second claim should conflict")
+	}
+	// ready -> running is still allowed from 'assigned' (lease holder starts).
+	if err := st.StartDagTask(ctx, "g-claim", "t1", "run-1"); err != nil {
+		t.Fatalf("start from assigned: %v", err)
+	}
+	if err := st.StartDagTask(ctx, "g-claim", "t1", "run-2"); err == nil {
+		t.Fatal("double start should conflict")
+	}
+	// Node outcome only applies to assigned/running — a finished task is untouchable.
+	if err := st.FinishDagTask(ctx, "g-claim", "t1", "succeeded", "ok", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetDagTaskNodeOutcome(ctx, "g-claim", "t1", "outcome_unknown", "late"); err == nil {
+		t.Fatal("terminal task must not be resurrected")
+	}
+	tasks := graphTasks(t, st, "g-claim")
+	if tasks["t1"].Status != "succeeded" || tasks["t1"].AssignedNode != "node-a" ||
+		tasks["t1"].AssignReason != "explicit" || tasks["t1"].LeaseOwner != "" {
+		t.Fatalf("unexpected task row: %+v", tasks["t1"])
+	}
+}
+
+func TestHandleNodeOfflineOutcomes(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _ := setupContextLayerTest(t, newRecRuntime(reportHandler))
+
+	mk := func(id, access string) store.DagTask {
+		return dagTask(id, "planner", "规划者", access, "x")
+	}
+	seedDagGraph(t, st, "th-1", "g-loss", "planner",
+		mk("run", "read"), mk("as-read", "read"), mk("as-write", "write"), mk("cap", "read"))
+	for _, id := range []string{"run", "as-read", "as-write", "cap"} {
+		if err := st.MarkDagTaskReady(ctx, "g-loss", id); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ClaimDagTaskNode(ctx, "g-loss", id, "node-a", "test", "{}"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.StartDagTask(ctx, "g-loss", "run", "run-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Push 'cap' to the migration cap: 3 requeue cycles.
+	for i := 0; i < 3; i++ {
+		if err := st.RequeueDagTaskNode(ctx, "g-loss", "cap"); err != nil {
+			t.Fatalf("requeue %d: %v", i, err)
+		}
+		if err := st.MarkDagTaskReady(ctx, "g-loss", "cap"); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ClaimDagTaskNode(ctx, "g-loss", "cap", "node-a", "test", "{}"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sched.handleNodeOffline("node-a")
+
+	tasks := graphTasks(t, st, "g-loss")
+	if tasks["run"].Status != "outcome_unknown" {
+		t.Fatalf("running task = %s, want outcome_unknown", tasks["run"].Status)
+	}
+	if tasks["as-read"].Status != "pending" || tasks["as-read"].MigrateTries != 1 {
+		t.Fatalf("assigned read = %+v, want pending/migrate=1", tasks["as-read"])
+	}
+	if tasks["as-write"].Status != "awaiting_human" {
+		t.Fatalf("assigned write = %s, want awaiting_human", tasks["as-write"].Status)
+	}
+	if tasks["cap"].Status != "awaiting_human" {
+		t.Fatalf("over-cap read = %s, want awaiting_human", tasks["cap"].Status)
+	}
+}
+
+func TestDagEngineCrossNodeReadTask(t *testing.T) {
+	ctx := context.Background()
+	turnSeen := make(chan string, 4)
+	localRT := newRecRuntime(func(_ context.Context, agent store.Agent, _ store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		return "local-" + agent.Name, nil
+	})
+	remoteRT := runtime.NewMockRuntime(func(_ context.Context, agent store.Agent, _ store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		turnSeen <- agent.Name
+		return "remote-" + agent.Name, nil
+	})
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "plan")
+
+	task := dagTask("t1", "remoter", "remoter", "read", "远端分析")
+	task.NodeHint = "auto"
+	seedDagGraph(t, st, "th-1", "g-xnode", "planner", task)
+	sched.launchTaskGraph(ctx, "th-1", "g-xnode")
+	waitDagTerminal(t, st, "g-xnode")
+
+	got := graphTasks(t, st, "g-xnode")["t1"]
+	if got.Status != "succeeded" {
+		t.Fatalf("task = %s err=%s", got.Status, got.Error)
+	}
+	if got.AssignedNode != "node-b" {
+		t.Fatalf("assigned_node = %q, want node-b", got.AssignedNode)
+	}
+	if !strings.HasPrefix(got.AssignReason, "auto:") || got.NodeSnapshot == "" {
+		t.Fatalf("missing assignment audit: reason=%q snap=%q", got.AssignReason, got.NodeSnapshot)
+	}
+	select {
+	case name := <-turnSeen:
+		if name != "remoter" {
+			t.Fatalf("remote turn agent = %q", name)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("remote worker never saw the turn")
+	}
+	// The remote turn's reply must be recorded as the task result.
+	if !strings.Contains(got.Result, "remote-remoter") {
+		t.Fatalf("result = %q, want remote reply", got.Result)
+	}
+}
+
+func TestDagEngineWriteTaskRejectsForeignNode(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter-w", "remote-mock", "auto")
+
+	// Write task explicitly pinned to a foreign node: branches could
+	// never integrate on the workspace node, so assignment must fail
+	// loudly instead of executing somewhere wrong.
+	task := dagTask("t1", "remoter-w", "remoter-w", "write", "远端写")
+	task.NodeHint = "node-b"
+	seedDagGraph(t, st, "th-1", "g-wpin", "planner", task)
+	sched.launchTaskGraph(ctx, "th-1", "g-wpin")
+	waitDagTerminal(t, st, "g-wpin")
+
+	got := graphTasks(t, st, "g-wpin")["t1"]
+	if got.Status != "failed" || !strings.Contains(got.Error, "workspace node") {
+		t.Fatalf("write pin: status=%s err=%s", got.Status, got.Error)
+	}
+}
+
+func TestDagEngineNodeDisconnectFreezesRunningTask(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{})
+	gate := make(chan struct{})
+	var once sync.Once
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(func(tctx context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		once.Do(func() { close(started) })
+		select {
+		case <-gate:
+			return "done", nil
+		case <-tctx.Done():
+			return "", tctx.Err()
+		}
+	})
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter-d", "remote-mock", "plan")
+
+	task := dagTask("t1", "remoter-d", "remoter-d", "read", "断线测试")
+	task.NodeHint = "node-b"
+	seedDagGraph(t, st, "th-1", "g-disc", "planner", task)
+	sched.launchTaskGraph(ctx, "th-1", "g-disc")
+
+	// Wait until the remote turn is actually in flight, then kill the
+	// worker — the hub must freeze the task as outcome_unknown.
+	<-started
+	time.Sleep(100 * time.Millisecond)
+	workers[0].cancel()
+	select {
+	case <-workers[0].done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		g, _ := st.GetTaskGraph(ctx, "g-disc")
+		if g.Status != "active" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("graph still active after worker disconnect")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	tasks := graphTasks(t, st, "g-disc")
+	got := tasks["t1"]
+	if got.Status != "outcome_unknown" {
+		t.Fatalf("disconnected task = %s err=%s, want outcome_unknown", got.Status, got.Error)
+	}
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread status = %s, want outcome_unknown", th.Status)
+	}
+}
+
+// TestDagNodeLoadBalancingParallelism is the serial-vs-distributed
+// comparison: with max_concurrent_runs=1 a single node serializes two
+// read tasks, while 'auto' spreads them across two workers and they
+// overlap in flight.
+func TestDagNodeLoadBalancingParallelism(t *testing.T) {
+	ctx := context.Background()
+
+	peakTracker := func() (*atomic.Int32, *atomic.Int32, runtime.MockHandler) {
+		var inFlight, maxSeen atomic.Int32
+		return &inFlight, &maxSeen, func(tctx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+			n := inFlight.Add(1)
+			for {
+				o := maxSeen.Load()
+				if n <= o || maxSeen.CompareAndSwap(o, n) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			time.Sleep(80 * time.Millisecond)
+			return "ok-" + agent.Name, nil
+		}
+	}
+
+	// --- Serial baseline: both tasks on the local node, cap = 1. ---
+	sInFlight, sMax, serialHandler := peakTracker()
+	_ = sInFlight
+	localRT := newRecRuntime(serialHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "1"); err != nil {
+		t.Fatal(err)
+	}
+	seedDagGraph(t, st, "th-1", "g-serial", "planner",
+		dagTask("s1", "planner", "规划者", "read", "串行A"),
+		dagTask("s2", "reviewer", "审查者", "read", "串行B"),
+	)
+	sched.launchTaskGraph(ctx, "th-1", "g-serial")
+	waitDagTerminal(t, st, "g-serial")
+	if got := sMax.Load(); got != 1 {
+		t.Fatalf("serial baseline peak concurrency = %d, want 1", got)
+	}
+
+	// --- Distributed: same shape spread over two workers via 'auto'. ---
+	_, pMax, parHandler := peakTracker()
+	remoteRT := runtime.NewMockRuntime(parHandler)
+	startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter-p", "remote-mock", "plan")
+
+	t1 := dagTask("p1", "remoter-p", "remoter-p", "read", "并行A")
+	t1.NodeHint = "auto"
+	t2 := dagTask("p2", "remoter-p", "remoter-p", "read", "并行B")
+	t2.NodeHint = "auto"
+	seedDagGraph(t, st, "th-1", "g-par", "planner", t1, t2)
+	sched.launchTaskGraph(ctx, "th-1", "g-par")
+	waitDagTerminal(t, st, "g-par")
+
+	tasks := graphTasks(t, st, "g-par")
+	na, nb := tasks["p1"].AssignedNode, tasks["p2"].AssignedNode
+	if na == "" || na == nb {
+		t.Fatalf("expected distinct worker assignment, got %q and %q", na, nb)
+	}
+	if tasks["p1"].Status != "succeeded" || tasks["p2"].Status != "succeeded" {
+		t.Fatalf("parallel tasks: %+v / %+v", tasks["p1"], tasks["p2"])
+	}
+	// Peak concurrency across both workers must reach 2 — proof the
+	// two-node spread actually parallelized what one node serialized.
+	if got := pMax.Load(); got != 2 {
+		t.Fatalf("distributed peak concurrency = %d, want 2", got)
+	}
+}
