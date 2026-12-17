@@ -187,6 +187,26 @@ Worker 连接后会自动上报本机已安装的 CLI Runtime。随后可在 Web
 | `accept-edits` | 允许修改工作区内的文件，shell 及其他敏感操作需经审批（`pi` 对应 `--tools read,write,edit,grep,find,ls`）。 |
 | `auto` | Runtime 操作无需逐项审批（`pi` 使用默认工具集）。非只读 MCP 工具在所有模式下均需人工审批。 |
 
+## MCP 工具服务（直连 API Runtime）
+
+`openai`/`anthropic`/`gemini` Agent 可挂载 `config.toml` 中声明的 MCP 服务（`[mcp.servers]`，`stdio` 或 Streamable HTTP）。连接与工具发现结果在回合间池化复用；服务按 `connect_parallelism` 有界并行连接，单个服务失败不影响其他服务。
+
+```toml
+[mcp]
+connect_parallelism = 4   # 每回合最大并发连接数
+idle_timeout_sec = 300    # 空闲连接回收时间；负数关闭复用
+max_connections = 32      # 连接池上限
+
+[[mcp.servers]]
+name = "filesystem"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/var/lib/cordloom/workspaces"]
+# no_reuse = true        # 有状态服务可关闭复用
+```
+
+池语义：条目按有效连接配置（端点、参数、已解析凭证——凭证轮换即失效）区分；空闲连接在 `idle_timeout_sec` 后回收；容量不足时驱逐最久空闲条目；`tools/list_changed` 通知在原连接上刷新工具发现；传输层故障驱逐条目，下一回合自动重连（失败的调用绝不重试）。回合取消不会断开池化连接；守护进程关闭时排空连接池。
+
 ## 自动化验证（Workflow Runner）
 
 频道可配置验证任务（测试、构建、静态检查）：当执行者交棒给审查/规划角色时代码有变更时，启用的任务会与只读审查**并行**自动执行，不占用 Agent 回合，不增加审查延迟；结果按工作区版本持久化，并以系统消息汇总回 Thread，不消耗模型回合。

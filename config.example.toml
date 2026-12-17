@@ -86,9 +86,16 @@ turn_budget = 0                         # 0 uses global default
 # base_url = "https://generativelanguage.googleapis.com"
 
 # Optional: MCP (Model Context Protocol) tool servers for direct API runtimes (openai/anthropic/gemini).
-# Connected on demand per turn and closed when the turn finishes.
+# Connections and tool discovery are pooled and reused across turns; set
+# idle_timeout_sec = -1 to restore per-turn connect/close, or no_reuse = true
+# on a server whose session state must not be shared.
 # Tools are exposed as mcp_<server>_<tool>; empty tools whitelist allows all tools.
 # readonly_tools are allowed in plan mode and skip approval; all other MCP tools require approval in every mode (including auto).
+#
+# [mcp]
+# connect_parallelism = 4   # max concurrent server connects per turn (<=0 = default 4)
+# idle_timeout_sec = 300    # pooled connection idle TTL; <=0 = default, negative disables reuse
+# max_connections = 32      # pooled connection cap (<=0 = default)
 #
 # [[mcp.servers]]
 # name = "filesystem"
@@ -104,3 +111,4 @@ turn_budget = 0                         # 0 uses global default
 # transport = "http"
 # url = "https://mcp.internal.example.com/mcp"
 # headers_env = { "Authorization" = "MCP_INTERNAL_TOKEN" }
+# no_reuse = true           # optional: fresh connection per turn for stateful servers

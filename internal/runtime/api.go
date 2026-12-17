@@ -127,6 +127,20 @@ type APIRuntimeOptions struct {
 	MCPServers        []config.MCPServer
 	MCPConnectTimeout time.Duration
 	MCPCallTimeout    time.Duration
+	// MCPConnectParallelism bounds concurrent server connects during tool
+	// preparation (<=0 → default 4).
+	MCPConnectParallelism int
+	// MCPIdleTimeout is the pooled-connection idle TTL: 0 → default 5m;
+	// negative disables connection reuse entirely (legacy per-turn
+	// connect/close). Ignored when MCPPool is set.
+	MCPIdleTimeout time.Duration
+	// MCPMaxConnections caps pooled connections (<=0 → default 32).
+	// Ignored when MCPPool is set.
+	MCPMaxConnections int
+	// MCPPool optionally shares one connection pool across runtimes (e.g. the
+	// openai/anthropic/gemini API runtimes). When nil and pooling is enabled, a
+	// private pool is created. The pool owner is responsible for Close.
+	MCPPool *MCPPool
 }
 
 type apiToolCall struct {
@@ -173,16 +187,47 @@ type APIRuntime struct {
 
 	mu       sync.Mutex
 	sessions map[string]*apiSession
+
+	mcpPool     *MCPPool
+	ownsMCPPool bool
 }
 
 func NewAPIRuntime(opts APIRuntimeOptions) *APIRuntime {
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{Timeout: 3 * time.Minute}
 	}
-	return &APIRuntime{
+	r := &APIRuntime{
 		opts:     opts,
 		sessions: make(map[string]*apiSession),
 	}
+	if opts.MCPPool != nil {
+		r.mcpPool = opts.MCPPool
+	} else if opts.MCPIdleTimeout >= 0 {
+		r.mcpPool = NewMCPPool(MCPPoolOptions{
+			ConnectTimeout: r.mcpConnectTimeout(),
+			IdleTimeout:    opts.MCPIdleTimeout,
+			MaxConnections: opts.MCPMaxConnections,
+		})
+		r.ownsMCPPool = true
+	}
+	return r
+}
+
+// Shutdown drains MCP connections owned by this runtime. Shared pools passed
+// via APIRuntimeOptions.MCPPool are closed by their owner instead.
+func (r *APIRuntime) Shutdown() {
+	if r.ownsMCPPool && r.mcpPool != nil {
+		r.mcpPool.Close()
+	}
+}
+
+// MCPStats returns pool counters (cold connects, reuse hits, init latency)
+// for observability; zero-valued when pooling is disabled.
+func (r *APIRuntime) MCPStats() MCPPoolStats {
+	if r.mcpPool == nil {
+		return MCPPoolStats{}
+	}
+	return r.mcpPool.Stats()
 }
 
 func (r *APIRuntime) approvalTimeout() time.Duration {

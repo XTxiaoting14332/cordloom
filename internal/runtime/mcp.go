@@ -3,7 +3,10 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -31,11 +35,18 @@ const (
 	defaultMCPCallTimeout   = 2 * time.Minute
 )
 
-// mcpServerSession is one live MCP client session for the duration of a turn.
+// mcpServerSession is one live MCP client session. For pooled connections it
+// carries the discovered tool list and a lease release callback; for per-turn
+// (no_reuse / pooling disabled) connections release is nil and the caller
+// owns the session for the turn's lifetime.
 type mcpServerSession struct {
 	cfg     config.MCPServer
 	session *mcp.ClientSession
 	stderr  *lockedBuffer
+	tools   []*mcp.Tool
+	release func()
+	pool    *MCPPool
+	entry   *mcpPoolEntry
 }
 
 // mcpToolBinding maps an exposed provider-facing tool name back to the
@@ -62,7 +73,11 @@ func (s *mcpTurnState) close() {
 		return
 	}
 	for _, c := range s.conns {
-		_ = c.session.Close()
+		if c.release != nil {
+			c.release()
+		} else {
+			_ = c.session.Close()
+		}
 	}
 }
 
@@ -104,10 +119,46 @@ func (r *APIRuntime) mcpCallTimeout() time.Duration {
 	return defaultMCPCallTimeout
 }
 
-// prepareMCPTools connects every configured server, discovers tools, and builds
-// the provider-facing tool defs for the given mode. Per-server failures are
+func (r *APIRuntime) mcpConnectParallelism() int {
+	if r.opts.MCPConnectParallelism > 0 {
+		return r.opts.MCPConnectParallelism
+	}
+	return defaultMCPConnectParallelism
+}
+
+// acquireMCPServer returns a session plus the discovered tool list for one
+// configured server. Pooled servers share a cached connection and tool
+// discovery across turns; no_reuse servers (or runtimes with pooling disabled)
+// keep the legacy per-turn connect/close lifecycle.
+func (r *APIRuntime) acquireMCPServer(ctx context.Context, cfg config.MCPServer) mcpAcquireResult {
+	if r.mcpPool != nil && !cfg.NoReuse {
+		sess, err := r.mcpPool.acquire(ctx, cfg)
+		if err != nil {
+			return mcpAcquireResult{err: err}
+		}
+		return mcpAcquireResult{sess: sess, tools: sess.tools}
+	}
+	sess, tools, err := r.connectMCPServer(ctx, cfg)
+	if err != nil {
+		return mcpAcquireResult{err: err}
+	}
+	sess.tools = tools
+	return mcpAcquireResult{sess: sess, tools: tools}
+}
+
+// mcpAcquireResult is the per-server outcome of the parallel acquire phase.
+type mcpAcquireResult struct {
+	sess  *mcpServerSession
+	tools []*mcp.Tool
+	err   error
+}
+
+// prepareMCPTools acquires every configured server — in parallel, bounded by
+// MCPConnectParallelism — then discovers/caches tools and builds the
+// provider-facing tool defs for the given mode. Per-server failures are
 // reported as notice events and never abort the turn: healthy servers and the
-// built-in tools remain usable.
+// built-in tools remain usable. Candidate filtering, name assignment, and
+// notice ordering follow config order regardless of connect completion order.
 func (r *APIRuntime) prepareMCPTools(ctx context.Context, mode string, onEvent func(Event)) *mcpTurnState {
 	if len(r.opts.MCPServers) == 0 {
 		return nil
@@ -117,17 +168,40 @@ func (r *APIRuntime) prepareMCPTools(ctx context.Context, mode string, onEvent f
 		hidden: make(map[string]string),
 	}
 
+	// Phase 1: connect/acquire in parallel. The semaphore bounds in-flight
+	// connects; results are collected per index so phase 2 stays deterministic.
+	results := make([]mcpAcquireResult, len(r.opts.MCPServers))
+	sem := make(chan struct{}, r.mcpConnectParallelism())
+	var wg sync.WaitGroup
+	for i := range r.opts.MCPServers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[i].err = ctx.Err()
+				return
+			}
+			results[i] = r.acquireMCPServer(ctx, r.opts.MCPServers[i])
+		}(i)
+	}
+	wg.Wait()
+
 	var candidates []mcpCandidate
 	for i := range r.opts.MCPServers {
 		cfg := r.opts.MCPServers[i]
-		sess, tools, err := r.connectMCPServer(ctx, cfg)
-		if err != nil {
+		res := results[i]
+		if res.err != nil {
 			if onEvent != nil {
-				onEvent(Event{Kind: "notice", Text: fmt.Sprintf("MCP server %q unavailable: %v", cfg.Name, err)})
+				onEvent(Event{Kind: "notice", Text: fmt.Sprintf("MCP server %q unavailable: %v", cfg.Name, res.err)})
 			}
 			continue
 		}
+		sess := res.sess
 		st.conns = append(st.conns, sess)
+		tools := res.tools
 
 		whitelist := make(map[string]bool, len(cfg.Tools))
 		for _, t := range cfg.Tools {
@@ -288,7 +362,13 @@ func normalizeToolSchema(raw any) map[string]any {
 	case nil:
 		m = map[string]any{}
 	case map[string]any:
-		m = v
+		// Copy the top level: pooled sessions share the discovered schema
+		// across concurrent turns, and the defaults written below must not
+		// race on the cached map.
+		m = make(map[string]any, len(v)+2)
+		for k, val := range v {
+			m[k] = val
+		}
 	case json.RawMessage:
 		_ = json.Unmarshal(v, &m)
 	case string:
@@ -582,13 +662,23 @@ func (r *APIRuntime) connectMCPServer(ctx context.Context, cfg config.MCPServer)
 		return nil, nil, err
 	}
 
+	tools, err := listAllTools(cctx, cs)
+	if err != nil {
+		_ = cs.Close()
+		return nil, nil, err
+	}
+	return &mcpServerSession{cfg: cfg, session: cs, stderr: stderr, tools: tools}, tools, nil
+}
+
+// listAllTools pages through tools/list until the cursor is exhausted or the
+// page bound is hit.
+func listAllTools(ctx context.Context, cs *mcp.ClientSession) ([]*mcp.Tool, error) {
 	var tools []*mcp.Tool
 	cursor := ""
 	for page := 0; page < maxMCPListPages; page++ {
-		res, err := cs.ListTools(cctx, &mcp.ListToolsParams{Cursor: cursor})
+		res, err := cs.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
 		if err != nil {
-			_ = cs.Close()
-			return nil, nil, fmt.Errorf("tools/list: %w", err)
+			return nil, fmt.Errorf("tools/list: %w", err)
 		}
 		tools = append(tools, res.Tools...)
 		if res.NextCursor == "" || len(res.Tools) == 0 {
@@ -596,7 +686,7 @@ func (r *APIRuntime) connectMCPServer(ctx context.Context, cfg config.MCPServer)
 		}
 		cursor = res.NextCursor
 	}
-	return &mcpServerSession{cfg: cfg, session: cs, stderr: stderr}, tools, nil
+	return tools, nil
 }
 
 // --- tool execution ---
@@ -637,6 +727,14 @@ func (r *APIRuntime) execMCPTool(ctx context.Context, agent store.Agent, thread 
 		Arguments: args,
 	})
 	if err != nil {
+		// A transport-level failure poisons the pooled connection: evict it so
+		// the next turn reconnects instead of reusing a dead session. Local
+		// turn cancellation does not indicate a dead server and must not evict
+		// shared state. The failed call is never retried — it may have produced
+		// side effects before the connection dropped.
+		if ctx.Err() == nil && b.sess.entry != nil && b.sess.pool != nil {
+			b.sess.pool.evictEntry(b.sess.entry)
+		}
 		return fmt.Sprintf("MCP %s/%s 调用失败: %v", b.server, b.tool, err), true
 	}
 	out := renderMCPToolResult(res)
@@ -761,4 +859,461 @@ func renderMCPToolResult(res *mcp.CallToolResult) string {
 		out = out[:maxMCPResultBytes] + "\n... [truncated]"
 	}
 	return out
+}
+
+// --- connection pool ---
+
+const (
+	defaultMCPPoolIdleTimeout    = 5 * time.Minute
+	defaultMCPPoolMaxConns       = 32
+	defaultMCPConnectParallelism = 4
+)
+
+var errMCPPoolClosed = errors.New("mcp pool closed")
+
+// MCPPoolOptions configures a shared MCP connection pool. ConnectTimeout
+// bounds each connect+discovery attempt; IdleTimeout is the idle TTL before a
+// pooled connection is closed (<=0 selects the default); MaxConnections caps
+// pooled entries (<=0 selects the default).
+type MCPPoolOptions struct {
+	ConnectTimeout time.Duration
+	IdleTimeout    time.Duration
+	MaxConnections int
+}
+
+// MCPPoolStats is a point-in-time snapshot of pool counters for observability:
+// cold connects vs reuse hits, average init latency, singleflight joins, and
+// eviction causes.
+type MCPPoolStats struct {
+	Connects      int64
+	ConnectErrors int64
+	ReuseHits     int64
+	WaitJoins     int64
+	InitCount     int64
+	InitNanos     int64
+	ListRefreshes int64
+	IdleEvictions int64
+	CapEvictions  int64
+	Entries       int
+}
+
+// mcpPoolEntry is one pooled connection plus its cached tool discovery.
+// users counts active turn leases; the entry is only idle-reaped at users==0.
+type mcpPoolEntry struct {
+	key        string
+	cfg        config.MCPServer
+	session    *mcp.ClientSession
+	stderr     *lockedBuffer
+	tools      []*mcp.Tool
+	toolsStale bool
+	users      int
+	lastUsed   time.Time
+	idleStop   *time.Timer
+	closed     bool
+	staleMu    sync.Mutex
+}
+
+// mcpInflight singleflights concurrent connects for the same key: waiters
+// share the connector's result instead of spawning duplicate sessions.
+type mcpInflight struct {
+	done  chan struct{}
+	entry *mcpPoolEntry
+	err   error
+}
+
+// MCPPool owns reusable MCP client sessions keyed by effective server config.
+// Connections are shared across turns, agents, and API-provider runtimes that
+// use the same pool; per-turn tool filtering (whitelist/readonly/mode) still
+// applies, so no agent- or session-specific state leaks through the pool.
+// Concurrent tools/call requests are multiplexed by the SDK session.
+type MCPPool struct {
+	opts MCPPoolOptions
+
+	mu       sync.Mutex
+	entries  map[string]*mcpPoolEntry
+	inflight map[string]*mcpInflight
+	closed   bool
+
+	connects      atomic.Int64
+	connectErrs   atomic.Int64
+	reuseHits     atomic.Int64
+	waitJoins     atomic.Int64
+	initCount     atomic.Int64
+	initNanos     atomic.Int64
+	listRefreshes atomic.Int64
+	idleEvictions atomic.Int64
+	capEvictions  atomic.Int64
+}
+
+func NewMCPPool(opts MCPPoolOptions) *MCPPool {
+	if opts.ConnectTimeout <= 0 {
+		opts.ConnectTimeout = defaultMCPConnectTimout
+	}
+	if opts.IdleTimeout <= 0 {
+		opts.IdleTimeout = defaultMCPPoolIdleTimeout
+	}
+	if opts.MaxConnections <= 0 {
+		opts.MaxConnections = defaultMCPPoolMaxConns
+	}
+	return &MCPPool{
+		opts:     opts,
+		entries:  make(map[string]*mcpPoolEntry),
+		inflight: make(map[string]*mcpInflight),
+	}
+}
+
+// mcpPoolKey fingerprints the connection-relevant config: transport, endpoint,
+// launch arguments, and resolved credentials. Whitelist/readonly settings are
+// deliberately excluded — they filter discovered tools per turn, they do not
+// change the connection. Resolved header/env values are hashed so credential
+// rotation produces a new key and invalidates the stale connection.
+func mcpPoolKey(cfg config.MCPServer) string {
+	h := sha256.New()
+	part := func(s string) {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
+	part("mcp-pool-v1")
+	part(cfg.Name)
+	part(cfg.Transport)
+	switch cfg.Transport {
+	case "stdio":
+		part(cfg.Command)
+		for _, a := range cfg.Args {
+			part(a)
+		}
+		for _, k := range sortedStringKeys(cfg.Env) {
+			part(k + "=" + cfg.Env[k])
+		}
+	case "http":
+		part(cfg.URL)
+		for _, hn := range sortedStringKeys(cfg.HeadersEnv) {
+			part(hn + "=" + os.Getenv(cfg.HeadersEnv[hn]))
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func sortedStringKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// acquire returns a session leased on the pooled connection for cfg, creating
+// and singleflight-connecting it on a miss. The caller releases the lease via
+// the returned session's release callback when its turn ends.
+func (p *MCPPool) acquire(ctx context.Context, cfg config.MCPServer) (*mcpServerSession, error) {
+	key := mcpPoolKey(cfg)
+	for {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, errMCPPoolClosed
+		}
+		if e := p.entries[key]; e != nil && !e.closed {
+			wasIdle := e.users == 0
+			e.users++
+			e.lastUsed = time.Now()
+			if wasIdle && e.idleStop != nil {
+				e.idleStop.Stop()
+				e.idleStop = nil
+			}
+			p.reuseHits.Add(1)
+			p.mu.Unlock()
+			if err := p.refreshToolsIfStale(ctx, e); err != nil {
+				return nil, err
+			}
+			return p.leaseSession(e), nil
+		}
+		if inf := p.inflight[key]; inf != nil {
+			p.waitJoins.Add(1)
+			p.mu.Unlock()
+			select {
+			case <-inf.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if inf.err != nil {
+				return nil, inf.err
+			}
+			continue
+		}
+		inf := &mcpInflight{done: make(chan struct{})}
+		p.inflight[key] = inf
+		p.mu.Unlock()
+
+		entry, err := p.connect(ctx, cfg, key)
+
+		var toClose []*mcpPoolEntry
+		p.mu.Lock()
+		if err == nil {
+			if p.closed {
+				err = errMCPPoolClosed
+			} else {
+				toClose = p.installLocked(entry)
+			}
+		}
+		// Always retire the inflight record: its result is delivered through
+		// inf.done, and a stale record would trap later acquires in a wait
+		// loop once the pooled entry is evicted.
+		delete(p.inflight, key)
+		inf.err = err
+		close(inf.done)
+		p.mu.Unlock()
+
+		for _, e := range toClose {
+			_ = e.session.Close()
+		}
+		if err != nil {
+			if entry != nil {
+				_ = entry.session.Close()
+			}
+			return nil, err
+		}
+		// The connector owns the first lease (users=1 from installLocked).
+		return p.leaseSession(entry), nil
+	}
+}
+
+// connect performs the MCP handshake and tool discovery for a fresh session.
+func (p *MCPPool) connect(ctx context.Context, cfg config.MCPServer, key string) (*mcpPoolEntry, error) {
+	tr, stderr, err := mcpTransportFor(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cctx, cancel := context.WithTimeout(ctx, p.opts.ConnectTimeout)
+	defer cancel()
+
+	client := mcp.NewClient(&mcp.Implementation{
+		Name:    "agent-channel",
+		Version: "1.0.0",
+	}, &mcp.ClientOptions{
+		// Servers that advertise tools.listChanged invalidate the cached
+		// discovery; the next acquire re-lists on the same connection.
+		ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {
+			p.mu.Lock()
+			if e := p.entries[key]; e != nil {
+				e.toolsStale = true
+			}
+			p.mu.Unlock()
+		},
+	})
+	start := time.Now()
+	cs, err := client.Connect(cctx, tr, nil)
+	if err != nil {
+		p.connectErrs.Add(1)
+		if stderr != nil && strings.TrimSpace(stderr.String()) != "" {
+			return nil, fmt.Errorf("%w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+		}
+		return nil, err
+	}
+	tools, err := listAllTools(cctx, cs)
+	if err != nil {
+		_ = cs.Close()
+		p.connectErrs.Add(1)
+		return nil, err
+	}
+	p.connects.Add(1)
+	p.initCount.Add(1)
+	p.initNanos.Add(time.Since(start).Nanoseconds())
+	return &mcpPoolEntry{
+		key:      key,
+		cfg:      cfg,
+		session:  cs,
+		stderr:   stderr,
+		tools:    tools,
+		lastUsed: time.Now(),
+	}, nil
+}
+
+// installLocked registers a fresh entry, evicting the oldest idle entries
+// until the pool is under its connection cap. Entries with active leases are
+// never evicted; the cap is only enforced against idle entries.
+func (p *MCPPool) installLocked(e *mcpPoolEntry) []*mcpPoolEntry {
+	var toClose []*mcpPoolEntry
+	for len(p.entries) >= p.opts.MaxConnections {
+		victim := p.oldestIdleLocked()
+		if victim == nil {
+			break
+		}
+		p.removeEntryLocked(victim)
+		toClose = append(toClose, victim)
+		p.capEvictions.Add(1)
+	}
+	e.users = 1
+	e.lastUsed = time.Now()
+	p.entries[e.key] = e
+	return toClose
+}
+
+func (p *MCPPool) oldestIdleLocked() *mcpPoolEntry {
+	var victim *mcpPoolEntry
+	for _, e := range p.entries {
+		if e.closed || e.users > 0 {
+			continue
+		}
+		if victim == nil || e.lastUsed.Before(victim.lastUsed) {
+			victim = e
+		}
+	}
+	return victim
+}
+
+// removeEntryLocked detaches e from the pool; the caller closes the session
+// outside the lock.
+func (p *MCPPool) removeEntryLocked(e *mcpPoolEntry) {
+	if e.closed {
+		return
+	}
+	e.closed = true
+	if e.idleStop != nil {
+		e.idleStop.Stop()
+		e.idleStop = nil
+	}
+	if p.entries[e.key] == e {
+		delete(p.entries, e.key)
+	}
+}
+
+// releaseEntry returns a turn lease. When the last lease drops, the idle
+// reaper is armed; a new acquire before it fires cancels the reaping.
+func (p *MCPPool) releaseEntry(e *mcpPoolEntry) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e.closed {
+		return
+	}
+	e.users--
+	if e.users < 0 {
+		e.users = 0
+	}
+	e.lastUsed = time.Now()
+	if e.users == 0 {
+		if e.idleStop != nil {
+			e.idleStop.Stop()
+		}
+		e.idleStop = time.AfterFunc(p.opts.IdleTimeout, func() {
+			p.evictIdle(e)
+		})
+	}
+}
+
+func (p *MCPPool) evictIdle(e *mcpPoolEntry) {
+	p.mu.Lock()
+	if e.closed || e.users > 0 {
+		p.mu.Unlock()
+		return
+	}
+	p.removeEntryLocked(e)
+	p.idleEvictions.Add(1)
+	p.mu.Unlock()
+	_ = e.session.Close()
+}
+
+// evictEntry drops a pooled connection after a transport-level failure so the
+// next acquire reconnects. In-flight leases on the entry observe the closed
+// session and surface tool errors; their release becomes a no-op.
+func (p *MCPPool) evictEntry(e *mcpPoolEntry) {
+	p.mu.Lock()
+	if e.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.removeEntryLocked(e)
+	p.mu.Unlock()
+	_ = e.session.Close()
+}
+
+// refreshToolsIfStale re-runs tool discovery on a live pooled session after
+// the server signalled tools/list_changed. A failed refresh evicts the entry:
+// the connection is presumed unhealthy and the next turn reconnects.
+func (p *MCPPool) refreshToolsIfStale(ctx context.Context, e *mcpPoolEntry) error {
+	p.mu.Lock()
+	stale := e.toolsStale
+	p.mu.Unlock()
+	if !stale {
+		return nil
+	}
+
+	e.staleMu.Lock()
+	defer e.staleMu.Unlock()
+	p.mu.Lock()
+	stale = e.toolsStale
+	p.mu.Unlock()
+	if !stale {
+		return nil
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, p.opts.ConnectTimeout)
+	defer cancel()
+	tools, err := listAllTools(cctx, e.session)
+	if err != nil {
+		p.evictEntry(e)
+		return err
+	}
+	p.mu.Lock()
+	e.tools = tools
+	e.toolsStale = false
+	p.mu.Unlock()
+	p.listRefreshes.Add(1)
+	return nil
+}
+
+func (p *MCPPool) leaseSession(e *mcpPoolEntry) *mcpServerSession {
+	p.mu.Lock()
+	tools := e.tools
+	p.mu.Unlock()
+	return &mcpServerSession{
+		cfg:     e.cfg,
+		session: e.session,
+		stderr:  e.stderr,
+		tools:   tools,
+		release: func() { p.releaseEntry(e) },
+		pool:    p,
+		entry:   e,
+	}
+}
+
+// Close drains the pool: in-flight connects abort on their caller context,
+// pooled sessions are closed (reaping stdio children), and later acquires
+// fail. Safe to call multiple times.
+func (p *MCPPool) Close() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	entries := make([]*mcpPoolEntry, 0, len(p.entries))
+	for _, e := range p.entries {
+		p.removeEntryLocked(e)
+		entries = append(entries, e)
+	}
+	p.mu.Unlock()
+	for _, e := range entries {
+		_ = e.session.Close()
+	}
+}
+
+// Stats returns a snapshot of pool counters for observability and tests.
+func (p *MCPPool) Stats() MCPPoolStats {
+	p.mu.Lock()
+	n := len(p.entries)
+	p.mu.Unlock()
+	return MCPPoolStats{
+		Connects:      p.connects.Load(),
+		ConnectErrors: p.connectErrs.Load(),
+		ReuseHits:     p.reuseHits.Load(),
+		WaitJoins:     p.waitJoins.Load(),
+		InitCount:     p.initCount.Load(),
+		InitNanos:     p.initNanos.Load(),
+		ListRefreshes: p.listRefreshes.Load(),
+		IdleEvictions: p.idleEvictions.Load(),
+		CapEvictions:  p.capEvictions.Load(),
+		Entries:       n,
+	}
 }

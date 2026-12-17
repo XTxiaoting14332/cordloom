@@ -176,6 +176,26 @@ Workers automatically report installed CLI runtimes to the Hub. Remote nodes can
 | `accept-edits` | Permits file edits within the workspace; shell and other sensitive operations require approval (`pi` maps to `--tools read,write,edit,grep,find,ls`). |
 | `auto` | Runtime actions execute without per-step approval (`pi` uses its default toolset). Non-readonly MCP tools still require approval in all modes. |
 
+## MCP Tool Servers (direct API runtimes)
+
+`openai`/`anthropic`/`gemini` agents can mount MCP servers declared in `config.toml` (`[mcp.servers]`, `stdio` or Streamable HTTP). Connections and tool discovery are pooled and reused across turns; servers connect in parallel (bounded by `connect_parallelism`) and a single server's failure never blocks the others.
+
+```toml
+[mcp]
+connect_parallelism = 4   # max concurrent connects per turn
+idle_timeout_sec = 300    # pooled connection idle TTL; negative disables reuse
+max_connections = 32      # pooled connection cap
+
+[[mcp.servers]]
+name = "filesystem"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/var/lib/cordloom/workspaces"]
+# no_reuse = true        # opt out of pooling for stateful servers
+```
+
+Pool semantics: entries are keyed by effective connection config (endpoint, args, resolved credentials — rotation invalidates), idle connections are reclaimed after `idle_timeout_sec`, capacity evicts the oldest idle entry, `tools/list_changed` refreshes discovery on the live connection, and a transport failure evicts the entry so the next turn reconnects (the failed call is never retried). Turn cancellation does not kill pooled connections; daemon shutdown drains the pool.
+
 ## Automated Verification (Workflow Runner)
 
 Channels can define verification tasks — tests, builds, static checks — that run automatically and in parallel with the reviewer turn whenever an executor hands off code changes. Tasks never occupy an agent execution slot, so review latency is unchanged; results are persisted per workspace version and summarized back to the thread without spending model turns.

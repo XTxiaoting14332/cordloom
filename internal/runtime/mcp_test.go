@@ -307,7 +307,9 @@ func TestAPIRuntimeMCPStdioOpenAIToolLoop(t *testing.T) {
 		t.Fatalf("expected original tool name ping, got %v", params["name"])
 	}
 
-	// Subprocess must be reaped after the turn.
+	// The pooled subprocess stays alive for reuse after the turn; Shutdown
+	// drains the pool and reaps it.
+	rt.Shutdown()
 	if data, err := os.ReadFile(pidfile); err == nil {
 		var pid int
 		if _, err := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &pid); err == nil && pid > 0 {
@@ -981,7 +983,7 @@ func TestAPIRuntimeMCPServerFailureIsolation(t *testing.T) {
 	}
 }
 
-func TestAPIRuntimeMCPCancelReapsSubprocess(t *testing.T) {
+func TestAPIRuntimeMCPCancelKeepsPooledSession(t *testing.T) {
 	ctx := context.Background()
 	ws := t.TempDir()
 	pidfile := filepath.Join(t.TempDir(), "pid")
@@ -1043,7 +1045,12 @@ func TestAPIRuntimeMCPCancelReapsSubprocess(t *testing.T) {
 		t.Fatal("RunTurn did not return after cancel")
 	}
 
-	// The stdio subprocess must be reaped (SIGTERM/SIGKILL via session close).
+	// Turn cancel must not kill the pooled connection: it is shared state, not
+	// turn-owned. Shutdown drains the pool and reaps the subprocess.
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("mcp subprocess pid %d died on turn cancel; pooled session should survive", pid)
+	}
+	rt.Shutdown()
 	deadline = time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if err := syscall.Kill(pid, 0); err != nil {
@@ -1051,7 +1058,7 @@ func TestAPIRuntimeMCPCancelReapsSubprocess(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatalf("mcp subprocess pid %d still alive after cancel+close", pid)
+	t.Fatalf("mcp subprocess pid %d still alive after shutdown", pid)
 }
 
 func TestAPIRuntimeGeminiMCPSchemaSanitize(t *testing.T) {

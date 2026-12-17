@@ -208,6 +208,21 @@ func runWithArgs(args []string) int {
 		})
 	}
 
+	// Shared MCP connection pool for the direct API runtimes: connections and
+	// tool discovery are reused across turns/providers, bounded by config.
+	// idle_timeout_sec < 0 disables pooling (legacy per-turn connect/close).
+	var mcpPool *runtime.MCPPool
+	mcpIdleTimeout := time.Duration(0)
+	if cfg.MCP.IdleTimeoutSec >= 0 {
+		mcpPool = runtime.NewMCPPool(runtime.MCPPoolOptions{
+			ConnectTimeout: 30 * time.Second,
+			IdleTimeout:    time.Duration(cfg.MCP.IdleTimeoutSec) * time.Second,
+			MaxConnections: cfg.MCP.MaxConnections,
+		})
+	} else {
+		mcpIdleTimeout = -1
+	}
+
 	runtimes := map[string]runtime.Runtime{
 		"acp":       acpRT,
 		"codex":     codexRT,
@@ -216,9 +231,9 @@ func runWithArgs(args []string) int {
 		"opencode":  opencodeRT,
 		"kimi":      kimiRT,
 		"pi":        piRT,
-		"openai":    runtime.NewAPIRuntime(runtime.APIRuntimeOptions{Provider: "openai", ConfigFn: providerConfigFn, Coordinator: coord, ApprovalTimeout: approvalTimeoutFn, MCPServers: cfg.MCP.Servers}),
-		"anthropic": runtime.NewAPIRuntime(runtime.APIRuntimeOptions{Provider: "anthropic", ConfigFn: providerConfigFn, Coordinator: coord, ApprovalTimeout: approvalTimeoutFn, MCPServers: cfg.MCP.Servers}),
-		"gemini":    runtime.NewAPIRuntime(runtime.APIRuntimeOptions{Provider: "gemini", ConfigFn: providerConfigFn, Coordinator: coord, ApprovalTimeout: approvalTimeoutFn, MCPServers: cfg.MCP.Servers}),
+		"openai":    runtime.NewAPIRuntime(runtime.APIRuntimeOptions{Provider: "openai", ConfigFn: providerConfigFn, Coordinator: coord, ApprovalTimeout: approvalTimeoutFn, MCPServers: cfg.MCP.Servers, MCPConnectParallelism: cfg.MCP.ConnectParallelism, MCPIdleTimeout: mcpIdleTimeout, MCPMaxConnections: cfg.MCP.MaxConnections, MCPPool: mcpPool}),
+		"anthropic": runtime.NewAPIRuntime(runtime.APIRuntimeOptions{Provider: "anthropic", ConfigFn: providerConfigFn, Coordinator: coord, ApprovalTimeout: approvalTimeoutFn, MCPServers: cfg.MCP.Servers, MCPConnectParallelism: cfg.MCP.ConnectParallelism, MCPIdleTimeout: mcpIdleTimeout, MCPMaxConnections: cfg.MCP.MaxConnections, MCPPool: mcpPool}),
+		"gemini":    runtime.NewAPIRuntime(runtime.APIRuntimeOptions{Provider: "gemini", ConfigFn: providerConfigFn, Coordinator: coord, ApprovalTimeout: approvalTimeoutFn, MCPServers: cfg.MCP.Servers, MCPConnectParallelism: cfg.MCP.ConnectParallelism, MCPIdleTimeout: mcpIdleTimeout, MCPMaxConnections: cfg.MCP.MaxConnections, MCPPool: mcpPool}),
 		"mock":      mockRT,
 	}
 
@@ -342,6 +357,9 @@ func runWithArgs(args []string) int {
 	opencodeRT.Shutdown()
 	kimiRT.Shutdown()
 	piRT.Shutdown()
+	if mcpPool != nil {
+		mcpPool.Close()
+	}
 	if err := webSrv.Shutdown(shutCtx); err != nil {
 		logger.Warn("webui shutdown failed", "component", "webui", "err", err)
 	}

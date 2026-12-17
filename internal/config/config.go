@@ -75,6 +75,16 @@ type ProvidersConfig struct {
 // MCPConfig declares MCP servers exposed as tools to direct API runtimes.
 type MCPConfig struct {
 	Servers []MCPServer `toml:"servers"`
+	// ConnectParallelism bounds how many servers connect concurrently during
+	// per-turn tool preparation. Values <= 0 use the default (4).
+	ConnectParallelism int `toml:"connect_parallelism"`
+	// IdleTimeoutSec controls pooled MCP connection reuse: an idle pooled
+	// connection is closed after this many seconds without an active turn.
+	// 0 uses the default (300); a negative value disables pooling entirely
+	// (legacy per-turn connect/close).
+	IdleTimeoutSec int `toml:"idle_timeout_sec"`
+	// MaxConnections caps pooled MCP connections. Values <= 0 use the default (32).
+	MaxConnections int `toml:"max_connections"`
 }
 
 // MCPServer describes one MCP server reachable over stdio or Streamable HTTP.
@@ -91,6 +101,9 @@ type MCPServer struct {
 	HeadersEnv    map[string]string `toml:"headers_env"`
 	Tools         []string          `toml:"tools"`          // whitelist; empty = all tools
 	ReadonlyTools []string          `toml:"readonly_tools"` // admin-marked read-only tools
+	// NoReuse opts the server out of connection pooling: every turn gets a
+	// fresh connection, for stateful servers that must not share a session.
+	NoReuse bool `toml:"no_reuse"`
 }
 
 // DiscordConfig holds Discord bot credentials and human owner ID.
