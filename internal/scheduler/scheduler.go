@@ -357,7 +357,7 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 		stopped := s.StopThread(ctx, threadID)
 		if m := s.getMessenger(); m != nil {
 			if stopped {
-				_ = m.SendSystemMessage(ctx, th, "已触发 `!stop`，正在终止当前回合及子进程组。")
+				_ = m.SendSystemMessage(ctx, th, "已触发 `!stop`，正在终止当前回合、后台验证任务及子进程组。")
 			} else {
 				_ = m.SendSystemMessage(ctx, th, "当前没有运行中或排队中的回合。")
 			}
@@ -635,27 +635,43 @@ func (s *Scheduler) ResolveUnknownThread(ctx context.Context, threadID string) e
 	return nil
 }
 
-// StopThread cancels any active/queued/waiting turn for the given thread.
+// StopThread cancels any active/queued/waiting turn for the given thread,
+// plus any in-flight automated verification runs — those run independently
+// of agent turns, so a thread with only verification active is still
+// stoppable.
 func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 	s.mu.Lock()
 	tc, ok := s.threads[threadID]
-	if !ok || !tc.running {
-		s.mu.Unlock()
-		return false
+	running := ok && tc.running
+	var cancel context.CancelFunc
+	var rt runtime.Runtime
+	var sid string
+	if running {
+		cancel = tc.cancel
+		rt = tc.activeRuntime
+		sid = tc.activeSessionID
 	}
-	cancel := tc.cancel
-	rt := tc.activeRuntime
-	sid := tc.activeSessionID
 	s.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
-	}
-	if rt != nil && sid != "" {
-		_ = rt.Cancel(sid)
-	}
+	// Verification runs are independent of the agent turn loop: always
+	// attempt cancellation so background checks stop even when no turn is
+	// running (and their local/remote commands are killed via run contexts).
+	verifyActive := false
 	if s.workflow != nil {
+		verifyActive = len(s.workflow.ActiveRunIDs(context.Background(), threadID)) > 0
 		s.workflow.CancelThread(context.Background(), threadID)
+	}
+
+	if !running && !verifyActive {
+		return false
+	}
+	if running {
+		if cancel != nil {
+			cancel()
+		}
+		if rt != nil && sid != "" {
+			_ = rt.Cancel(sid)
+		}
 	}
 	// Never downgrade an 'outcome_unknown' guard to 'stopped': the remote turn
 	// may still have executed, so the thread must keep waiting for !retry/!confirm.
@@ -1367,8 +1383,29 @@ func (s *Scheduler) executeSingleTurn(
 
 	switch act.Action {
 	case "report":
+		// Final acceptance is gated on required automated verification for
+		// the current workspace version — the same rule that guards push.
+		// While checks are pending, failed, or the version is unknown the
+		// thread and batch must not be marked done; progress is still
+		// recorded and the reason is surfaced without blocking the slot.
+		if s.workflow != nil {
+			if passed, detail := s.workflow.RequiredGate(ctx, th, ch); !passed {
+				pb := act.Batch
+				if pb != nil {
+					cp := *pb
+					cp.Status = ""
+					pb = &cp
+				}
+				s.applyActionBatch(ctx, th, ch, pb, "")
+				_ = s.store.UpdateThreadStatus(ctx, th.ID, "open")
+				if m := s.getMessenger(); m != nil {
+					_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("已收到完成报告，但暂不标记 Thread/批次完成：%s。验证通过后可再次报告完成。", detail))
+				}
+				return turnOutcome{stop: true}
+			}
+		}
 		_ = s.store.UpdateThreadStatus(ctx, th.ID, "done")
-		s.applyActionBatch(ctx, th, act.Batch, "")
+		s.applyActionBatch(ctx, th, ch, act.Batch, "")
 		s.handleGitReportPush(ctx, th, ch, runID, cleanText)
 		return turnOutcome{stop: true}
 
@@ -1381,7 +1418,7 @@ func (s *Scheduler) executeSingleTurn(
 		return turnOutcome{stop: true}
 
 	case "continue":
-		s.applyActionBatch(ctx, th, act.Batch, "")
+		s.applyActionBatch(ctx, th, ch, act.Batch, "")
 		return s.routeSelfTurn(ctx, tc, th, ch, agent, routableAgents)
 
 	case "handoff":
@@ -1393,7 +1430,7 @@ func (s *Scheduler) executeSingleTurn(
 			if act.Batch != nil {
 				pb := *act.Batch
 				pb.Status = ""
-				s.applyActionBatch(ctx, th, &pb, "")
+				s.applyActionBatch(ctx, th, ch, &pb, "")
 			}
 			reason := "不存在或未启用"
 			if unavailable := findAgentByName(act.To, enabledAgents); unavailable.ID != "" {
@@ -1408,10 +1445,10 @@ func (s *Scheduler) executeSingleTurn(
 			return turnOutcome{stop: true}
 		}
 		if target.ID == agent.ID {
-			s.applyActionBatch(ctx, th, act.Batch, "")
+			s.applyActionBatch(ctx, th, ch, act.Batch, "")
 			return s.routeSelfTurn(ctx, tc, th, ch, agent, routableAgents)
 		}
-		s.applyActionBatch(ctx, th, act.Batch, target.ID)
+		s.applyActionBatch(ctx, th, ch, act.Batch, target.ID)
 		s.mu.Lock()
 		tc.consecutiveAgentID = target.ID
 		tc.consecutiveCount = 1
@@ -1426,7 +1463,18 @@ func (s *Scheduler) executeSingleTurn(
 		var verifyNote string
 		if s.workflow != nil {
 			if agent.Mode != "plan" && target.Mode == "plan" {
-				if res := s.workflow.Trigger(ctx, th, ch, runID, "handoff"); res.Started+res.Reused > 0 {
+				res := s.workflow.Trigger(ctx, th, ch, runID, "handoff")
+				switch {
+				case res.Failed != "":
+					// Probe/infrastructure failures are user-visible: an old
+					// worker or offline node must never silently skip checks.
+					s.logger.Warn("workflow verification failed to start",
+						"component", "scheduler", "thread_id", th.ID,
+						"err", logging.Redact(res.Failed))
+					if m := s.getMessenger(); m != nil {
+						_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 自动化验证未能启动：%s", res.Failed))
+					}
+				case res.Started+res.Reused > 0:
 					s.logger.Info("workflow verification triggered",
 						"component", "scheduler", "thread_id", th.ID, "node_id", th.NodeID,
 						"started", res.Started, "reused", res.Reused)
@@ -1454,7 +1502,9 @@ func (s *Scheduler) executeSingleTurn(
 // ownerAgentID non-empty enables batch creation (handoff target becomes the
 // batch owner); report passes "" so only progress/status apply to the active
 // batch. A new active batch atomically cancels prior ones in the store.
-func (s *Scheduler) applyActionBatch(ctx context.Context, th store.Thread, b *prompt.ActionBatch, ownerAgentID string) {
+// A batch may only reach status "done" after required automated verification
+// passes on the current workspace version; "cancelled" is always allowed.
+func (s *Scheduler) applyActionBatch(ctx context.Context, th store.Thread, ch store.Channel, b *prompt.ActionBatch, ownerAgentID string) {
 	if b == nil {
 		return
 	}
@@ -1462,6 +1512,14 @@ func (s *Scheduler) applyActionBatch(ctx context.Context, th store.Thread, b *pr
 	progress := strings.TrimSpace(b.Progress)
 	status := strings.ToLower(strings.TrimSpace(b.Status))
 	wantsStatus := status == "done" || status == "cancelled"
+	if wantsStatus && status == "done" && s.workflow != nil {
+		if passed, detail := s.workflow.RequiredGate(ctx, th, ch); !passed {
+			wantsStatus = false
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("批次未标记完成：%s。验证通过后可再次报告完成。", detail))
+			}
+		}
+	}
 	if goal == "" && progress == "" && !wantsStatus {
 		return
 	}

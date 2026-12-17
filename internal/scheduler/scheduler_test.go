@@ -3009,10 +3009,11 @@ func TestWorkflowDisabledByDefault(t *testing.T) {
 	}
 }
 
-// TestWorkflowRequiredGateBlocksPush proves a failing required verification
-// blocks auto-push while preserving the human decision path: the report still
-// completes and a clear skip message is posted instead of pushing.
-func TestWorkflowRequiredGateBlocksPush(t *testing.T) {
+// TestWorkflowRequiredGateBlocksCompletion proves required verification
+// gates final acceptance, not just push: while the required check is
+// failed the report must not mark the thread/batch done, the reason is
+// surfaced, and no push is attempted. The human keeps the final decision.
+func TestWorkflowRequiredGateBlocksCompletion(t *testing.T) {
 	ctx := context.Background()
 	repo := t.TempDir()
 	for _, c := range [][]string{
@@ -3108,14 +3109,200 @@ func TestWorkflowRequiredGateBlocksPush(t *testing.T) {
 		t.Fatalf("expected 1 failed workflow run, got %+v", runs)
 	}
 
-	deadline = time.Now().Add(3 * time.Second)
-	for !fm.hasSystem("已跳过分支") && time.Now().Before(deadline) {
+	// The planner's report hits the required-verification gate: the thread
+	// and batch must not be marked done and the reason must be surfaced.
+	deadline = time.Now().Add(5 * time.Second)
+	for !fm.hasSystem("暂不标记") && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !fm.hasSystem("已跳过分支") {
-		t.Fatal("expected push to be skipped by required-verification gate")
+	if !fm.hasSystem("暂不标记") {
+		t.Fatal("expected completion to be blocked by required-verification gate")
 	}
-	if fm.hasSystem("推送分支") || fm.hasSystem("已推送至远端") {
+	th, err := st.GetThread(ctx, "th-wfgate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status == "done" {
+		t.Fatal("thread marked done despite failed required verification")
+	}
+	if fm.hasSystem("已推送至远端") || fm.hasSystem("推送分支") {
 		t.Fatal("push was attempted despite failed required verification")
 	}
+}
+
+// wfChainHandler returns executor→reviewer→planner replies; batchJSON is
+// embedded in the executor handoff (batch goal) and planner report (status).
+func wfChainHandler(t *testing.T, plannerAction string) runtime.MockHandler {
+	return func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		switch agent.ID {
+		case "executor":
+			return "实现完毕。\n```action\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"请检查\",\"batch\":{\"goal\":\"实现功能\",\"scope\":\"th\",\"acceptance\":\"测试通过\"}}\n```", nil
+		case "reviewer":
+			return "审查通过。\n```action\n{\"action\":\"handoff\",\"to\":\"规划者\",\"summary\":\"通过\"}\n```", nil
+		default:
+			return plannerAction, nil
+		}
+	}
+}
+
+func createWorktreeThread(t *testing.T, st *store.Store, id string) {
+	t.Helper()
+	if err := st.CreateThread(context.Background(), store.Thread{
+		ID:              id,
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-" + id,
+		Title:           "wf gate",
+		WorkspacePath:   t.TempDir(),
+		WorkspaceType:   "worktree",
+		BaseRef:         "main",
+		Status:          "open",
+		TurnBudget:      12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestWorkflowGateBlocksDoneWhileVerificationRunning proves an in-flight
+// required check blocks final acceptance: the report cannot mark the thread
+// or batch done, progress is preserved, the reason is surfaced, and nothing
+// auto-retries — the human/agent must report again after verification.
+func TestWorkflowGateBlocksDoneWhileVerificationRunning(t *testing.T) {
+	ctx := context.Background()
+	runGate := make(chan struct{})
+	st, sched, fm, _ := setupSchedulerTest(t, wfChainHandler(t,
+		"已验收。\n```action\n{\"action\":\"report\",\"summary\":\"完成\",\"batch\":{\"status\":\"done\",\"progress\":\"全部完成\"}}\n```"))
+	createWorktreeThread(t, st, "th-wfrun")
+
+	setChannelVerifyTasks(t, st, func(ch *store.Channel) {
+		ch.VerifyTasks = []store.VerifyTask{
+			{Name: "tests", Command: "go test ./...", Enabled: true, Required: true, TimeoutSec: 30},
+		}
+	})
+	wfExec := &schedWfExec{
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			select {
+			case <-runGate:
+			case <-ctx.Done():
+				return workspace.CommandResult{}, ctx.Err()
+			}
+			return workspace.CommandResult{ExitCode: 0, DurationMs: 3}, nil
+		},
+	}
+	installFakeWorkflow(sched, st, wfExec)
+
+	if err := sched.HandleHumanMessage(ctx, "th-wfrun", "@执行者 实现功能", "m-wfrun"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-wfrun")
+
+	// The whole agent chain finished while verification is still running:
+	// neither thread nor batch may be marked done.
+	th, err := st.GetThread(ctx, "th-wfrun")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status == "done" {
+		t.Fatal("thread marked done while required verification still running")
+	}
+	batch, err := st.ActiveThreadBatch(ctx, "th-wfrun")
+	if err != nil {
+		t.Fatalf("expected an active batch from the executor handoff, got %v", err)
+	}
+	if batch.Status != "active" {
+		t.Fatalf("batch status = %q, want active", batch.Status)
+	}
+	if batch.Progress != "全部完成" {
+		t.Fatalf("batch progress lost: %q", batch.Progress)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !fm.hasSystem("暂不标记") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !fm.hasSystem("仍在执行中") && !fm.hasSystem("暂不标记") {
+		t.Fatal("expected gate-block feedback message")
+	}
+
+	// Verification completes successfully afterwards — but nothing
+	// auto-completes the thread: a fresh report is required (no retry loop).
+	close(runGate)
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, _ := st.ListWorkflowRuns(ctx, "th-wfrun", 10)
+		if len(runs) == 1 && runs[0].Status == "success" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	th, _ = st.GetThread(ctx, "th-wfrun")
+	if th.Status == "done" {
+		t.Fatal("thread auto-completed after verification finished — unexpected retry loop")
+	}
+}
+
+// TestStopThreadCancelsVerificationOnly proves !stop reaches background
+// verification even when no agent turn is running.
+func TestStopThreadCancelsVerificationOnly(t *testing.T) {
+	ctx := context.Background()
+	runGate := make(chan struct{})
+	started := make(chan struct{}, 1)
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		switch agent.ID {
+		case "executor":
+			return "实现完毕。\n```action\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"请检查\"}\n```", nil
+		case "reviewer":
+			return "审查通过。\n```action\n{\"action\":\"handoff\",\"to\":\"规划者\",\"summary\":\"通过\"}\n```", nil
+		default:
+			return "已验收。\n```action\n{\"action\":\"report\",\"summary\":\"完成\"}\n```", nil
+		}
+	})
+
+	// Non-required task: the report completes normally while the check
+	// is still blocked, leaving verification as the only active work.
+	setChannelVerifyTasks(t, st, func(ch *store.Channel) {
+		ch.VerifyTasks = []store.VerifyTask{
+			{Name: "tests", Command: "go test ./...", Enabled: true, TimeoutSec: 30},
+		}
+	})
+	wfExec := &schedWfExec{
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-runGate:
+			case <-ctx.Done():
+				return workspace.CommandResult{}, ctx.Err()
+			}
+			return workspace.CommandResult{ExitCode: 0, DurationMs: 3}, nil
+		},
+	}
+	installFakeWorkflow(sched, st, wfExec)
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 做事", "m-wfstop"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("verification did not start")
+	}
+
+	// No agent turn is running — only the blocked verification remains.
+	if !sched.StopThread(ctx, "th-1") {
+		t.Fatal("StopThread reported nothing to stop despite active verification")
+	}
+	close(runGate)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, _ := st.ListWorkflowRuns(ctx, "th-1", 10)
+		if len(runs) == 1 && runs[0].Status == "cancelled" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	runs, _ := st.ListWorkflowRuns(ctx, "th-1", 10)
+	t.Fatalf("expected verification run cancelled, got %+v", runs)
 }
