@@ -1,0 +1,411 @@
+package workflow
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"cordloom/internal/node"
+	"cordloom/internal/store"
+	"cordloom/internal/workspace"
+)
+
+type fakeExec struct {
+	mu         sync.Mutex
+	version    string
+	versionErr error
+	diff       workspace.DiffSummary
+	diffErr    error
+	runFn      func(ctx context.Context, cmd string) (workspace.CommandResult, error)
+	ran        []string
+}
+
+func (f *fakeExec) WorkspaceVersion(ctx context.Context, wsPath string) (string, error) {
+	return f.version, f.versionErr
+}
+
+func (f *fakeExec) CollectDiffSummary(ctx context.Context, wsPath, baseRef string) (workspace.DiffSummary, error) {
+	return f.diff, f.diffErr
+}
+
+func (f *fakeExec) RunCommand(ctx context.Context, wsPath, command string, timeoutSec int) (workspace.CommandResult, error) {
+	f.mu.Lock()
+	f.ran = append(f.ran, command)
+	f.mu.Unlock()
+	if f.runFn != nil {
+		return f.runFn(ctx, command)
+	}
+	return workspace.CommandResult{ExitCode: 0, DurationMs: 5}, nil
+}
+
+func (f *fakeExec) ranCommands() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.ran...)
+}
+
+func openWFStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+	return st
+}
+
+func wfFixture(t *testing.T, exec *fakeExec) (*Manager, *store.Store, store.Thread, store.Channel) {
+	t.Helper()
+	st := openWFStore(t)
+	m := New(st, func(nodeID string) (Executor, error) {
+		if exec == nil {
+			return nil, errors.New("no exec")
+		}
+		return exec, nil
+	}, nil)
+	t.Cleanup(func() { m.Shutdown(context.Background()) })
+	th := store.Thread{ID: "th-1", ChannelID: "ch-1", NodeID: "local", WorkspacePath: "/repo", BaseRef: "main", WorkspaceType: "worktree"}
+	ch := store.Channel{
+		ID: "ch-1", NodeID: "local",
+		VerifyTasks: []store.VerifyTask{
+			{Name: "tests", Command: "go test ./...", Enabled: true, Required: true},
+			{Name: "lint", Command: "go vet ./...", Enabled: true},
+			{Name: "off", Command: "false", Enabled: false},
+		},
+	}
+	return m, st, th, ch
+}
+
+func changedDiff() workspace.DiffSummary {
+	return workspace.DiffSummary{Dirty: true, DirtyStatus: " M a.go", Stat: " a.go | 2 +-", HeadSHA: "abc"}
+}
+
+func waitRuns(t *testing.T, st *store.Store, threadID string, n int) []store.WorkflowRun {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, err := st.ListWorkflowRuns(context.Background(), threadID, 50)
+		if err == nil {
+			terminal := 0
+			for _, r := range runs {
+				switch r.Status {
+				case "success", "failed", "timeout", "cancelled", "interrupted", "error":
+					terminal++
+				}
+			}
+			if terminal >= n {
+				return runs
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("workflow runs did not reach terminal state")
+	return nil
+}
+
+func TestTriggerRunsTasksParallelAndPersists(t *testing.T) {
+	gate := make(chan struct{})
+	exec := &fakeExec{
+		version: "tree:v1",
+		diff:    changedDiff(),
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			<-gate // both tasks must be in-flight before either finishes
+			return workspace.CommandResult{ExitCode: 0, DurationMs: 7, OutputTail: "ok"}, nil
+		},
+	}
+	m, st, th, ch := wfFixture(t, exec)
+
+	done := make(chan string, 1)
+	m.SetBatchDoneHandler(func(ctx context.Context, threadID, summary string) {
+		done <- summary
+	})
+
+	res := m.Trigger(context.Background(), th, ch, "run-1", "handoff")
+	if res.Started != 2 || res.Reused != 0 {
+		t.Fatalf("trigger = %+v, want 2 started", res)
+	}
+
+	// Both commands started while the gate is still closed → parallel.
+	deadline := time.Now().Add(3 * time.Second)
+	for len(exec.ranCommands()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := len(exec.ranCommands()); got != 2 {
+		t.Fatalf("expected 2 parallel runs, got %d", got)
+	}
+	for _, c := range exec.ranCommands() {
+		if c != "go test ./..." && c != "go vet ./..." {
+			t.Fatalf("unexpected command %q", c)
+		}
+	}
+
+	close(gate)
+	runs := waitRuns(t, st, th.ID, 2)
+	for _, r := range runs {
+		if r.Status != "success" {
+			t.Fatalf("run %s status = %s", r.TaskName, r.Status)
+		}
+		if r.WorkspaceVersion != "tree:v1" || r.NodeID != "local" || r.AgentRunID != "run-1" {
+			t.Fatalf("run fields = %+v", r)
+		}
+	}
+	select {
+	case summary := <-done:
+		if !strings.Contains(summary, "全部通过") {
+			t.Fatalf("batch summary = %q", summary)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("batch done callback not fired")
+	}
+}
+
+func TestTriggerDedupSameVersionReusesSuccess(t *testing.T) {
+	exec := &fakeExec{version: "tree:v1", diff: changedDiff()}
+	m, st, th, ch := wfFixture(t, exec)
+
+	if res := m.Trigger(context.Background(), th, ch, "run-1", "handoff"); res.Started != 2 {
+		t.Fatalf("first trigger = %+v", res)
+	}
+	waitRuns(t, st, th.ID, 2)
+
+	// Same version + same config → no new runs, all reused.
+	res := m.Trigger(context.Background(), th, ch, "run-2", "handoff")
+	if res.Started != 0 || res.Reused != 2 {
+		t.Fatalf("dedup trigger = %+v, want 2 reused 0 started", res)
+	}
+	if n := len(exec.ranCommands()); n != 2 {
+		t.Fatalf("commands re-executed: %d", n)
+	}
+}
+
+func TestTriggerNewVersionReruns(t *testing.T) {
+	exec := &fakeExec{version: "tree:v1", diff: changedDiff()}
+	m, st, th, ch := wfFixture(t, exec)
+	m.Trigger(context.Background(), th, ch, "run-1", "handoff")
+	waitRuns(t, st, th.ID, 2)
+
+	// Workspace changed → new version → fresh runs (stale success not reused).
+	exec.mu.Lock()
+	exec.version = "tree:v2"
+	exec.mu.Unlock()
+	res := m.Trigger(context.Background(), th, ch, "run-2", "handoff")
+	if res.Started != 2 || res.Reused != 0 {
+		t.Fatalf("new version trigger = %+v, want 2 started", res)
+	}
+	waitRuns(t, st, th.ID, 4)
+}
+
+func TestTriggerSkipsWithoutChangesOrTasks(t *testing.T) {
+	// No code changes → skip.
+	exec := &fakeExec{version: "tree:v1", diff: workspace.DiffSummary{HeadSHA: "abc"}}
+	m, _, th, ch := wfFixture(t, exec)
+	if res := m.Trigger(context.Background(), th, ch, "r", "handoff"); res.Skipped == "" {
+		t.Fatalf("expected skip, got %+v", res)
+	}
+
+	// No enabled tasks → skip.
+	exec2 := &fakeExec{version: "tree:v1", diff: changedDiff()}
+	m2, _, th2, ch2 := wfFixture(t, exec2)
+	ch2.VerifyTasks = nil
+	if res := m2.Trigger(context.Background(), th2, ch2, "r", "handoff"); res.Skipped == "" {
+		t.Fatalf("expected skip for empty tasks, got %+v", res)
+	}
+}
+
+func TestTriggerNodeOfflineSkips(t *testing.T) {
+	m, st, th, ch := wfFixture(t, nil) // getExec returns error
+	res := m.Trigger(context.Background(), th, ch, "r", "handoff")
+	if res.Skipped == "" || !strings.Contains(res.Skipped, "unavailable") {
+		t.Fatalf("expected node-unavailable skip, got %+v", res)
+	}
+	if runs, _ := st.ListWorkflowRuns(context.Background(), th.ID, 10); len(runs) != 0 {
+		t.Fatal("runs persisted despite node offline")
+	}
+}
+
+func TestTriggerInFlightDedup(t *testing.T) {
+	gate := make(chan struct{})
+	defer close(gate)
+	exec := &fakeExec{
+		version: "tree:v1",
+		diff:    changedDiff(),
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			<-gate
+			return workspace.CommandResult{ExitCode: 0}, nil
+		},
+	}
+	m, _, th, ch := wfFixture(t, exec)
+	m.Trigger(context.Background(), th, ch, "run-1", "handoff")
+
+	// Second trigger while runs are queued/running → skipped, no stacking.
+	res := m.Trigger(context.Background(), th, ch, "run-2", "handoff")
+	if res.Skipped != "verification already in flight" {
+		t.Fatalf("expected in-flight skip, got %+v", res)
+	}
+}
+
+func TestFailedTaskRecordedAndReruns(t *testing.T) {
+	exec := &fakeExec{
+		version: "tree:v1",
+		diff:    changedDiff(),
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			if strings.Contains(cmd, "go test") {
+				return workspace.CommandResult{ExitCode: 1, OutputTail: "FAIL: boom"}, nil
+			}
+			return workspace.CommandResult{ExitCode: 0}, nil
+		},
+	}
+	m, st, th, ch := wfFixture(t, exec)
+	m.Trigger(context.Background(), th, ch, "run-1", "handoff")
+	runs := waitRuns(t, st, th.ID, 2)
+
+	var failed bool
+	for _, r := range runs {
+		if r.TaskName == "tests" {
+			failed = r.Status == "failed" && r.ExitCode == 1 && strings.Contains(r.OutputTail, "boom")
+		}
+	}
+	if !failed {
+		t.Fatal("failed run not recorded correctly")
+	}
+
+	// Same version retrigger: failed task re-runs (success tasks reused).
+	res := m.Trigger(context.Background(), th, ch, "run-2", "handoff")
+	if res.Started != 1 || res.Reused != 1 {
+		t.Fatalf("partial rerun = %+v, want 1 started 1 reused", res)
+	}
+}
+
+func TestRequiredGate(t *testing.T) {
+	exec := &fakeExec{version: "tree:v1", diff: changedDiff()}
+	m, st, th, ch := wfFixture(t, exec)
+	ctx := context.Background()
+
+	// No runs yet → required gate blocks.
+	if ok, detail := m.RequiredGate(ctx, th, ch); ok || !strings.Contains(detail, "tests") {
+		t.Fatalf("gate = %v %q, want block on missing tests", ok, detail)
+	}
+
+	m.Trigger(ctx, th, ch, "run-1", "handoff")
+	waitRuns(t, st, th.ID, 2)
+	if ok, detail := m.RequiredGate(ctx, th, ch); !ok {
+		t.Fatalf("gate after success = %v %q", ok, detail)
+	}
+
+	// New version → stale success must not satisfy the gate.
+	exec.mu.Lock()
+	exec.version = "tree:v2"
+	exec.mu.Unlock()
+	if ok, _ := m.RequiredGate(ctx, th, ch); ok {
+		t.Fatal("gate passed on stale version success")
+	}
+}
+
+func TestCancelThread(t *testing.T) {
+	gate := make(chan struct{})
+	exec := &fakeExec{
+		version: "tree:v1",
+		diff:    changedDiff(),
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			select {
+			case <-gate:
+				return workspace.CommandResult{ExitCode: 0}, nil
+			case <-ctx.Done():
+				return workspace.CommandResult{}, ctx.Err()
+			}
+		},
+	}
+	m, st, th, ch := wfFixture(t, exec)
+	m.Trigger(context.Background(), th, ch, "run-1", "handoff")
+
+	// Wait until at least one run is in-flight, then cancel.
+	deadline := time.Now().Add(3 * time.Second)
+	for len(exec.ranCommands()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	m.CancelThread(context.Background(), th.ID)
+	close(gate)
+
+	runs := waitRuns(t, st, th.ID, 2)
+	for _, r := range runs {
+		if r.Status != "cancelled" {
+			t.Fatalf("run %s status = %s, want cancelled", r.TaskName, r.Status)
+		}
+	}
+}
+
+func TestNoteReflectsRunStatus(t *testing.T) {
+	exec := &fakeExec{version: "tree:v1", diff: changedDiff()}
+	m, st, th, ch := wfFixture(t, exec)
+	ctx := context.Background()
+
+	// Before any run: configuration notice.
+	note := m.Note(ctx, th, ch)
+	if !strings.Contains(note, "自动化验证") || !strings.Contains(note, "tests") {
+		t.Fatalf("note = %q", note)
+	}
+
+	m.Trigger(ctx, th, ch, "run-1", "handoff")
+	waitRuns(t, st, th.ID, 2)
+	note = m.Note(ctx, th, ch)
+	if !strings.Contains(note, "✅") || !strings.Contains(note, "tests") {
+		t.Fatalf("note after runs = %q", note)
+	}
+}
+
+func TestPerTaskConcurrencyBound(t *testing.T) {
+	// Channel bound = 1 → tasks serialize even though both are queued.
+	var inFlight, maxInFlight atomic.Int32
+	exec := &fakeExec{
+		version: "tree:v1",
+		diff:    changedDiff(),
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			n := inFlight.Add(1)
+			for {
+				old := maxInFlight.Load()
+				if n <= old || maxInFlight.CompareAndSwap(old, n) {
+					break
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+			inFlight.Add(-1)
+			return workspace.CommandResult{ExitCode: 0}, nil
+		},
+	}
+	m, st, th, ch := wfFixture(t, exec)
+	ch.VerifyMaxConcurrent = 1
+
+	m.Trigger(context.Background(), th, ch, "run-1", "handoff")
+	waitRuns(t, st, th.ID, 2)
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("max concurrent runs = %d, want 1 (channel bound)", got)
+	}
+	if got := len(exec.ranCommands()); got != 2 {
+		t.Fatalf("expected 2 total runs, got %d", got)
+	}
+}
+
+func TestOldWorkerUnsupportedError(t *testing.T) {
+	// Simulates a remote worker that does not implement workspace.exec:
+	// the error surfaces as a failed/interrupted run, not a hang.
+	exec := &fakeExec{
+		version: "tree:v1",
+		diff:    changedDiff(),
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			return workspace.CommandResult{}, &node.InFlightDisconnectError{NodeID: "w1", Method: "workspace.exec"}
+		},
+	}
+	m, st, th, ch := wfFixture(t, exec)
+	m.Trigger(context.Background(), th, ch, "run-1", "handoff")
+	runs := waitRuns(t, st, th.ID, 2)
+	for _, r := range runs {
+		if r.Status != "interrupted" {
+			t.Fatalf("run %s status = %s, want interrupted", r.TaskName, r.Status)
+		}
+	}
+}

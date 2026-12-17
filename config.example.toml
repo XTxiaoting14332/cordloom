@@ -49,6 +49,29 @@ auto_push_branch = false
 channel_prompt = ""
 turn_budget = 0                         # 0 uses global default
 
+# Optional: automated verification tasks (Workflow Runner). When an executor
+# hands off to a reviewer/planner, enabled tasks run in parallel on the
+# thread's bound node — they never occupy an agent turn. Commands come only
+# from this trusted config or the WebUI channel settings; agent output can
+# never inject commands. Disabled/empty by default.
+# verify_max_concurrent bounds how many tasks of one trigger run at once.
+#
+# [[seed_channels.verify_tasks]]
+# name = "tests"                        # unique per channel
+# command = "go test ./..."
+# enabled = true
+# timeout_sec = 300                     # 0 = default 300s
+# trigger = "handoff"                   # "handoff" (default) | "always"
+# required = false                      # true: blocks auto-push until it passes on the current workspace version
+# max_concurrent = 0                    # 0 = runner bound
+#
+# [[seed_channels.verify_tasks]]
+# name = "lint"
+# command = "go vet ./..."
+# enabled = true
+# timeout_sec = 120
+# required = true
+
 # Optional: Direct LLM API providers (also configurable in WebUI Settings; precedence: WebUI/DB > config.toml > env)
 # [providers.openai]
 # api_key = "sk-..."

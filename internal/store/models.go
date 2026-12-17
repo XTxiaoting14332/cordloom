@@ -37,20 +37,74 @@ type AgentRole struct {
 
 const DefaultNodeID = "local"
 
+// VerifyTask is a channel-level automated verification command (tests, build,
+// static checks). Definitions only come from trusted admin configuration —
+// the config file seed or the WebUI channel settings API — never from agent
+// output or repository content. Commands run on the thread's bound node via
+// the workflow runner; they do not occupy agent execution slots.
+type VerifyTask struct {
+	Name          string `json:"name"`
+	Command       string `json:"command"`
+	Enabled       bool   `json:"enabled"`
+	TimeoutSec    int    `json:"timeout_sec"`    // 0 = workflow default (300s)
+	Trigger       string `json:"trigger"`        // "handoff" (default) | "always"
+	Required      bool   `json:"required"`       // must pass before auto-push/final acceptance
+	MaxConcurrent int    `json:"max_concurrent"` // simultaneous instances of this task; 0 = runner bound
+}
+
+const DefaultVerifyMaxConcurrent = 4
+const DefaultVerifyTimeoutSec = 300
+
 type Channel struct {
+	ID                  string       `json:"id"`
+	DiscordChannelID    string       `json:"discord_channel_id"`
+	Name                string       `json:"name"`
+	DefaultAgentID      string       `json:"default_agent_id"`
+	NodeID              string       `json:"node_id"`
+	WebhookURL          string       `json:"webhook_url"`
+	RepoURL             string       `json:"repo_url"`
+	RepoPath            string       `json:"repo_path"`
+	CopyFiles           string       `json:"copy_files"`
+	SetupCmd            string       `json:"setup_cmd"`
+	AutoPushBranch      bool         `json:"auto_push_branch"`
+	ChannelPrompt       string       `json:"channel_prompt"`
+	TurnBudget          int          `json:"turn_budget"`
+	VerifyTasks         []VerifyTask `json:"verify_tasks"`
+	VerifyMaxConcurrent int          `json:"verify_max_concurrent"` // 0 = DefaultVerifyMaxConcurrent
+}
+
+// EnabledVerifyTasks returns the channel's enabled verification tasks.
+func (c Channel) EnabledVerifyTasks() []VerifyTask {
+	var out []VerifyTask
+	for _, t := range c.VerifyTasks {
+		if t.Enabled {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// WorkflowRun is one persisted verification task execution. WorkspaceVersion
+// is a content hash of the working tree state (HEAD tree including uncommitted
+// and untracked changes) so results are only reused for an identical tree.
+type WorkflowRun struct {
 	ID               string `json:"id"`
-	DiscordChannelID string `json:"discord_channel_id"`
-	Name             string `json:"name"`
-	DefaultAgentID   string `json:"default_agent_id"`
+	ThreadID         string `json:"thread_id"`
+	ChannelID        string `json:"channel_id"`
+	TaskName         string `json:"task_name"`
+	ConfigHash       string `json:"config_hash"`
+	WorkspaceVersion string `json:"workspace_version"`
 	NodeID           string `json:"node_id"`
-	WebhookURL       string `json:"webhook_url"`
-	RepoURL          string `json:"repo_url"`
-	RepoPath         string `json:"repo_path"`
-	CopyFiles        string `json:"copy_files"`
-	SetupCmd         string `json:"setup_cmd"`
-	AutoPushBranch   bool   `json:"auto_push_branch"`
-	ChannelPrompt    string `json:"channel_prompt"`
-	TurnBudget       int    `json:"turn_budget"`
+	Status           string `json:"status"` // "queued"|"running"|"success"|"failed"|"timeout"|"cancelled"|"interrupted"|"error"
+	ExitCode         int    `json:"exit_code"`
+	DurationMs       int64  `json:"duration_ms"`
+	OutputTail       string `json:"output_tail"` // sanitized, truncated
+	Trigger          string `json:"trigger"`     // "handoff"|"manual"|"always"
+	AgentRunID       string `json:"agent_run_id"`
+	BatchID          string `json:"batch_id,omitempty"`
+	CreatedAt        int64  `json:"created_at"`
+	StartedAt        int64  `json:"started_at"`
+	FinishedAt       int64  `json:"finished_at"`
 }
 
 type Thread struct {

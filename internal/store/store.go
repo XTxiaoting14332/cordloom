@@ -174,6 +174,28 @@ CREATE TABLE IF NOT EXISTS pending_cleanups (
     updated_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pending_cleanups_node_id ON pending_cleanups(node_id, created_at);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+    id                TEXT PRIMARY KEY,
+    thread_id         TEXT NOT NULL,
+    channel_id        TEXT NOT NULL DEFAULT '',
+    task_name         TEXT NOT NULL,
+    config_hash       TEXT NOT NULL DEFAULT '',
+    workspace_version TEXT NOT NULL DEFAULT '',
+    node_id           TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL,
+    exit_code         INTEGER NOT NULL DEFAULT 0,
+    duration_ms       INTEGER NOT NULL DEFAULT 0,
+    output_tail       TEXT NOT NULL DEFAULT '',
+    trigger           TEXT NOT NULL DEFAULT '',
+    agent_run_id      TEXT NOT NULL DEFAULT '',
+    batch_id          TEXT NOT NULL DEFAULT '',
+    created_at        INTEGER NOT NULL,
+    started_at        INTEGER NOT NULL DEFAULT 0,
+    finished_at       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_thread ON workflow_runs(thread_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_version ON workflow_runs(thread_id, workspace_version, task_name);
 `
 
 type Store struct {
@@ -315,18 +337,20 @@ func (s *Store) SeedIfEmpty(ctx context.Context, cfg *config.Config, defaultRunt
 				defAgent = "planner"
 			}
 			ch := Channel{
-				ID:               fmt.Sprintf("ch-%d", i+1),
-				DiscordChannelID: sc.DiscordChannelID,
-				Name:             sc.Name,
-				DefaultAgentID:   defAgent,
-				NodeID:           normalizeNodeID(sc.NodeID),
-				RepoURL:          sc.RepoURL,
-				RepoPath:         sc.RepoPath,
-				CopyFiles:        sc.CopyFiles,
-				SetupCmd:         sc.SetupCmd,
-				AutoPushBranch:   sc.AutoPushBranch,
-				ChannelPrompt:    sc.ChannelPrompt,
-				TurnBudget:       sc.TurnBudget,
+				ID:                  fmt.Sprintf("ch-%d", i+1),
+				DiscordChannelID:    sc.DiscordChannelID,
+				Name:                sc.Name,
+				DefaultAgentID:      defAgent,
+				NodeID:              normalizeNodeID(sc.NodeID),
+				RepoURL:             sc.RepoURL,
+				RepoPath:            sc.RepoPath,
+				CopyFiles:           sc.CopyFiles,
+				SetupCmd:            sc.SetupCmd,
+				AutoPushBranch:      sc.AutoPushBranch,
+				ChannelPrompt:       sc.ChannelPrompt,
+				TurnBudget:          sc.TurnBudget,
+				VerifyTasks:         verifyTasksFromConfig(sc.VerifyTasks),
+				VerifyMaxConcurrent: sc.VerifyMaxConcurrent,
 			}
 			if err := s.CreateChannel(ctx, ch); err != nil {
 				return err
@@ -694,19 +718,27 @@ func normalizeNodeID(nodeID string) string {
 }
 
 func (s *Store) CreateChannel(ctx context.Context, c Channel) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO channels(id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, c.ID, c.DiscordChannelID, c.Name, c.DefaultAgentID, normalizeNodeID(c.NodeID), c.WebhookURL, c.RepoURL, c.RepoPath, c.CopyFiles, c.SetupCmd, boolToInt(c.AutoPushBranch), c.ChannelPrompt, c.TurnBudget)
+	tasksJSON, err := marshalVerifyTasks(c.VerifyTasks)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO channels(id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget, verify_tasks, verify_max_concurrent)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, c.ID, c.DiscordChannelID, c.Name, c.DefaultAgentID, normalizeNodeID(c.NodeID), c.WebhookURL, c.RepoURL, c.RepoPath, c.CopyFiles, c.SetupCmd, boolToInt(c.AutoPushBranch), c.ChannelPrompt, c.TurnBudget, tasksJSON, c.VerifyMaxConcurrent)
 	return err
 }
 
 func (s *Store) UpdateChannel(ctx context.Context, c Channel) error {
+	tasksJSON, err := marshalVerifyTasks(c.VerifyTasks)
+	if err != nil {
+		return err
+	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE channels
-		SET discord_channel_id=?, name=?, default_agent_id=?, node_id=?, repo_url=?, repo_path=?, copy_files=?, setup_cmd=?, auto_push_branch=?, channel_prompt=?, turn_budget=?
+		SET discord_channel_id=?, name=?, default_agent_id=?, node_id=?, repo_url=?, repo_path=?, copy_files=?, setup_cmd=?, auto_push_branch=?, channel_prompt=?, turn_budget=?, verify_tasks=?, verify_max_concurrent=?
 		WHERE id=?
-	`, c.DiscordChannelID, c.Name, c.DefaultAgentID, normalizeNodeID(c.NodeID), c.RepoURL, c.RepoPath, c.CopyFiles, c.SetupCmd, boolToInt(c.AutoPushBranch), c.ChannelPrompt, c.TurnBudget, c.ID)
+	`, c.DiscordChannelID, c.Name, c.DefaultAgentID, normalizeNodeID(c.NodeID), c.RepoURL, c.RepoPath, c.CopyFiles, c.SetupCmd, boolToInt(c.AutoPushBranch), c.ChannelPrompt, c.TurnBudget, tasksJSON, c.VerifyMaxConcurrent, c.ID)
 	if err != nil {
 		return err
 	}
@@ -738,23 +770,25 @@ func (s *Store) DeleteChannel(ctx context.Context, id string) error {
 	return nil
 }
 
+const channelColumns = `id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget, verify_tasks, verify_max_concurrent`
+
 func (s *Store) GetChannel(ctx context.Context, id string) (Channel, error) {
 	return s.scanChannelRow(s.db.QueryRowContext(ctx, `
-		SELECT id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget
+		SELECT `+channelColumns+`
 		FROM channels WHERE id = ?
 	`, id))
 }
 
 func (s *Store) GetChannelByDiscordID(ctx context.Context, discordChannelID string) (Channel, error) {
 	return s.scanChannelRow(s.db.QueryRowContext(ctx, `
-		SELECT id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget
+		SELECT `+channelColumns+`
 		FROM channels WHERE discord_channel_id = ?
 	`, discordChannelID))
 }
 
 func (s *Store) ListChannels(ctx context.Context) ([]Channel, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget
+		SELECT `+channelColumns+`
 		FROM channels ORDER BY rowid ASC
 	`)
 	if err != nil {
@@ -765,11 +799,13 @@ func (s *Store) ListChannels(ctx context.Context) ([]Channel, error) {
 	for rows.Next() {
 		var c Channel
 		var autoPush int
-		if err := rows.Scan(&c.ID, &c.DiscordChannelID, &c.Name, &c.DefaultAgentID, &c.NodeID, &c.WebhookURL, &c.RepoURL, &c.RepoPath, &c.CopyFiles, &c.SetupCmd, &autoPush, &c.ChannelPrompt, &c.TurnBudget); err != nil {
+		var tasksJSON string
+		if err := rows.Scan(&c.ID, &c.DiscordChannelID, &c.Name, &c.DefaultAgentID, &c.NodeID, &c.WebhookURL, &c.RepoURL, &c.RepoPath, &c.CopyFiles, &c.SetupCmd, &autoPush, &c.ChannelPrompt, &c.TurnBudget, &tasksJSON, &c.VerifyMaxConcurrent); err != nil {
 			return nil, err
 		}
 		c.NodeID = normalizeNodeID(c.NodeID)
 		c.AutoPushBranch = autoPush != 0
+		c.VerifyTasks = decodeVerifyTasks(tasksJSON)
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -778,13 +814,37 @@ func (s *Store) ListChannels(ctx context.Context) ([]Channel, error) {
 func (s *Store) scanChannelRow(row *sql.Row) (Channel, error) {
 	var c Channel
 	var autoPush int
-	err := row.Scan(&c.ID, &c.DiscordChannelID, &c.Name, &c.DefaultAgentID, &c.NodeID, &c.WebhookURL, &c.RepoURL, &c.RepoPath, &c.CopyFiles, &c.SetupCmd, &autoPush, &c.ChannelPrompt, &c.TurnBudget)
+	var tasksJSON string
+	err := row.Scan(&c.ID, &c.DiscordChannelID, &c.Name, &c.DefaultAgentID, &c.NodeID, &c.WebhookURL, &c.RepoURL, &c.RepoPath, &c.CopyFiles, &c.SetupCmd, &autoPush, &c.ChannelPrompt, &c.TurnBudget, &tasksJSON, &c.VerifyMaxConcurrent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, ErrNotFound
 	}
 	c.NodeID = normalizeNodeID(c.NodeID)
 	c.AutoPushBranch = autoPush != 0
+	c.VerifyTasks = decodeVerifyTasks(tasksJSON)
 	return c, err
+}
+
+func marshalVerifyTasks(tasks []VerifyTask) (string, error) {
+	if len(tasks) == 0 {
+		return "[]", nil
+	}
+	b, err := json.Marshal(tasks)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func decodeVerifyTasks(raw string) []VerifyTask {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var tasks []VerifyTask
+	if err := json.Unmarshal([]byte(raw), &tasks); err != nil {
+		return nil
+	}
+	return tasks
 }
 
 // --- Threads ---
@@ -2089,6 +2149,8 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"agent_roles", "role_name", "ALTER TABLE agent_roles ADD COLUMN role_name TEXT NOT NULL DEFAULT ''"},
 		{"runs", "batch_id", "ALTER TABLE runs ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''"},
 		{"runs", "metrics_json", "ALTER TABLE runs ADD COLUMN metrics_json TEXT NOT NULL DEFAULT ''"},
+		{"channels", "verify_tasks", "ALTER TABLE channels ADD COLUMN verify_tasks TEXT NOT NULL DEFAULT '[]'"},
+		{"channels", "verify_max_concurrent", "ALTER TABLE channels ADD COLUMN verify_max_concurrent INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))

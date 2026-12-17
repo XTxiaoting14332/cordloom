@@ -219,3 +219,83 @@ workspace_root = "/opt/cordloom/ws-hub2"
 		t.Fatalf("unexpected effective workers: %+v", eff)
 	}
 }
+
+func TestLoadSeedChannelVerifyTasks(t *testing.T) {
+	body := validBase + `
+[[seed_channels]]
+discord_channel_id = "111"
+name = "dev"
+verify_max_concurrent = 2
+
+[[seed_channels.verify_tasks]]
+name = "tests"
+command = "go test ./..."
+enabled = true
+timeout_sec = 120
+trigger = "handoff"
+required = true
+max_concurrent = 1
+
+[[seed_channels.verify_tasks]]
+name = "lint"
+command = "golangci-lint run"
+enabled = false
+`
+	cfg, err := Load(writeConfig(t, body), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.SeedChannels) != 1 {
+		t.Fatalf("expected 1 seed channel, got %d", len(cfg.SeedChannels))
+	}
+	sc := cfg.SeedChannels[0]
+	if sc.VerifyMaxConcurrent != 2 || len(sc.VerifyTasks) != 2 {
+		t.Fatalf("unexpected verify config: %+v", sc)
+	}
+	t0 := sc.VerifyTasks[0]
+	if t0.Name != "tests" || t0.Command != "go test ./..." || !t0.Enabled || !t0.Required ||
+		t0.TimeoutSec != 120 || t0.Trigger != "handoff" || t0.MaxConcurrent != 1 {
+		t.Fatalf("unexpected task[0]: %+v", t0)
+	}
+
+	for _, bad := range []string{
+		// duplicate task name
+		`
+[[seed_channels]]
+discord_channel_id = "1"
+[[seed_channels.verify_tasks]]
+name = "a"
+command = "x"
+[[seed_channels.verify_tasks]]
+name = "a"
+command = "y"
+`,
+		// empty command
+		`
+[[seed_channels]]
+discord_channel_id = "1"
+[[seed_channels.verify_tasks]]
+name = "a"
+command = ""
+`,
+		// bad trigger
+		`
+[[seed_channels]]
+discord_channel_id = "1"
+[[seed_channels.verify_tasks]]
+name = "a"
+command = "x"
+trigger = "cron"
+`,
+		// negative concurrency bound
+		`
+[[seed_channels]]
+discord_channel_id = "1"
+verify_max_concurrent = -1
+`,
+	} {
+		if _, err := Load(writeConfig(t, validBase+bad), slog.Default()); err == nil {
+			t.Fatalf("expected validation error for %q", bad)
+		}
+	}
+}

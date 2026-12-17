@@ -135,19 +135,35 @@ type Defaults struct {
 	ACPIdleTimeoutMin  int `toml:"acp_idle_timeout_min"`
 }
 
+// VerifyTask describes one automated verification command seeded for a
+// channel (tests, build, static checks). Tasks only come from this trusted
+// admin configuration or the WebUI channel settings — agent output can never
+// inject executable commands.
+type VerifyTask struct {
+	Name          string `toml:"name"`
+	Command       string `toml:"command"`
+	Enabled       bool   `toml:"enabled"`
+	TimeoutSec    int    `toml:"timeout_sec"`
+	Trigger       string `toml:"trigger"`        // "handoff" (default) | "always"
+	Required      bool   `toml:"required"`       // must pass before auto-push/final acceptance
+	MaxConcurrent int    `toml:"max_concurrent"` // 0 = runner default
+}
+
 // SeedChannel describes an initial Discord channel binding seeded into empty DB.
 type SeedChannel struct {
-	DiscordChannelID string `toml:"discord_channel_id"`
-	Name             string `toml:"name"`
-	DefaultAgentID   string `toml:"default_agent_id"`
-	NodeID           string `toml:"node_id"`
-	RepoURL          string `toml:"repo_url"`
-	RepoPath         string `toml:"repo_path"`
-	CopyFiles        string `toml:"copy_files"`
-	SetupCmd         string `toml:"setup_cmd"`
-	AutoPushBranch   bool   `toml:"auto_push_branch"`
-	ChannelPrompt    string `toml:"channel_prompt"`
-	TurnBudget       int    `toml:"turn_budget"`
+	DiscordChannelID    string       `toml:"discord_channel_id"`
+	Name                string       `toml:"name"`
+	DefaultAgentID      string       `toml:"default_agent_id"`
+	NodeID              string       `toml:"node_id"`
+	RepoURL             string       `toml:"repo_url"`
+	RepoPath            string       `toml:"repo_path"`
+	CopyFiles           string       `toml:"copy_files"`
+	SetupCmd            string       `toml:"setup_cmd"`
+	AutoPushBranch      bool         `toml:"auto_push_branch"`
+	ChannelPrompt       string       `toml:"channel_prompt"`
+	TurnBudget          int          `toml:"turn_budget"`
+	VerifyTasks         []VerifyTask `toml:"verify_tasks"`
+	VerifyMaxConcurrent int          `toml:"verify_max_concurrent"`
 }
 
 // Load reads and validates a TOML config file and applies default values.
@@ -300,7 +316,56 @@ func (c *Config) validate() error {
 	if err := c.validateWorkerTokens(); err != nil {
 		return err
 	}
+	if err := c.validateVerifyTasks(); err != nil {
+		return err
+	}
 	return c.validateMCP()
+}
+
+// validateVerifyTasks checks seeded verification task definitions. Commands
+// are trusted admin input, but malformed entries fail fast at startup rather
+// than silently skipping verification later.
+func (c *Config) validateVerifyTasks() error {
+	for ci := range c.SeedChannels {
+		sc := &c.SeedChannels[ci]
+		if sc.VerifyMaxConcurrent < 0 {
+			return fmt.Errorf("seed_channels[%d].verify_max_concurrent must be >= 0", ci)
+		}
+		seen := make(map[string]bool, len(sc.VerifyTasks))
+		for ti := range sc.VerifyTasks {
+			t := &sc.VerifyTasks[ti]
+			name := strings.TrimSpace(t.Name)
+			if name == "" {
+				return fmt.Errorf("seed_channels[%d].verify_tasks[%d].name must not be empty", ci, ti)
+			}
+			if len(name) > 64 {
+				return fmt.Errorf("seed_channels[%d].verify_tasks[%d].name too long (max 64)", ci, ti)
+			}
+			if seen[name] {
+				return fmt.Errorf("seed_channels[%d].verify_tasks: duplicate name %q", ci, name)
+			}
+			seen[name] = true
+			t.Name = name
+			if strings.TrimSpace(t.Command) == "" {
+				return fmt.Errorf("seed_channels[%d].verify_tasks[%d] (%s): command must not be empty", ci, ti, name)
+			}
+			if len(t.Command) > 4096 {
+				return fmt.Errorf("seed_channels[%d].verify_tasks[%d] (%s): command too long (max 4096)", ci, ti, name)
+			}
+			if t.TimeoutSec < 0 {
+				return fmt.Errorf("seed_channels[%d].verify_tasks[%d] (%s): timeout_sec must be >= 0", ci, ti, name)
+			}
+			switch t.Trigger {
+			case "", "handoff", "always":
+			default:
+				return fmt.Errorf("seed_channels[%d].verify_tasks[%d] (%s): trigger must be handoff|always, got %q", ci, ti, name, t.Trigger)
+			}
+			if t.MaxConcurrent < 0 {
+				return fmt.Errorf("seed_channels[%d].verify_tasks[%d] (%s): max_concurrent must be >= 0", ci, ti, name)
+			}
+		}
+	}
+	return nil
 }
 
 func (c *Config) validateWorkerTokens() error {
