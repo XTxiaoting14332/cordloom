@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"cordloom/internal/store"
 )
@@ -39,11 +40,26 @@ type Event struct {
 
 type turnMetaKey struct{}
 
+// MCPPrepareStats reports the outcome of one turn's MCP preparation phase:
+// how many configured servers were attempted, how many reused a pooled
+// connection vs established a cold one, how many were unavailable, and the
+// wall-clock cost of the (parallel) acquire phase. Reported per turn so run
+// metrics never attribute shared-pool global counters to a single run.
+type MCPPrepareStats struct {
+	Servers      int
+	ColdConnects int
+	ReuseHits    int
+	Failures     int
+	InitDuration time.Duration
+}
+
 // TurnMeta passes run-level metadata (runID, approval pause hook, bypass flag) into Runtime.RunTurn via ctx.
 type TurnMeta struct {
 	RunID          string
 	OnApprovalWait func(waiting bool)
 	IsBypass       func() bool
+	// OnMCPPrepare, when set, receives this turn's MCP preparation stats.
+	OnMCPPrepare func(stats MCPPrepareStats)
 }
 
 func WithTurnMeta(ctx context.Context, meta TurnMeta) context.Context {

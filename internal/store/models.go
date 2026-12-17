@@ -186,6 +186,15 @@ type RunMetrics struct {
 	ApprovalWaitMs int64  `json:"approval_wait_ms"`
 	HandoffMs      int64  `json:"handoff_ms"`
 	ActionParse    string `json:"action_parse,omitempty"`
+	// MCP* fields describe this run's MCP preparation phase: how many
+	// configured servers were cold-connected vs served from the connection
+	// pool, how many were unavailable, and the wall-clock cost of the
+	// parallel acquire phase in milliseconds. All zero when the agent has
+	// no MCP servers configured.
+	MCPColdConnects int   `json:"mcp_cold_connects,omitempty"`
+	MCPReuseHits    int   `json:"mcp_reuse_hits,omitempty"`
+	MCPFailures     int   `json:"mcp_failures,omitempty"`
+	MCPInitMs       int64 `json:"mcp_init_ms,omitempty"`
 }
 
 type Run struct {

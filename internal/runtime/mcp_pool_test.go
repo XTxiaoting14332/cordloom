@@ -198,6 +198,36 @@ func TestMCPPoolReusesConnectionAndToolDiscovery(t *testing.T) {
 	}
 }
 
+func TestMCPPrepareStatsReportedPerTurn(t *testing.T) {
+	srv := newCountingMCPServer(t, countingTools())
+	rt := newTestAPIRuntime(t, []config.MCPServer{httpMCPConfig("s1", srv.srv.URL)}, nil)
+
+	var stats []MCPPrepareStats
+	ctx := WithTurnMeta(context.Background(), TurnMeta{
+		OnMCPPrepare: func(s MCPPrepareStats) { stats = append(stats, s) },
+	})
+	for i := 0; i < 2; i++ {
+		st := rt.prepareMCPTools(ctx, testMCPSession, testMCPAgent, testMCPThread, "auto", nil)
+		if st == nil {
+			t.Fatal("expected mcp turn state")
+		}
+		st.close()
+	}
+	if len(stats) != 2 {
+		t.Fatalf("expected stats for both turns, got %d", len(stats))
+	}
+	first, second := stats[0], stats[1]
+	if first.Servers != 1 || first.ColdConnects != 1 || first.ReuseHits != 0 || first.Failures != 0 {
+		t.Fatalf("first turn should be a cold connect: %+v", first)
+	}
+	if first.InitDuration <= 0 {
+		t.Fatalf("expected positive init duration, got %v", first.InitDuration)
+	}
+	if second.Servers != 1 || second.ColdConnects != 0 || second.ReuseHits != 1 || second.Failures != 0 {
+		t.Fatalf("second turn should be a pool reuse hit: %+v", second)
+	}
+}
+
 func TestMCPPoolNoReuseConnectsPerTurn(t *testing.T) {
 	srv := newCountingMCPServer(t, countingTools())
 	cfg := httpMCPConfig("s1", srv.srv.URL)
@@ -243,7 +273,7 @@ func TestMCPPoolSingleflightConcurrentAcquire(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			s, err := pool.acquire(context.Background(), cfg, "")
+			s, _, err := pool.acquire(context.Background(), cfg, "")
 			if err != nil {
 				errs <- err
 				return
@@ -379,14 +409,14 @@ func TestMCPPoolConfigChangeInvalidates(t *testing.T) {
 	pool := NewMCPPool(MCPPoolOptions{})
 	defer pool.Close()
 
-	s1, err := pool.acquire(context.Background(), httpMCPConfig("s1", srv.srv.URL), "")
+	s1, _, err := pool.acquire(context.Background(), httpMCPConfig("s1", srv.srv.URL), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	s1.release()
 
 	// Different URL => different pool key => new connection on the same pool.
-	s2, err := pool.acquire(context.Background(), httpMCPConfig("s1", srv.srv.URL+"/v2"), "")
+	s2, _, err := pool.acquire(context.Background(), httpMCPConfig("s1", srv.srv.URL+"/v2"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +435,7 @@ func TestMCPPoolIdleReclaim(t *testing.T) {
 	defer pool.Close()
 	cfg := httpMCPConfig("s1", srv.srv.URL)
 
-	s, err := pool.acquire(context.Background(), cfg, "")
+	s, _, err := pool.acquire(context.Background(), cfg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +463,7 @@ func TestMCPPoolDisconnectEvictsAndReconnects(t *testing.T) {
 
 	// Acquire a pooled session and bind it as a readonly tool.
 	pool := rt.mcpPool
-	sess, err := pool.acquire(context.Background(), httpMCPConfig("s1", srv.srv.URL), "")
+	sess, _, err := pool.acquire(context.Background(), httpMCPConfig("s1", srv.srv.URL), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,14 +505,14 @@ func TestMCPPoolCloseDrains(t *testing.T) {
 	pool := NewMCPPool(MCPPoolOptions{})
 	cfg := httpMCPConfig("s1", srv.srv.URL)
 
-	s, err := pool.acquire(context.Background(), cfg, "")
+	s, _, err := pool.acquire(context.Background(), cfg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	pool.Close()
 	pool.Close() // idempotent
 
-	if _, err := pool.acquire(context.Background(), cfg, ""); err == nil {
+	if _, _, err := pool.acquire(context.Background(), cfg, ""); err == nil {
 		t.Fatal("acquire after Close should fail")
 	}
 	s.release() // release on closed entry is a no-op
@@ -497,7 +527,7 @@ func TestMCPPoolStaleToolListRefresh(t *testing.T) {
 	defer pool.Close()
 	cfg := httpMCPConfig("s1", srv.srv.URL)
 
-	s, err := pool.acquire(context.Background(), cfg, "")
+	s, _, err := pool.acquire(context.Background(), cfg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -513,7 +543,7 @@ func TestMCPPoolStaleToolListRefresh(t *testing.T) {
 	pool.mu.Unlock()
 
 	// Next acquire re-lists on the same connection (no reconnect).
-	s2, err := pool.acquire(context.Background(), cfg, "")
+	s2, _, err := pool.acquire(context.Background(), cfg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -537,7 +567,7 @@ func TestMCPPoolAcquireCancel(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 	defer cancel()
-	if _, err := pool.acquire(ctx, httpMCPConfig("s1", srv.srv.URL), ""); err == nil {
+	if _, _, err := pool.acquire(ctx, httpMCPConfig("s1", srv.srv.URL), ""); err == nil {
 		t.Fatal("expected cancelled acquire to fail")
 	}
 	if got := pool.Stats().Entries; got != 0 {
@@ -554,7 +584,7 @@ func BenchmarkMCPPoolReuseHit(b *testing.B) {
 	defer pool.Close()
 	cfg := httpMCPConfig("s1", srv.srv.URL)
 
-	s, err := pool.acquire(context.Background(), cfg, "")
+	s, _, err := pool.acquire(context.Background(), cfg, "")
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -562,7 +592,7 @@ func BenchmarkMCPPoolReuseHit(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		s, err := pool.acquire(context.Background(), cfg, "")
+		s, _, err := pool.acquire(context.Background(), cfg, "")
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -584,7 +614,7 @@ func BenchmarkMCPPoolColdConnect(b *testing.B) {
 			pool.removeEntryLocked(e)
 		}
 		pool.mu.Unlock()
-		s, err := pool.acquire(context.Background(), cfg, "")
+		s, _, err := pool.acquire(context.Background(), cfg, "")
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -696,11 +726,11 @@ func TestMCPPoolCapacityOverflowReclaimsOnRelease(t *testing.T) {
 
 	// Two distinct scopes exceed the cap while both are leased: the second
 	// install overflows (never blocks — a turn may need more servers than cap).
-	a, err := pool.acquire(context.Background(), httpMCPConfig("s1", s1.srv.URL), "scope-a")
+	a, _, err := pool.acquire(context.Background(), httpMCPConfig("s1", s1.srv.URL), "scope-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := pool.acquire(context.Background(), httpMCPConfig("s2", s2.srv.URL), "scope-b")
+	b, _, err := pool.acquire(context.Background(), httpMCPConfig("s2", s2.srv.URL), "scope-b")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -720,7 +750,7 @@ func TestMCPPoolCapacityOverflowReclaimsOnRelease(t *testing.T) {
 
 	// The surviving entry remains usable.
 	b.release()
-	c, err := pool.acquire(context.Background(), httpMCPConfig("s2", s2.srv.URL), "scope-b")
+	c, _, err := pool.acquire(context.Background(), httpMCPConfig("s2", s2.srv.URL), "scope-b")
 	if err != nil {
 		t.Fatal(err)
 	}

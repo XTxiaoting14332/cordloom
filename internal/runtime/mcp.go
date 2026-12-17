@@ -148,11 +148,11 @@ func (r *APIRuntime) acquireMCPServer(ctx context.Context, sessionID string, age
 		if cfg.Scope != "global" {
 			scope = mcpAgentScope(sessionID, agent, thread)
 		}
-		sess, err := r.mcpPool.acquire(ctx, cfg, scope)
+		sess, reused, err := r.mcpPool.acquire(ctx, cfg, scope)
 		if err != nil {
 			return mcpAcquireResult{err: err}
 		}
-		return mcpAcquireResult{sess: sess, tools: sess.tools}
+		return mcpAcquireResult{sess: sess, tools: sess.tools, reused: reused}
 	}
 	sess, tools, err := r.connectMCPServer(ctx, cfg)
 	if err != nil {
@@ -164,9 +164,10 @@ func (r *APIRuntime) acquireMCPServer(ctx context.Context, sessionID string, age
 
 // mcpAcquireResult is the per-server outcome of the parallel acquire phase.
 type mcpAcquireResult struct {
-	sess  *mcpServerSession
-	tools []*mcp.Tool
-	err   error
+	sess   *mcpServerSession
+	tools  []*mcp.Tool
+	err    error
+	reused bool // served by an existing pooled connection
 }
 
 // prepareMCPTools acquires every configured server — in parallel, bounded by
@@ -186,6 +187,7 @@ func (r *APIRuntime) prepareMCPTools(ctx context.Context, sessionID string, agen
 
 	// Phase 1: connect/acquire in parallel. The semaphore bounds in-flight
 	// connects; results are collected per index so phase 2 stays deterministic.
+	acquireStart := time.Now()
 	results := make([]mcpAcquireResult, len(r.opts.MCPServers))
 	sem := make(chan struct{}, r.mcpConnectParallelism())
 	var wg sync.WaitGroup
@@ -206,14 +208,24 @@ func (r *APIRuntime) prepareMCPTools(ctx context.Context, sessionID string, agen
 	wg.Wait()
 
 	var candidates []mcpCandidate
+	stats := MCPPrepareStats{
+		Servers:      len(r.opts.MCPServers),
+		InitDuration: time.Since(acquireStart),
+	}
 	for i := range r.opts.MCPServers {
 		cfg := r.opts.MCPServers[i]
 		res := results[i]
 		if res.err != nil {
+			stats.Failures++
 			if onEvent != nil {
 				onEvent(Event{Kind: "notice", Text: fmt.Sprintf("MCP server %q unavailable: %v", cfg.Name, res.err)})
 			}
 			continue
+		}
+		if res.reused {
+			stats.ReuseHits++
+		} else {
+			stats.ColdConnects++
 		}
 		sess := res.sess
 		st.conns = append(st.conns, sess)
@@ -320,6 +332,9 @@ func (r *APIRuntime) prepareMCPTools(ctx context.Context, sessionID string, agen
 			sess:     c.sess,
 		}
 		st.defs = append(st.defs, def)
+	}
+	if meta := TurnMetaFromContext(ctx); meta.OnMCPPrepare != nil {
+		meta.OnMCPPrepare(stats)
 	}
 	return st
 }
@@ -1025,15 +1040,18 @@ func sortedStringKeys(m map[string]string) []string {
 // acquire returns a session leased on the pooled connection for cfg+scope,
 // creating and singleflight-connecting it on a miss. scope isolates server-
 // side session state ("" shares globally; otherwise an agent/workspace/
-// permission identity). The caller releases the lease via the returned
-// session's release callback when its turn ends.
-func (p *MCPPool) acquire(ctx context.Context, cfg config.MCPServer, scope string) (*mcpServerSession, error) {
+// permission identity). reused reports whether an existing pooled connection
+// served the call (false for fresh connects and singleflight joins, which
+// share a just-established cold connection). The caller releases the lease
+// via the returned session's release callback when its turn ends.
+func (p *MCPPool) acquire(ctx context.Context, cfg config.MCPServer, scope string) (*mcpServerSession, bool, error) {
 	key := mcpPoolKey(cfg, scope)
+	joined := false
 	for {
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
-			return nil, errMCPPoolClosed
+			return nil, false, errMCPPoolClosed
 		}
 		if e := p.entries[key]; e != nil && !e.closed {
 			wasIdle := e.users == 0
@@ -1046,9 +1064,9 @@ func (p *MCPPool) acquire(ctx context.Context, cfg config.MCPServer, scope strin
 			p.reuseHits.Add(1)
 			p.mu.Unlock()
 			if err := p.refreshToolsIfStale(ctx, e); err != nil {
-				return nil, err
+				return nil, false, err
 			}
-			return p.leaseSession(e), nil
+			return p.leaseSession(e), !joined, nil
 		}
 		if inf := p.inflight[key]; inf != nil {
 			p.waitJoins.Add(1)
@@ -1056,11 +1074,12 @@ func (p *MCPPool) acquire(ctx context.Context, cfg config.MCPServer, scope strin
 			select {
 			case <-inf.done:
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, false, ctx.Err()
 			}
 			if inf.err != nil {
-				return nil, inf.err
+				return nil, false, inf.err
 			}
+			joined = true
 			continue
 		}
 		inf := &mcpInflight{done: make(chan struct{})}
@@ -1093,10 +1112,10 @@ func (p *MCPPool) acquire(ctx context.Context, cfg config.MCPServer, scope strin
 			if entry != nil {
 				_ = entry.session.Close()
 			}
-			return nil, err
+			return nil, false, err
 		}
 		// The connector owns the first lease (users=1 from installLocked).
-		return p.leaseSession(entry), nil
+		return p.leaseSession(entry), false, nil
 	}
 }
 

@@ -1928,6 +1928,9 @@ func (s *Scheduler) runRuntimeWithProgress(
 
 	turnCtx = runtime.WithTurnMeta(turnCtx, runtime.TurnMeta{
 		RunID: runID,
+		OnMCPPrepare: func(st runtime.MCPPrepareStats) {
+			mt.setMCP(st)
+		},
 		IsBypass: func() bool {
 			s.mu.Lock()
 			defer s.mu.Unlock()

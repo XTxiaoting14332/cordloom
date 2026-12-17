@@ -4,6 +4,7 @@ import (
 	"sync"
 	"time"
 
+	"cordloom/internal/runtime"
 	"cordloom/internal/store"
 )
 
@@ -23,6 +24,10 @@ type turnMetrics struct {
 	approvalWaitSince  time.Time
 	handoffMs          int64
 	actionParse        string
+	mcpColdConnects    int
+	mcpReuseHits       int
+	mcpFailures        int
+	mcpInitMs          int64
 }
 
 func (m *turnMetrics) setQueue(d time.Duration) {
@@ -49,6 +54,18 @@ func (m *turnMetrics) setHandoff(d time.Duration) {
 func (m *turnMetrics) setActionParse(v string) {
 	m.mu.Lock()
 	m.actionParse = v
+	m.mu.Unlock()
+}
+
+// setMCP records this run's MCP preparation outcome reported by the runtime.
+// Counts are per-run (cold connect vs pool reuse hit), so shared-pool global
+// counters are never attributed to a single run.
+func (m *turnMetrics) setMCP(st runtime.MCPPrepareStats) {
+	m.mu.Lock()
+	m.mcpColdConnects = st.ColdConnects
+	m.mcpReuseHits = st.ReuseHits
+	m.mcpFailures = st.Failures
+	m.mcpInitMs = st.InitDuration.Milliseconds()
 	m.mu.Unlock()
 }
 
@@ -98,13 +115,17 @@ func (m *turnMetrics) snapshot() store.RunMetrics {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return store.RunMetrics{
-		QueueMs:        m.queueMs,
-		PrepareMs:      m.prepareMs,
-		FirstEventMs:   m.firstEventMs,
-		FirstEventSeen: m.firstEventSeen,
-		RuntimeMs:      m.runtimeMs,
-		ApprovalWaitMs: m.approvalWaitMs,
-		HandoffMs:      m.handoffMs,
-		ActionParse:    m.actionParse,
+		QueueMs:         m.queueMs,
+		PrepareMs:       m.prepareMs,
+		FirstEventMs:    m.firstEventMs,
+		FirstEventSeen:  m.firstEventSeen,
+		RuntimeMs:       m.runtimeMs,
+		ApprovalWaitMs:  m.approvalWaitMs,
+		HandoffMs:       m.handoffMs,
+		ActionParse:     m.actionParse,
+		MCPColdConnects: m.mcpColdConnects,
+		MCPReuseHits:    m.mcpReuseHits,
+		MCPFailures:     m.mcpFailures,
+		MCPInitMs:       m.mcpInitMs,
 	}
 }
