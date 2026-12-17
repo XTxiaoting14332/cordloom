@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Page } from '../api'
-import type { Agent, Approval, BatchStats, Channel, OverviewResponse, Run, Thread, ThreadBatchWithStats, ThreadDiffResponse, ThreadMessage } from '../types'
+import type { Agent, Approval, BatchStats, Channel, OverviewResponse, Run, Thread, ThreadBatchWithStats, ThreadDiffResponse, ThreadMessage, WorkflowRun } from '../types'
 import { WorkbenchView, type WorkbenchSubTab } from './WorkbenchView'
 
 vi.mock('../api', () => ({
@@ -10,6 +10,7 @@ vi.mock('../api', () => ({
     threadMessages: vi.fn(),
     runs: vi.fn(),
     threadBatches: vi.fn(),
+    threadWorkflowRuns: vi.fn(),
     approvals: vi.fn(),
     threadDiff: vi.fn(),
     runLog: vi.fn(),
@@ -183,6 +184,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   mockApi.runs.mockResolvedValue(emptyPage<Run>())
   mockApi.threadBatches.mockResolvedValue([])
+  mockApi.threadWorkflowRuns.mockResolvedValue([])
   mockApi.approvals.mockResolvedValue(emptyPage<import('../types').Approval>())
   mockApi.nodes.mockResolvedValue([])
   mockApi.cleanups.mockResolvedValue([])
@@ -587,5 +589,71 @@ describe('WorkbenchView slow-request loading states', () => {
     })
     expect(screen.queryByText('LOG-SLOW')).toBeNull()
     expect(screen.getByText('LOG-LIVE')).toBeTruthy()
+  })
+})
+
+describe('WorkbenchView workflow runs', () => {
+  function makeWfRun(overrides: Partial<WorkflowRun>): WorkflowRun {
+    return {
+      id: 'wfr-1',
+      thread_id: 'th-a',
+      channel_id: 'ch-1',
+      task_name: 'tests',
+      config_hash: 'h1',
+      workspace_version: 'tree:v1',
+      node_id: 'local',
+      status: 'success',
+      exit_code: 0,
+      duration_ms: 0,
+      output_tail: '',
+      trigger: 'handoff',
+      agent_run_id: 'run-1',
+      created_at: 1700000000,
+      started_at: 1700000001,
+      finished_at: 1700000002,
+      ...overrides,
+    }
+  }
+
+  it('renders verification status, duration, exit code and output tail', async () => {
+    mockApi.threadWorkflowRuns.mockResolvedValue([
+      makeWfRun({
+        id: 'wfr-fail',
+        task_name: 'tests',
+        status: 'failed',
+        exit_code: 1,
+        duration_ms: 5230,
+        output_tail: 'FAIL: package broken',
+        finished_at: 1700000006,
+      }),
+      makeWfRun({
+        id: 'wfr-ok',
+        task_name: 'lint',
+        status: 'running',
+        duration_ms: 0,
+        started_at: 1700000001,
+        finished_at: 0,
+      }),
+    ])
+
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+
+    expect(await screen.findByText('自动化验证')).toBeTruthy()
+    expect(screen.getByText('tests')).toBeTruthy()
+    expect(screen.getByText('lint')).toBeTruthy()
+    expect(screen.getByText('失败')).toBeTruthy()
+    expect(screen.getByText('运行中')).toBeTruthy()
+    expect(screen.getByText(/exit 1/)).toBeTruthy()
+    expect(screen.getByText(/FAIL: package broken/)).toBeTruthy()
+    // Duration renders for the finished run.
+    expect(screen.getByText('5.2s')).toBeTruthy()
+  })
+
+  it('hides the verification section when a thread has no runs', async () => {
+    mockApi.threadWorkflowRuns.mockResolvedValue([])
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+    // Wait for the runs tab to finish loading, then the section must stay hidden.
+    expect(await screen.findByText('该 Thread 暂无执行记录')).toBeTruthy()
+    expect(screen.queryByText('自动化验证')).toBeNull()
   })
 })
