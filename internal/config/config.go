@@ -328,41 +328,54 @@ func (c *Config) validate() error {
 func (c *Config) validateVerifyTasks() error {
 	for ci := range c.SeedChannels {
 		sc := &c.SeedChannels[ci]
-		if sc.VerifyMaxConcurrent < 0 {
-			return fmt.Errorf("seed_channels[%d].verify_max_concurrent must be >= 0", ci)
+		if err := ValidateVerifyTaskSet(sc.VerifyTasks, sc.VerifyMaxConcurrent); err != nil {
+			return fmt.Errorf("seed_channels[%d]: %w", ci, err)
 		}
-		seen := make(map[string]bool, len(sc.VerifyTasks))
-		for ti := range sc.VerifyTasks {
-			t := &sc.VerifyTasks[ti]
-			name := strings.TrimSpace(t.Name)
-			if name == "" {
-				return fmt.Errorf("seed_channels[%d].verify_tasks[%d].name must not be empty", ci, ti)
-			}
-			if len(name) > 64 {
-				return fmt.Errorf("seed_channels[%d].verify_tasks[%d].name too long (max 64)", ci, ti)
-			}
-			if seen[name] {
-				return fmt.Errorf("seed_channels[%d].verify_tasks: duplicate name %q", ci, name)
-			}
-			seen[name] = true
-			t.Name = name
-			if strings.TrimSpace(t.Command) == "" {
-				return fmt.Errorf("seed_channels[%d].verify_tasks[%d] (%s): command must not be empty", ci, ti, name)
-			}
-			if len(t.Command) > 4096 {
-				return fmt.Errorf("seed_channels[%d].verify_tasks[%d] (%s): command too long (max 4096)", ci, ti, name)
-			}
-			if t.TimeoutSec < 0 {
-				return fmt.Errorf("seed_channels[%d].verify_tasks[%d] (%s): timeout_sec must be >= 0", ci, ti, name)
-			}
-			switch t.Trigger {
-			case "", "handoff", "always":
-			default:
-				return fmt.Errorf("seed_channels[%d].verify_tasks[%d] (%s): trigger must be handoff|always, got %q", ci, ti, name, t.Trigger)
-			}
-			if t.MaxConcurrent < 0 {
-				return fmt.Errorf("seed_channels[%d].verify_tasks[%d] (%s): max_concurrent must be >= 0", ci, ti, name)
-			}
+	}
+	return nil
+}
+
+// ValidateVerifyTaskSet validates one channel's verification task list and
+// concurrency bound. It is the single source of truth shared by the config
+// seed and the WebUI channel API so both enforce identical rules: names
+// unique/non-empty/bounded, commands non-empty/bounded, non-negative
+// timeout/concurrency, and trigger restricted to handoff|always. Names are
+// trimmed in place.
+func ValidateVerifyTaskSet(tasks []VerifyTask, maxConcurrent int) error {
+	if maxConcurrent < 0 {
+		return fmt.Errorf("verify_max_concurrent must be >= 0")
+	}
+	seen := make(map[string]bool, len(tasks))
+	for ti := range tasks {
+		t := &tasks[ti]
+		name := strings.TrimSpace(t.Name)
+		if name == "" {
+			return fmt.Errorf("verify_tasks[%d].name must not be empty", ti)
+		}
+		if len(name) > 64 {
+			return fmt.Errorf("verify_tasks[%d].name too long (max 64)", ti)
+		}
+		if seen[name] {
+			return fmt.Errorf("verify_tasks: duplicate name %q", name)
+		}
+		seen[name] = true
+		t.Name = name
+		if strings.TrimSpace(t.Command) == "" {
+			return fmt.Errorf("verify_tasks[%d] (%s): command must not be empty", ti, name)
+		}
+		if len(t.Command) > 4096 {
+			return fmt.Errorf("verify_tasks[%d] (%s): command too long (max 4096)", ti, name)
+		}
+		if t.TimeoutSec < 0 {
+			return fmt.Errorf("verify_tasks[%d] (%s): timeout_sec must be >= 0", ti, name)
+		}
+		switch t.Trigger {
+		case "", "handoff", "always":
+		default:
+			return fmt.Errorf("verify_tasks[%d] (%s): trigger must be handoff|always, got %q", ti, name, t.Trigger)
+		}
+		if t.MaxConcurrent < 0 {
+			return fmt.Errorf("verify_tasks[%d] (%s): max_concurrent must be >= 0", ti, name)
 		}
 	}
 	return nil

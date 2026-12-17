@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"cordloom/internal/approval"
+	"cordloom/internal/config"
 	"cordloom/internal/discord"
 	"cordloom/internal/node"
 	"cordloom/internal/runtime"
@@ -952,6 +953,10 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "discord_channel_id and default_agent_id are required"})
 		return
 	}
+	if err := validateChannelVerifyTasks(&c); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	if err := s.validateChannelRepoPath(r.Context(), c.NodeID, c.RepoPath); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -972,6 +977,10 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	c.ID = id
 	c.NodeID = node.NormalizeNodeID(c.NodeID)
+	if err := validateChannelVerifyTasks(&c); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	if err := s.validateChannelRepoPath(r.Context(), c.NodeID, c.RepoPath); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -985,6 +994,32 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.buildChannelResponse(r.Context(), c))
+}
+
+// validateChannelVerifyTasks applies the same rules as the config-file seed
+// (config.ValidateVerifyTaskSet) so WebUI-created channels cannot store
+// duplicate/empty task names that would confuse name-keyed result grouping.
+// Trimmed names are written back onto the channel before persistence.
+func validateChannelVerifyTasks(c *store.Channel) error {
+	tasks := make([]config.VerifyTask, 0, len(c.VerifyTasks))
+	for _, t := range c.VerifyTasks {
+		tasks = append(tasks, config.VerifyTask{
+			Name:          t.Name,
+			Command:       t.Command,
+			Enabled:       t.Enabled,
+			TimeoutSec:    t.TimeoutSec,
+			Trigger:       t.Trigger,
+			Required:      t.Required,
+			MaxConcurrent: t.MaxConcurrent,
+		})
+	}
+	if err := config.ValidateVerifyTaskSet(tasks, c.VerifyMaxConcurrent); err != nil {
+		return err
+	}
+	for i := range tasks {
+		c.VerifyTasks[i].Name = tasks[i].Name
+	}
+	return nil
 }
 
 func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {

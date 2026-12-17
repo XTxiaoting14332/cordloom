@@ -871,3 +871,99 @@ func TestWebUIThreadWorkflowRunsEndpoint(t *testing.T) {
 		t.Fatalf("unexpected runs payload: %+v", runs)
 	}
 }
+
+// TestChannelVerifyTasksValidation ensures the WebUI channel create/update
+// APIs enforce the same verify_tasks rules as the config seed: duplicate or
+// empty names, empty commands, illegal triggers, and negative numbers are
+// rejected instead of silently persisting confusing task definitions.
+func TestChannelVerifyTasksValidation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	cfg := &config.Config{
+		Defaults: config.Defaults{MaxConcurrentRuns: 1, MaxIdleACPProcs: 1, TurnBudget: 12, TurnTimeoutMin: 15, ApprovalTimeoutMin: 5, ACPIdleTimeoutMin: 10},
+		SeedChannels: []config.SeedChannel{
+			{DiscordChannelID: "dc-1", Name: "dev"},
+		},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	coord := approval.NewCoordinator(st, nil)
+	srv := NewServer("127.0.0.1:0", "secret-tok", filepath.Join(dir, "logs"), st, nil, coord, nil)
+	h := srv.Handler()
+
+	post := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer secret-tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	put := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer secret-tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	validTask := `{"name":"tests","command":"go test ./...","enabled":true,"timeout_sec":60,"trigger":"handoff","required":true}`
+
+	// Valid create succeeds and persists trimmed/normalized tasks.
+	rec := post("/api/channels", fmt.Sprintf(`{"discord_channel_id":"dc-2","name":"dev2","default_agent_id":"executor","verify_tasks":[%s],"verify_max_concurrent":2}`, validTask))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("valid create = %d %s", rec.Code, rec.Body.String())
+	}
+
+	invalidBodies := map[string]string{
+		"duplicate names":   `[{"name":"a","command":"x"},{"name":"a","command":"y"}]`,
+		"empty name":        `[{"name":"  ","command":"x"}]`,
+		"empty command":     `[{"name":"a","command":" "}]`,
+		"bad trigger":       `[{"name":"a","command":"x","trigger":"cron"}]`,
+		"negative timeout":  `[{"name":"a","command":"x","timeout_sec":-1}]`,
+		"negative task cap": `[{"name":"a","command":"x","max_concurrent":-2}]`,
+	}
+	for label, tasks := range invalidBodies {
+		body := fmt.Sprintf(`{"discord_channel_id":"dc-x","name":"x","default_agent_id":"executor","verify_tasks":%s}`, tasks)
+		if rec := post("/api/channels", body); rec.Code != http.StatusBadRequest {
+			t.Fatalf("create with %s: expected 400, got %d %s", label, rec.Code, rec.Body.String())
+		}
+	}
+	// Negative channel-level bound.
+	if rec := post("/api/channels", `{"discord_channel_id":"dc-x","name":"x","default_agent_id":"executor","verify_max_concurrent":-1}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("create with negative verify_max_concurrent: expected 400, got %d", rec.Code)
+	}
+
+	// Update path enforces the same rules on the seeded channel.
+	ch1, err := st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := ch1
+	bad.VerifyTasks = []store.VerifyTask{{Name: "dup", Command: "x"}, {Name: "dup", Command: "y"}}
+	badBody, _ := json.Marshal(bad)
+	if rec := put("/api/channels/ch-1", string(badBody)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("update with duplicate names: expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Valid update persists.
+	good := ch1
+	good.VerifyTasks = []store.VerifyTask{{Name: " build ", Command: "go build ./...", Enabled: true}}
+	goodBody, _ := json.Marshal(good)
+	if rec := put("/api/channels/ch-1", string(goodBody)); rec.Code != http.StatusOK {
+		t.Fatalf("valid update = %d %s", rec.Code, rec.Body.String())
+	}
+	got, err := st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.VerifyTasks) != 1 || got.VerifyTasks[0].Name != "build" {
+		t.Fatalf("trimmed name not persisted: %+v", got.VerifyTasks)
+	}
+}
