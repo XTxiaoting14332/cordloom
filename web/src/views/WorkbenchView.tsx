@@ -237,6 +237,25 @@ const dagGraphStatusMeta: Record<string, { label: string; tone: BadgeTone }> = {
   cancelled: { label: '已取消', tone: 'neutral' },
 }
 
+const dagIntegrationMeta: Record<string, { label: string; tone: BadgeTone }> = {
+  pending: { label: '待集成', tone: 'sky' },
+  integrated: { label: '已集成', tone: 'emerald' },
+  conflict: { label: '冲突', tone: 'red' },
+  verify_failed: { label: '验证失败', tone: 'red' },
+  blocked_parent: { label: '父工作区阻塞', tone: 'amber' },
+  commit_failed: { label: '提交失败', tone: 'red' },
+  preserved: { label: '已保留', tone: 'amber' },
+  not_integrated: { label: '未集成', tone: 'amber' },
+  manual_required: { label: '需人工', tone: 'amber' },
+  unsupported: { label: '不支持', tone: 'neutral' },
+  failed: { label: '集成失败', tone: 'red' },
+  none: { label: '', tone: 'neutral' },
+}
+
+function shortSha(sha: string) {
+  return sha ? sha.slice(0, 10) : ''
+}
+
 function dagTaskStatus(task: { status: string }) {
   return dagTaskStatusMeta[task.status] || { label: task.status, tone: 'neutral' as BadgeTone }
 }
@@ -285,6 +304,27 @@ function TaskGraphCard({ graph, agentMap }: { graph: TaskGraph; agentMap: Map<st
               <div className="mt-0.5 text-[#425466] dark:text-slate-400 truncate" title={t.goal}>
                 {t.goal}
               </div>
+              {(t.task_branch || t.result_sha || t.integration_status) && (
+                <div className="mt-0.5 flex items-center gap-1.5 min-w-0 flex-wrap font-mono text-[10px]">
+                  {t.task_branch && (
+                    <span className="text-[#697386] dark:text-slate-400 truncate" title={t.task_branch}>
+                      ⎇ {t.task_branch}
+                    </span>
+                  )}
+                  {t.base_sha && <span className="text-[#8792A2] dark:text-slate-500">base {shortSha(t.base_sha)}</span>}
+                  {t.result_sha && <span className="text-[#8792A2] dark:text-slate-500">→ {shortSha(t.result_sha)}</span>}
+                  {t.integration_status && dagIntegrationMeta[t.integration_status] && dagIntegrationMeta[t.integration_status].label && (
+                    <Badge tone={dagIntegrationMeta[t.integration_status].tone}>
+                      {dagIntegrationMeta[t.integration_status].label}
+                    </Badge>
+                  )}
+                </div>
+              )}
+              {t.change_summary && (
+                <div className="mt-0.5 text-[#8792A2] dark:text-slate-500 truncate" title={t.change_summary}>
+                  {t.change_summary.split('\n')[0]}
+                </div>
+              )}
               {t.status === 'failed' && t.error && (
                 <div className="mt-0.5 text-rose-600 dark:text-rose-400 font-mono truncate" title={t.error}>
                   {t.error}

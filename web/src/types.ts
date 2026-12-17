@@ -258,6 +258,12 @@ export interface DagTask {
   result: string
   run_id: string
   error: string
+  base_sha: string
+  task_branch: string
+  workspace_path: string
+  result_sha: string
+  change_summary: string
+  integration_status: string
   created_at: number
   started_at: number
   finished_at: number

@@ -1292,3 +1292,76 @@ func TestDagEngineIntegrationVerifyGate(t *testing.T) {
 	}
 	waitIdle(t, sched, "th-git2")
 }
+
+// TestDagEngineParallelWriteSpeedup compares wall-clock time for four
+// independent write tasks under max_concurrent_runs=1 (serialized by
+// the node slot) vs 4 (parallel worktrees). Writes touch distinct files
+// so merges stay trivial; the work is the file write + fixed sleep.
+func TestDagEngineParallelWriteSpeedup(t *testing.T) {
+	ctx := context.Background()
+	const taskSleep = 120 * time.Millisecond
+
+	handler := func(ctx context.Context, agent store.Agent, th store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		// Extract task marker from the goal and write a distinct file.
+		var name string
+		for _, c := range []string{"w1", "w2", "w3", "w4"} {
+			if strings.Contains(prompt, "文件"+c) {
+				name = c + ".txt"
+			}
+		}
+		if name == "" {
+			name = "out.txt"
+		}
+		if err := os.WriteFile(filepath.Join(th.WorkspacePath, name), []byte("x\n"), 0o644); err != nil {
+			return "", err
+		}
+		select {
+		case <-time.After(taskSleep):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		return "done\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+
+	run := func(t *testing.T, slots, threadID, graphID string) time.Duration {
+		t.Helper()
+		repo, _ := gitRepoForDagTest(t)
+		rt := newRecRuntime(handler)
+		st, sched, _ := setupContextLayerTest(t, rt)
+		if err := st.SetSetting(ctx, "max_concurrent_runs", slots); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CreateThread(ctx, store.Thread{
+			ID: threadID, ChannelID: "ch-1", Title: "git", WorkspacePath: repo, WorkspaceType: "dir",
+			Status: "open", TurnBudget: 50,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		seedDagGraph(t, st, threadID, graphID, "executor",
+			dagTask("w1", "executor", "执行者", "write", "创建文件w1"),
+			dagTask("w2", "executor", "执行者", "write", "创建文件w2"),
+			dagTask("w3", "executor", "执行者", "write", "创建文件w3"),
+			dagTask("w4", "executor", "执行者", "write", "创建文件w4"),
+		)
+		start := time.Now()
+		sched.launchTaskGraph(ctx, threadID, graphID)
+		g := waitDagTerminal(t, st, graphID)
+		if g.Status != "done" {
+			tasks := graphTasks(t, st, graphID)
+			for id, task := range tasks {
+				if task.Status != "succeeded" {
+					t.Fatalf("task %s = %s err=%s", id, task.Status, task.Error)
+				}
+			}
+			t.Fatalf("graph = %q", g.Status)
+		}
+		return time.Since(start)
+	}
+
+	serial := run(t, "1", "th-ws", "g-ws-serial")
+	parallel := run(t, "4", "th-wp", "g-ws-parallel")
+	t.Logf("WRITEBENCH serial=%v parallel=%v speedup=%.1fx", serial, parallel, float64(serial)/float64(parallel))
+	if parallel*2 >= serial {
+		t.Fatalf("parallel writes (%v) not meaningfully faster than serial (%v)", parallel, serial)
+	}
+}
