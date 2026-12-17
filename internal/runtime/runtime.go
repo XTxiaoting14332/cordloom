@@ -14,6 +14,14 @@ import (
 
 var ErrAuthRequired = errors.New("authentication required")
 
+// ErrOutcomeUnknown marks a turn whose prompt may have been delivered to
+// the agent process but whose final result was never observed — e.g. the
+// process exited after a (possibly partial) stdin write without emitting a
+// complete result record. Callers must NOT auto-retry such turns: the
+// request may already have produced side effects. The scheduler maps this
+// to the thread/run 'outcome_unknown' state pending manual confirmation.
+var ErrOutcomeUnknown = errors.New("turn outcome unknown: prompt may have been delivered")
+
 // Runtime matches §7.2 interface for executing agent turns.
 type Runtime interface {
 	EnsureSession(ctx context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error)

@@ -495,6 +495,8 @@ func (wc *workerConn) handleReq(env Envelope) {
 		code := ""
 		if errors.Is(err, runtime.ErrAuthRequired) {
 			code = errCodeAuthRequired
+		} else if errors.Is(err, runtime.ErrOutcomeUnknown) {
+			code = errCodeOutcomeUnknown
 		}
 		_ = wc.writeEnvelope(Envelope{
 			Type:      msgTypeResp,

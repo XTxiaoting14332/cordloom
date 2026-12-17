@@ -90,6 +90,14 @@ for line in sys.stdin:
         continue
     if "DIE_NOW" in text:
         os._exit(1)
+    if "COUNT_EXIT" in text:
+        # Record that the request was received (a stand-in for a real
+        # side effect), then exit without emitting any result record.
+        seen = os.environ.get("FAKE_CLAUDE_SEEN")
+        if seen:
+            with open(seen, "a") as f:
+                f.write(text + "\n")
+        os._exit(0)
     if "FLOOD" in text:
         for i in range(400):
             emit({"type": "assistant", "session_id": sid,
@@ -351,11 +359,13 @@ func TestClaudeRuntimeExitWithoutResultAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Process dies mid-turn with no result -> bounded error, proc detached.
+	// Process dies mid-turn after the prompt was fully written but before
+	// any result: the outcome is unknowable, so the runtime must NOT
+	// replay it — it surfaces ErrOutcomeUnknown for manual confirmation.
 	// Either the exit or the stdout-close signal may win the race.
-	if _, err := cr.RunTurn(context.Background(), sid, "DIE_NOW", nil); err == nil ||
-		(!strings.Contains(err.Error(), "exited") && !strings.Contains(err.Error(), "stdout closed")) {
-		t.Fatalf("expected process-death error, got %v", err)
+	_, err = cr.RunTurn(context.Background(), sid, "DIE_NOW", nil)
+	if !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("expected ErrOutcomeUnknown, got %v", err)
 	}
 	cr.mu.Lock()
 	procDetached := cr.sessions[sid].proc == nil
@@ -390,11 +400,11 @@ func TestClaudeRuntimeExitWithoutResultAndCancel(t *testing.T) {
 	if out != "echo:back" {
 		t.Fatalf("unexpected output %q", out)
 	}
-	// DIE_NOW kills every proc with zero output, so the bounded no-output
-	// retry exhausts its attempts (3 spawns); HANG adds one cancelled
-	// spawn; "back" adds the final respawn.
-	if got := claudeSpawnCount(t, spawnFile); got != 5 {
-		t.Fatalf("expected 5 spawns (3 exhausted retries + cancel + resume), got %d", got)
+	// DIE_NOW delivers the prompt then dies with no result — outcome
+	// unknown, no replay (1 spawn); HANG adds one cancelled spawn;
+	// "back" adds the final respawn.
+	if got := claudeSpawnCount(t, spawnFile); got != 3 {
+		t.Fatalf("expected 3 spawns (unknown-outcome + cancel + resume), got %d", got)
 	}
 }
 
@@ -434,6 +444,24 @@ func TestClaudeRuntimeFloodThenExitKeepsResult(t *testing.T) {
 		if out != want {
 			t.Fatalf("flood turn %d: got %q, want %q", i, out, want)
 		}
+		// The fake exits right after its result, so the proc may still be
+		// attached when RunTurn returns. Wait until its death is observable
+		// before the next turn — reusing a proc that is mid-exit would
+		// deliver the prompt into a corpse, which correctly surfaces as
+		// outcome_unknown rather than a replay.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			cr.mu.Lock()
+			p := cr.sessions[sid].proc
+			cr.mu.Unlock()
+			if p == nil || p.isDead() || p.stdoutClosed() {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("flood turn %d: proc never observed dead", i)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 	}
 }
 
@@ -463,5 +491,112 @@ func TestClaudeRuntimeShutdownBlocksNewSpawns(t *testing.T) {
 	cr.mu.Unlock()
 	if !procNil {
 		t.Fatal("shutdown turn leaked a proc")
+	}
+}
+
+func TestClaudeRuntimeOutcomeUnknownNoReplay(t *testing.T) {
+	dir := t.TempDir()
+	script := writeFakeClaude(t)
+	seenFile := filepath.Join(t.TempDir(), "seen.txt")
+	t.Setenv("FAKE_CLAUDE_SEEN", seenFile)
+
+	cr := NewClaudeRuntime(ClaudeOptions{
+		Command:      script,
+		MaxIdleProcs: func() int { return 4 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+	t.Cleanup(cr.Shutdown)
+
+	ag := store.Agent{ID: "cl", Name: "Claude", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: dir}
+	sid, err := cr.EnsureSession(context.Background(), ag, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The fake records receipt of the prompt (its stand-in for a real side
+	// effect) then exits without a result. The runtime must report
+	// ErrOutcomeUnknown and must NOT resend — the side effect may already
+	// have happened, so exactly one delivery is required.
+	if _, err := cr.RunTurn(context.Background(), sid, "COUNT_EXIT once", nil); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("expected ErrOutcomeUnknown, got %v", err)
+	}
+	seen, err := os.ReadFile(seenFile)
+	if err != nil {
+		t.Fatalf("side-effect file missing: %v", err)
+	}
+	if got := strings.Count(string(seen), "COUNT_EXIT"); got != 1 {
+		t.Fatalf("expected side effect exactly once, got %d deliveries: %q", got, seen)
+	}
+}
+
+func TestClaudeRuntimeStdinZeroByteWriteRetry(t *testing.T) {
+	dir := t.TempDir()
+	script := writeFakeClaude(t)
+	spawnFile := filepath.Join(t.TempDir(), "spawns.txt")
+	t.Setenv("FAKE_CLAUDE_SPAWN_COUNT", spawnFile)
+
+	cr := NewClaudeRuntime(ClaudeOptions{
+		Command:      script,
+		MaxIdleProcs: func() int { return 4 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+	t.Cleanup(cr.Shutdown)
+
+	ag := store.Agent{ID: "cl", Name: "Claude", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: dir}
+	sid, err := cr.EnsureSession(context.Background(), ag, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First turn spawns the resident proc (EnsureSession is lazy).
+	if out, err := cr.RunTurn(context.Background(), sid, "warmup", nil); err != nil || out != "echo:warmup" {
+		t.Fatalf("warmup turn failed: out=%q err=%v", out, err)
+	}
+
+	// Break the resident proc's stdin: the write then fails with zero
+	// bytes delivered, which is the only failure mode allowed to retry —
+	// the prompt provably never reached the process.
+	cr.mu.Lock()
+	proc := cr.sessions[sid].proc
+	cr.mu.Unlock()
+	if proc == nil {
+		t.Fatal("expected resident proc after warmup turn")
+	}
+	if err := proc.stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := cr.RunTurn(context.Background(), sid, "after-close", nil)
+	if err != nil {
+		t.Fatalf("zero-byte write failure should retry on a fresh proc: %v", err)
+	}
+	if out != "echo:after-close" {
+		t.Fatalf("unexpected output %q", out)
+	}
+	if got := claudeSpawnCount(t, spawnFile); got != 2 {
+		t.Fatalf("expected 2 spawns (initial + zero-byte retry), got %d", got)
+	}
+}
+
+func TestClaudeStdinRetryable(t *testing.T) {
+	werr := errors.New("write: broken pipe")
+	cases := []struct {
+		name string
+		n    int
+		werr error
+		want bool
+	}{
+		{"zero bytes with error", 0, werr, true},
+		{"partial write with error", 17, werr, false},
+		{"full write with error", 64, werr, false},
+		{"zero bytes without error", 0, nil, false},
+		{"clean write", 64, nil, false},
+	}
+	for _, tc := range cases {
+		if got := claudeStdinRetryable(tc.n, tc.werr); got != tc.want {
+			t.Fatalf("%s: claudeStdinRetryable(%d, %v) = %v, want %v", tc.name, tc.n, tc.werr, got, tc.want)
+		}
 	}
 }

@@ -1318,7 +1318,7 @@ func (s *Scheduler) executeSingleTurn(
 		if rSID != "" {
 			runtimeSID = rSID
 		}
-		if rErr != nil && errors.Is(rErr, node.ErrTurnOutcomeUnknown) && ctx.Err() == nil {
+		if rErr != nil && isOutcomeUnknown(rErr) && ctx.Err() == nil {
 			_ = s.store.CompleteRun(context.Background(), runID, "done", "repair_unknown", "", usageJSON, time.Now().Unix(), mainMT.runtimeDuration())
 			return s.handleTurnError(ctx, th, agent, triggerMsgID, true, rErr)
 		}
@@ -2019,7 +2019,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 		status := "failed"
 		errMsg := err.Error()
 		retErr := err
-		if errors.Is(err, node.ErrTurnOutcomeUnknown) && ctx.Err() == nil {
+		if isOutcomeUnknown(err) && ctx.Err() == nil {
 			// A turn that timed out AND lost contact with the worker is not a
 			// clean timeout: the remote side may have executed, so it must go
 			// through manual verification instead of auto-continuation.
@@ -2101,8 +2101,17 @@ func (s *Scheduler) effectiveTurnBudget(ctx context.Context, th store.Thread, ch
 	return th.TurnBudget
 }
 
+// isOutcomeUnknown reports whether a turn error means the prompt may have
+// been delivered but its result was never observed. Remote runtimes surface
+// this as node.ErrTurnOutcomeUnknown (wrapped from the worker's
+// outcome_unknown error code); local runtimes return runtime.ErrOutcomeUnknown
+// directly. Neither may be auto-retried.
+func isOutcomeUnknown(err error) bool {
+	return errors.Is(err, node.ErrTurnOutcomeUnknown) || errors.Is(err, runtime.ErrOutcomeUnknown)
+}
+
 func (s *Scheduler) handleTurnError(ctx context.Context, th store.Thread, agent store.Agent, _ int64, _ bool, err error) turnOutcome {
-	if errors.Is(err, node.ErrTurnOutcomeUnknown) && ctx.Err() == nil {
+	if isOutcomeUnknown(err) && ctx.Err() == nil {
 		_ = s.store.UpdateThreadStatus(context.Background(), th.ID, "outcome_unknown")
 		if m := s.getMessenger(); m != nil {
 			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 执行节点 `%s` 在回合执行期间断开连接，未能确认远端是否已执行完成（状态已置为 `outcome_unknown`）。为避免重复执行副作用，已暂停自动重试；请核实远端状态后发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续），也可在 WebUI 处理。", th.NodeID))

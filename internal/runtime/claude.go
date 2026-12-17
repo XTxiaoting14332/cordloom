@@ -213,10 +213,13 @@ func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 	return c.runTurn(ctx, sessionID, prompt, onEvent, 2)
 }
 
-// runTurn executes one turn, retrying with a fresh resident process when
-// the proc dies before producing any turn output — in that window nothing
-// reached the model, so resending the prompt cannot duplicate side
-// effects. attemptsLeft bounds the retries.
+// runTurn executes one turn. A fresh resident process may be spawned when
+// the previous one died before the prompt was written, and the prompt may
+// be resent only when the stdin write provably delivered zero bytes — in
+// both windows nothing reached the model, so resending cannot duplicate
+// side effects. Once any part of the prompt may have been delivered, a
+// missing result is reported as ErrOutcomeUnknown rather than replayed.
+// attemptsLeft bounds those safe retries.
 func (c *ClaudeRuntime) runTurn(ctx context.Context, sessionID, prompt string, onEvent func(Event), attemptsLeft int) (string, error) {
 	c.mu.Lock()
 	sess, ok := c.sessions[sessionID]
@@ -336,35 +339,43 @@ func (c *ClaudeRuntime) runTurn(ctx context.Context, sessionID, prompt string, o
 		},
 	})
 	proc.writeMu.Lock()
-	_, werr := proc.stdin.Write(append(userMsg, '\n'))
+	n, werr := proc.stdin.Write(append(userMsg, '\n'))
 	proc.writeMu.Unlock()
-	if werr != nil {
-		// stdin is broken; the proc cannot serve further turns. Nothing
-		// was delivered, so a bounded retry on a fresh proc is safe.
+	if werr != nil || n != len(userMsg)+1 {
+		// The prompt was not fully delivered. Retry is only safe when the
+		// write provably delivered zero bytes (broken pipe before any
+		// byte reached the process); a partial or unconfirmed delivery
+		// leaves the outcome unknowable — the process may already be
+		// acting on it — so it must surface as outcome_unknown instead of
+		// being replayed.
 		c.closeProc(proc)
 		c.mu.Lock()
 		if sess.proc == proc {
 			sess.proc = nil
 		}
 		c.mu.Unlock()
-		if attemptsLeft > 0 {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		c.mu.Lock()
+		shutdown := c.shutdown
+		c.mu.Unlock()
+		if shutdown {
+			return "", errClaudeShutdown
+		}
+		if claudeStdinRetryable(n, werr) && attemptsLeft > 0 {
 			return c.runTurn(ctx, sessionID, prompt, onEvent, attemptsLeft-1)
 		}
-		return "", fmt.Errorf("claude stdin: %w", werr)
+		return "", fmt.Errorf("%w: claude stdin write incomplete (%d/%d bytes): %v",
+			ErrOutcomeUnknown, n, len(userMsg)+1, werr)
 	}
 
 	var finalText string
 	var usageJSON string
 	var turnErrMsg string
 	var authErrMsg string
-	// sawRecord marks that the proc produced turn output; once true, a
-	// later proc death is a real mid-turn failure and must not be retried.
-	sawRecord := false
 	sidEmitted := sess.claudeID != ""
 	handle := func(out claudeOutbound) bool {
-		if out.isResult || len(out.events) > 0 || out.errText != "" || out.usageJSON != "" {
-			sawRecord = true
-		}
 		if out.sessionID != "" {
 			c.mu.Lock()
 			if sess.claudeID == "" {
@@ -428,30 +439,19 @@ func (c *ClaudeRuntime) runTurn(ctx context.Context, sessionID, prompt string, o
 				goto turnDone
 			}
 		case <-proc.readerDone:
-			// stdout ended. If the process is exiting too, done closes
-			// momentarily — wait briefly to distinguish a dead proc from
-			// one that merely closed stdout while still running (the
-			// latter may still be processing the prompt, so it must not
-			// be retried).
-			procExited := false
-			select {
-			case <-proc.done:
-				procExited = true
-			case <-time.After(200 * time.Millisecond):
-			}
-			// Flush buffered records — a final result may already sit in
-			// the sink — then retire the proc: with stdout gone it cannot
-			// serve further turns even if this one completed.
+			// stdout ended. Flush buffered records — a final result may
+			// already sit in the sink — then retire the proc: with stdout
+			// gone it cannot serve further turns even if this one completed.
+			// The prompt was fully written, so a missing result means the
+			// outcome is unknowable — never replay it.
 			gotResult := drainSink()
 			c.closeProc(proc)
 			dropProc()
 			if gotResult {
 				goto turnDone
 			}
-			if !sawRecord && procExited && attemptsLeft > 0 {
-				return c.runTurn(ctx, sessionID, prompt, onEvent, attemptsLeft-1)
-			}
-			return "", fmt.Errorf("claude stdout closed: %s", proc.stderrTail())
+			return "", fmt.Errorf("%w: claude stdout closed before result: %s",
+				ErrOutcomeUnknown, proc.stderrTail())
 		case <-proc.done:
 			// Real process exit races the reader's final flush. Keep
 			// consuming the sink until the reader finishes so no trailing
@@ -493,10 +493,8 @@ func (c *ClaudeRuntime) runTurn(ctx context.Context, sessionID, prompt string, o
 			if gotResult {
 				goto turnDone
 			}
-			if !sawRecord && attemptsLeft > 0 {
-				return c.runTurn(ctx, sessionID, prompt, onEvent, attemptsLeft-1)
-			}
-			return "", fmt.Errorf("claude process exited: %s", proc.stderrTail())
+			return "", fmt.Errorf("%w: claude process exited before result: %s",
+				ErrOutcomeUnknown, proc.stderrTail())
 		case <-ctx.Done():
 			// Match previous semantics: cancellation kills the process. The
 			// conversation survives via --resume on the next turn.
@@ -517,6 +515,14 @@ turnDone:
 		return "", fmt.Errorf("claude error: %s", turnErrMsg)
 	}
 	return strings.TrimSpace(finalText), nil
+}
+
+// claudeStdinRetryable reports whether a failed stdin write provably
+// delivered zero bytes — the only failure where resending the prompt
+// cannot duplicate side effects. Any partial write (n>0) leaves the
+// outcome unknowable.
+func claudeStdinRetryable(n int, werr error) bool {
+	return werr != nil && n == 0
 }
 
 // claudeProcKey fingerprints the session fields that change proc behavior:

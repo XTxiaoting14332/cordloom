@@ -38,6 +38,11 @@ const (
 
 const errCodeAuthRequired = "auth_required"
 
+// errCodeOutcomeUnknown tells the Hub that the remote runtime delivered a
+// prompt whose outcome could not be confirmed (e.g. the agent process
+// exited mid-turn without a result). It must never be auto-retried.
+const errCodeOutcomeUnknown = "outcome_unknown"
+
 // Envelope is the single JSON frame exchanged over the Hub <-> Worker WebSocket.
 type Envelope struct {
 	Type      string          `json:"type"`

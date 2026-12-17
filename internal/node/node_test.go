@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -40,6 +41,9 @@ func (f *fakeWorkerRuntime) RunTurn(ctx context.Context, sessionID, prompt strin
 		if !ok {
 			return "denied:" + status, nil
 		}
+	}
+	if strings.Contains(prompt, "need-unknown-outcome") {
+		return "", fmt.Errorf("%w: fake worker proc died mid-turn", runtime.ErrOutcomeUnknown)
 	}
 	return "remote-reply:" + sessionID + ":" + prompt, nil
 }
@@ -288,6 +292,14 @@ func TestHubWorkerEndToEnd(t *testing.T) {
 	mu.Unlock()
 	if evCount != 1 || len(waitSeq) != 2 || !waitSeq[0] || waitSeq[1] {
 		t.Fatalf("expected 1 event and [true,false] approval wait hooks, got events=%d waited=%v", evCount, waitSeq)
+	}
+
+	// A worker-side outcome-unknown error must round-trip through the
+	// outcome_unknown error code and surface as ErrTurnOutcomeUnknown so
+	// the scheduler applies the same manual-confirmation flow as a
+	// mid-turn disconnect.
+	if _, err := rt.RunTurn(ctx, sid, "need-unknown-outcome", nil); !errors.Is(err, ErrTurnOutcomeUnknown) {
+		t.Fatalf("expected ErrTurnOutcomeUnknown, got %v", err)
 	}
 
 	// 5. Disconnect worker and verify node goes offline.

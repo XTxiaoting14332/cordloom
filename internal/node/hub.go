@@ -604,6 +604,9 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 			if resp.ErrorCode == errCodeAuthRequired {
 				return fmt.Errorf("%w: %s", runtime.ErrAuthRequired, resp.Error)
 			}
+			if resp.ErrorCode == errCodeOutcomeUnknown {
+				return fmt.Errorf("%w: %s", ErrTurnOutcomeUnknown, resp.Error)
+			}
 			return errors.New(resp.Error)
 		}
 		if out != nil && len(resp.Payload) > 0 {
