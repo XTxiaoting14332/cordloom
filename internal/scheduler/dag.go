@@ -84,6 +84,20 @@ type dagEngine struct {
 	baseSHA  string
 	baseDone bool
 
+	// nodeWSMu/nodeWS cache the node-local workspace prepared for each
+	// foreign execution node: every cross-node task on the same node
+	// reuses one PrepareWorkspace result instead of re-running workspace
+	// creation per task (Manager.Prepare is idempotent, but the RPC and
+	// setup work are still wasted).
+	nodeWSMu sync.Mutex
+	nodeWS   map[string]string
+
+	// writeDepMu/writeDeps cache each task's transitive-write-dependency
+	// verdict — it decides whether cross-node assignment is even allowed
+	// (write result branches only exist in the workspace node's repo).
+	writeDepMu sync.Mutex
+	writeDeps  map[string]bool
+
 	// tasksWg tracks in-flight runTask goroutines. The engine only
 	// releases graph ownership (unregister + close(done)) after every
 	// task has fully exited — including worktree commit/release — so a
@@ -107,16 +121,18 @@ func (s *Scheduler) launchTaskGraph(ctx context.Context, threadID, graphID strin
 	nodeID := node.NormalizeNodeID(th.NodeID)
 	ectx, cancel := context.WithCancel(context.Background())
 	e := &dagEngine{
-		sched:    s,
-		ctx:      ectx,
-		cancel:   cancel,
-		threadID: threadID,
-		graphID:  graphID,
-		nodeID:   nodeID,
-		ctrl:     &threadCtrl{},
-		active:   make(map[string]bool),
-		finished: make(chan struct{}, 1),
-		done:     make(chan struct{}),
+		sched:     s,
+		ctx:       ectx,
+		cancel:    cancel,
+		threadID:  threadID,
+		graphID:   graphID,
+		nodeID:    nodeID,
+		ctrl:      &threadCtrl{},
+		active:    make(map[string]bool),
+		nodeWS:    make(map[string]string),
+		writeDeps: make(map[string]bool),
+		finished:  make(chan struct{}, 1),
+		done:      make(chan struct{}),
 	}
 
 	s.mu.Lock()
@@ -295,7 +311,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		return
 	}
 	e.sched.assignMu.Lock()
-	assign, err := e.sched.assignDagTaskNode(sctx, th, t, agent)
+	assign, err := e.sched.assignDagTaskNode(sctx, th, t, agent, e.taskHasWriteDeps(t))
 	if err != nil {
 		e.sched.assignMu.Unlock()
 		e.finishTask(t, "failed", "", "node assignment: "+err.Error())
@@ -331,8 +347,11 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	case errors.Is(prepErr, workspace.ErrTaskMergeConflict):
 		e.finishTask(t, "failed", "", prepErr.Error())
 		return
-	case errors.Is(prepErr, workspace.ErrTaskWorktreeUnsupported):
-		// degrade to shared workspace below
+	case errors.Is(prepErr, workspace.ErrTaskWorktreeUnsupported) && e.canDegradeToShared(taskNode):
+		// degrade to shared workspace below — same-node tasks always may
+		// (P2-1 semantics); cross-node tasks only when the graph is not
+		// git-backed, where no pinned base SHA makes the shared tree
+		// authoritative.
 	default:
 		e.finishTask(t, "failed", "", "task workspace prepare: "+prepErr.Error())
 		return
@@ -448,22 +467,27 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask, taskNode string) (*work
 	sharedWS := ""
 	var mergeBranches []string
 	var expectedHeads map[string]string
-	if taskNode != e.nodeID {
+	crossNode := taskNode != e.nodeID
+	if crossNode {
 		// Cross-node task: th.WorkspacePath is a path on the workspace
-		// node and means nothing here — prepare (or reuse) the thread
-		// workspace on the task's node so worktrees and degraded turns
-		// get a real local path. Dependency branches live in the
-		// workspace node's repo and cannot be merged remotely; their
-		// results still reach the task through the prompt.
+		// node and means nothing here — reuse (or prepare once) the
+		// thread workspace on the task's node so worktrees and degraded
+		// turns get a real local path. The hub path is NEVER sent to a
+		// foreign node: a task with no valid node-local workspace fails
+		// explicitly instead of running against a meaningless path.
+		// Dependency write-branches live in the workspace node's repo
+		// and cannot be merged remotely; tasks that need their
+		// file-level artifacts are pinned to the workspace node by the
+		// allocator, and read-only dependencies still reach the task
+		// through the prompt.
 		ch, err := s.store.GetChannel(ctx, th.ChannelID)
 		if err != nil {
 			return nil, "", err
 		}
-		prep, err := exec.PrepareWorkspace(ctx, e.threadID, ch)
+		parentWS, err = e.nodeWorkspace(ctx, taskNode, ch)
 		if err != nil {
-			return nil, "", fmt.Errorf("prepare task-node workspace: %w", err)
+			return nil, "", err
 		}
-		parentWS = strings.TrimSpace(prep.WorkspacePath)
 		sharedWS = parentWS
 	} else {
 		if parentWS == "" {
@@ -486,6 +510,11 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask, taskNode string) (*work
 	if parentWS == "" {
 		return nil, "", workspace.ErrTaskWorktreeUnsupported
 	}
+	if crossNode && sharedWS == "" {
+		// Defensive: nodeWorkspace guarantees a path, but never let a
+		// degraded cross-node turn fall back to the hub-local path.
+		return nil, "", fmt.Errorf("no node-local workspace on %s", taskNode)
+	}
 
 	tw, err := exec.PrepareTaskWorktree(ctx, workspace.TaskWorktreeRequest{
 		ParentWS:      parentWS,
@@ -496,9 +525,75 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask, taskNode string) (*work
 		ExpectedHeads: expectedHeads,
 	})
 	if err != nil {
+		// On a git-backed graph the pinned base SHA is the contract: a
+		// cross-node task that cannot get an isolated worktree at that
+		// commit must fail, never degrade to a shared directory whose
+		// tree may not contain the base (or the dependency artifacts).
+		if crossNode && e.ensureBaseSHA() != "" {
+			return nil, "", fmt.Errorf("cross-node task worktree on git-backed graph: %w", err)
+		}
 		return nil, "", err
 	}
 	return &tw, sharedWS, nil
+}
+
+// taskHasWriteDeps reports whether the task's dependency closure
+// contains a write-access task, cached per graph. On a store read
+// failure it answers true — restricting to the workspace node is the
+// safe direction.
+func (e *dagEngine) taskHasWriteDeps(t store.DagTask) bool {
+	e.writeDepMu.Lock()
+	defer e.writeDepMu.Unlock()
+	if v, ok := e.writeDeps[t.ID]; ok {
+		return v
+	}
+	v := true // conservative default until proven otherwise
+	if _, tasks, err := e.sched.store.GetTaskGraphWithTasks(context.Background(), e.graphID); err == nil {
+		view := &dag.Graph{}
+		for _, dt := range tasks {
+			deps, _ := store.DagTaskDeps(dt)
+			view.Tasks = append(view.Tasks, dag.Task{ID: dt.ID, Access: dt.Access, Deps: deps})
+		}
+		v = view.HasTransitiveWriteDep(t.ID)
+	}
+	e.writeDeps[t.ID] = v
+	return v
+}
+
+// canDegradeToShared reports whether a task may run in its node's shared
+// workspace when worktree isolation is unavailable. Same-node tasks keep
+// the P2-1 degrade; cross-node tasks may only degrade on non-git graphs —
+// on a git-backed graph the pinned base SHA is the consistency contract
+// and a foreign shared directory cannot prove it holds that commit.
+func (e *dagEngine) canDegradeToShared(taskNode string) bool {
+	return taskNode == e.nodeID || e.ensureBaseSHA() == ""
+}
+
+// nodeWorkspace returns the thread's workspace path ON the given foreign
+// node, preparing it at most once per graph per node. Concurrent tasks
+// on the same node share the singleflight result; Manager.Prepare is
+// idempotent so a second graph for the same thread reuses the existing
+// worktree rather than recreating it.
+func (e *dagEngine) nodeWorkspace(ctx context.Context, taskNode string, ch store.Channel) (string, error) {
+	e.nodeWSMu.Lock()
+	defer e.nodeWSMu.Unlock()
+	if p, ok := e.nodeWS[taskNode]; ok {
+		return p, nil
+	}
+	exec, err := e.sched.nodeExecutorFor(taskNode)
+	if err != nil {
+		return "", err
+	}
+	prep, err := exec.PrepareWorkspace(ctx, e.threadID, ch)
+	if err != nil {
+		return "", fmt.Errorf("prepare task-node workspace: %w", err)
+	}
+	p := strings.TrimSpace(prep.WorkspacePath)
+	if p == "" {
+		return "", fmt.Errorf("node %s returned an empty workspace path", taskNode)
+	}
+	e.nodeWS[taskNode] = p
+	return p, nil
 }
 
 // ensureBaseSHA resolves the graph's single fixed base commit — the
@@ -671,8 +766,14 @@ func (e *dagEngine) finishTaskWorktree(t store.DagTask, tw *workspace.TaskWorktr
 func (e *dagEngine) handleDagOutcomeUnknown(runErr error) {
 	s := e.sched
 	ctx := context.Background()
+	// The node-offline path may already have frozen this thread — only
+	// notify once so operators don't see duplicate warnings.
+	alreadyFrozen := false
+	if cur, err := s.store.GetThread(ctx, e.threadID); err == nil && cur.Status == "outcome_unknown" {
+		alreadyFrozen = true
+	}
 	_ = s.store.UpdateThreadStatus(ctx, e.threadID, "outcome_unknown")
-	if th, err := s.store.GetThread(ctx, e.threadID); err == nil {
+	if th, err := s.store.GetThread(ctx, e.threadID); err == nil && !alreadyFrozen {
 		if m := s.getMessenger(); m != nil {
 			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 任务图执行期间执行节点断线，任务结果未知（`outcome_unknown`），已暂停自动调度。请核实远端状态后发送 `!confirm`（标记已生效并继续）或 `!reset` 后重新派发；也可在 WebUI 处理。错误：%v", runErr))
 		}
@@ -979,6 +1080,12 @@ func (e *dagEngine) aggregate(g store.TaskGraph, tasks []store.DagTask) {
 			"component", "scheduler", "graph_id", e.graphID, "agent", coordID)
 		return
 	}
+	// A thread frozen by outcome_unknown (serial turn or node loss) must
+	// never auto-continue: the summary message stays for forensics and
+	// the human recovery commands own what happens next.
+	if cur, err := e.sched.store.GetThread(ctx, e.threadID); err == nil && cur.Status == "outcome_unknown" {
+		return
+	}
 	e.sched.triggerChainForMessage(e.threadID, agent.ID, msg.ID)
 }
 
@@ -993,7 +1100,11 @@ func (s *Scheduler) triggerChainForMessage(threadID, agentID string, msgID int64
 	}
 	tc := s.getOrCreateThreadLocked(threadID)
 	if tc.running {
-		tc.humanPending = true
+		// The chain is mid-turn: queue an explicit continuation instead of
+		// humanPending — the followup path only scans human messages and
+		// would drop this system-triggered resume. runChain's defer
+		// consumes pendingChain exactly once when the chain ends.
+		tc.pendingChain = &pendingChainTrigger{agentID: agentID, msgID: msgID}
 		s.mu.Unlock()
 		return
 	}
@@ -1465,9 +1576,18 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 	}
 	// Per-hint enforcement: thread-bound tasks must be servable on the
 	// thread's node; explicit pins are capability-checked now so a bad
-	// pin rejects the whole dispatch instead of failing mid-graph.
+	// pin rejects the whole dispatch instead of failing mid-graph. A pin
+	// to a foreign node is additionally rejected up front when the task
+	// transitively depends on write tasks — their result branches only
+	// exist in the workspace node's repository, so no foreign node can
+	// prove it holds the same artifacts ('auto' is allowed: the
+	// allocator confines such tasks to the workspace node).
+	bound := node.NormalizeNodeID(th.NodeID)
 	for _, t := range g.Tasks {
 		hint := nodeHints[t.ID]
+		if hint != "" && hint != dagAutoNodeHint && hint != bound && g.HasTransitiveWriteDep(t.ID) {
+			return "", 0, fmt.Errorf("task %s depends on write tasks whose result branches only exist on workspace node %s; pin it there or use \"auto\"", t.ID, bound)
+		}
 		switch {
 		case hint == "":
 			if findAgentByID(t.AgentID, routableAgents).ID == "" {

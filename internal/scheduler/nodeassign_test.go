@@ -115,7 +115,7 @@ func TestAssignDagTaskNodeThreadBoundDefault(t *testing.T) {
 	task := store.DagTask{ID: "t1", Access: "read"}
 
 	// No node manager: only the synthesized local candidate exists.
-	a, err := sched.assignDagTaskNode(ctx, th, task, agent)
+	a, err := sched.assignDagTaskNode(ctx, th, task, agent, false)
 	if err != nil {
 		t.Fatalf("assign: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestAssignDagTaskNodeAutoLeastLoaded(t *testing.T) {
 
 	// Local node lacks remote-mock → auto must pick a worker. Equal load
 	// → deterministic lowest node id wins.
-	a, err := sched.assignDagTaskNode(ctx, th, task, agent)
+	a, err := sched.assignDagTaskNode(ctx, th, task, agent, false)
 	if err != nil {
 		t.Fatalf("assign: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestAssignDagTaskNodeAutoLeastLoaded(t *testing.T) {
 	if err := st.ClaimDagTaskNode(ctx, "g-load", "busy", "node-a", "test", "{}"); err != nil {
 		t.Fatal(err)
 	}
-	a2, err := sched.assignDagTaskNode(ctx, th, task, agent)
+	a2, err := sched.assignDagTaskNode(ctx, th, task, agent, false)
 	if err != nil {
 		t.Fatalf("assign2: %v", err)
 	}
@@ -196,20 +196,20 @@ func TestAssignDagTaskNodeExplicitPinAndCapabilityReject(t *testing.T) {
 	agent, _ := st.GetAgent(ctx, "remoter")
 
 	// Explicit pin to an online capable node.
-	a, err := sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t1", Access: "read", NodeHint: "node-b"}, agent)
+	a, err := sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t1", Access: "read", NodeHint: "node-b"}, agent, false)
 	if err != nil || a.nodeID != "node-b" || !strings.HasPrefix(a.reason, "explicit:") {
 		t.Fatalf("explicit pin: %+v err=%v", a, err)
 	}
 
 	// Explicit pin to an offline node fails — never silently rerouted.
-	if _, err := sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t2", Access: "read", NodeHint: "ghost"}, agent); err == nil ||
+	if _, err := sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t2", Access: "read", NodeHint: "ghost"}, agent, false); err == nil ||
 		!strings.Contains(err.Error(), "not online") {
 		t.Fatalf("expected offline rejection, got %v", err)
 	}
 
 	// Runtime not advertised on the pinned node → clear capability error.
 	planner, _ := st.GetAgent(ctx, "planner")
-	if _, err := sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t3", Access: "read", NodeHint: "node-b"}, planner); err == nil ||
+	if _, err := sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t3", Access: "read", NodeHint: "node-b"}, planner, false); err == nil ||
 		!strings.Contains(err.Error(), "cannot run task") {
 		t.Fatalf("expected capability rejection, got %v", err)
 	}
@@ -223,7 +223,7 @@ func TestAssignDagTaskNodeExplicitPinAndCapabilityReject(t *testing.T) {
 	}
 
 	// Write tasks are pinned to the workspace node even under 'auto'.
-	if _, err := sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t5", Access: "write", NodeHint: "node-b"}, agent); err == nil ||
+	if _, err := sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t5", Access: "write", NodeHint: "node-b"}, agent, false); err == nil ||
 		!strings.Contains(err.Error(), "workspace node") {
 		t.Fatalf("expected write pin rejection, got %v", err)
 	}
@@ -299,7 +299,7 @@ func TestHandleNodeOfflineOutcomes(t *testing.T) {
 		}
 	}
 
-	sched.handleNodeOffline("node-a")
+	sched.handleNodeOffline("node-a", "conn-x")
 
 	tasks := graphTasks(t, st, "g-loss")
 	if tasks["run"].Status != "outcome_unknown" {
@@ -536,5 +536,251 @@ func TestDagNodeLoadBalancingParallelism(t *testing.T) {
 	// two-node spread actually parallelized what one node serialized.
 	if got := pMax.Load(); got != 2 {
 		t.Fatalf("distributed peak concurrency = %d, want 2", got)
+	}
+}
+
+// TestHandleNodeOfflineConnectionGeneration proves the connID check: a
+// late offline callback for a DEAD connection must not freeze tasks
+// claimed on the node's NEW connection, while tasks provably belonging
+// to the dead connection (or with unprovable snapshots) still freeze.
+func TestHandleNodeOfflineConnectionGeneration(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _ := setupContextLayerTest(t, newRecRuntime(reportHandler))
+
+	seedDagGraph(t, st, "th-1", "g-gen", "planner",
+		dagTask("old-conn", "planner", "规划者", "read", "x"),
+		dagTask("new-conn", "planner", "规划者", "read", "x"),
+		dagTask("no-snap", "planner", "规划者", "read", "x"),
+	)
+	for _, c := range []struct{ id, snap string }{
+		{"old-conn", `{"id":"node-a","conn_id":"conn-1"}`},
+		{"new-conn", `{"id":"node-a","conn_id":"conn-2"}`},
+		{"no-snap", `{}`},
+	} {
+		if err := st.MarkDagTaskReady(ctx, "g-gen", c.id); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ClaimDagTaskNode(ctx, "g-gen", c.id, "node-a", "test", c.snap); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.StartDagTask(ctx, "g-gen", c.id, "run-"+c.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The conn-1 teardown callback fires LATE — after conn-2 already
+	// claimed new work. Only the conn-1 task (and the unprovable one)
+	// may freeze; the conn-2 task belongs to a live connection.
+	sched.handleNodeOffline("node-a", "conn-1")
+
+	tasks := graphTasks(t, st, "g-gen")
+	if tasks["old-conn"].Status != "outcome_unknown" {
+		t.Fatalf("conn-1 task = %s, want outcome_unknown", tasks["old-conn"].Status)
+	}
+	if tasks["new-conn"].Status != "running" {
+		t.Fatalf("conn-2 task = %s, want untouched running", tasks["new-conn"].Status)
+	}
+	if tasks["no-snap"].Status != "outcome_unknown" {
+		t.Fatalf("unprovable-snapshot task = %s, want conservative outcome_unknown", tasks["no-snap"].Status)
+	}
+
+	// A matching conn-2 teardown DOES freeze the conn-2 task.
+	sched.handleNodeOffline("node-a", "conn-2")
+	tasks = graphTasks(t, st, "g-gen")
+	if tasks["new-conn"].Status != "outcome_unknown" {
+		t.Fatalf("conn-2 task after conn-2 teardown = %s, want outcome_unknown", tasks["new-conn"].Status)
+	}
+}
+
+// TestAssignDagTaskNodeWriteDepsConfineToWorkspace covers the routing
+// rule at allocator level: a task whose dependency closure contains a
+// write task can never prove a foreign node holds the same result SHAs,
+// so 'auto' collapses to the workspace node and an explicit foreign pin
+// is rejected outright.
+func TestAssignDagTaskNodeWriteDepsConfineToWorkspace(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "plan")
+
+	th, _ := st.GetThread(ctx, "th-1")
+	localAgent, _ := st.GetAgent(ctx, "planner")  // runtime mock: local only
+	remoteAgent, _ := st.GetAgent(ctx, "remoter") // runtime remote-mock: node-b only
+
+	// hasWriteDeps + auto + local-capable agent → workspace node wins
+	// even though a foreign node is online and idle.
+	task := store.DagTask{ID: "t1", Access: "read", NodeHint: "auto"}
+	a, err := sched.assignDagTaskNode(ctx, th, task, localAgent, true)
+	if err != nil {
+		t.Fatalf("assign: %v", err)
+	}
+	if a.nodeID != node.LocalNodeID || !strings.Contains(a.reason, "write_deps") {
+		t.Fatalf("write-dep auto = %+v, want workspace node", a)
+	}
+
+	// Same task without write deps → 'auto' may pick the foreign node
+	// (least-loaded among capable nodes; local lacks remote-mock so the
+	// remote agent can only run on node-b).
+	a2, err := sched.assignDagTaskNode(ctx, th, task, remoteAgent, false)
+	if err != nil {
+		t.Fatalf("assign2: %v", err)
+	}
+	if a2.nodeID != "node-b" {
+		t.Fatalf("plain auto = %s, want node-b", a2.nodeID)
+	}
+
+	// Explicit foreign pin + write deps → hard reject, even though the
+	// node is online and capable for the agent's runtime.
+	task.NodeHint = "node-b"
+	if _, err := sched.assignDagTaskNode(ctx, th, task, remoteAgent, true); err == nil ||
+		!strings.Contains(err.Error(), "write tasks") {
+		t.Fatalf("expected write-dep pin rejection, got %v", err)
+	}
+}
+
+// TestDagEngineWriteDepReadStaysOnWorkspaceNode is the engine-level
+// routing proof: among 'auto' tasks, only the one whose dependency
+// closure contains a write task is confined to the workspace node — its
+// sibling with read-only deps still spreads to a worker.
+func TestDagEngineWriteDepReadStaysOnWorkspaceNode(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "plan")
+
+	w := dagTask("w", "executor", "执行者", "write", "产出代码")
+	// planner reads w's artifacts → transitive write dep → must stay local.
+	r := dagTask("r", "planner", "规划者", "read", "审查产出", "w")
+	r.NodeHint = "auto"
+	// Independent read with no write deps → free to go remote.
+	s := dagTask("s", "remoter", "remoter", "read", "独立分析")
+	s.NodeHint = "auto"
+	seedDagGraph(t, st, "th-1", "g-wdep", "planner", w, r, s)
+	sched.launchTaskGraph(ctx, "th-1", "g-wdep")
+	waitDagTerminal(t, st, "g-wdep")
+
+	tasks := graphTasks(t, st, "g-wdep")
+	for _, id := range []string{"w", "r", "s"} {
+		if tasks[id].Status != "succeeded" {
+			t.Fatalf("task %s = %s err=%s", id, tasks[id].Status, tasks[id].Error)
+		}
+	}
+	if tasks["w"].AssignedNode != node.LocalNodeID {
+		t.Fatalf("write task node = %q, want local", tasks["w"].AssignedNode)
+	}
+	if tasks["r"].AssignedNode != node.LocalNodeID {
+		t.Fatalf("write-dep read node = %q, want local (reason %q)", tasks["r"].AssignedNode, tasks["r"].AssignReason)
+	}
+	if tasks["s"].AssignedNode != "node-b" {
+		t.Fatalf("independent read node = %q, want node-b", tasks["s"].AssignedNode)
+	}
+}
+
+// TestNodeReconnectNewConnectionGeneration proves a worker restart gets
+// a NEW connID and that claims made on it snapshot the new generation —
+// the prerequisite for late-callback safety in handleNodeOffline.
+func TestNodeReconnectNewConnectionGeneration(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	mgr, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "plan")
+
+	connIDOf := func() string {
+		for _, info := range mgr.ListNodes() {
+			if info.ID == "node-b" && info.Online {
+				return info.ConnID
+			}
+		}
+		return ""
+	}
+	first := connIDOf()
+	if first == "" {
+		t.Fatal("node-b has no conn_id while online")
+	}
+
+	// Restart the worker: the hub assigns a fresh connection generation.
+	workers[0].cancel()
+	select {
+	case <-workers[0].done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+	workers[0].worker.Shutdown()
+
+	wsURL := "ws" + strings.TrimPrefix(workers[0].server.URL, "http")
+	w2, err := node.NewWorker(node.WorkerConfig{
+		HubURL:          wsURL,
+		Token:           "tok",
+		NodeID:          "node-b",
+		WorkspaceRoot:   filepath.Join(t.TempDir(), "ws-node-b-2"),
+		Runtimes:        map[string]runtime.Runtime{"remote-mock": remoteRT},
+		MaxConcurrent:   0,
+		ApprovalTimeout: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wctx, wcancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- w2.Run(wctx) }()
+	defer func() {
+		wcancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+		w2.Shutdown()
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	var second string
+	for {
+		second = connIDOf()
+		if second != "" && second != first {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node-b did not reconnect with a new conn_id (first=%q second=%q)", first, second)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// A claim made now must snapshot the NEW generation.
+	th, _ := st.GetThread(ctx, "th-1")
+	agent, _ := st.GetAgent(ctx, "remoter")
+	task := store.DagTask{ID: "t1", Access: "read", NodeHint: "auto"}
+	a, err := sched.assignDagTaskNode(ctx, th, task, agent, false)
+	if err != nil {
+		t.Fatalf("assign after reconnect: %v", err)
+	}
+	if a.nodeID != "node-b" {
+		t.Fatalf("expected node-b after reconnect, got %s", a.nodeID)
+	}
+	if !strings.Contains(a.snapshot, `"conn_id":"`+second+`"`) {
+		t.Fatalf("snapshot missing new conn generation %q: %s", second, a.snapshot)
 	}
 }

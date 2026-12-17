@@ -60,7 +60,19 @@ type threadCtrl struct {
 	consecutiveCount   int
 	lastPromptMsgID    int64
 	humanPending       bool
+	pendingChain       *pendingChainTrigger
 	resetting          bool
+}
+
+// pendingChainTrigger is a queued non-human chain continuation — today
+// only a finished DAG graph's aggregation — waiting for the running
+// chain to end. It is explicit state, not a side effect of humanPending:
+// human messages are re-scanned from the store on followup, but a system
+// aggregation message is not a human trigger and would otherwise be
+// lost. Latest wins; the fired turn observes every persisted message.
+type pendingChainTrigger struct {
+	agentID string
+	msgID   int64
 }
 
 type Scheduler struct {
@@ -174,7 +186,9 @@ func (s *Scheduler) SetNodeManager(m *node.Manager) {
 	s.nodeMgr = m
 	s.mu.Unlock()
 	if m != nil {
-		m.SetOnNodeOffline(s.handleNodeOffline)
+		m.SetOnNodeOffline(func(nodeID, connID string) {
+			s.handleNodeOffline(nodeID, connID)
+		})
 	}
 }
 
@@ -586,6 +600,7 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 	tc.consecutiveAgentID = ""
 	tc.consecutiveCount = 0
 	tc.lastPromptMsgID = 0
+	tc.pendingChain = nil
 	s.mu.Unlock()
 
 	clearRunning := func() {
@@ -724,6 +739,7 @@ func (s *Scheduler) ResetThread(ctx context.Context, threadID string) error {
 		s.mu.Lock()
 		if tc := s.threads[threadID]; tc != nil && tc.resetting {
 			tc.resetting = false
+			tc.pendingChain = nil
 		}
 		s.mu.Unlock()
 	}()
@@ -770,6 +786,7 @@ func (s *Scheduler) ResetThread(ctx context.Context, threadID string) error {
 		tc.consecutiveAgentID = ""
 		tc.consecutiveCount = 0
 		tc.humanPending = false
+		tc.pendingChain = nil
 		tc.lastPromptMsgID = resetSeq
 		tc.resetting = false
 	}
@@ -993,11 +1010,14 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 	defer func() {
 		followup := false
 		var seenID int64
+		var chain *pendingChainTrigger
 		s.mu.Lock()
 		if tc := s.threads[threadID]; tc != nil {
 			followup = tc.humanPending
 			seenID = tc.lastPromptMsgID
+			chain = tc.pendingChain
 			tc.humanPending = false
+			tc.pendingChain = nil
 			tc.running = false
 			tc.waitingApproval = false
 			tc.activeAgent = ""
@@ -1011,8 +1031,20 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			}
 		}
 		s.mu.Unlock()
-		if followup && ctx.Err() == nil {
+		if ctx.Err() != nil {
+			// Cancelled chain (stop/reset/shutdown): queued continuations
+			// are dropped with it — human preemption, cancel and reset
+			// always win over a pending aggregation resume.
+			return
+		}
+		if followup {
+			// Human preemption runs first; if it starts a chain, the
+			// pendingChain trigger re-queues behind it and fires after —
+			// the aggregation still resumes the coordinator exactly once.
 			s.startPendingHumanFollowup(threadID, seenID)
+		}
+		if chain != nil {
+			s.triggerChainForMessage(threadID, chain.agentID, chain.msgID)
 		}
 	}()
 

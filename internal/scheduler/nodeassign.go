@@ -65,7 +65,14 @@ type nodeCandidate struct {
 // missing workspace-task RPC on a remote node, or an offline node all
 // produce an error (the task fails with an explicit reason surfaced to
 // the coordinator) rather than a silent wrong-node execution.
-func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t store.DagTask, agent store.Agent) (dagAssignment, error) {
+//
+// hasWriteDeps marks tasks whose dependency closure contains a write
+// task: their file-level artifacts exist only as branches in the
+// workspace node's repository, so no foreign node can prove it holds
+// the same result SHAs — such tasks are confined to the workspace node
+// regardless of hint ('auto' collapses to it, an explicit foreign pin
+// is rejected).
+func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t store.DagTask, agent store.Agent, hasWriteDeps bool) (dagAssignment, error) {
 	bound := node.NormalizeNodeID(th.NodeID)
 	hint := strings.TrimSpace(t.NodeHint)
 
@@ -93,12 +100,22 @@ func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t st
 	switch {
 	case hint != "" && hint != dagAutoNodeHint:
 		// Explicit pin: no fallback — a wrong-node silent reroute is
-		// worse than a clear failure.
+		// worse than a clear failure. A pin to a foreign node is also
+		// rejected up front when the task needs write-dependency file
+		// artifacts that only exist in the workspace node's repo.
+		if hasWriteDeps && hint != bound {
+			return dagAssignment{}, fmt.Errorf("task %s depends on write tasks whose result branches only exist on workspace node %s; pin it there or use \"auto\"", t.ID, bound)
+		}
 		return pick(hint, "explicit:"+hint)
 	case hint == "":
 		// Thread-bound default: the workspace node is authoritative.
 		return pick(bound, "thread_bound:"+bound)
 	default:
+		// "auto": write-dependency tasks collapse to the workspace node —
+		// no other node can prove it holds the same result SHAs.
+		if hasWriteDeps {
+			return pick(bound, "auto:write_deps_workspace:"+bound)
+		}
 		// "auto": workspace node first when capable, else least-loaded.
 		if c := byID[bound]; c != nil && checkDagNodeCapability(c.info, t, agent, bound) == nil {
 			snap, _ := json.Marshal(c.info)
@@ -168,22 +185,40 @@ func checkDagNodeCapability(info node.NodeInfo, t store.DagTask, agent store.Age
 // goes to awaiting_human instead of bouncing between nodes forever.
 const dagMaxNodeMigrations = 3
 
-// handleNodeOffline freezes DAG tasks that were claimed by a node whose
-// connection just died. Semantics:
+// dagSnapshotConnID extracts the connection generation recorded in a
+// task's persisted capability snapshot. Empty means the snapshot is
+// absent or predates connection tagging — callers treat that as
+// "unprovable" and freeze conservatively.
+func dagSnapshotConnID(snapshot string) string {
+	var info node.NodeInfo
+	if json.Unmarshal([]byte(snapshot), &info) != nil {
+		return ""
+	}
+	return info.ConnID
+}
+
+// handleNodeOffline freezes DAG tasks that were claimed by the dead
+// connection connID of nodeID. The connID generation check is what makes
+// a late callback safe: if the node already reconnected and received new
+// claims, only tasks whose snapshot proves they belonged to the dead
+// connection are touched — tasks claimed on the new connection are left
+// alone. Semantics:
 //
 //   - 'running': the turn may be in flight on the lost node — possibly
-//     with remote side effects — so it becomes outcome_unknown. It is
-//     never auto-migrated or replayed; humans use !retry/!confirm/!reset.
+//     with remote side effects — so the task becomes outcome_unknown,
+//     its run row is frozen the same way, and the parent thread is
+//     parked in outcome_unknown (auto-scheduling pauses; !confirm /
+//     !retry / !reset are the recovery path). Never auto-migrated.
 //   - 'assigned': the claim exists but StartDagTask (and therefore the
-//     remote turn) has not run yet. Read tasks are requeued to 'pending'
-//     for reassignment on a surviving node, attempt-capped. Write tasks
-//     are NOT auto-requeued even at this stage — conservatively they go
-//     to awaiting_human so a human confirms no worktree/branch was left
-//     behind on the dead node before the graph proceeds.
+//     remote turn) has not run yet — nothing was delivered. Read tasks
+//     are requeued to 'pending' for reassignment on a surviving node,
+//     attempt-capped. Write tasks are NOT auto-requeued even at this
+//     stage — conservatively they go to awaiting_human so a human
+//     confirms no worktree/branch was left behind on the dead node.
 //
 // Terminal tasks are untouched (guarded updates). Live engines are
 // woken so dependency re-evaluation observes the new statuses.
-func (s *Scheduler) handleNodeOffline(nodeID string) {
+func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
 	ctx := context.Background()
 	tasks, err := s.store.ListDagTasksForNode(ctx, nodeID)
 	if err != nil {
@@ -191,15 +226,26 @@ func (s *Scheduler) handleNodeOffline(nodeID string) {
 			"component", "scheduler", "node_id", nodeID, "err", err)
 		return
 	}
+	frozenThreads := make(map[string]bool)
 	for _, t := range tasks {
-		reason := fmt.Sprintf("execution node %s disconnected", nodeID)
+		if cid := dagSnapshotConnID(t.NodeSnapshot); cid != "" && cid != connID {
+			// Claimed on a different (newer) connection — not ours to freeze.
+			continue
+		}
+		reason := fmt.Sprintf("execution node %s (connection %s) disconnected", nodeID, connID)
 		switch t.Status {
 		case "running":
 			if err := s.store.SetDagTaskNodeOutcome(ctx, t.GraphID, t.ID,
 				"outcome_unknown", reason+" while task was running"); err != nil && !errors.Is(err, store.ErrConflict) {
 				s.logger.Warn("dag node-loss outcome update failed",
 					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
+				continue
 			}
+			if err := s.store.MarkDagRunOutcomeUnknown(ctx, t.RunID, reason); err != nil {
+				s.logger.Warn("dag node-loss run freeze failed",
+					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
+			}
+			frozenThreads[t.ThreadID] = true
 		case "assigned":
 			if t.Access == "read" && t.MigrateTries < dagMaxNodeMigrations {
 				if err := s.store.RequeueDagTaskNode(ctx, t.GraphID, t.ID); err != nil && !errors.Is(err, store.ErrConflict) {
@@ -218,7 +264,36 @@ func (s *Scheduler) handleNodeOffline(nodeID string) {
 			}
 		}
 	}
+	for threadID := range frozenThreads {
+		s.freezeThreadForUnknownOutcome(threadID, nodeID)
+	}
 	s.wakeDagEngines()
+}
+
+// freezeThreadForUnknownOutcome parks a thread in outcome_unknown after
+// its DAG graph lost in-flight work — identical semantics to a serial
+// turn whose remote result was never observed: auto-scheduling stops,
+// the aggregation summary still lands for forensics, and only a human
+// (!confirm/!retry/!reset or WebUI) can resume.
+func (s *Scheduler) freezeThreadForUnknownOutcome(threadID, nodeID string) {
+	ctx := context.Background()
+	th, err := s.store.GetThread(ctx, threadID)
+	if err != nil {
+		return
+	}
+	switch th.Status {
+	case "open", "waiting_human", "paused":
+	default:
+		return // done/stopped/already-frozen threads need no transition
+	}
+	if err := s.store.UpdateThreadStatus(ctx, threadID, "outcome_unknown"); err != nil {
+		s.logger.Warn("dag node-loss thread freeze failed",
+			"component", "scheduler", "thread_id", threadID, "err", err)
+		return
+	}
+	if m := s.getMessenger(); m != nil {
+		_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 任务图执行期间执行节点 `%s` 断开连接，任务结果未知（`outcome_unknown`），已暂停自动调度。请核实远端状态后发送 `!confirm`（标记已生效并继续）或 `!reset` 后重新派发；也可在 WebUI 处理。", nodeID))
+	}
 }
 
 // NodeLoadInfo is the per-node load snapshot exposed to the WebUI:

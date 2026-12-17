@@ -109,6 +109,30 @@ func overlapHandler(want int) runtime.MockHandler {
 	}
 }
 
+// waitDagAggregateMsg polls until the engine's aggregation system message
+// is persisted. The graph row goes terminal BEFORE aggregate() writes the
+// message and triggers the coordinator chain, so asserting on messages
+// right after waitDagTerminal races that write — this waits for the real
+// aggregation artifact instead of sleeping.
+func waitDagAggregateMsg(t *testing.T, st *store.Store, threadID string) store.Message {
+	t.Helper()
+	ctx := context.Background()
+	for i := 0; i < 400; i++ {
+		msgs, err := st.ListMessagesSince(ctx, threadID, 0, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range msgs {
+			if m.AuthorType == "system" && m.AuthorID == "dag" && strings.Contains(m.Content, "任务图") {
+				return m
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("dag aggregation message never persisted")
+	return store.Message{}
+}
+
 func TestDagEngineParallelReadTasks(t *testing.T) {
 	ctx := context.Background()
 	rt := newRecRuntime(overlapHandler(2))
@@ -139,20 +163,92 @@ func TestDagEngineParallelReadTasks(t *testing.T) {
 	// The overlap handler only releases when 2 turns are inside at once —
 	// reaching 'done' proves real concurrency.
 
-	// Aggregation: a system message was posted and the coordinator chain ran.
+	// Aggregation: wait for the real artifact — the system message —
+	// then for the coordinator chain it triggers to finish. Checking
+	// messages right after waitDagTerminal races aggregate()'s write.
+	agg := waitDagAggregateMsg(t, st, "th-1")
+	if !strings.Contains(agg.Content, "g-par") {
+		t.Fatalf("aggregation message missing graph id: %q", agg.Content)
+	}
 	waitIdle(t, sched, "th-1")
-	msgs, err := st.ListMessagesSince(ctx, "th-1", 0, "")
-	if err != nil {
+	// Two task turns + exactly one coordinator continuation turn.
+	_, _, _, turns := rt.snapshot()
+	if len(turns) != 3 {
+		t.Fatalf("expected 3 turns (2 tasks + coordinator), got %d", len(turns))
+	}
+}
+
+// TestDagEngineAggregationDuringRunningChain is the deterministic
+// regression for the aggregation race: a graph that finishes while the
+// parent thread's chain turn is still blocked must queue an explicit
+// coordinator continuation (pendingChain) — not humanPending, which only
+// re-scans human messages and would silently drop the system trigger.
+// Human preemption must still run first, and the coordinator continuation
+// must fire exactly once after it.
+func TestDagEngineAggregationDuringRunningChain(t *testing.T) {
+	ctx := context.Background()
+	var calls int32
+	turnStarted := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	handler := func(ctx context.Context, agent store.Agent, th store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			once.Do(func() { close(turnStarted) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		return "done\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
 		t.Fatal(err)
 	}
-	found := false
-	for _, m := range msgs {
-		if m.AuthorType == "system" && strings.Contains(m.Content, "任务图") {
-			found = true
-		}
+
+	// Parent chain turn starts and blocks inside the runtime.
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 第一件事", "dm-1"); err != nil {
+		t.Fatal(err)
 	}
-	if !found {
-		t.Fatal("expected aggregation system message")
+	select {
+	case <-turnStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent turn did not start")
+	}
+	// A second human message queues behind the running turn.
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 打断消息", "dm-2"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The graph runs and fully aggregates while the parent turn is still
+	// blocked — triggerChainForMessage must park pendingChain, not lose
+	// the system trigger into humanPending.
+	seedDagGraph(t, st, "th-1", "g-race", "planner",
+		dagTask("t1", "planner", "规划者", "read", "分析A"),
+		dagTask("t2", "reviewer", "审查者", "read", "分析B"),
+	)
+	sched.launchTaskGraph(ctx, "th-1", "g-race")
+	g := waitDagTerminal(t, st, "g-race")
+	if g.Status != "done" {
+		t.Fatalf("graph status = %q summary=%q", g.Status, g.Summary)
+	}
+	waitDagAggregateMsg(t, st, "th-1")
+
+	close(release)
+	waitIdle(t, sched, "th-1")
+
+	// Exactly 5 turns: parent + 2 tasks + human followup + coordinator
+	// continuation. A lost pendingChain yields 4; a double-fire yields 6.
+	_, _, _, turns := rt.snapshot()
+	if len(turns) != 5 {
+		t.Fatalf("expected 5 turns (parent+2 tasks+human+coordinator), got %d", len(turns))
+	}
+	// Ordering is deterministic: all task turns finish before release;
+	// the human followup runs before the coordinator continuation.
+	if !strings.Contains(turns[3].prompt, "打断消息") {
+		t.Fatalf("turn 3 should be the human followup, prompt head: %.120q", turns[3].prompt)
 	}
 }
 
@@ -460,6 +556,77 @@ func TestDagRecoveryCancelsActiveGraphs(t *testing.T) {
 	}
 	if pend.Status != "cancelled" || pend.Error != "daemon restarted" {
 		t.Fatalf("pending task = %+v", pend)
+	}
+}
+
+// TestDagRecoveryFreezesRunAndThreadForHumanConfirm proves startup
+// recovery unifies task + run + thread semantics: a DAG task running at
+// crash lands its run row on outcome_unknown (not plain interrupted),
+// freezes the parent thread the same way a live node disconnect does,
+// and the standard !confirm path resolves both atomically.
+func TestDagRecoveryFreezesRunAndThreadForHumanConfirm(t *testing.T) {
+	ctx := context.Background()
+	st, _, _ := setupContextLayerTest(t, newRecRuntime(reportHandler))
+	seedDagGraph(t, st, "th-1", "g-rec2", "planner",
+		dagTask("a", "planner", "规划者", "read", "任务"),
+	)
+	if err := st.MarkDagTaskReady(ctx, "g-rec2", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ClaimDagTaskNode(ctx, "g-rec2", "a", "node-a", "test", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.StartDagTask(ctx, "g-rec2", "a", "run-dag-1"); err != nil {
+		t.Fatal(err)
+	}
+	// The real runs row the engine would have created for the turn.
+	if err := st.CreateRun(ctx, store.Run{
+		ID: "run-dag-1", ThreadID: "th-1", AgentID: "planner",
+		Status: "running", StartedAt: time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.RecoverOnStartup(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := st.GetDagTask(ctx, "g-rec2", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Status != "outcome_unknown" {
+		t.Fatalf("task = %s, want outcome_unknown", task.Status)
+	}
+	// The run row must be outcome_unknown — discoverable by
+	// LatestUnknownOutcomeRun and resolvable by !confirm — not merely
+	// 'interrupted'.
+	unk, err := st.LatestUnknownOutcomeRun(ctx, "th-1")
+	if err != nil {
+		t.Fatalf("expected unknown-outcome run: %v", err)
+	}
+	if unk.ID != "run-dag-1" {
+		t.Fatalf("unknown run = %s, want run-dag-1", unk.ID)
+	}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread = %s, want outcome_unknown", th.Status)
+	}
+
+	// Human confirm: thread resumes, the unknown run is confirmed_done —
+	// the same atomic resolution the serial path uses.
+	if _, err := st.ConfirmUnknownOutcome(ctx, "th-1", "open"); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	th, _ = st.GetThread(ctx, "th-1")
+	if th.Status != "open" {
+		t.Fatalf("thread after confirm = %s, want open", th.Status)
+	}
+	if _, err := st.LatestUnknownOutcomeRun(ctx, "th-1"); err == nil {
+		t.Fatal("expected no unknown-outcome run after confirm")
 	}
 }
 
@@ -1333,7 +1500,10 @@ func TestDagEngineIntegrationVerifyGate(t *testing.T) {
 // so merges stay trivial; the work is the file write + fixed sleep.
 func TestDagEngineParallelWriteSpeedup(t *testing.T) {
 	ctx := context.Background()
-	const taskSleep = 120 * time.Millisecond
+	// The sleep must dominate per-task git worktree overhead or the
+	// speedup ratio collapses under -race instrumentation (worktree
+	// add/commit on one repo serializes regardless of task parallelism).
+	const taskSleep = 200 * time.Millisecond
 
 	handler := func(ctx context.Context, agent store.Agent, th store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
 		// Extract task marker from the goal and write a distinct file.

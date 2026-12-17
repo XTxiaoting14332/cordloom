@@ -343,6 +343,41 @@ func (g *Graph) FinalStatus() GraphStatus {
 	return GraphDone
 }
 
+// HasTransitiveWriteDep reports whether taskID's dependency closure
+// (direct or transitive) contains a write-access task. Write tasks
+// commit result branches that only exist in the workspace node's
+// repository, so a dependent task that needs their file-level artifacts
+// must run on that node — cross-node scheduling is only safe for tasks
+// whose dependencies are all reads.
+func (g *Graph) HasTransitiveWriteDep(taskID string) bool {
+	byID := make(map[string]Task, len(g.Tasks))
+	for _, t := range g.Tasks {
+		byID[t.ID] = t
+	}
+	seen := make(map[string]bool)
+	stack := make([]string, 0, 8)
+	if t, ok := byID[taskID]; ok {
+		stack = append(stack, t.Deps...)
+	}
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		dt, ok := byID[id]
+		if !ok {
+			continue
+		}
+		if dt.Access == "write" {
+			return true
+		}
+		stack = append(stack, dt.Deps...)
+	}
+	return false
+}
+
 // BlockedTasks returns ids of pending tasks that can never run because at
 // least one dependency reached a non-success terminal state. Callers mark
 // them StatusSkipped.
