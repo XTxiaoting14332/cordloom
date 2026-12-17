@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -374,6 +375,25 @@ func (s *Store) RequeueDagTaskNode(ctx context.Context, graphID, taskID string) 
 		}
 		return nil
 	})
+}
+
+// MarkDagRunOutcomeUnknown freezes a DAG task's run row as
+// outcome_unknown when its node disappears mid-flight, so the thread's
+// !confirm/!retry recovery treats it like any other unknown turn.
+// Guarded: only in-flight statuses transition; terminal rows untouched.
+func (s *Store) MarkDagRunOutcomeUnknown(ctx context.Context, runID, errMsg string) error {
+	if strings.TrimSpace(runID) == "" {
+		return nil
+	}
+	now := time.Now().Unix()
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE runs
+		SET status = 'outcome_unknown',
+		    error_msg = CASE WHEN error_msg = '' THEN ? ELSE error_msg END,
+		    ended_at = CASE WHEN ended_at = 0 THEN ? ELSE ended_at END
+		WHERE id = ? AND status IN ('queued','running','waiting_approval')
+	`, errMsg, now, runID)
+	return err
 }
 
 // ListDagTasksForNode returns non-terminal tasks claimed by nodeID —

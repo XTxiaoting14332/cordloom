@@ -50,7 +50,7 @@ type Manager struct {
 	remote        map[string]*RemoteNode
 	known         map[string]NodeInfo
 	onNodeOnline  func(nodeID string)
-	onNodeOffline func(nodeID string)
+	onNodeOffline func(nodeID, connID string)
 }
 
 // NewManager creates a Hub node manager with the local node pre-registered and a shared worker token.
@@ -91,9 +91,11 @@ func (m *Manager) SetOnNodeOnline(fn func(nodeID string)) {
 
 // SetOnNodeOffline registers a callback invoked asynchronously when a
 // remote worker's connection is fully torn down (not on reconnect
-// replacement). The scheduler uses it to freeze tasks that may have
-// in-flight side effects on the lost node.
-func (m *Manager) SetOnNodeOffline(fn func(nodeID string)) {
+// replacement). connID identifies the dead connection generation so the
+// scheduler can prove which claims belonged to it — a late callback must
+// never freeze tasks claimed on a newer connection. The scheduler uses
+// it to freeze tasks that may have in-flight side effects on the lost node.
+func (m *Manager) SetOnNodeOffline(fn func(nodeID, connID string)) {
 	m.mu.Lock()
 	m.onNodeOffline = fn
 	m.mu.Unlock()
@@ -167,11 +169,11 @@ func (m *Manager) Get(nodeID string) (Executor, error) {
 
 // ListNodes returns NodeInfo for the local Hub followed by all known remote nodes sorted by ID.
 func (m *Manager) ListNodes() []NodeInfo {
+	m.mu.RLock()
 	out := make([]NodeInfo, 0, 1+len(m.known))
 	if m.local != nil {
 		out = append(out, m.local.Info())
 	}
-	m.mu.RLock()
 	ids := make([]string, 0, len(m.known))
 	for id := range m.known {
 		ids = append(ids, id)
@@ -326,6 +328,8 @@ func (m *Manager) HandleWorkerWS(w http.ResponseWriter, r *http.Request) {
 
 	connID := fmt.Sprintf("conn-%d", m.connSeq.Add(1))
 	rn := newRemoteNode(m, conn, connID, info)
+	rn.info.ConnID = connID
+	info.ConnID = connID
 	if err := rn.writeEnvelope(Envelope{Type: msgTypeHelloAck, ConnID: connID}); err != nil {
 		_ = conn.Close()
 		return
@@ -368,7 +372,7 @@ func (m *Manager) HandleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		m.mu.Unlock()
 		m.logger.Info("worker disconnected", "component", "node", "node_id", info.ID, "conn_id", connID)
 		if offline != nil {
-			go offline(info.ID)
+			go offline(info.ID, connID)
 		}
 		return
 	}

@@ -93,6 +93,11 @@ type NodeInfo struct {
 	// records them verbatim so capability snapshots stay auditable.
 	ProtocolVersion int              `json:"protocol_version,omitempty"`
 	Capabilities    NodeCapabilities `json:"capabilities,omitempty"`
+	// ConnID identifies the live WebSocket connection serving this node
+	// (hub-assigned, empty for the local node and for offline entries).
+	// Task assignment snapshots capture it so a delayed offline callback
+	// can prove which connection generation a claim belonged to.
+	ConnID string `json:"conn_id,omitempty"`
 }
 
 // Executor abstracts all machine-local operations (workspace + runtimes) for a single node.

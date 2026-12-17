@@ -483,6 +483,26 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	// have produced remote side effects whose outcome is unknowable, so
 	// they land on 'outcome_unknown' for human verification — never
 	// blindly replayed (same conservative rule as outcome_unknown turns).
+	// Threads that lose in-flight tasks are frozen the same way a live
+	// node disconnect freezes them.
+	lostThreads := make(map[string]bool)
+	ltRows, err := tx.QueryContext(ctx, `
+		SELECT DISTINCT thread_id FROM dag_tasks
+		WHERE status = 'running'
+		  AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')
+	`)
+	if err != nil {
+		return res, err
+	}
+	for ltRows.Next() {
+		var tid string
+		if err := ltRows.Scan(&tid); err != nil {
+			_ = ltRows.Close()
+			return res, err
+		}
+		lostThreads[tid] = true
+	}
+	_ = ltRows.Close()
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE dag_tasks
 		SET status = 'cancelled',
@@ -503,6 +523,31 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		  AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')
 	`, now); err != nil {
 		return res, err
+	}
+	// The generic run sweep above already marked every in-flight run
+	// 'interrupted'; DAG task runs whose outcome is unknowable upgrade to
+	// 'outcome_unknown' so !confirm/!retry can resolve them like any
+	// other unknown turn.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE runs
+		SET status = 'outcome_unknown',
+		    error_msg = CASE WHEN error_msg = '' THEN 'daemon restarted while running' ELSE error_msg END
+		WHERE status = 'interrupted'
+		  AND id IN (SELECT run_id FROM dag_tasks
+		             WHERE status = 'outcome_unknown' AND run_id != '')
+	`, now); err != nil {
+		return res, err
+	}
+	// Freeze parent threads that lost in-flight DAG work — identical to
+	// the live node-disconnect path: auto-scheduling pauses until a
+	// human resolves via !confirm/!retry/!reset.
+	for tid := range lostThreads {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE threads SET status = 'outcome_unknown', updated_at = ?
+			WHERE id = ? AND status IN ('open','waiting_human','paused')
+		`, now, tid); err != nil {
+			return res, err
+		}
 	}
 	gRes, err := tx.ExecContext(ctx, `
 		UPDATE task_graphs
