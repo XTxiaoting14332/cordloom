@@ -9,6 +9,7 @@ import type {
   HealthResponse,
   ModelListResult,
   NodeInfo,
+  NodeLoad,
   OverviewResponse,
   PendingCleanup,
   RemoteRoleInfo,
@@ -126,6 +127,10 @@ export const api = {
   },
   nodes: async (): Promise<NodeInfo[]> => {
     const r = await request<NodeInfo[] | null>('/api/nodes')
+    return Array.isArray(r) ? r : []
+  },
+  nodesLoad: async (): Promise<NodeLoad[]> => {
+    const r = await request<NodeLoad[] | null>('/api/nodes/load')
     return Array.isArray(r) ? r : []
   },
   runtimeModels: async (rtId: string, refresh = false, nodeId?: string): Promise<ModelListResult> => {

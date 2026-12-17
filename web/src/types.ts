@@ -67,6 +67,12 @@ export interface Agent {
   enabled: boolean
 }
 
+export interface NodeCapabilities {
+  workspace_task_rpc?: boolean
+  verify_exec?: boolean
+  max_concurrent?: number
+}
+
 export interface NodeInfo {
   id: string
   name: string
@@ -78,6 +84,17 @@ export interface NodeInfo {
   is_local: boolean
   connected_at?: number
   last_seen?: number
+  protocol_version?: number
+  capabilities?: NodeCapabilities
+}
+
+// NodeLoad mirrors scheduler.NodeLoadInfo — per-node execution capacity
+// usage reported by /api/nodes/load.
+export interface NodeLoad {
+  node_id: string
+  active_slots: number
+  active_dag_tasks: number
+  waiting_turns: number
 }
 
 // VerifyTask mirrors store.VerifyTask: a channel-level automated
@@ -254,10 +271,30 @@ export interface DagTask {
   access: 'read' | 'write' | string
   deps: string
   dep_ids: string[]
-  status: 'pending' | 'ready' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'cancelled' | string
+  status:
+    | 'pending'
+    | 'ready'
+    | 'assigned'
+    | 'running'
+    | 'succeeded'
+    | 'failed'
+    | 'skipped'
+    | 'cancelled'
+    | 'outcome_unknown'
+    | 'awaiting_human'
+    | 'interrupted'
+    | string
   result: string
   run_id: string
   error: string
+  node_hint: string
+  assigned_node: string
+  assign_reason: string
+  node_snapshot: string
+  assigned_at: number
+  lease_owner: string
+  lease_expires_at: number
+  migrate_attempts: number
   base_sha: string
   task_branch: string
   workspace_path: string

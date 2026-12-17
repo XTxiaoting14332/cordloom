@@ -223,11 +223,15 @@ function BatchStatsCard({ batch, agentMap }: { batch: ThreadBatchWithStats; agen
 const dagTaskStatusMeta: Record<string, { label: string; tone: BadgeTone }> = {
   pending: { label: '等待', tone: 'neutral' },
   ready: { label: '就绪', tone: 'sky' },
+  assigned: { label: '已分配', tone: 'sky' },
   running: { label: '执行中', tone: 'indigo' },
   succeeded: { label: '成功', tone: 'emerald' },
   failed: { label: '失败', tone: 'red' },
   skipped: { label: '已跳过', tone: 'amber' },
   cancelled: { label: '已取消', tone: 'neutral' },
+  outcome_unknown: { label: '结果未知', tone: 'amber' },
+  awaiting_human: { label: '待人工', tone: 'amber' },
+  interrupted: { label: '已中断', tone: 'neutral' },
 }
 
 const dagGraphStatusMeta: Record<string, { label: string; tone: BadgeTone }> = {
@@ -260,10 +264,10 @@ function dagTaskStatus(task: { status: string }) {
   return dagTaskStatusMeta[task.status] || { label: task.status, tone: 'neutral' as BadgeTone }
 }
 
-function TaskGraphCard({ graph, agentMap }: { graph: TaskGraph; agentMap: Map<string, Agent> }) {
+function TaskGraphCard({ graph, agentMap, nodeLabel }: { graph: TaskGraph; agentMap: Map<string, Agent>; nodeLabel: (id: string) => string }) {
   const gm = dagGraphStatusMeta[graph.status] || { label: graph.status, tone: 'neutral' as BadgeTone }
   const coord = agentMap.get(graph.coordinator_agent_id)
-  const done = graph.tasks.filter((t) => t.status === 'succeeded' || t.status === 'failed' || t.status === 'skipped' || t.status === 'cancelled').length
+  const done = graph.tasks.filter((t) => ['succeeded', 'failed', 'skipped', 'cancelled', 'outcome_unknown', 'awaiting_human', 'interrupted'].includes(t.status)).length
   return (
     <div className="stripe-card px-4 py-3 space-y-2">
       <div className="flex items-center gap-2 min-w-0">
@@ -297,6 +301,23 @@ function TaskGraphCard({ graph, agentMap }: { graph: TaskGraph; agentMap: Map<st
                 {t.dep_ids.length > 0 && (
                   <span className="text-[#8792A2] dark:text-slate-500">← {t.dep_ids.join(', ')}</span>
                 )}
+                {t.assigned_node && (
+                  <span
+                    className="text-[#697386] dark:text-slate-400 font-mono"
+                    title={[
+                      t.assign_reason ? `分配原因: ${t.assign_reason}` : '',
+                      t.lease_owner ? `租约: ${t.lease_owner}${t.lease_expires_at ? ` 至 ${fmtTime(t.lease_expires_at)}` : ''}` : '',
+                      t.node_snapshot ? `能力快照: ${t.node_snapshot}` : '',
+                    ].filter(Boolean).join('\n') || undefined}
+                  >
+                    @{nodeLabel(t.assigned_node)}
+                  </span>
+                )}
+                {t.migrate_attempts > 0 && (
+                  <span className="text-amber-600 dark:text-amber-400" title="节点断线重排队次数">
+                    迁移×{t.migrate_attempts}
+                  </span>
+                )}
                 {t.duration_s > 0 && (
                   <span className="ml-auto font-mono tabular-nums text-[#8792A2] dark:text-slate-500">{fmtDuration(t.duration_s * 1000)}</span>
                 )}
@@ -325,7 +346,7 @@ function TaskGraphCard({ graph, agentMap }: { graph: TaskGraph; agentMap: Map<st
                   {t.change_summary.split('\n')[0]}
                 </div>
               )}
-              {t.status === 'failed' && t.error && (
+              {(t.status === 'failed' || t.status === 'outcome_unknown' || t.status === 'awaiting_human' || t.status === 'interrupted') && t.error && (
                 <div className="mt-0.5 text-rose-600 dark:text-rose-400 font-mono truncate" title={t.error}>
                   {t.error}
                 </div>
@@ -1623,7 +1644,7 @@ export function WorkbenchView({
                       任务图
                     </div>
                     {taskGraphs.map((g) => (
-                      <TaskGraphCard key={g.id} graph={g} agentMap={agentMap} />
+                      <TaskGraphCard key={g.id} graph={g} agentMap={agentMap} nodeLabel={nodeLabel} />
                     ))}
                   </div>
                 )}

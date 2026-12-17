@@ -207,6 +207,7 @@ func (s *Server) routes() http.Handler {
 
 	mux.Handle("GET /api/overview", s.requireAuth(http.HandlerFunc(s.handleOverview)))
 	mux.Handle("GET /api/nodes", s.requireAuth(http.HandlerFunc(s.handleListNodes)))
+	mux.Handle("GET /api/nodes/load", s.requireAuth(http.HandlerFunc(s.handleNodeLoad)))
 	mux.Handle("GET /api/runtimes", s.requireAuth(http.HandlerFunc(s.handleListRuntimes)))
 	mux.Handle("GET /api/runtimes/{id}/models", s.requireAuth(http.HandlerFunc(s.handleListRuntimeModels)))
 	mux.Handle("POST /api/runtimes/{id}/models", s.requireAuth(http.HandlerFunc(s.handleProbeRuntimeModels)))
@@ -871,6 +872,22 @@ func (s *Server) handleListNodes(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.nodeMgr.ListNodes())
+}
+
+// handleNodeLoad returns per-node execution load (active slots, in-flight
+// DAG tasks, queued turns) for the WebUI capacity view. Requires the
+// scheduler; without one it reports an empty list rather than failing.
+func (s *Server) handleNodeLoad(w http.ResponseWriter, r *http.Request) {
+	if s.sched == nil {
+		writeJSON(w, http.StatusOK, []scheduler.NodeLoadInfo{})
+		return
+	}
+	out, err := s.sched.NodeLoadSnapshot(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) inspectPathOnNode(ctx context.Context, nodeID, repoPath string) (workspace.LocalPathInfo, error) {

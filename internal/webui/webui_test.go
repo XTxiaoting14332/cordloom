@@ -993,8 +993,9 @@ func TestWebUIThreadTaskGraphsEndpoint(t *testing.T) {
 	if err := st.CreateTaskGraph(ctx,
 		store.TaskGraph{ID: "g-1", ThreadID: "th-1", CoordinatorAgentID: "planner", Status: "done", Summary: "all good"},
 		[]store.DagTask{
-			{GraphID: "g-1", ThreadID: "th-1", ID: "a", Goal: "分析", AgentID: "planner", AgentName: "规划者", Access: "read", Deps: "[]", Status: "succeeded", Result: "分析结果", CreatedAt: 100, StartedAt: 110, FinishedAt: 160},
-			{GraphID: "g-1", ThreadID: "th-1", ID: "b", Goal: "实现", AgentID: "executor", AgentName: "执行者", Access: "write", Deps: `["a"]`, Status: "failed", Error: "boom", CreatedAt: 100, StartedAt: 170, FinishedAt: 200},
+			{GraphID: "g-1", ThreadID: "th-1", ID: "a", Goal: "分析", AgentID: "planner", AgentName: "规划者", Access: "read", Deps: "[]", Status: "succeeded", Result: "分析结果", CreatedAt: 100, StartedAt: 110, FinishedAt: 160,
+				NodeHint: "auto", AssignedNode: "gpu-box", AssignReason: "least-loaded capable node", NodeSnapshot: `{"protocol_version":2}`, AssignedAt: 105, LeaseOwner: "hub", LeaseExpireAt: 7305},
+			{GraphID: "g-1", ThreadID: "th-1", ID: "b", Goal: "实现", AgentID: "executor", AgentName: "执行者", Access: "write", Deps: `["a"]`, Status: "failed", Error: "boom", CreatedAt: 100, StartedAt: 170, FinishedAt: 200, MigrateTries: 1},
 		}); err != nil {
 		t.Fatal(err)
 	}
@@ -1050,5 +1051,60 @@ func TestWebUIThreadTaskGraphsEndpoint(t *testing.T) {
 	}
 	if t1["error"] != "boom" {
 		t.Fatalf("task1 error = %v", t1["error"])
+	}
+	if t1["migrate_attempts"].(float64) != 1 {
+		t.Fatalf("task1 migrate_attempts = %v", t1["migrate_attempts"])
+	}
+	// P2-3 node assignment fields must be exposed for the WebUI.
+	if t0["assigned_node"] != "gpu-box" || t0["node_hint"] != "auto" ||
+		t0["assign_reason"] != "least-loaded capable node" || t0["lease_owner"] != "hub" {
+		t.Fatalf("task0 assignment fields = %v", t0)
+	}
+	if t0["assigned_at"].(float64) != 105 || t0["lease_expires_at"].(float64) != 7305 {
+		t.Fatalf("task0 lease timestamps = %v", t0)
+	}
+}
+
+func TestWebUINodesLoadEndpoint(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	cfg := &config.Config{
+		Defaults:     config.Defaults{MaxConcurrentRuns: 1, MaxIdleACPProcs: 1, TurnBudget: 12, TurnTimeoutMin: 15, ApprovalTimeoutMin: 5, ACPIdleTimeoutMin: 10},
+		SeedChannels: []config.SeedChannel{{DiscordChannelID: "dc-1", Name: "dev"}},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	coord := approval.NewCoordinator(st, nil)
+	// No scheduler wired: the endpoint must still answer with an empty
+	// list rather than failing, so old WebUI builds keep working.
+	srv := NewServer("127.0.0.1:0", "secret-tok", t.TempDir(), st, nil, coord, nil)
+	h := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/nodes/load", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rec.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/nodes/load", nil)
+	req.Header.Set("Authorization", "Bearer secret-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var loads []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &loads); err != nil {
+		t.Fatal(err)
+	}
+	if len(loads) != 0 {
+		t.Fatalf("loads = %v", loads)
 	}
 }

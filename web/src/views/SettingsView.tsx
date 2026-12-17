@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { AlertTriangle, Cpu, RefreshCw, Save, Terminal } from 'lucide-react'
 import { api } from '../api'
 import { Badge, SelectField, type BadgeTone, type SelectOptionItem } from '../components/ui'
-import type { NodeInfo, OverviewResponse, RuntimeInfo, SettingsMap, ToastType } from '../types'
+import type { NodeInfo, NodeLoad, OverviewResponse, RuntimeInfo, SettingsMap, ToastType } from '../types'
 
 interface SettingsViewProps {
   runtimes: RuntimeInfo[]
@@ -62,6 +62,7 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [nodes, setNodes] = useState<NodeInfo[]>([])
+  const [nodeLoads, setNodeLoads] = useState<Record<string, NodeLoad>>({})
   const [selectedNodeId, setSelectedNodeId] = useState<string>('all')
   const [nodeRuntimes, setNodeRuntimes] = useState<RuntimeInfo[] | null>(null)
   const [probes, setProbes] = useState<Record<string, ProbeState>>({})
@@ -92,6 +93,17 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
       .catch(() => {
         // ignore if nodes endpoint is unavailable
       })
+    if (typeof api.nodesLoad === 'function') {
+      api
+        .nodesLoad()
+        .then((list) => {
+          if (cancelled) return
+          const m: Record<string, NodeLoad> = {}
+          for (const l of list) m[l.node_id] = l
+          setNodeLoads(m)
+        })
+        .catch(() => {})
+    }
     return () => {
       cancelled = true
     }
@@ -125,10 +137,19 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
     const seen = new Set<string>()
     for (const n of nodes) {
       seen.add(n.id)
+      const load = nodeLoads[n.id]
+      const cap = n.capabilities?.max_concurrent
+      const loadMeta = load
+        ? `槽${load.active_slots}${cap ? `/${cap}` : ''} · 任务${load.active_dag_tasks} · 队${load.waiting_turns}`
+        : ''
+      const proto = n.protocol_version ? `v${n.protocol_version}` : ''
+      const caps = n.capabilities
+        ? [n.capabilities.workspace_task_rpc ? 'wt' : '', n.capabilities.verify_exec ? 'vf' : ''].filter(Boolean).join('+')
+        : ''
       items.push({
         value: n.id,
         label: n.is_local ? '本机 (Hub)' : n.name || n.id,
-        meta: n.is_local ? 'local' : n.id,
+        meta: [n.is_local ? 'local' : n.id, proto, caps, loadMeta].filter(Boolean).join(' · '),
         badge: n.online ? undefined : '离线',
       })
     }
@@ -136,7 +157,7 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
       items.push({ value: 'local', label: '本机 (Hub)', meta: 'local' })
     }
     return items
-  }, [nodes])
+  }, [nodes, nodeLoads])
 
   const nodeNameById = useMemo(() => {
     const m = new Map<string, string>()
