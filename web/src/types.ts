@@ -80,6 +80,18 @@ export interface NodeInfo {
   last_seen?: number
 }
 
+// VerifyTask mirrors store.VerifyTask: a channel-level automated
+// verification command (tests/build/lint) executed by the workflow runner.
+export interface VerifyTask {
+  name: string
+  command: string
+  enabled: boolean
+  timeout_sec: number
+  trigger: 'handoff' | 'always' | string
+  required: boolean
+  max_concurrent: number
+}
+
 export interface Channel {
   id: string
   discord_channel_id: string
@@ -94,8 +106,32 @@ export interface Channel {
   auto_push_branch: boolean
   channel_prompt: string
   turn_budget: number
+  verify_tasks?: VerifyTask[]
+  verify_max_concurrent?: number
   workspace_mode?: 'empty' | 'local' | 'remote' | string
   workspace_note?: string
+}
+
+// WorkflowRun mirrors store.WorkflowRun: one automated verification
+// execution record for a thread.
+export interface WorkflowRun {
+  id: string
+  thread_id: string
+  channel_id: string
+  task_name: string
+  config_hash: string
+  workspace_version: string
+  node_id: string
+  status: 'queued' | 'running' | 'success' | 'failed' | 'timeout' | 'cancelled' | 'interrupted' | 'error' | string
+  exit_code: number
+  duration_ms: number
+  output_tail: string
+  trigger: string
+  agent_run_id: string
+  batch_id?: string
+  created_at: number
+  started_at: number
+  finished_at: number
 }
 
 export interface WorkspaceInspectResult {

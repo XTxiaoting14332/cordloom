@@ -176,6 +176,31 @@ Workers automatically report installed CLI runtimes to the Hub. Remote nodes can
 | `accept-edits` | Permits file edits within the workspace; shell and other sensitive operations require approval (`pi` maps to `--tools read,write,edit,grep,find,ls`). |
 | `auto` | Runtime actions execute without per-step approval (`pi` uses its default toolset). Non-readonly MCP tools still require approval in all modes. |
 
+## Automated Verification (Workflow Runner)
+
+Channels can define verification tasks — tests, builds, static checks — that run automatically and in parallel with the reviewer turn whenever an executor hands off code changes. Tasks never occupy an agent execution slot, so review latency is unchanged; results are persisted per workspace version and summarized back to the thread without spending model turns.
+
+Configure per channel in **WebUI → Channels → 自动化验证任务**, or seed via `config.toml`:
+
+```toml
+[[seed_channels.verify_tasks]]
+name = "tests"
+command = "go test ./..."
+enabled = true
+timeout_sec = 300        # 0 = default 300s
+trigger = "handoff"      # "handoff" (default) | "always"
+required = false         # true: blocks auto-push until it passes on the current version
+max_concurrent = 0       # 0 = runner bound (verify_max_concurrent, default 4)
+```
+
+Behavior notes:
+
+- Commands come only from trusted admin configuration (config file or WebUI channel settings) — agent replies and repository content can never inject executable commands. The `plan` role stays read-only.
+- Verification runs on the thread's bound execution node (local Hub or a remote Worker); old workers that do not support `workspace.exec` report an explicit error instead of executing on the Hub.
+- Results are deduplicated by workspace version + task config: re-handoffs on an unchanged tree reuse prior successes; any workspace change produces a fresh version and fresh runs.
+- Statuses: `success` / `failed` / `timeout` / `cancelled` / `interrupted` / `error`. Run records (status, duration, exit code, sanitized output tail) are visible in **WebUI → thread → 执行记录 → 自动化验证**, and batch summaries are posted to the Discord thread.
+- `required` tasks gate auto-push and final acceptance: pushing is skipped with an explanatory message until every required task has passed on the current workspace version. The human keeps the final decision.
+
 ## Operations
 
 - **Logging**: Configured under `[log]` (`format`: `text`/`json`/`logfmt`, `level`: `debug`/`info`/`warn`/`error`). Common credentials are redacted in daemon logs. Per-run logs are stored in `log_dir/<run_id>.log` (`GET /api/runs/{id}/log?tail=N`).

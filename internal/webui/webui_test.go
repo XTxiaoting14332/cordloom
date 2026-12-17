@@ -803,3 +803,71 @@ func TestWebUIThreadBatchesEndpoint(t *testing.T) {
 		t.Fatalf("first event stats mismatch: %+v", b.Stats)
 	}
 }
+
+func TestWebUIThreadWorkflowRunsEndpoint(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	cfg := &config.Config{
+		Defaults:     config.Defaults{MaxConcurrentRuns: 1, MaxIdleACPProcs: 1, TurnBudget: 12, TurnTimeoutMin: 15, ApprovalTimeoutMin: 5, ACPIdleTimeoutMin: 10},
+		SeedChannels: []config.SeedChannel{{DiscordChannelID: "dc-1", Name: "dev"}},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: "th-1", ChannelID: "ch-1", DiscordThreadID: "dth-1", Title: "t",
+		WorkspacePath: "/tmp/ws", WorkspaceType: "empty", Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateWorkflowRun(ctx, store.WorkflowRun{
+		ID: "wfr-1", ThreadID: "th-1", ChannelID: "ch-1", TaskName: "tests",
+		ConfigHash: "abc", WorkspaceVersion: "tree:v1", NodeID: "local",
+		Status: "failed", ExitCode: 1, DurationMs: 4200, OutputTail: "FAIL pkg\n--- FAIL",
+		Trigger: "handoff", AgentRunID: "run-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	coord := approval.NewCoordinator(st, nil)
+	srv := NewServer("127.0.0.1:0", "secret-tok", logDir, st, nil, coord, nil)
+	h := srv.Handler()
+
+	get := func(path string, auth bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if auth {
+			req.Header.Set("Authorization", "Bearer secret-tok")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := get("/api/threads/th-1/workflow-runs", false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rec.Code)
+	}
+	if rec := get("/api/threads/th-missing/workflow-runs", true); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing thread, got %d", rec.Code)
+	}
+	rec := get("/api/threads/th-1/workflow-runs", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var runs []store.WorkflowRun
+	if err := json.Unmarshal(rec.Body.Bytes(), &runs); err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].TaskName != "tests" || runs[0].Status != "failed" || runs[0].ExitCode != 1 {
+		t.Fatalf("unexpected runs payload: %+v", runs)
+	}
+}

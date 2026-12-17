@@ -36,6 +36,7 @@ import type {
   ThreadDiffResponse,
   ThreadMessage,
   ToastType,
+  WorkflowRun,
 } from '../types'
 import {
   approvalStatusMeta,
@@ -44,6 +45,7 @@ import {
   fmtTime,
   runStatusMeta,
   threadStatusMeta,
+  wfRunStatusMeta,
 } from '../utils'
 
 export type WorkbenchSubTab = 'messages' | 'runs' | 'diff' | 'approvals'
@@ -273,6 +275,7 @@ export function WorkbenchView({
   const [runsLoading, setRunsLoading] = useState(false)
   const threadRuns = runsPage.items
   const [batches, setBatches] = useState<ThreadBatchWithStats[]>([])
+  const [wfRuns, setWfRuns] = useState<WorkflowRun[]>([])
 
   const [threadAppr, setThreadAppr] = useState<PageState<Approval>>(emptyPage())
   const [allAppr, setAllAppr] = useState<PageState<Approval>>(emptyPage())
@@ -295,6 +298,7 @@ export function WorkbenchView({
   const runPageGuard = useRequestGuard()
   const runMoreGuard = useRequestGuard()
   const batchGuard = useRequestGuard()
+  const wfGuard = useRequestGuard()
   const apprThreadGuard = useRequestGuard()
   const apprAllGuard = useRequestGuard()
   const diffGuard = useRequestGuard()
@@ -418,6 +422,20 @@ export function WorkbenchView({
     [batchGuard],
   )
 
+  const loadThreadWorkflowRuns = useCallback(
+    async (tid: string) => {
+      const req = wfGuard.begin()
+      try {
+        const list = await api.threadWorkflowRuns(tid, { signal: req.signal })
+        if (!req.isCurrent() || activeThreadRef.current !== tid) return
+        setWfRuns(Array.isArray(list) ? list : [])
+      } catch {
+        if (req.isCurrent() && activeThreadRef.current === tid) setWfRuns([])
+      }
+    },
+    [wfGuard],
+  )
+
   const loadThreadRuns = useCallback(
     async (tid: string, opts?: { silent?: boolean }) => {
       const silent = opts?.silent === true
@@ -428,6 +446,7 @@ export function WorkbenchView({
         if (!req.isCurrent() || activeThreadRef.current !== tid) return
         setRunsPage((prev) => mergeFirstPage(prev, page, (r) => r.id, byRunOrder))
         void loadThreadBatches(tid)
+        void loadThreadWorkflowRuns(tid)
       } catch {
         if (!silent && req.isCurrent() && activeThreadRef.current === tid) {
           setRunsPage((prev) => ({ ...prev, items: [] }))
@@ -436,7 +455,7 @@ export function WorkbenchView({
         if (req.isCurrent()) setRunsLoading(false)
       }
     },
-    [runPageGuard, loadThreadBatches],
+    [runPageGuard, loadThreadBatches, loadThreadWorkflowRuns],
   )
 
   const loadMoreRuns = useCallback(async () => {
@@ -582,6 +601,7 @@ export function WorkbenchView({
     setRunsPage(emptyPage())
     setRunsLoading(false)
     setBatches([])
+    setWfRuns([])
     setThreadAppr(emptyPage())
     if (!selectedThread) return
     void loadThreadMessages(selectedThread.id)
@@ -1408,6 +1428,44 @@ export function WorkbenchView({
             {/* Runs tab */}
             <Tabs.Content value="runs" className="flex-1 overflow-y-auto p-6 focus:outline-none">
               <div className="max-w-5xl mx-auto w-full space-y-3.5">
+                {wfRuns.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8792A2] dark:text-slate-500">
+                      自动化验证
+                    </div>
+                    {wfRuns.map((wr) => {
+                      const st = wfRunStatusMeta(wr.status)
+                      const live = wr.status === 'queued' || wr.status === 'running'
+                      return (
+                        <div key={wr.id} className="stripe-card px-4 py-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <Badge tone={st.tone} dot pulse={live}>
+                                {st.label}
+                              </Badge>
+                              <span className="text-[13px] font-semibold text-[#0A2540] dark:text-slate-100 font-mono">
+                                {wr.task_name}
+                              </span>
+                              {wr.exit_code !== 0 && wr.status !== 'queued' && wr.status !== 'running' && (
+                                <span className="font-mono text-[11px] text-rose-500">exit {wr.exit_code}</span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#697386] dark:text-slate-400">
+                              <span className="font-mono tabular-nums">{fmtDuration(wr.duration_ms)}</span>
+                              <span className="font-mono text-[11px]">{nodeLabel(wr.node_id)}</span>
+                              <span className="font-mono text-[11px]">{fmtTime(wr.started_at || wr.created_at)}</span>
+                            </div>
+                          </div>
+                          {wr.output_tail && (
+                            <pre className="mt-2 text-[11px] leading-relaxed font-mono text-[#425466] dark:text-slate-400 bg-[#F6F9FC] dark:bg-slate-900/60 rounded-lg px-3 py-2 overflow-x-auto max-h-40 overflow-y-auto whitespace-pre-wrap break-all">
+                              {wr.output_tail}
+                            </pre>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
                 {batches.length > 0 && (
                   <div className="space-y-2">
                     <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8792A2] dark:text-slate-500">

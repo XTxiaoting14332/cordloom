@@ -187,6 +187,31 @@ Worker 连接后会自动上报本机已安装的 CLI Runtime。随后可在 Web
 | `accept-edits` | 允许修改工作区内的文件，shell 及其他敏感操作需经审批（`pi` 对应 `--tools read,write,edit,grep,find,ls`）。 |
 | `auto` | Runtime 操作无需逐项审批（`pi` 使用默认工具集）。非只读 MCP 工具在所有模式下均需人工审批。 |
 
+## 自动化验证（Workflow Runner）
+
+频道可配置验证任务（测试、构建、静态检查）：当执行者交棒给审查/规划角色时代码有变更时，启用的任务会与只读审查**并行**自动执行，不占用 Agent 回合，不增加审查延迟；结果按工作区版本持久化，并以系统消息汇总回 Thread，不消耗模型回合。
+
+可在 **WebUI → 频道绑定 → 自动化验证任务** 中按频道配置，或通过 `config.toml` 预置：
+
+```toml
+[[seed_channels.verify_tasks]]
+name = "tests"
+command = "go test ./..."
+enabled = true
+timeout_sec = 300        # 0 = 默认 300 秒
+trigger = "handoff"      # "handoff"（默认）| "always"
+required = false         # true：当前工作区版本通过前阻止自动推送
+max_concurrent = 0       # 0 = 运行器上限（verify_max_concurrent，默认 4）
+```
+
+行为说明：
+
+- 命令仅来自可信管理配置（配置文件或 WebUI 频道设置），Agent 回复与仓库内容无法注入可执行命令；`plan` 角色保持只读。
+- 验证在 Thread 绑定的执行节点上运行（本机 Hub 或远程 Worker）；不支持 `workspace.exec` 的旧版 Worker 会明确报错，而不会错误地在 Hub 上执行。
+- 结果按「工作区版本 + 任务配置」去重：同一代码树重复交棒复用已有成功结果；工作区变更产生新版本并重新验证。
+- 状态：`success` / `failed` / `timeout` / `cancelled` / `interrupted` / `error`。运行记录（状态、耗时、退出码、脱敏输出尾部）可在 **WebUI → Thread → 执行记录 → 自动化验证** 查看，批次汇总会发布到 Discord Thread。
+- `required` 任务会把关自动推送与最终验收：所有必需任务在当前版本通过前推送会被跳过并附说明，最终决策权仍在人类。
+
 ## 运维说明
 
 - **日志管理**：通过 `[log]` 段配置（`format`：`text`/`json`/`logfmt`，`level`：`debug`/`info`/`warn`/`error`），daemon 日志会自动脱敏常见凭证；单次 Run 的完整日志位于 `log_dir/<run_id>.log`（支持 `GET /api/runs/{id}/log?tail=N`）。

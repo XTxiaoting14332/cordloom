@@ -19,6 +19,7 @@ import type {
   ThreadBatchWithStats,
   ThreadDiffResponse,
   ThreadMessage,
+  WorkflowRun,
   WorkspaceInspectResult,
 } from './types'
 
@@ -221,6 +222,8 @@ export const api = {
     request<ThreadDiffResponse>(`/api/threads/${encodeURIComponent(id)}/diff`, { signal: opts?.signal }),
   threadBatches: (id: string, opts?: { signal?: AbortSignal }) =>
     request<ThreadBatchWithStats[]>(`/api/threads/${encodeURIComponent(id)}/batches`, { signal: opts?.signal }),
+  threadWorkflowRuns: (id: string, opts?: { signal?: AbortSignal }) =>
+    request<WorkflowRun[]>(`/api/threads/${encodeURIComponent(id)}/workflow-runs`, { signal: opts?.signal }),
   stopThread: (id: string) => request<{ stopped: boolean }>(`/api/threads/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
   resetThread: (id: string) => request<{ ok: boolean }>(`/api/threads/${encodeURIComponent(id)}/reset`, { method: 'POST' }),
   updateThreadNode: (id: string, nodeId: string) =>

@@ -235,6 +235,7 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("POST /api/threads/{id}/messages", s.requireAuth(http.HandlerFunc(s.handlePostThreadMessage)))
 	mux.Handle("GET /api/threads/{id}/diff", s.requireAuth(http.HandlerFunc(s.handleThreadDiff)))
 	mux.Handle("GET /api/threads/{id}/batches", s.requireAuth(http.HandlerFunc(s.handleListThreadBatches)))
+	mux.Handle("GET /api/threads/{id}/workflow-runs", s.requireAuth(http.HandlerFunc(s.handleListThreadWorkflowRuns)))
 	mux.Handle("PUT /api/threads/{id}/node", s.requireAuth(http.HandlerFunc(s.handleUpdateThreadNode)))
 	mux.Handle("POST /api/threads/{id}/retry-unknown", s.requireAuth(http.HandlerFunc(s.handleRetryUnknownThread)))
 	mux.Handle("POST /api/threads/{id}/resolve-unknown", s.requireAuth(http.HandlerFunc(s.handleResolveUnknownThread)))
@@ -1169,6 +1170,33 @@ func (s *Server) handleListThreadBatches(w http.ResponseWriter, r *http.Request)
 		out = append(out, threadBatchWithStats{ThreadBatch: b, Stats: stats})
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// handleListThreadWorkflowRuns returns automated verification run records for
+// a thread — status, duration, exit code and sanitized output tail — so the
+// WebUI can show what the workflow runner did without agent turns.
+func (s *Server) handleListThreadWorkflowRuns(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetThread(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	limit := 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	runs, err := s.store.ListWorkflowRuns(r.Context(), id, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, runs)
 }
 
 func (s *Server) handleUpdateThreadNode(w http.ResponseWriter, r *http.Request) {

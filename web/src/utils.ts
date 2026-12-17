@@ -90,6 +90,27 @@ export function runStatusMeta(status: string): { label: string; tone: 'sky' | 'e
   }
 }
 
+export function wfRunStatusMeta(status: string): { label: string; tone: 'sky' | 'emerald' | 'amber' | 'red' | 'neutral' } {
+  switch (status) {
+    case 'success':
+      return { label: '通过', tone: 'emerald' }
+    case 'running':
+      return { label: '运行中', tone: 'sky' }
+    case 'queued':
+      return { label: '排队中', tone: 'neutral' }
+    case 'failed':
+      return { label: '失败', tone: 'red' }
+    case 'timeout':
+      return { label: '超时', tone: 'amber' }
+    case 'cancelled':
+      return { label: '已取消', tone: 'neutral' }
+    case 'interrupted':
+      return { label: '已中断', tone: 'amber' }
+    default:
+      return { label: status || '异常', tone: 'red' }
+  }
+}
+
 export function approvalStatusMeta(status: string): { label: string; tone: 'emerald' | 'amber' | 'red' | 'neutral' } {
   switch (status) {
     case 'approved':

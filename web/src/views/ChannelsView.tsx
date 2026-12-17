@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import * as Tabs from '@radix-ui/react-tabs'
-import { AlertCircle, Bot, CheckCircle2, Folder, FolderGit2, GitBranch, Plus, RefreshCw, RotateCcw, Save, Search, Server, Terminal, Trash2 } from 'lucide-react'
+import { AlertCircle, Bot, CheckCircle2, Folder, FolderGit2, GitBranch, ListChecks, Plus, RefreshCw, RotateCcw, Save, Search, Server, Terminal, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import { Badge, ConfirmDialog, Drawer, SelectField, type BadgeTone } from '../components/ui'
-import type { Agent, Channel, NodeInfo, ToastType, WorkspaceInspectResult } from '../types'
+import type { Agent, Channel, NodeInfo, ToastType, VerifyTask, WorkspaceInspectResult } from '../types'
 
 interface ChannelsViewProps {
   channels: Channel[]
@@ -24,6 +24,24 @@ interface ChannelDraft {
   setup_cmd: string
   copy_files: string
   channel_prompt: string
+  verify_tasks: VerifyTask[]
+  verify_max_concurrent: number
+}
+
+function emptyVerifyTask(): VerifyTask {
+  return { name: '', command: '', enabled: true, timeout_sec: 0, trigger: 'handoff', required: false, max_concurrent: 0 }
+}
+
+function normalizeVerifyTasks(tasks: VerifyTask[] | undefined): VerifyTask[] {
+  return (tasks || []).map((t) => ({
+    name: (t.name || '').trim(),
+    command: (t.command || '').trim(),
+    enabled: Boolean(t.enabled),
+    timeout_sec: Number(t.timeout_sec) || 0,
+    trigger: t.trigger === 'always' ? 'always' : 'handoff',
+    required: Boolean(t.required),
+    max_concurrent: Number(t.max_concurrent) || 0,
+  }))
 }
 
 function emptyDraft(agents: Agent[]): ChannelDraft {
@@ -39,6 +57,8 @@ function emptyDraft(agents: Agent[]): ChannelDraft {
     setup_cmd: '',
     copy_files: '',
     channel_prompt: '',
+    verify_tasks: [],
+    verify_max_concurrent: 0,
   }
 }
 
@@ -55,6 +75,8 @@ function draftFromChannel(ch: Channel): ChannelDraft {
     setup_cmd: ch.setup_cmd || '',
     copy_files: ch.copy_files || '',
     channel_prompt: ch.channel_prompt || '',
+    verify_tasks: normalizeVerifyTasks(ch.verify_tasks),
+    verify_max_concurrent: ch.verify_max_concurrent || 0,
   }
 }
 
@@ -292,6 +314,8 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
         setup_cmd: draft.setup_cmd.trim(),
         copy_files: draft.copy_files.trim(),
         channel_prompt: draft.channel_prompt,
+        verify_tasks: normalizeVerifyTasks(draft.verify_tasks).filter((t) => t.name || t.command),
+        verify_max_concurrent: Number(draft.verify_max_concurrent) || 0,
       }
       if (editingChannel) {
         const updated = await api.updateChannel(editingChannel.id, payload)
@@ -528,7 +552,11 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                         </Badge>
                       )}
                       {ch.copy_files && <Badge>同步配置</Badge>}
-                      {!ch.auto_push_branch && !ch.setup_cmd && !ch.copy_files && <span>无预热钩子</span>}
+                      {(() => {
+                        const vt = (ch.verify_tasks || []).filter((t) => t.enabled).length
+                        return vt > 0 ? <Badge tone="sky">验证×{vt}</Badge> : null
+                      })()}
+                      {!ch.auto_push_branch && !ch.setup_cmd && !ch.copy_files && !(ch.verify_tasks || []).some((t) => t.enabled) && <span>无预热钩子</span>}
                     </div>
                     <span className="font-mono tabular-nums">
                       预算 {ch.turn_budget > 0 ? `${ch.turn_budget} 轮` : '全局默认'}
@@ -778,6 +806,161 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                     placeholder="例如：npm ci 或 go mod download"
                     className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
                   />
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/80 dark:bg-slate-900/50 p-4 space-y-3.5">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-semibold text-[#0A2540] dark:text-slate-200 inline-flex items-center gap-1.5">
+                    <ListChecks className="w-3.5 h-3.5 text-[#635BFF] dark:text-[#8B85FF]" />
+                    自动化验证任务
+                  </span>
+                  <span className="text-[11px] text-[#8792A2] dark:text-slate-500">
+                    执行者交棒审查时自动并行执行，不占用 Agent 回合
+                  </span>
+                </div>
+
+                {draft.verify_tasks.length === 0 && (
+                  <div className="text-[11px] text-[#8792A2] dark:text-slate-500 py-1">
+                    未配置验证任务。添加测试 / 构建 / 静态检查命令后，交棒审查将自动并行执行并汇总结果。
+                  </div>
+                )}
+
+                {draft.verify_tasks.map((task, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-lg border border-[#E3E8EE] dark:border-slate-700/70 bg-white dark:bg-[#0F172A] p-3 space-y-2.5"
+                  >
+                    <div className="grid grid-cols-1 sm:grid-cols-[1fr_1.4fr_auto] gap-2">
+                      <input
+                        type="text"
+                        value={task.name}
+                        onChange={(e) => {
+                          const next = [...draft.verify_tasks]
+                          next[idx] = { ...task, name: e.target.value }
+                          setDraft({ ...draft, verify_tasks: next })
+                        }}
+                        placeholder="任务名（如 tests）"
+                        className="h-8.5 px-2.5 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-[#F6F9FC] dark:bg-slate-800/60 text-xs font-medium text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] transition-all"
+                      />
+                      <input
+                        type="text"
+                        value={task.command}
+                        onChange={(e) => {
+                          const next = [...draft.verify_tasks]
+                          next[idx] = { ...task, command: e.target.value }
+                          setDraft({ ...draft, verify_tasks: next })
+                        }}
+                        placeholder="验证命令（如 go test ./...）"
+                        className="h-8.5 px-2.5 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-[#F6F9FC] dark:bg-slate-800/60 text-xs font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] transition-all"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setDraft({ ...draft, verify_tasks: draft.verify_tasks.filter((_, i) => i !== idx) })}
+                        title="删除任务"
+                        className="h-8.5 w-8.5 rounded-md border border-rose-200 dark:border-rose-500/30 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 inline-flex items-center justify-center cursor-pointer transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] text-[#425466] dark:text-slate-400">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={task.enabled}
+                          onChange={(e) => {
+                            const next = [...draft.verify_tasks]
+                            next[idx] = { ...task, enabled: e.target.checked }
+                            setDraft({ ...draft, verify_tasks: next })
+                          }}
+                          className="rounded border-[#CBD5E1] accent-[#635BFF]"
+                        />
+                        启用
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer select-none" title="必需验证未通过时阻止自动推送/最终验收">
+                        <input
+                          type="checkbox"
+                          checked={task.required}
+                          onChange={(e) => {
+                            const next = [...draft.verify_tasks]
+                            next[idx] = { ...task, required: e.target.checked }
+                            setDraft({ ...draft, verify_tasks: next })
+                          }}
+                          className="rounded border-[#CBD5E1] accent-[#635BFF]"
+                        />
+                        必需（阻止推送）
+                      </label>
+                      <label className="inline-flex items-center gap-1.5">
+                        触发
+                        <select
+                          value={task.trigger}
+                          onChange={(e) => {
+                            const next = [...draft.verify_tasks]
+                            next[idx] = { ...task, trigger: e.target.value }
+                            setDraft({ ...draft, verify_tasks: next })
+                          }}
+                          className="h-7 px-1.5 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-[#F6F9FC] dark:bg-slate-800/60 text-[11px] text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF]"
+                        >
+                          <option value="handoff">交棒时</option>
+                          <option value="always">每次交棒</option>
+                        </select>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5">
+                        超时(秒)
+                        <input
+                          type="number"
+                          min={0}
+                          value={task.timeout_sec}
+                          onChange={(e) => {
+                            const next = [...draft.verify_tasks]
+                            next[idx] = { ...task, timeout_sec: Number(e.target.value) || 0 }
+                            setDraft({ ...draft, verify_tasks: next })
+                          }}
+                          placeholder="300"
+                          className="h-7 w-16 px-1.5 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-[#F6F9FC] dark:bg-slate-800/60 text-[11px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF]"
+                        />
+                      </label>
+                      <label className="inline-flex items-center gap-1.5">
+                        并发上限
+                        <input
+                          type="number"
+                          min={0}
+                          value={task.max_concurrent}
+                          onChange={(e) => {
+                            const next = [...draft.verify_tasks]
+                            next[idx] = { ...task, max_concurrent: Number(e.target.value) || 0 }
+                            setDraft({ ...draft, verify_tasks: next })
+                          }}
+                          placeholder="默认"
+                          className="h-7 w-16 px-1.5 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-[#F6F9FC] dark:bg-slate-800/60 text-[11px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF]"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                ))}
+
+                <div className="flex items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setDraft({ ...draft, verify_tasks: [...draft.verify_tasks, emptyVerifyTask()] })}
+                    className="h-8 px-3 rounded-lg border border-dashed border-[#C7D2E0] dark:border-slate-600 text-[11px] font-medium text-[#425466] dark:text-slate-300 hover:border-[#635BFF]/50 hover:text-[#635BFF] dark:hover:text-[#A5A0FF] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Plus className="w-3 h-3" />
+                    添加验证任务
+                  </button>
+                  {draft.verify_tasks.length > 0 && (
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-[#425466] dark:text-slate-400">
+                      批次并发上限
+                      <input
+                        type="number"
+                        min={0}
+                        value={draft.verify_max_concurrent}
+                        onChange={(e) => setDraft({ ...draft, verify_max_concurrent: Number(e.target.value) || 0 })}
+                        placeholder="4"
+                        className="h-7 w-16 px-1.5 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[11px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF]"
+                      />
+                    </label>
+                  )}
                 </div>
               </div>
 
