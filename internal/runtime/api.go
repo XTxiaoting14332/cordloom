@@ -32,6 +32,11 @@ const maxAPIToolRounds = 25
 // sit at the end and are preserved.
 const maxAPIHistoryMsgs = 60
 
+// TrimsMessageHistory reports that this runtime bounds its own message
+// history, so the scheduler must re-inject versioned dynamic context every
+// turn rather than relying on once-per-version delivery.
+func (r *APIRuntime) TrimsMessageHistory() bool { return true }
+
 // ProviderConfig holds credentials and endpoint override for a direct LLM API provider.
 type ProviderConfig struct {
 	APIKey  string

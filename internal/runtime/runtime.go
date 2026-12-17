@@ -41,6 +41,16 @@ type ModelReporter interface {
 	ConfirmedModel(sessionID string) string
 }
 
+// HistoryTrimmer is optionally implemented by runtimes that internally
+// bound their message history (e.g. APIRuntime trims to a fixed window).
+// For these runtimes the scheduler re-injects versioned dynamic context
+// (channel memory, batch constraints) on every turn, because a context
+// injected turns ago may already have been trimmed away while the session
+// hashes still say it was delivered.
+type HistoryTrimmer interface {
+	TrimsMessageHistory() bool
+}
+
 type Event struct {
 	Kind string // "text" | "tool" | "plan" | "notice" | "usage" | "session_id"
 	Text string
