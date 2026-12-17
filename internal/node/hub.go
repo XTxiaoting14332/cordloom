@@ -850,6 +850,7 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 		Prompt:    prompt,
 		RunID:     runID,
 		Bypass:    bypass,
+		ThreadID:  meta.ThreadID,
 	}, &resp)
 	if err != nil {
 		var inFlight *InFlightDisconnectError

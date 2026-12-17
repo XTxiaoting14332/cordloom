@@ -163,6 +163,12 @@ type runTurnReq struct {
 	Prompt    string `json:"prompt"`
 	RunID     string `json:"run_id"`
 	Bypass    bool   `json:"bypass"`
+	// ThreadID is the REAL parent thread for approval routing — DAG
+	// task turns run under a scope-derived session identity, so without
+	// this the worker would file approvals against the virtual task
+	// thread. Old workers ignore the field and fall back to the
+	// session's thread, preserving prior behavior.
+	ThreadID string `json:"thread_id,omitempty"`
 }
 
 type runTurnResp struct {

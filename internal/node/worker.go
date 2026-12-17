@@ -821,6 +821,7 @@ func (wc *workerConn) handleReq(env Envelope) {
 		turnCtx = withWorkerConn(turnCtx, wc)
 		turnCtx = runtime.WithTurnMeta(turnCtx, runtime.TurnMeta{
 			RunID:    req.RunID,
+			ThreadID: req.ThreadID,
 			IsBypass: func() bool { return req.Bypass },
 		})
 

@@ -34,7 +34,13 @@ func (f *fakeWorkerRuntime) RunTurn(ctx context.Context, sessionID, prompt strin
 	}
 	if strings.Contains(prompt, "need-approval") && f.coord != nil {
 		meta := runtime.TurnMetaFromContext(ctx)
-		ok, status, err := f.coord.Request(ctx, meta.RunID, "th-remote", "rm -rf tmp", 5*time.Second)
+		// Mirror real runtimes: prefer the explicit parent thread from
+		// TurnMeta, fall back to the session's thread identity.
+		threadID := meta.ThreadID
+		if threadID == "" {
+			threadID = "th-remote"
+		}
+		ok, status, err := f.coord.Request(ctx, meta.RunID, threadID, "rm -rf tmp", 5*time.Second)
 		if err != nil {
 			return "", err
 		}
@@ -281,7 +287,8 @@ func TestHubWorkerEndToEnd(t *testing.T) {
 	var waited []bool
 
 	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
-		RunID: "run-r1",
+		RunID:    "run-r1",
+		ThreadID: "th-real-parent",
 		OnApprovalWait: func(waiting bool) {
 			mu.Lock()
 			waited = append(waited, waiting)
@@ -289,11 +296,17 @@ func TestHubWorkerEndToEnd(t *testing.T) {
 		},
 	})
 
-	// Approve pending request asynchronously on Hub.
+	// Approve pending request asynchronously on Hub; the approval must be
+	// filed against the REAL parent thread carried in TurnMeta — not the
+	// scope-derived session identity ("th-remote") a DAG task would use.
+	var approvedThreadID string
 	go func() {
 		for i := 0; i < 100; i++ {
 			apps, _ := st.ListApprovals(ctx, "pending", 10)
 			if len(apps) > 0 {
+				mu.Lock()
+				approvedThreadID = apps[0].ThreadID
+				mu.Unlock()
 				_, _ = coord.Decide(ctx, apps[0].ID, "approved")
 				return
 			}
@@ -318,6 +331,12 @@ func TestHubWorkerEndToEnd(t *testing.T) {
 	mu.Unlock()
 	if evCount != 1 || len(waitSeq) != 2 || !waitSeq[0] || waitSeq[1] {
 		t.Fatalf("expected 1 event and [true,false] approval wait hooks, got events=%d waited=%v", evCount, waitSeq)
+	}
+	mu.Lock()
+	gotThreadID := approvedThreadID
+	mu.Unlock()
+	if gotThreadID != "th-real-parent" {
+		t.Fatalf("approval thread_id = %q, want real parent th-real-parent", gotThreadID)
 	}
 
 	// A worker-side outcome-unknown error must round-trip through the
