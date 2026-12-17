@@ -39,6 +39,8 @@ type turnProgress struct {
 	lastEdit     time.Time
 	running      bool
 	stopCh       chan struct{}
+	reqCh        chan struct{}
+	doneCh       chan struct{}
 	runLogURL    string
 }
 
@@ -55,14 +57,19 @@ func newTurnProgress(s *Scheduler, tc *threadCtrl, th store.Thread, agent store.
 		start:        now,
 		lastActivity: now,
 		stopCh:       make(chan struct{}),
+		reqCh:        make(chan struct{}, 1),
+		doneCh:       make(chan struct{}),
 		runLogURL:    runLogURL,
 	}
 	p.running = true
 	s.mu.Lock()
 	tc.activeSessionID = ""
 	s.mu.Unlock()
-	go p.tick()
-	p.render(true)
+	// All Discord progress I/O runs on this dedicated goroutine: turn start,
+	// runtime events and shutdown never wait on a slow or queued send, while
+	// renders stay serialized so the progress message cannot be duplicated.
+	go p.sendLoop()
+	p.requestRender()
 	return p
 }
 
@@ -91,20 +98,56 @@ func (p *turnProgress) onEvent(ev runtime.Event) {
 	need := p.msgID == "" || now.Sub(p.lastEdit) >= progressEditInterval
 	p.mu.Unlock()
 	if need {
-		p.render(false)
+		p.requestRender()
 	}
 }
 
-func (p *turnProgress) tick() {
+// requestRender asks the send loop to refresh the progress message. The
+// channel is capacity-1 so bursts coalesce into a single render of the
+// latest state, and the call never blocks the runtime event path.
+func (p *turnProgress) requestRender() {
+	select {
+	case p.reqCh <- struct{}{}:
+	default:
+	}
+}
+
+// sendLoop is the only goroutine that talks to the messenger for this turn.
+// It serializes create/edit/delete, keeps the 5s heartbeat, and performs the
+// final delete on stop — preserving message-ID, ordering and cleanup
+// semantics without coupling them to RunTurn.
+func (p *turnProgress) sendLoop() {
+	defer close(p.doneCh)
 	t := time.NewTicker(progressTickInterval)
 	defer t.Stop()
 	for {
 		select {
 		case <-p.stopCh:
+			// A turn can end before this loop is first scheduled; drain a
+			// pending render request so the initial progress create is not
+			// lost to the stop race, then remove the transient message.
+			select {
+			case <-p.reqCh:
+				p.render(false)
+			default:
+			}
+			p.deleteProgress()
 			return
 		case <-t.C:
 			p.render(false)
+		case <-p.reqCh:
+			p.render(false)
 		}
+	}
+}
+
+func (p *turnProgress) deleteProgress() {
+	p.mu.Lock()
+	msgID := p.msgID
+	p.mu.Unlock()
+	m := p.sched.getMessenger()
+	if m != nil && msgID != "" {
+		_ = m.DeleteProgress(context.Background(), p.thread, msgID)
 	}
 }
 
@@ -227,16 +270,14 @@ func (p *turnProgress) render(force bool) {
 	_ = m.EditProgress(context.Background(), p.thread, p.agent, msgID, text)
 }
 
-// stop flushes final state and removes the transient progress message.
+// stop asks the send loop to finish and waits for it. running stays true
+// until the loop exits so a pending initial render still produces the
+// progress message before its delete — preserving the create/edit/delete
+// lifecycle without ever blocking RunTurn or the event path on Discord I/O.
 func (p *turnProgress) stop() {
 	close(p.stopCh)
+	<-p.doneCh
 	p.mu.Lock()
 	p.running = false
-	msgID := p.msgID
 	p.mu.Unlock()
-	p.render(true)
-	m := p.sched.getMessenger()
-	if m != nil && msgID != "" {
-		_ = m.DeleteProgress(context.Background(), p.thread, msgID)
-	}
 }

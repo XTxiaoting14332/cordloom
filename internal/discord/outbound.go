@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -31,51 +32,63 @@ type outboundItem struct {
 }
 
 // outboundLane serializes sends for one Discord thread: FIFO within the
-// lane, parallel across lanes.
+// lane, parallel across lanes. mu guards pending/dead only — senders never
+// hold it while blocked on the channel, so a full lane can always drain.
 type outboundLane struct {
-	mu   sync.Mutex
-	ch   chan outboundItem
-	dead bool // guarded by mu; set when the lane retires on an empty queue
+	mu      sync.Mutex
+	ch      chan outboundItem
+	pending int  // senders past the dead-check whose channel op has not finished
+	dead    bool // guarded by mu; set when the lane retires on an empty queue
 }
 
 // outboundQueue fans sends out to per-thread lanes. Lane workers are created
 // lazily on first use and retire as soon as their queue drains, so goroutine
 // count tracks active threads rather than total threads ever seen.
 type outboundQueue struct {
-	mu      sync.Mutex
-	lanes   map[string]*outboundLane
-	queueSz int
-	done    chan struct{}
-	closed  bool
-	wg      sync.WaitGroup
-	logger  *slog.Logger
-	ctx     context.Context
-	cancel  context.CancelFunc
+	mu           sync.Mutex
+	lanes        map[string]*outboundLane
+	queueSz      int
+	drainTimeout time.Duration
+	done         chan struct{}
+	closed       bool
+	wg           sync.WaitGroup
+	logger       *slog.Logger
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
-func newOutboundQueue(logger *slog.Logger, queueSize int) *outboundQueue {
+func newOutboundQueue(logger *slog.Logger, queueSize int, drainTimeout time.Duration) *outboundQueue {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	if queueSize <= 0 {
 		queueSize = outboundLaneQueueSize
 	}
+	if drainTimeout <= 0 {
+		drainTimeout = outboundDrainTimeout
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &outboundQueue{
-		lanes:   make(map[string]*outboundLane),
-		queueSz: queueSize,
-		done:    make(chan struct{}),
-		logger:  logger,
-		ctx:     ctx,
-		cancel:  cancel,
+		lanes:        make(map[string]*outboundLane),
+		queueSz:      queueSize,
+		drainTimeout: drainTimeout,
+		done:         make(chan struct{}),
+		logger:       logger,
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 }
 
 // submit enqueues item on the lane for laneKey and returns once it is
 // accepted (not sent). A full lane blocks until space frees, the caller's
 // context ends, or the queue closes — a rejected item is never silently
-// dropped: the caller receives the error.
+// dropped: the caller receives the error. lane.mu is only held for the
+// pending counter update, never across the blocking channel send, so a
+// saturated lane always keeps draining.
 func (q *outboundQueue) submit(ctx context.Context, laneKey string, item outboundItem) error {
+	if item.result == nil {
+		item.result = make(chan error, 1)
+	}
 	for {
 		q.mu.Lock()
 		if q.closed {
@@ -97,24 +110,31 @@ func (q *outboundQueue) submit(ctx context.Context, laneKey string, item outboun
 			lane.mu.Unlock()
 			continue
 		}
+		lane.pending++
+		lane.mu.Unlock()
+
+		var sendErr error
 		select {
 		case lane.ch <- item:
-			lane.mu.Unlock()
-			return nil
 		case <-ctx.Done():
-			lane.mu.Unlock()
-			return ctx.Err()
+			sendErr = ctx.Err()
 		case <-q.done:
-			lane.mu.Unlock()
-			return errOutboundClosed
+			sendErr = errOutboundClosed
 		}
+
+		lane.mu.Lock()
+		lane.pending--
+		lane.mu.Unlock()
+		return sendErr
 	}
 }
 
 // submitSync enqueues item and waits for the worker's send result, preserving
 // synchronous semantics (and per-lane ordering) for callers that depend on
 // the outcome — progress message IDs, git-report success markers, command
-// responses.
+// responses. It always waits for the worker's single result signal: the
+// queue context is only cancelled after the drain timeout, and the worker
+// still reports the outcome, so callers never observe a torn result.
 func (q *outboundQueue) submitSync(ctx context.Context, laneKey string, item outboundItem) error {
 	if item.result == nil {
 		item.result = make(chan error, 1)
@@ -122,12 +142,7 @@ func (q *outboundQueue) submitSync(ctx context.Context, laneKey string, item out
 	if err := q.submit(ctx, laneKey, item); err != nil {
 		return err
 	}
-	select {
-	case err := <-item.result:
-		return err
-	case <-q.ctx.Done():
-		return errOutboundClosed
-	}
+	return <-item.result
 }
 
 func (q *outboundQueue) runLane(key string, lane *outboundLane) {
@@ -141,9 +156,10 @@ func (q *outboundQueue) runLane(key string, lane *outboundLane) {
 			}
 		case <-q.done:
 			// Shutdown: deliver whatever is already queued, then exit. The
-			// lane is retired under lane.mu once empty so a submit racing the
-			// drain either lands before the check (and is delivered) or sees
-			// dead/closed and fails instead of stranding an item.
+			// lane is retired under lane.mu once empty and no sender is
+			// mid-flight, so a racing submit either lands before the check
+			// (and is delivered) or sees dead/closed and fails fast instead
+			// of stranding an item.
 			for {
 				select {
 				case item := <-lane.ch:
@@ -154,18 +170,24 @@ func (q *outboundQueue) runLane(key string, lane *outboundLane) {
 				if q.tryRetire(key, lane) {
 					return
 				}
+				// A sender holds pending but has not landed yet; yield so it
+				// can complete its channel op instead of spinning hot.
+				runtime.Gosched()
 			}
 		}
 	}
 }
 
-// tryRetire marks an empty lane dead and removes it so the next submit
-// creates a fresh lane. Holding lane.mu serializes against submit's channel
-// send, so no accepted item can be stranded on a retiring lane.
+// tryRetire marks a drained lane dead and removes it so the next submit
+// creates a fresh lane. It only succeeds when the channel is empty AND no
+// sender is between its dead-check and channel op (pending == 0); lane.mu
+// serializes that check against submit's brief counter updates, and since
+// senders never hold lane.mu while blocked on the channel, the worker can
+// always make progress — no deadlock on a saturated lane.
 func (q *outboundQueue) tryRetire(key string, lane *outboundLane) bool {
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
-	if len(lane.ch) != 0 {
+	if lane.dead || len(lane.ch) != 0 || lane.pending != 0 {
 		return false
 	}
 	lane.dead = true
@@ -209,7 +231,7 @@ func (q *outboundQueue) close() {
 	select {
 	case <-finished:
 		return
-	case <-time.After(outboundDrainTimeout):
+	case <-time.After(q.drainTimeout):
 	}
 	q.cancel()
 	select {

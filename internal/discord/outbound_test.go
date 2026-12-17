@@ -3,6 +3,8 @@ package discord
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -112,9 +114,9 @@ func mustDrain(t *testing.T, c *Client) {
 	}
 }
 
-// TestOutboundQueue_PerThreadFIFO verifies messages on one thread are
-// delivered in submission order, including a sync progress send queued
-// behind async speeches.
+// TestOutboundQueue_PerThreadFIFO verifies messages on one thread's speech
+// lane are delivered in submission order. Progress uses a separate lane, so
+// it may interleave but must still be delivered exactly once.
 func TestOutboundQueue_PerThreadFIFO(t *testing.T) {
 	srv, calls := webhookTestServer(t, 0, nil, nil)
 	c, th, ag := newQueuedClient(t, srv)
@@ -134,11 +136,28 @@ func TestOutboundQueue_PerThreadFIFO(t *testing.T) {
 	if len(got) != 4 {
 		t.Fatalf("expected 4 deliveries, got %d: %+v", len(got), got)
 	}
-	want := []string{"speech-alpha", "speech-beta", "speech-gamma", "progress-delta"}
-	for i, w := range want {
-		if !strings.Contains(got[i].content, w) {
-			t.Fatalf("delivery %d = %q, want substring %q (order: %+v)", i, got[i].content, w, got)
+	// Speech lane FIFO: relative order of the three speeches is preserved.
+	var speechOrder []string
+	progressCount := 0
+	for _, g := range got {
+		if strings.Contains(g.content, "speech-") {
+			speechOrder = append(speechOrder, g.content)
 		}
+		if strings.Contains(g.content, "progress-delta") {
+			progressCount++
+		}
+	}
+	want := []string{"speech-alpha", "speech-beta", "speech-gamma"}
+	if len(speechOrder) != len(want) {
+		t.Fatalf("expected 3 speeches in order, got %+v", speechOrder)
+	}
+	for i, w := range want {
+		if !strings.Contains(speechOrder[i], w) {
+			t.Fatalf("speech %d = %q, want %q (all: %+v)", i, speechOrder[i], w, got)
+		}
+	}
+	if progressCount != 1 {
+		t.Fatalf("expected exactly 1 progress delivery, got %d: %+v", progressCount, got)
 	}
 }
 
@@ -351,6 +370,143 @@ func TestOutboundQueue_FullLaneRejects(t *testing.T) {
 	mustDrain(t, c)
 	if got := calls(); len(got) != 3 {
 		t.Fatalf("expected 3 accepted deliveries, got %+v", got)
+	}
+}
+
+// TestOutboundQueue_FullLaneWaitingSubmitCompletes is the deadlock
+// regression: a submit parked on a saturated lane must not hold any lock the
+// worker needs to keep draining. With a small lane, a blocked transport and
+// an uncancelled waiting submit, releasing the gate must deliver all items
+// in FIFO order.
+func TestOutboundQueue_FullLaneWaitingSubmitCompletes(t *testing.T) {
+	gate := make(chan struct{})
+	srv, calls := webhookTestServer(t, 0, gate, nil)
+	c, th, ag := newQueuedClient(t, srv)
+	c.outqSize = 2
+	ctx := context.Background()
+
+	// 1 in-flight (blocked on gate) + 2 buffered fills the lane.
+	for _, text := range []string{"fill-1", "fill-2", "fill-3"} {
+		if _, err := c.SendAgentSpeech(ctx, th, ag, text, ""); err != nil {
+			t.Fatalf("SendAgentSpeech %q: %v", text, err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond) // let the worker pick up fill-1
+
+	// Fourth submit parks on the full lane with no deadline.
+	submitErr := make(chan error, 1)
+	go func() {
+		_, err := c.SendAgentSpeech(ctx, th, ag, "fill-4", "")
+		submitErr <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // ensure it is parked on the full lane
+
+	close(gate) // release the transport; the lane must keep draining
+	select {
+	case err := <-submitErr:
+		if err != nil {
+			t.Fatalf("waiting submit failed after lane drained: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting submit deadlocked on saturated lane")
+	}
+	mustDrain(t, c)
+
+	got := calls()
+	if len(got) != 4 {
+		t.Fatalf("expected 4 deliveries, got %+v", got)
+	}
+	for i, w := range []string{"fill-1", "fill-2", "fill-3", "fill-4"} {
+		if !strings.Contains(got[i].content, w) {
+			t.Fatalf("delivery %d = %q, want %q (all: %+v)", i, got[i].content, w, got)
+		}
+	}
+}
+
+// TestOutboundQueue_ConcurrentCloseAndSubmit hammers first-time submits and
+// Close from many goroutines: initialization and shutdown are synchronized,
+// every accepted item drains, and rejected submits get errOutboundClosed —
+// never a silent drop or a data race (run with -race).
+func TestOutboundQueue_ConcurrentCloseAndSubmit(t *testing.T) {
+	srv, _ := webhookTestServer(t, 0, nil, nil)
+	c := &Client{httpClient: srv.Client()} // session nil: exercise queue() directly
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs <- c.queue().submit(ctx, "t:"+string(rune('a'+i%4)), outboundItem{
+				desc: "concurrent",
+				run:  func(ctx context.Context) error { return nil },
+			})
+		}(i)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = c.Close() // queue().close() then nil-session early return
+	}()
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil && !errors.Is(err, errOutboundClosed) {
+			t.Fatalf("unexpected submit error: %v", err)
+		}
+	}
+	// After Close the queue stays closed: new submits fail fast.
+	if err := c.queue().submit(ctx, "t:a", outboundItem{
+		desc: "post-close",
+		run:  func(ctx context.Context) error { return nil },
+	}); !errors.Is(err, errOutboundClosed) {
+		t.Fatalf("expected errOutboundClosed after Close, got %v", err)
+	}
+}
+
+// TestOutboundQueue_SubmitSyncWaitsThroughCancel verifies submitSync always
+// waits for the worker's real result: when shutdown cancels in-flight sends
+// after the drain timeout, the caller still receives the send outcome rather
+// than an early torn return.
+func TestOutboundQueue_SubmitSyncWaitsThroughCancel(t *testing.T) {
+	gate := make(chan struct{})
+	defer close(gate) // release the handler before srv.Close cleanup
+	srv, _ := webhookTestServer(t, 0, gate, nil)
+	c, th, ag := newQueuedClient(t, srv)
+	c.outqDrain = 200 * time.Millisecond
+	ctx := context.Background()
+
+	progErr := make(chan error, 1)
+	go func() {
+		id, err := c.SendProgress(ctx, th, ag, "blocked progress")
+		if id != "" {
+			progErr <- fmt.Errorf("msgID %q returned with error %v", id, err)
+			return
+		}
+		progErr <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // let the send get in-flight on the gate
+
+	done := make(chan struct{})
+	go func() {
+		c.queue().close()
+		close(done)
+	}()
+
+	select {
+	case err := <-progErr:
+		if err == nil {
+			t.Fatal("expected progress send to fail after queue cancel")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("submitSync did not return after queue cancel")
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("queue close did not finish after cancel grace")
 	}
 }
 

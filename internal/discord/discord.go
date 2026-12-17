@@ -40,10 +40,11 @@ type Client struct {
 	httpClient *http.Client
 	roleMgr    *RoleManager
 
-	whMu     sync.Mutex // serializes per-channel webhook creation
-	outqOnce sync.Once
-	outq     *outboundQueue
-	outqSize int // test override; 0 = outboundLaneQueueSize
+	whMu      sync.Mutex // serializes per-channel webhook creation
+	outqOnce  sync.Once
+	outq      *outboundQueue
+	outqSize  int           // test override; 0 = outboundLaneQueueSize
+	outqDrain time.Duration // test override; 0 = outboundDrainTimeout
 }
 
 // queue returns the lazily-created outbound send queue. All Messenger sends
@@ -52,7 +53,7 @@ type Client struct {
 // Discord I/O never blocks turn completion or execution slots.
 func (c *Client) queue() *outboundQueue {
 	c.outqOnce.Do(func() {
-		c.outq = newOutboundQueue(c.logger, c.outqSize)
+		c.outq = newOutboundQueue(c.logger, c.outqSize, c.outqDrain)
 	})
 	return c.outq
 }
@@ -66,6 +67,14 @@ func outboundLaneKey(th store.Thread) string {
 		return "th:" + id
 	}
 	return "ch:" + th.ChannelID
+}
+
+// outboundProgressLaneKey gives transient progress messages their own lane
+// per thread. Progress create/edit/delete stay ordered among themselves but
+// never queue behind agent speeches, so a blocked speech cannot stall turn
+// startup, event handling, or progress cleanup.
+func outboundProgressLaneKey(th store.Thread) string {
+	return "progress:" + outboundLaneKey(th)
 }
 
 func NewClient(
@@ -129,9 +138,11 @@ func (c *Client) Start() error {
 
 func (c *Client) Close() error {
 	// Drain queued outbound sends before closing the gateway session.
-	if c.outq != nil {
-		c.outq.close()
-	}
+	// queue() forces lazy init under outqOnce, so Close serializes with any
+	// in-flight first submit; afterwards every queue() call returns this
+	// same closed queue and submissions fail fast instead of leaking a new
+	// queue or racing an unset pointer.
+	c.queue().close()
 	if c.session == nil {
 		return nil
 	}
@@ -393,7 +404,7 @@ func (c *Client) SendProgress(ctx context.Context, thread store.Thread, agent st
 		return "", nil
 	}
 	var msgID string
-	err := c.queue().submitSync(ctx, outboundLaneKey(thread), outboundItem{
+	err := c.queue().submitSync(ctx, outboundProgressLaneKey(thread), outboundItem{
 		desc: "progress",
 		run: func(ctx context.Context) error {
 			whURL, err := c.ensureWebhook(ctx, thread.ChannelID)
@@ -412,7 +423,7 @@ func (c *Client) EditProgress(ctx context.Context, thread store.Thread, _ store.
 	if c.session == nil || discordMsgID == "" {
 		return nil
 	}
-	return c.queue().submitSync(ctx, outboundLaneKey(thread), outboundItem{
+	return c.queue().submitSync(ctx, outboundProgressLaneKey(thread), outboundItem{
 		desc: "progress edit",
 		run: func(ctx context.Context) error {
 			whURL, err := c.ensureWebhook(ctx, thread.ChannelID)
@@ -428,7 +439,7 @@ func (c *Client) DeleteProgress(ctx context.Context, thread store.Thread, discor
 	if c.session == nil || discordMsgID == "" {
 		return nil
 	}
-	return c.queue().submitSync(ctx, outboundLaneKey(thread), outboundItem{
+	return c.queue().submitSync(ctx, outboundProgressLaneKey(thread), outboundItem{
 		desc: "progress delete",
 		run: func(ctx context.Context) error {
 			whURL, err := c.ensureWebhook(ctx, thread.ChannelID)
@@ -472,7 +483,6 @@ func (c *Client) SendAgentSpeech(ctx context.Context, thread store.Thread, agent
 			_, err := c.sendSpeechChunks(ctx, channelID, threadID, username, avatarURL, formatted, chunks, attachFull, badge, rawFull)
 			return err
 		},
-		result: make(chan error, 1),
 	})
 	if err != nil {
 		return "", err

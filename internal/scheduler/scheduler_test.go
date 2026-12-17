@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2589,5 +2590,128 @@ func TestRepairFailedNotCountedAsLocalRepair(t *testing.T) {
 	}
 	if stats.LocalRepairs != 0 {
 		t.Fatalf("expected local_repairs=0, got %+v", stats)
+	}
+}
+
+// gatedMessenger emulates the asynchronous Discord client: SendAgentSpeech
+// records the speech and returns immediately while a background goroutine
+// stands in for the still-blocked lane delivery; the second SendProgress
+// call (the next turn's first render) blocks until released, simulating a
+// slow progress send. Everything else behaves like fakeMessenger.
+type gatedMessenger struct {
+	fakeMessenger
+	execProgress    int32
+	unblockProgress chan struct{}
+	progressBlocked chan struct{}
+	speechGate      chan struct{}
+	blockOnce       sync.Once
+}
+
+func (g *gatedMessenger) SendProgress(ctx context.Context, th store.Thread, a store.Agent, text string) (string, error) {
+	// Block only the executor turn's first progress create; instant turns may
+	// legitimately skip progress entirely, so gating on call count is flaky.
+	if a.ID == "executor" && atomic.CompareAndSwapInt32(&g.execProgress, 0, 1) {
+		g.blockOnce.Do(func() { close(g.progressBlocked) })
+		<-g.unblockProgress
+	}
+	return g.fakeMessenger.SendProgress(ctx, th, a, text)
+}
+
+func (g *gatedMessenger) SendAgentSpeech(ctx context.Context, th store.Thread, a store.Agent, clean, badge string) (string, error) {
+	id, err := g.fakeMessenger.SendAgentSpeech(ctx, th, a, clean, badge)
+	if err == nil {
+		go func() { <-g.speechGate }()
+	}
+	return id, err
+}
+
+// TestBlockedSpeechAndProgressDoNotDelayNextTurnStart reproduces the P0-3
+// regression: the previous turn's agent speech is still blocked in Discord
+// delivery and this turn's progress send is in flight, yet the next agent's
+// Runtime must already be running — progress I/O lives on the turnProgress
+// send loop and speech on the outbound lane, neither on the scheduling path.
+func TestBlockedSpeechAndProgressDoNotDelayNextTurnStart(t *testing.T) {
+	ctx := context.Background()
+	executorStarted := make(chan struct{})
+	allowFinish := make(chan struct{})
+	var startOnce, finishOnce sync.Once
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+	cfg := &config.Config{
+		Defaults: config.Defaults{
+			MaxConcurrentRuns:  1,
+			MaxIdleACPProcs:    1,
+			TurnBudget:         12,
+			TurnTimeoutMin:     15,
+			ApprovalTimeoutMin: 5,
+			ACPIdleTimeoutMin:  10,
+		},
+		SeedChannels: []config.SeedChannel{{DiscordChannelID: "dc-1", Name: "dev"}},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: "th-1", ChannelID: "ch-1", DiscordThreadID: "dth-1",
+		Title: "task", WorkspacePath: t.TempDir(), WorkspaceType: "empty",
+		Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "executor" {
+			startOnce.Do(func() { close(executorStarted) })
+			<-allowFinish // keep the turn open while we assert decoupling
+			finishOnce.Do(func() { /* marker only */ })
+			return "执行完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+		}
+		return "已拆解。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"交给执行者\"}\n```", nil
+	}
+	mockRT := runtime.NewMockRuntime(handler)
+	gm := &gatedMessenger{
+		unblockProgress: make(chan struct{}),
+		progressBlocked: make(chan struct{}),
+		speechGate:      make(chan struct{}),
+	}
+	coord := approval.NewCoordinator(st, nil)
+	sched := New(st, map[string]runtime.Runtime{"mock": mockRT}, coord, gm, t.TempDir())
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sched.Shutdown(c)
+	})
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "开始任务", "m-g1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both must happen while speechGate and unblockProgress are still closed:
+	// executor's Runtime is already running even though the planner speech
+	// has not finished "delivering" and executor's own progress send is
+	// blocked inside the messenger.
+	for name, ch := range map[string]<-chan struct{}{
+		"executor runtime start":      executorStarted,
+		"executor progress in-flight": gm.progressBlocked,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s did not happen while Discord sends were blocked", name)
+		}
+	}
+
+	close(gm.speechGate)
+	close(gm.unblockProgress)
+	close(allowFinish)
+	waitIdle(t, sched, "th-1")
+
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "done" {
+		t.Fatalf("expected thread done, got status=%s", th.Status)
 	}
 }
