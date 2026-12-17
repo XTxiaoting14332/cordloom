@@ -118,6 +118,8 @@ headers_env = { "Authorization" = "MCP_REMOTE_TOKEN" }
 		validBase + "\n[[mcp.servers]]\nname = \"a\"\ntransport = \"http\"\nurl = \"https://x\"\nenv = { \"A\" = \"b\" }\n",
 		// stdio transport rejects http-only headers_env
 		validBase + "\n[[mcp.servers]]\nname = \"a\"\ntransport = \"stdio\"\ncommand = \"x\"\nheaders_env = { \"Authorization\" = \"ENV_VAR\" }\n",
+		// invalid pool scope
+		validBase + "\n[[mcp.servers]]\nname = \"a\"\ntransport = \"stdio\"\ncommand = \"x\"\nscope = \"everyone\"\n",
 	} {
 		if _, err := Load(writeConfig(t, bad), slog.Default()); err == nil {
 			t.Fatalf("expected mcp validation error for:\n%s", bad)

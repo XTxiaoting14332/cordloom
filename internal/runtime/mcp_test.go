@@ -1170,7 +1170,7 @@ func TestAPIRuntimeGeminiMCPSchemaSanitize(t *testing.T) {
 func TestAPIRuntimeMCPNoServerConfigured(t *testing.T) {
 	// Regression: no MCP servers -> prepareMCPTools is nil, builtins unaffected.
 	rt := NewAPIRuntime(APIRuntimeOptions{Provider: "openai"})
-	if st := rt.prepareMCPTools(context.Background(), "auto", nil); st != nil {
+	if st := rt.prepareMCPTools(context.Background(), testMCPAgent, testMCPThread, "auto", nil); st != nil {
 		t.Fatal("expected nil mcp state without servers")
 	}
 }
@@ -1194,8 +1194,8 @@ func TestMCPStdioEnvIsolation(t *testing.T) {
 	}
 
 	rt := NewAPIRuntime(APIRuntimeOptions{
-		Provider:    "openai",
-		MCPServers:  []config.MCPServer{server},
+		Provider:   "openai",
+		MCPServers: []config.MCPServer{server},
 	})
 	ctx := context.Background()
 	th := store.Thread{ID: "t", WorkspacePath: t.TempDir()}
@@ -1331,7 +1331,7 @@ func TestMCPHTTPSameOriginRedirectAllowed(t *testing.T) {
 	defer srv.Close()
 
 	rt := NewAPIRuntime(APIRuntimeOptions{
-		Provider: "openai",
+		Provider:   "openai",
 		MCPServers: []config.MCPServer{{Name: "h", Transport: "http", URL: srv.URL + "/mcp"}},
 	})
 	ctx := context.Background()

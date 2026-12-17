@@ -16,17 +16,40 @@ import (
 	"cordloom/internal/store"
 )
 
+var (
+	testMCPAgent  = store.Agent{ID: "agent-1", Mode: "auto"}
+	testMCPThread = store.Thread{ID: "th-1", WorkspacePath: "/tmp/ws-1"}
+)
+
+// mcpProbe tracks in-flight requests; sharing one probe across servers yields
+// a global concurrency measure for parallel-init assertions.
+type mcpProbe struct {
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+}
+
+func (p *mcpProbe) enter() {
+	cur := p.inFlight.Add(1)
+	for {
+		old := p.maxInFlight.Load()
+		if cur <= old || p.maxInFlight.CompareAndSwap(old, cur) {
+			break
+		}
+	}
+}
+
+func (p *mcpProbe) leave() { p.inFlight.Add(-1) }
+
 // countingMCPServer is a sessionless Streamable-HTTP-ish JSON-RPC MCP endpoint
 // that records per-method counts and can inject delays or failures.
 type countingMCPServer struct {
-	srv *httptest.Server
+	srv   *httptest.Server
+	probe *mcpProbe
 
-	initialize  atomic.Int32
-	listTools   atomic.Int32
-	callTool    atomic.Int32
-	inFlight    atomic.Int32
-	maxInFlight atomic.Int32
-	deleted     atomic.Int32
+	initialize atomic.Int32
+	listTools  atomic.Int32
+	callTool   atomic.Int32
+	deleted    atomic.Int32
 
 	delay    time.Duration
 	failCall atomic.Bool
@@ -35,8 +58,12 @@ type countingMCPServer struct {
 }
 
 func newCountingMCPServer(t testing.TB, tools []map[string]any) *countingMCPServer {
+	return newCountingMCPServerProbe(t, tools, &mcpProbe{})
+}
+
+func newCountingMCPServerProbe(t testing.TB, tools []map[string]any, probe *mcpProbe) *countingMCPServer {
 	t.Helper()
-	c := &countingMCPServer{tools: tools}
+	c := &countingMCPServer{tools: tools, probe: probe}
 	c.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "DELETE" {
 			c.deleted.Add(1)
@@ -63,14 +90,8 @@ func newCountingMCPServer(t testing.TB, tools []map[string]any) *countingMCPServ
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		cur := c.inFlight.Add(1)
-		for {
-			old := c.maxInFlight.Load()
-			if cur <= old || c.maxInFlight.CompareAndSwap(old, cur) {
-				break
-			}
-		}
-		defer c.inFlight.Add(-1)
+		c.probe.enter()
+		defer c.probe.leave()
 		if method == "initialize" && c.delay > 0 {
 			time.Sleep(c.delay)
 		}
@@ -145,7 +166,7 @@ func newTestAPIRuntime(t *testing.T, servers []config.MCPServer, mutate func(*AP
 
 func prepareAndClose(t *testing.T, rt *APIRuntime) {
 	t.Helper()
-	st := rt.prepareMCPTools(context.Background(), "auto", nil)
+	st := rt.prepareMCPTools(context.Background(), testMCPAgent, testMCPThread, "auto", nil)
 	if st == nil {
 		t.Fatal("expected mcp turn state")
 	}
@@ -220,7 +241,7 @@ func TestMCPPoolSingleflightConcurrentAcquire(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			s, err := pool.acquire(context.Background(), cfg)
+			s, err := pool.acquire(context.Background(), cfg, "")
 			if err != nil {
 				errs <- err
 				return
@@ -248,43 +269,48 @@ func TestMCPPoolSingleflightConcurrentAcquire(t *testing.T) {
 
 func TestMCPPoolParallelInitBounded(t *testing.T) {
 	const delay = 120 * time.Millisecond
+	probe := &mcpProbe{}
 	mk := func(name string) (*countingMCPServer, config.MCPServer) {
-		s := newCountingMCPServer(t, countingTools())
+		s := newCountingMCPServerProbe(t, countingTools(), probe)
 		s.delay = delay
 		return s, httpMCPConfig(name, s.srv.URL)
 	}
-	s1, c1 := mk("s1")
-	s2, c2 := mk("s2")
-	s3, c3 := mk("s3")
+	_, c1 := mk("s1")
+	_, c2 := mk("s2")
+	_, c3 := mk("s3")
 	servers := []config.MCPServer{c1, c2, c3}
 
-	// Bounded at 2: wall time ~2*delay, never 3 concurrent initializes.
+	// Bounded at 2: wall time ~2*delay, never more than 2 concurrent requests
+	// across ALL servers (shared probe).
 	rt := newTestAPIRuntime(t, servers, func(o *APIRuntimeOptions) {
 		o.MCPConnectParallelism = 2
 	})
 	start := time.Now()
 	prepareAndClose(t, rt)
 	elapsed := time.Since(start)
-	for _, s := range []*countingMCPServer{s1, s2, s3} {
-		if got := s.maxInFlight.Load(); got > 2 {
-			t.Fatalf("parallelism=2 exceeded: max in-flight %d", got)
-		}
+	if got := probe.maxInFlight.Load(); got > 2 {
+		t.Fatalf("parallelism=2 exceeded: global max in-flight %d", got)
 	}
 	if elapsed >= 3*delay {
 		t.Fatalf("bounded parallel init took %v, expected ~%v", elapsed, 2*delay)
 	}
 
-	// Sequential (parallelism=1) serializes connects.
-	rt2 := newTestAPIRuntime(t, servers, func(o *APIRuntimeOptions) {
+	// Sequential (parallelism=1) serializes connects globally.
+	probe2 := &mcpProbe{}
+	var servers2 []config.MCPServer
+	for _, name := range []string{"s1", "s2", "s3"} {
+		s := newCountingMCPServerProbe(t, countingTools(), probe2)
+		s.delay = delay
+		servers2 = append(servers2, httpMCPConfig(name, s.srv.URL))
+	}
+	rt2 := newTestAPIRuntime(t, servers2, func(o *APIRuntimeOptions) {
 		o.MCPConnectParallelism = 1
 	})
 	start = time.Now()
 	prepareAndClose(t, rt2)
 	elapsed = time.Since(start)
-	for _, s := range []*countingMCPServer{s1, s2, s3} {
-		if got := s.maxInFlight.Load(); got > 1 {
-			t.Fatalf("parallelism=1 should serialize, max in-flight %d", got)
-		}
+	if got := probe2.maxInFlight.Load(); got > 1 {
+		t.Fatalf("parallelism=1 should serialize globally, max in-flight %d", got)
 	}
 	if elapsed < 3*delay {
 		t.Fatalf("sequential init took %v, expected >= %v", elapsed, 3*delay)
@@ -304,7 +330,7 @@ func TestMCPPoolSingleServerFailureDoesNotBlockOthers(t *testing.T) {
 	}, nil)
 
 	var notices []string
-	st := rt.prepareMCPTools(context.Background(), "auto", func(ev Event) {
+	st := rt.prepareMCPTools(context.Background(), testMCPAgent, testMCPThread, "auto", func(ev Event) {
 		if ev.Kind == "notice" {
 			notices = append(notices, ev.Text)
 		}
@@ -351,14 +377,14 @@ func TestMCPPoolConfigChangeInvalidates(t *testing.T) {
 	pool := NewMCPPool(MCPPoolOptions{})
 	defer pool.Close()
 
-	s1, err := pool.acquire(context.Background(), httpMCPConfig("s1", srv.srv.URL))
+	s1, err := pool.acquire(context.Background(), httpMCPConfig("s1", srv.srv.URL), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	s1.release()
 
 	// Different URL => different pool key => new connection on the same pool.
-	s2, err := pool.acquire(context.Background(), httpMCPConfig("s1", srv.srv.URL+"/v2"))
+	s2, err := pool.acquire(context.Background(), httpMCPConfig("s1", srv.srv.URL+"/v2"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +403,7 @@ func TestMCPPoolIdleReclaim(t *testing.T) {
 	defer pool.Close()
 	cfg := httpMCPConfig("s1", srv.srv.URL)
 
-	s, err := pool.acquire(context.Background(), cfg)
+	s, err := pool.acquire(context.Background(), cfg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +431,7 @@ func TestMCPPoolDisconnectEvictsAndReconnects(t *testing.T) {
 
 	// Acquire a pooled session and bind it as a readonly tool.
 	pool := rt.mcpPool
-	sess, err := pool.acquire(context.Background(), httpMCPConfig("s1", srv.srv.URL))
+	sess, err := pool.acquire(context.Background(), httpMCPConfig("s1", srv.srv.URL), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -447,14 +473,14 @@ func TestMCPPoolCloseDrains(t *testing.T) {
 	pool := NewMCPPool(MCPPoolOptions{})
 	cfg := httpMCPConfig("s1", srv.srv.URL)
 
-	s, err := pool.acquire(context.Background(), cfg)
+	s, err := pool.acquire(context.Background(), cfg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	pool.Close()
 	pool.Close() // idempotent
 
-	if _, err := pool.acquire(context.Background(), cfg); err == nil {
+	if _, err := pool.acquire(context.Background(), cfg, ""); err == nil {
 		t.Fatal("acquire after Close should fail")
 	}
 	s.release() // release on closed entry is a no-op
@@ -469,7 +495,7 @@ func TestMCPPoolStaleToolListRefresh(t *testing.T) {
 	defer pool.Close()
 	cfg := httpMCPConfig("s1", srv.srv.URL)
 
-	s, err := pool.acquire(context.Background(), cfg)
+	s, err := pool.acquire(context.Background(), cfg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,13 +505,13 @@ func TestMCPPoolStaleToolListRefresh(t *testing.T) {
 	}
 
 	// Simulate a tools/list_changed notification marking discovery stale.
-	key := mcpPoolKey(cfg)
+	key := mcpPoolKey(cfg, "")
 	pool.mu.Lock()
 	pool.entries[key].toolsStale = true
 	pool.mu.Unlock()
 
 	// Next acquire re-lists on the same connection (no reconnect).
-	s2, err := pool.acquire(context.Background(), cfg)
+	s2, err := pool.acquire(context.Background(), cfg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,7 +535,7 @@ func TestMCPPoolAcquireCancel(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 	defer cancel()
-	if _, err := pool.acquire(ctx, httpMCPConfig("s1", srv.srv.URL)); err == nil {
+	if _, err := pool.acquire(ctx, httpMCPConfig("s1", srv.srv.URL), ""); err == nil {
 		t.Fatal("expected cancelled acquire to fail")
 	}
 	if got := pool.Stats().Entries; got != 0 {
@@ -526,7 +552,7 @@ func BenchmarkMCPPoolReuseHit(b *testing.B) {
 	defer pool.Close()
 	cfg := httpMCPConfig("s1", srv.srv.URL)
 
-	s, err := pool.acquire(context.Background(), cfg)
+	s, err := pool.acquire(context.Background(), cfg, "")
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -534,7 +560,7 @@ func BenchmarkMCPPoolReuseHit(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		s, err := pool.acquire(context.Background(), cfg)
+		s, err := pool.acquire(context.Background(), cfg, "")
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -547,7 +573,7 @@ func BenchmarkMCPPoolColdConnect(b *testing.B) {
 	pool := NewMCPPool(MCPPoolOptions{})
 	defer pool.Close()
 	cfg := httpMCPConfig("s1", srv.srv.URL)
-	key := mcpPoolKey(cfg)
+	key := mcpPoolKey(cfg, "")
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -556,7 +582,7 @@ func BenchmarkMCPPoolColdConnect(b *testing.B) {
 			pool.removeEntryLocked(e)
 		}
 		pool.mu.Unlock()
-		s, err := pool.acquire(context.Background(), cfg)
+		s, err := pool.acquire(context.Background(), cfg, "")
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -593,7 +619,7 @@ func benchmarkPrepare(b *testing.B, parallelism int) {
 		for _, e := range entries {
 			_ = e.session.Close()
 		}
-		st := rt.prepareMCPTools(context.Background(), "auto", nil)
+		st := rt.prepareMCPTools(context.Background(), testMCPAgent, testMCPThread, "auto", nil)
 		if st == nil {
 			b.Fatal("expected mcp turn state")
 		}
@@ -603,3 +629,145 @@ func benchmarkPrepare(b *testing.B, parallelism int) {
 
 func BenchmarkMCPPrepareParallel(b *testing.B)   { benchmarkPrepare(b, 4) }
 func BenchmarkMCPPrepareSequential(b *testing.B) { benchmarkPrepare(b, 1) }
+
+func TestMCPPoolAgentScopeIsolation(t *testing.T) {
+	srv := newCountingMCPServer(t, countingTools())
+	cfg := httpMCPConfig("s1", srv.srv.URL) // default scope = agent
+	rt := newTestAPIRuntime(t, []config.MCPServer{cfg}, nil)
+
+	agentA := store.Agent{ID: "agent-a", Mode: "auto"}
+	agentB := store.Agent{ID: "agent-b", Mode: "auto"}
+	ws1 := store.Thread{ID: "th1", WorkspacePath: "/tmp/ws-1"}
+	ws2 := store.Thread{ID: "th2", WorkspacePath: "/tmp/ws-2"}
+
+	prep := func(ag store.Agent, th store.Thread) {
+		st := rt.prepareMCPTools(context.Background(), ag, th, "auto", nil)
+		if st == nil {
+			t.Fatal("expected mcp turn state")
+		}
+		st.close()
+	}
+
+	prep(agentA, ws1)
+	prep(agentA, ws1)                                                 // same agent+workspace+mode -> reuse
+	prep(agentB, ws1)                                                 // different agent -> isolated connection
+	prep(agentA, ws2)                                                 // different workspace -> isolated connection
+	prep(agentA, store.Thread{ID: "th3", WorkspacePath: "/tmp/ws-1"}) // same ws path, diff thread id -> reuse (scope is agent+ws+mode)
+
+	if got := srv.initialize.Load(); got != 3 {
+		t.Fatalf("expected 3 scoped connections (A/ws1, B/ws1, A/ws2), got %d", got)
+	}
+	if got := rt.MCPStats().ReuseHits; got != 2 {
+		t.Fatalf("expected 2 reuse hits, got %d", got)
+	}
+}
+
+func TestMCPPoolGlobalScopeSharesAcrossAgents(t *testing.T) {
+	srv := newCountingMCPServer(t, countingTools())
+	cfg := httpMCPConfig("s1", srv.srv.URL)
+	cfg.Scope = "global"
+	rt := newTestAPIRuntime(t, []config.MCPServer{cfg}, nil)
+
+	agentA := store.Agent{ID: "agent-a", Mode: "auto"}
+	agentB := store.Agent{ID: "agent-b", Mode: "plan"}
+	ws := store.Thread{ID: "th", WorkspacePath: "/tmp/ws"}
+
+	for i := 0; i < 2; i++ {
+		st := rt.prepareMCPTools(context.Background(), agentA, ws, "auto", nil)
+		st.close()
+		st = rt.prepareMCPTools(context.Background(), agentB, ws, "plan", nil)
+		st.close()
+	}
+	if got := srv.initialize.Load(); got != 1 {
+		t.Fatalf("global scope should share one connection, got %d", got)
+	}
+}
+
+func TestMCPPoolCapacityOverflowReclaimsOnRelease(t *testing.T) {
+	s1 := newCountingMCPServer(t, countingTools())
+	s2 := newCountingMCPServer(t, countingTools())
+	pool := NewMCPPool(MCPPoolOptions{MaxConnections: 1})
+	defer pool.Close()
+
+	// Two distinct scopes exceed the cap while both are leased: the second
+	// install overflows (never blocks — a turn may need more servers than cap).
+	a, err := pool.acquire(context.Background(), httpMCPConfig("s1", s1.srv.URL), "scope-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := pool.acquire(context.Background(), httpMCPConfig("s2", s2.srv.URL), "scope-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pool.Stats().Entries; got != 2 {
+		t.Fatalf("expected soft-cap overflow to 2 entries, got %d", got)
+	}
+
+	// Releasing the first lease sees the pool over cap and reclaims it
+	// immediately instead of waiting for the idle TTL.
+	a.release()
+	if got := pool.Stats().Entries; got != 1 {
+		t.Fatalf("over-cap entry should be reclaimed on release, entries=%d", got)
+	}
+	if got := pool.Stats().CapEvictions; got != 1 {
+		t.Fatalf("expected 1 cap eviction, got %d", got)
+	}
+
+	// The surviving entry remains usable.
+	b.release()
+	c, err := pool.acquire(context.Background(), httpMCPConfig("s2", s2.srv.URL), "scope-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.release()
+	if got := s2.initialize.Load(); got != 1 {
+		t.Fatalf("surviving entry should be reused, got %d initializes", got)
+	}
+}
+
+func TestAPIRuntimeResumeSessionReusesHistory(t *testing.T) {
+	ctx := context.Background()
+	model := openAIMock(t, []scriptedResponse{
+		{content: "first reply"},
+		{content: "second reply"},
+	}, nil)
+	defer model.Close()
+
+	rt := newTestAPIRuntime(t, nil, func(o *APIRuntimeOptions) {
+		o.ConfigFn = func(context.Context, string) ProviderConfig {
+			return ProviderConfig{APIKey: "k", BaseURL: model.URL}
+		}
+	})
+	agent := store.Agent{ID: "a", Mode: "auto", Model: "gpt-4o"}
+	thread := store.Thread{ID: "th", WorkspacePath: t.TempDir()}
+
+	sid, err := rt.EnsureSession(ctx, agent, thread, "sys")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RunTurn(ctx, sid, "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// ResumeSession must return the same id and preserve accumulated history:
+	// the second turn is incremental, not a rebuild.
+	resumed, err := rt.ResumeSession(ctx, sid, agent, thread, "sys")
+	if err != nil {
+		t.Fatalf("ResumeSession: %v", err)
+	}
+	if resumed != sid {
+		t.Fatalf("expected same session id, got %q", resumed)
+	}
+	out, err := rt.RunTurn(ctx, sid, "again", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "second reply" {
+		t.Fatalf("unexpected output %q", out)
+	}
+
+	// Unknown session ids must fail so the scheduler falls back to rebuild.
+	if _, err := rt.ResumeSession(ctx, "missing", agent, thread, "sys"); err == nil {
+		t.Fatal("expected error for unknown session")
+	}
+}

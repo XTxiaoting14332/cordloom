@@ -194,7 +194,7 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/var/lib/cordloom/work
 # no_reuse = true        # opt out of pooling for stateful servers
 ```
 
-Pool semantics: entries are keyed by effective connection config (endpoint, args, resolved credentials — rotation invalidates), idle connections are reclaimed after `idle_timeout_sec`, capacity evicts the oldest idle entry, `tools/list_changed` refreshes discovery on the live connection, and a transport failure evicts the entry so the next turn reconnects (the failed call is never retried). Turn cancellation does not kill pooled connections; daemon shutdown drains the pool.
+Pool semantics: entries are keyed by effective connection config (endpoint, args, resolved credentials — rotation invalidates) plus an isolation scope. Default `scope = "agent"` pools per agent+workspace+mode so server-side session state never crosses agents, workspaces, or permission contexts; `scope = "global"` shares one connection and is only for servers declared stateless; `no_reuse = true` forces a fresh connection per turn. Idle connections are reclaimed after `idle_timeout_sec`, the connection cap evicts the oldest idle entry and reclaims overflow as soon as leases release, `tools/list_changed` refreshes discovery on the live connection, and a transport failure evicts the entry so the next turn reconnects (the failed call is never retried). Turn cancellation does not kill pooled connections; daemon shutdown drains the pool.
 
 ## Automated Verification (Workflow Runner)
 

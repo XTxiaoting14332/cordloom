@@ -26,6 +26,12 @@ import (
 
 const maxAPIToolRounds = 25
 
+// maxAPIHistoryMsgs bounds the resumed session history. Resumed API sessions
+// accumulate turns (unlike the old rebuild-every-turn path), so the tail is
+// trimmed to keep prompt size predictable; the current turn's messages always
+// sit at the end and are preserved.
+const maxAPIHistoryMsgs = 60
+
 // ProviderConfig holds credentials and endpoint override for a direct LLM API provider.
 type ProviderConfig struct {
 	APIKey  string
@@ -270,6 +276,25 @@ func (r *APIRuntime) EnsureSession(_ context.Context, agent store.Agent, thread 
 	return id, nil
 }
 
+// ResumeSession reattaches an existing in-memory API session. Unlike CLI
+// runtimes there is no subprocess to resurrect: the session is the message
+// history itself, so resuming preserves the full context and lets the
+// scheduler use incremental prompts instead of rebuilding from scratch.
+func (r *APIRuntime) ResumeSession(_ context.Context, sessionID string, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sess, ok := r.sessions[sessionID]
+	if !ok {
+		return "", fmt.Errorf("%s session %s not found", r.opts.Provider, sessionID)
+	}
+	// Refresh mutable fields: agent credentials/model and the assembled system
+	// prompt may have changed since the session was created.
+	sess.agent = agent
+	sess.thread = thread
+	sess.systemPrompt = initPrompt
+	return sessionID, nil
+}
+
 func (r *APIRuntime) Cancel(sessionID string) error {
 	r.mu.Lock()
 	sess := r.sessions[sessionID]
@@ -338,7 +363,7 @@ func (r *APIRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 	// Connect MCP servers for this turn. Connections live only for the turn
 	// and are always closed on return, so turn cancel and daemon shutdown
 	// reap stdio subprocesses through ClientSession.Close.
-	mcpState := r.prepareMCPTools(turnCtx, agent.Mode, onEvent)
+	mcpState := r.prepareMCPTools(turnCtx, agent, thread, agent.Mode, onEvent)
 	defer mcpState.close()
 
 	tools := apiToolsForMode(agent.Mode)
@@ -365,7 +390,7 @@ func (r *APIRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 		if len(calls) == 0 {
 			working = append(working, apiMsg{Role: "assistant", Text: replyText})
 			r.mu.Lock()
-			sess.history = working
+			sess.history = trimAPIHistory(working)
 			r.mu.Unlock()
 
 			if replyText != "" && onEvent != nil {
@@ -409,6 +434,19 @@ func (r *APIRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 	}
 
 	return "", fmt.Errorf("%s reached max tool rounds (%d)", r.opts.Provider, maxAPIToolRounds)
+}
+
+func trimAPIHistory(msgs []apiMsg) []apiMsg {
+	if len(msgs) <= maxAPIHistoryMsgs {
+		return msgs
+	}
+	start := len(msgs) - maxAPIHistoryMsgs
+	// Never begin mid tool-call round: a leading "tool" result message would
+	// be orphaned from its assistant tool_calls and rejected by providers.
+	for start < len(msgs) && msgs[start].Role == "tool" {
+		start++
+	}
+	return append([]apiMsg(nil), msgs[start:]...)
 }
 
 func (r *APIRuntime) callModel(ctx context.Context, cfg ProviderConfig, model, effort, systemPrompt string, msgs []apiMsg, tools []apiToolDef) (string, []apiToolCall, string, error) {

@@ -104,6 +104,12 @@ type MCPServer struct {
 	// NoReuse opts the server out of connection pooling: every turn gets a
 	// fresh connection, for stateful servers that must not share a session.
 	NoReuse bool `toml:"no_reuse"`
+	// Scope controls pooled-connection sharing: "agent" (default) isolates
+	// connections per agent+workspace+mode so server-side session state never
+	// crosses agents, workspaces, or permission contexts; "global" shares one
+	// connection across all turns and must only be set for servers declared
+	// stateless. no_reuse still forces a fresh connection per turn.
+	Scope string `toml:"scope"`
 }
 
 // DiscordConfig holds Discord bot credentials and human owner ID.
@@ -497,6 +503,11 @@ func (c *Config) validateMCP() error {
 			if len(whitelist) > 0 && !whitelist[tn] {
 				return fmt.Errorf("mcp.servers[%d] (%s): readonly_tools entry %q is not in tools whitelist", i, s.Name, tn)
 			}
+		}
+		switch s.Scope {
+		case "", "agent", "global":
+		default:
+			return fmt.Errorf("mcp.servers[%d] (%s): scope must be agent|global, got %q", i, s.Name, s.Scope)
 		}
 	}
 	return nil

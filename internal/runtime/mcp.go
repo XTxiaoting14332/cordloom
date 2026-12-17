@@ -126,13 +126,26 @@ func (r *APIRuntime) mcpConnectParallelism() int {
 	return defaultMCPConnectParallelism
 }
 
+// mcpAgentScope is the default pool isolation identity: agent + permission
+// mode + workspace. Server-side session state can never leak across agents,
+// workspaces, or permission contexts; only cfg.Scope == "global" opts into
+// sharing, and only for servers declared stateless.
+func mcpAgentScope(agent store.Agent, thread store.Thread) string {
+	return agent.ID + "\x00" + agent.Mode + "\x00" + thread.WorkspacePath
+}
+
 // acquireMCPServer returns a session plus the discovered tool list for one
 // configured server. Pooled servers share a cached connection and tool
-// discovery across turns; no_reuse servers (or runtimes with pooling disabled)
-// keep the legacy per-turn connect/close lifecycle.
-func (r *APIRuntime) acquireMCPServer(ctx context.Context, cfg config.MCPServer) mcpAcquireResult {
+// discovery across turns within their isolation scope; no_reuse servers (or
+// runtimes with pooling disabled) keep the legacy per-turn connect/close
+// lifecycle.
+func (r *APIRuntime) acquireMCPServer(ctx context.Context, agent store.Agent, thread store.Thread, cfg config.MCPServer) mcpAcquireResult {
 	if r.mcpPool != nil && !cfg.NoReuse {
-		sess, err := r.mcpPool.acquire(ctx, cfg)
+		scope := ""
+		if cfg.Scope != "global" {
+			scope = mcpAgentScope(agent, thread)
+		}
+		sess, err := r.mcpPool.acquire(ctx, cfg, scope)
 		if err != nil {
 			return mcpAcquireResult{err: err}
 		}
@@ -159,7 +172,7 @@ type mcpAcquireResult struct {
 // reported as notice events and never abort the turn: healthy servers and the
 // built-in tools remain usable. Candidate filtering, name assignment, and
 // notice ordering follow config order regardless of connect completion order.
-func (r *APIRuntime) prepareMCPTools(ctx context.Context, mode string, onEvent func(Event)) *mcpTurnState {
+func (r *APIRuntime) prepareMCPTools(ctx context.Context, agent store.Agent, thread store.Thread, mode string, onEvent func(Event)) *mcpTurnState {
 	if len(r.opts.MCPServers) == 0 {
 		return nil
 	}
@@ -184,7 +197,7 @@ func (r *APIRuntime) prepareMCPTools(ctx context.Context, mode string, onEvent f
 				results[i].err = ctx.Err()
 				return
 			}
-			results[i] = r.acquireMCPServer(ctx, r.opts.MCPServers[i])
+			results[i] = r.acquireMCPServer(ctx, agent, thread, r.opts.MCPServers[i])
 		}(i)
 	}
 	wg.Wait()
@@ -962,18 +975,21 @@ func NewMCPPool(opts MCPPoolOptions) *MCPPool {
 	}
 }
 
-// mcpPoolKey fingerprints the connection-relevant config: transport, endpoint,
-// launch arguments, and resolved credentials. Whitelist/readonly settings are
-// deliberately excluded — they filter discovered tools per turn, they do not
-// change the connection. Resolved header/env values are hashed so credential
-// rotation produces a new key and invalidates the stale connection.
-func mcpPoolKey(cfg config.MCPServer) string {
+// mcpPoolKey fingerprints the connection-relevant config plus the isolation
+// scope: transport, endpoint, launch arguments, resolved credentials, and the
+// caller-supplied scope ("" for stateless/global sharing, or an agent/
+// workspace/permission identity for isolated sharing). Whitelist/readonly
+// settings are deliberately excluded — they filter discovered tools per turn,
+// they do not change the connection. Resolved header/env values are hashed so
+// credential rotation produces a new key and invalidates the stale connection.
+func mcpPoolKey(cfg config.MCPServer, scope string) string {
 	h := sha256.New()
 	part := func(s string) {
 		h.Write([]byte(s))
 		h.Write([]byte{0})
 	}
 	part("mcp-pool-v1")
+	part(scope)
 	part(cfg.Name)
 	part(cfg.Transport)
 	switch cfg.Transport {
@@ -1003,11 +1019,13 @@ func sortedStringKeys(m map[string]string) []string {
 	return keys
 }
 
-// acquire returns a session leased on the pooled connection for cfg, creating
-// and singleflight-connecting it on a miss. The caller releases the lease via
-// the returned session's release callback when its turn ends.
-func (p *MCPPool) acquire(ctx context.Context, cfg config.MCPServer) (*mcpServerSession, error) {
-	key := mcpPoolKey(cfg)
+// acquire returns a session leased on the pooled connection for cfg+scope,
+// creating and singleflight-connecting it on a miss. scope isolates server-
+// side session state ("" shares globally; otherwise an agent/workspace/
+// permission identity). The caller releases the lease via the returned
+// session's release callback when its turn ends.
+func (p *MCPPool) acquire(ctx context.Context, cfg config.MCPServer, scope string) (*mcpServerSession, error) {
+	key := mcpPoolKey(cfg, scope)
 	for {
 		p.mu.Lock()
 		if p.closed {
@@ -1131,8 +1149,11 @@ func (p *MCPPool) connect(ctx context.Context, cfg config.MCPServer, key string)
 }
 
 // installLocked registers a fresh entry, evicting the oldest idle entries
-// until the pool is under its connection cap. Entries with active leases are
-// never evicted; the cap is only enforced against idle entries.
+// until the pool is under its connection cap. The cap is soft: when every
+// entry has an active lease the new entry is still installed rather than
+// blocking the turn (blocking could deadlock a turn that needs more servers
+// than the cap). Over-cap entries are reclaimed promptly on release — see
+// releaseEntry — so steady-state occupancy stays within MaxConnections.
 func (p *MCPPool) installLocked(e *mcpPoolEntry) []*mcpPoolEntry {
 	var toClose []*mcpPoolEntry
 	for len(p.entries) >= p.opts.MaxConnections {
@@ -1179,12 +1200,14 @@ func (p *MCPPool) removeEntryLocked(e *mcpPoolEntry) {
 	}
 }
 
-// releaseEntry returns a turn lease. When the last lease drops, the idle
-// reaper is armed; a new acquire before it fires cancels the reaping.
+// releaseEntry returns a turn lease. When the last lease drops the entry is
+// reclaimed immediately if the pool is over its connection cap (overflow
+// entries installed while everything was busy), otherwise the idle reaper is
+// armed; a new acquire before it fires cancels the reaping.
 func (p *MCPPool) releaseEntry(e *mcpPoolEntry) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if e.closed {
+		p.mu.Unlock()
 		return
 	}
 	e.users--
@@ -1193,6 +1216,13 @@ func (p *MCPPool) releaseEntry(e *mcpPoolEntry) {
 	}
 	e.lastUsed = time.Now()
 	if e.users == 0 {
+		if len(p.entries) > p.opts.MaxConnections {
+			p.removeEntryLocked(e)
+			p.capEvictions.Add(1)
+			p.mu.Unlock()
+			_ = e.session.Close()
+			return
+		}
 		if e.idleStop != nil {
 			e.idleStop.Stop()
 		}
@@ -1200,6 +1230,7 @@ func (p *MCPPool) releaseEntry(e *mcpPoolEntry) {
 			p.evictIdle(e)
 		})
 	}
+	p.mu.Unlock()
 }
 
 func (p *MCPPool) evictIdle(e *mcpPoolEntry) {

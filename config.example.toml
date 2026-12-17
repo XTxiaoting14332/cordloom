@@ -112,3 +112,5 @@ turn_budget = 0                         # 0 uses global default
 # url = "https://mcp.internal.example.com/mcp"
 # headers_env = { "Authorization" = "MCP_INTERNAL_TOKEN" }
 # no_reuse = true           # optional: fresh connection per turn for stateful servers
+# scope = "agent"           # "agent" (default): pool per agent+workspace+mode;
+                           # "global": share one connection — only for stateless servers
