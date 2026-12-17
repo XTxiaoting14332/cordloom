@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -19,6 +20,12 @@ import (
 // errClaudeShutdown is returned when a turn tries to (re)spawn a process
 // after ClaudeRuntime.Shutdown.
 var errClaudeShutdown = errors.New("claude runtime is shut down")
+
+// claudeStdoutDrainTimeout bounds how long RunTurn waits for the stdout
+// reader to flush after the process exits. Normally the reader finishes in
+// milliseconds; the bound only matters when a descendant inherited the
+// pipe write end and keeps EOF from arriving.
+const claudeStdoutDrainTimeout = 2 * time.Second
 
 // ClaudeOptions configures the resident Claude Code runtime.
 type ClaudeOptions struct {
@@ -78,6 +85,7 @@ type claudeProc struct {
 	cmd        *exec.Cmd
 	pgid       int
 	stdin      io.WriteCloser
+	stdout     *os.File // read end of the explicit stdout pipe; closed to force readerDone
 	done       chan struct{}
 	doneOnce   sync.Once
 	readerDone chan struct{}
@@ -94,6 +102,7 @@ type claudeProc struct {
 
 	mu       sync.Mutex
 	sink     chan claudeOutbound
+	sinkDone chan struct{} // closed when the turn unregisters its sink
 	lastSID  string
 	stderrMu sync.Mutex
 	stderr   []byte
@@ -201,6 +210,14 @@ func (c *ClaudeRuntime) BuildArgs(agent store.Agent, resumeID, initPrompt string
 }
 
 func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEvent func(Event)) (string, error) {
+	return c.runTurn(ctx, sessionID, prompt, onEvent, 2)
+}
+
+// runTurn executes one turn, retrying with a fresh resident process when
+// the proc dies before producing any turn output — in that window nothing
+// reached the model, so resending the prompt cannot duplicate side
+// effects. attemptsLeft bounds the retries.
+func (c *ClaudeRuntime) runTurn(ctx context.Context, sessionID, prompt string, onEvent func(Event), attemptsLeft int) (string, error) {
 	c.mu.Lock()
 	sess, ok := c.sessions[sessionID]
 	c.mu.Unlock()
@@ -222,55 +239,83 @@ func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 	resumeID := sess.claudeID
 	args := c.BuildArgs(agent, resumeID, sess.initPrompt)
 
-	c.mu.Lock()
-	proc := sess.proc
-	needSpawn := proc == nil || proc.isDead() || proc.stdoutClosed() ||
-		proc.procKey != wantKey ||
-		(sess.claudeID == "" && proc.initPrompt != sess.initPrompt)
-	c.mu.Unlock()
-	if needSpawn {
-		if proc != nil {
-			c.closeProc(proc)
-		}
-		var err error
-		initUsed := ""
-		if resumeID == "" {
-			initUsed = sess.initPrompt
-		}
-		proc, err = c.spawnProc(sess, args, wantKey, initUsed)
-		if err != nil {
-			return "", err
-		}
+	// Acquire a live proc and serialize the turn on it. A proc can die in
+	// the window between the liveness check and turnMu acquisition — done
+	// only closes when cmd.Wait returns, which lags stdout EOF — so the
+	// check repeats under turnMu and a dead proc triggers a bounded
+	// respawn instead of writing into a corpse.
+	var proc *claudeProc
+	for attempt := 0; ; attempt++ {
 		c.mu.Lock()
-		if c.shutdown {
-			// Shutdown raced the spawn; don't leak the fresh process.
-			c.mu.Unlock()
-			c.closeProc(proc)
-			return "", errClaudeShutdown
-		}
-		sess.proc = proc
-		if sess.idleStop != nil {
-			sess.idleStop.Stop()
-			sess.idleStop = nil
-		}
-		sess.idle = false
-		sess.lastUsed = time.Now()
+		proc = sess.proc
+		needSpawn := proc == nil || proc.isDead() || proc.stdoutClosed() ||
+			proc.procKey != wantKey ||
+			(sess.claudeID == "" && proc.initPrompt != sess.initPrompt)
 		c.mu.Unlock()
-	}
+		if needSpawn {
+			if proc != nil {
+				c.closeProc(proc)
+			}
+			var err error
+			initUsed := ""
+			if resumeID == "" {
+				initUsed = sess.initPrompt
+			}
+			proc, err = c.spawnProc(sess, args, wantKey, initUsed)
+			if err != nil {
+				return "", err
+			}
+			c.mu.Lock()
+			if c.shutdown {
+				// Shutdown raced the spawn; don't leak the fresh process.
+				c.mu.Unlock()
+				c.closeProc(proc)
+				return "", errClaudeShutdown
+			}
+			sess.proc = proc
+			if sess.idleStop != nil {
+				sess.idleStop.Stop()
+				sess.idleStop = nil
+			}
+			sess.idle = false
+			sess.lastUsed = time.Now()
+			c.mu.Unlock()
+		}
 
-	proc.turnMu.Lock()
+		proc.turnMu.Lock()
+		if !proc.isDead() && !proc.stdoutClosed() {
+			break
+		}
+		proc.turnMu.Unlock()
+		c.closeProc(proc)
+		c.mu.Lock()
+		if sess.proc == proc {
+			sess.proc = nil
+		}
+		c.mu.Unlock()
+		if attempt >= 2 {
+			return "", fmt.Errorf("claude process keeps dying during turn setup")
+		}
+	}
 	defer proc.turnMu.Unlock()
 
 	sink := make(chan claudeOutbound, 256)
+	sinkDone := make(chan struct{})
 	proc.mu.Lock()
 	proc.sink = sink
+	proc.sinkDone = sinkDone
 	proc.mu.Unlock()
 	defer func() {
 		proc.mu.Lock()
 		if proc.sink == sink {
 			proc.sink = nil
+			proc.sinkDone = nil
 		}
 		proc.mu.Unlock()
+		// Unblock any reader still trying to deliver to this sink; the
+		// channel close is the send-side cancellation, independent of
+		// process liveness.
+		close(sinkDone)
 		// Unified idle bookkeeping: every turn exit — success, model or
 		// auth error, broken stdin — leaves a live proc eligible for idle
 		// reclaim instead of leaking it attached to the session forever.
@@ -294,13 +339,17 @@ func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 	_, werr := proc.stdin.Write(append(userMsg, '\n'))
 	proc.writeMu.Unlock()
 	if werr != nil {
-		// stdin is broken; the proc cannot serve further turns.
+		// stdin is broken; the proc cannot serve further turns. Nothing
+		// was delivered, so a bounded retry on a fresh proc is safe.
 		c.closeProc(proc)
 		c.mu.Lock()
 		if sess.proc == proc {
 			sess.proc = nil
 		}
 		c.mu.Unlock()
+		if attemptsLeft > 0 {
+			return c.runTurn(ctx, sessionID, prompt, onEvent, attemptsLeft-1)
+		}
 		return "", fmt.Errorf("claude stdin: %w", werr)
 	}
 
@@ -308,8 +357,14 @@ func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 	var usageJSON string
 	var turnErrMsg string
 	var authErrMsg string
+	// sawRecord marks that the proc produced turn output; once true, a
+	// later proc death is a real mid-turn failure and must not be retried.
+	sawRecord := false
 	sidEmitted := sess.claudeID != ""
 	handle := func(out claudeOutbound) bool {
+		if out.isResult || len(out.events) > 0 || out.errText != "" || out.usageJSON != "" {
+			sawRecord = true
+		}
 		if out.sessionID != "" {
 			c.mu.Lock()
 			if sess.claudeID == "" {
@@ -373,30 +428,73 @@ func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 				goto turnDone
 			}
 		case <-proc.readerDone:
-			// stdout ended. Flush buffered records — a final result may
-			// already sit in the sink — then retire the proc: with stdout
-			// gone it cannot serve further turns even if this one completed.
+			// stdout ended. If the process is exiting too, done closes
+			// momentarily — wait briefly to distinguish a dead proc from
+			// one that merely closed stdout while still running (the
+			// latter may still be processing the prompt, so it must not
+			// be retried).
+			procExited := false
+			select {
+			case <-proc.done:
+				procExited = true
+			case <-time.After(200 * time.Millisecond):
+			}
+			// Flush buffered records — a final result may already sit in
+			// the sink — then retire the proc: with stdout gone it cannot
+			// serve further turns even if this one completed.
 			gotResult := drainSink()
 			c.closeProc(proc)
 			dropProc()
 			if gotResult {
 				goto turnDone
 			}
+			if !sawRecord && procExited && attemptsLeft > 0 {
+				return c.runTurn(ctx, sessionID, prompt, onEvent, attemptsLeft-1)
+			}
 			return "", fmt.Errorf("claude stdout closed: %s", proc.stderrTail())
 		case <-proc.done:
-			// Real process exit can race the reader's final flush; wait
-			// for stdout to finish, then harvest any buffered result.
-			select {
-			case <-proc.readerDone:
-			case <-ctx.Done():
-				c.closeProc(proc)
-				dropProc()
-				return "", ctx.Err()
+			// Real process exit races the reader's final flush. Keep
+			// consuming the sink until the reader finishes so no trailing
+			// record — including a final result — is lost. A descendant
+			// may inherit the pipe write end and hold EOF open, so the
+			// wait is bounded; on timeout the read deadline forces the
+			// reader to finish.
+			drainTimer := time.NewTimer(claudeStdoutDrainTimeout)
+			gotResult := false
+		drainLoop:
+			for {
+				select {
+				case out := <-sink:
+					if handle(out) {
+						gotResult = true
+						break drainLoop
+					}
+				case <-proc.readerDone:
+					break drainLoop
+				case <-drainTimer.C:
+					_ = proc.stdout.SetReadDeadline(time.Now())
+					select {
+					case <-proc.readerDone:
+					case <-time.After(500 * time.Millisecond):
+					}
+					break drainLoop
+				case <-ctx.Done():
+					drainTimer.Stop()
+					c.closeProc(proc)
+					dropProc()
+					return "", ctx.Err()
+				}
 			}
-			gotResult := drainSink()
+			drainTimer.Stop()
+			if !gotResult {
+				gotResult = drainSink()
+			}
 			dropProc()
 			if gotResult {
 				goto turnDone
+			}
+			if !sawRecord && attemptsLeft > 0 {
+				return c.runTurn(ctx, sessionID, prompt, onEvent, attemptsLeft-1)
 			}
 			return "", fmt.Errorf("claude process exited: %s", proc.stderrTail())
 		case <-ctx.Done():
@@ -450,15 +548,26 @@ func (c *ClaudeRuntime) spawnProc(sess *claudeSess, args []string, procKey, init
 	if err != nil {
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Explicit os.Pipe for stdout: cmd.StdoutPipe forbids calling Wait
+	// before reads complete (Wait closes the pipe and can truncate the
+	// final result record), and an inherited-fd pipe keeps EOF semantics
+	// under our control — done tracks real process exit independently.
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
+	cmd.Stdout = stdoutW
 	cmd.Stderr = &lockedBuffer{max: 64 * 1024}
 
 	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		return nil, fmt.Errorf("start claude: %w", err)
 	}
+	// The child holds its own dup of the write end; closing ours lets the
+	// reader observe EOF once the process (and any fd-inheriting
+	// descendants) closes stdout.
+	_ = stdoutW.Close()
 	pgid := cmd.Process.Pid
 	tuneChildOOMScore(cmd.Process.Pid, 500)
 
@@ -466,12 +575,16 @@ func (c *ClaudeRuntime) spawnProc(sess *claudeSess, args []string, procKey, init
 		cmd:        cmd,
 		pgid:       pgid,
 		stdin:      stdin,
+		stdout:     stdoutR,
 		done:       make(chan struct{}),
 		readerDone: make(chan struct{}),
 		procKey:    procKey,
 		initPrompt: initPrompt,
 	}
-	go c.readLoop(proc, stdout)
+	go func() {
+		c.readLoop(proc, stdoutR)
+		_ = stdoutR.Close()
+	}()
 	go func() {
 		_ = cmd.Wait()
 		proc.finish()
@@ -512,13 +625,14 @@ func (c *ClaudeRuntime) readLoop(p *claudeProc, rd io.Reader) {
 		if sid != "" {
 			p.lastSID = sid
 		}
-		sink := p.sink
+		sink, sinkDone := p.sink, p.sinkDone
 		p.mu.Unlock()
 		if sink != nil {
 			select {
 			case sink <- out:
-			case <-p.done:
-				return
+			case <-sinkDone:
+				// The turn consumer is gone; drop the record but keep
+				// draining stdout so readerDone still marks real EOF.
 			}
 		}
 	}
@@ -553,10 +667,14 @@ func (p *claudeProc) stderrTail() string {
 }
 
 func (c *ClaudeRuntime) closeProc(p *claudeProc) {
-	if p == nil || p.isDead() {
+	if p == nil {
 		return
 	}
 	_ = p.stdin.Close()
+	_ = p.stdout.Close()
+	if p.isDead() {
+		return
+	}
 	select {
 	case <-p.done:
 		return

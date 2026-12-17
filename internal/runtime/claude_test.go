@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -89,6 +90,15 @@ for line in sys.stdin:
         continue
     if "DIE_NOW" in text:
         os._exit(1)
+    if "FLOOD" in text:
+        for i in range(400):
+            emit({"type": "assistant", "session_id": sid,
+                  "message": {"role": "assistant", "content": [
+                      {"type": "text", "text": "chunk-%d" % i}]}})
+        emit({"type": "result", "session_id": sid, "is_error": False,
+              "result": "echo:" + text, "usage": {"output_tokens": 1}})
+        sys.stdout.flush()
+        os._exit(0)
     if "DIE_AFTER" in text:
         emit({"type": "result", "session_id": sid, "is_error": False,
               "result": "echo:" + text, "usage": {"output_tokens": 3}})
@@ -380,8 +390,50 @@ func TestClaudeRuntimeExitWithoutResultAndCancel(t *testing.T) {
 	if out != "echo:back" {
 		t.Fatalf("unexpected output %q", out)
 	}
-	if got := claudeSpawnCount(t, spawnFile); got != 3 {
-		t.Fatalf("expected 3 spawns (initial + post-exit + post-cancel), got %d", got)
+	// DIE_NOW kills every proc with zero output, so the bounded no-output
+	// retry exhausts its attempts (3 spawns); HANG adds one cancelled
+	// spawn; "back" adds the final respawn.
+	if got := claudeSpawnCount(t, spawnFile); got != 5 {
+		t.Fatalf("expected 5 spawns (3 exhausted retries + cancel + resume), got %d", got)
+	}
+}
+
+func TestClaudeRuntimeFloodThenExitKeepsResult(t *testing.T) {
+	dir := t.TempDir()
+	script := writeFakeClaude(t)
+
+	cr := NewClaudeRuntime(ClaudeOptions{
+		Command:      script,
+		MaxIdleProcs: func() int { return 4 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+	t.Cleanup(cr.Shutdown)
+
+	ag := store.Agent{ID: "cl", Name: "Claude", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: dir}
+	sid, err := cr.EnsureSession(context.Background(), ag, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The fake emits 400 assistant records (more than the 256-slot turn
+	// sink, exercising pipe+sink backpressure) then a final result and
+	// exits instantly. Repeated turns must each return the complete
+	// result — never a truncated stream or a hang.
+	for i := 0; i < 5; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		evCount := 0
+		out, err := cr.RunTurn(ctx, sid, fmt.Sprintf("FLOOD turn %d", i), func(ev Event) {
+			evCount++
+		})
+		cancel()
+		if err != nil {
+			t.Fatalf("flood turn %d failed (events=%d): %v", i, evCount, err)
+		}
+		want := fmt.Sprintf("echo:FLOOD turn %d", i)
+		if out != want {
+			t.Fatalf("flood turn %d: got %q, want %q", i, out, want)
+		}
 	}
 }
 
