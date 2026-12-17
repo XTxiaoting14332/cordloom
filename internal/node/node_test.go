@@ -305,3 +305,22 @@ func TestHubWorkerEndToEnd(t *testing.T) {
 		t.Fatalf("expected ErrNodeOffline after worker disconnect, got %v", err)
 	}
 }
+
+func TestResolveMaxWarmProcs(t *testing.T) {
+	zero, two, neg := 0, 2, -3
+	cases := []struct {
+		name string
+		in   *int
+		want int
+	}{
+		{"unset defaults to 1", nil, 1},
+		{"explicit 0 disables", &zero, 0},
+		{"explicit value passes through", &two, 2},
+		{"negative clamps to 0", &neg, 0},
+	}
+	for _, tc := range cases {
+		if got := resolveMaxWarmProcs(tc.in); got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}

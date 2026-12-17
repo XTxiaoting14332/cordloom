@@ -30,7 +30,9 @@ type WorkerConfig struct {
 	NodeName        string
 	WorkspaceRoot   string
 	MaxIdleACPProcs int
-	MaxWarmProcs    int
+	// MaxWarmProcs is tri-state: nil (unset) defaults to 1 warm process per
+	// runtime; an explicit 0 disables warm processes; negative clamps to 0.
+	MaxWarmProcs    *int
 	ACPIdleTimeout  time.Duration
 	ApprovalTimeout time.Duration
 	Logger          *slog.Logger
@@ -97,6 +99,18 @@ func newWorkerConn(w *Worker, conn *websocket.Conn, ctx context.Context, cancel 
 	}
 }
 
+// resolveMaxWarmProcs maps the tri-state WorkerConfig.MaxWarmProcs to a
+// concrete per-runtime cap: unset → 1, explicit 0 → disabled, negative → 0.
+func resolveMaxWarmProcs(p *int) int {
+	if p == nil {
+		return 1
+	}
+	if *p < 0 {
+		return 0
+	}
+	return *p
+}
+
 // NewWorker initializes a Worker with its local workspace manager and runtimes.
 func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	cfg.NodeID = strings.TrimSpace(cfg.NodeID)
@@ -115,11 +129,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if cfg.MaxIdleACPProcs <= 0 {
 		cfg.MaxIdleACPProcs = 1
 	}
-	if cfg.MaxWarmProcs < 0 {
-		cfg.MaxWarmProcs = 0
-	} else if cfg.MaxWarmProcs == 0 {
-		cfg.MaxWarmProcs = 1
-	}
+	maxWarm := resolveMaxWarmProcs(cfg.MaxWarmProcs)
 	if cfg.ACPIdleTimeout <= 0 {
 		cfg.ACPIdleTimeout = 10 * time.Minute
 	}
@@ -139,7 +149,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		w.runtimes = cfg.Runtimes
 	} else {
 		maxIdleFn := func() int { return cfg.MaxIdleACPProcs }
-		maxWarmFn := func() int { return cfg.MaxWarmProcs }
+		maxWarmFn := func() int { return maxWarm }
 		idleTimeoutFn := func() time.Duration { return cfg.ACPIdleTimeout }
 		approvalTimeoutFn := func() time.Duration { return cfg.ApprovalTimeout }
 

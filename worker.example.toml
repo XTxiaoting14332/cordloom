@@ -11,6 +11,9 @@ node = "gpu-box"                      # Unique node ID (must not be "local"; def
 name = "GPU Workstation"              # Display name shown in WebUI
 workspace_root = "./workspaces"       # Local directory for git worktrees on this worker
 max_idle_acp = 1
+# Pre-spawned warm ACP/Pi processes per runtime (total across all scopes).
+# Unset defaults to 1; 0 disables warm-up.
+# max_warm_procs = 1
 acp_idle_timeout = 10                 # Minutes
 approval_timeout = 5                  # Minutes
 

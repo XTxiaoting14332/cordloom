@@ -222,6 +222,81 @@ workspace_root = "/opt/cordloom/ws-hub2"
 	}
 }
 
+func TestLoadMaxWarmProcsTriState(t *testing.T) {
+	// Unset -> WarmProcsDefault is 1 and the pointer stays nil.
+	cfg, err := Load(writeConfig(t, validBase), slog.Default())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Defaults.MaxWarmProcs != nil {
+		t.Fatalf("expected nil MaxWarmProcs when unset, got %v", *cfg.Defaults.MaxWarmProcs)
+	}
+	if got := cfg.Defaults.WarmProcsDefault(); got != 1 {
+		t.Fatalf("expected default 1, got %d", got)
+	}
+
+	// Explicit 0 -> disabled (distinguishable from unset).
+	cfg, err = Load(writeConfig(t, validBase+"\n[defaults]\nmax_warm_procs = 0\n"), slog.Default())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Defaults.MaxWarmProcs == nil || *cfg.Defaults.MaxWarmProcs != 0 {
+		t.Fatalf("expected explicit 0, got %+v", cfg.Defaults.MaxWarmProcs)
+	}
+	if got := cfg.Defaults.WarmProcsDefault(); got != 0 {
+		t.Fatalf("expected 0 for explicit disable, got %d", got)
+	}
+
+	// Explicit value passes through; negative clamps to 0.
+	cfg, err = Load(writeConfig(t, validBase+"\n[defaults]\nmax_warm_procs = 3\n"), slog.Default())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.Defaults.WarmProcsDefault(); got != 3 {
+		t.Fatalf("expected 3, got %d", got)
+	}
+	cfg, err = Load(writeConfig(t, validBase+"\n[defaults]\nmax_warm_procs = -2\n"), slog.Default())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.Defaults.WarmProcsDefault(); got != 0 {
+		t.Fatalf("expected negative to clamp to 0, got %d", got)
+	}
+}
+
+func TestLoadWorkerMaxWarmProcsTriState(t *testing.T) {
+	// Worker spec: unset -> nil (resolved to 1 downstream); explicit 0 ->
+	// disabled and must stay distinguishable.
+	p := writeConfig(t, `
+[worker]
+hub = "ws://100.64.0.1:8787/api/worker/ws"
+token = "t"
+node = "w1"
+max_warm_procs = 0
+`)
+	cfg, err := LoadWorker(p, slog.Default())
+	if err != nil {
+		t.Fatalf("LoadWorker: %v", err)
+	}
+	if cfg.Worker.MaxWarmProcs == nil || *cfg.Worker.MaxWarmProcs != 0 {
+		t.Fatalf("expected explicit worker max_warm_procs=0, got %+v", cfg.Worker.MaxWarmProcs)
+	}
+
+	p2 := writeConfig(t, `
+[worker]
+hub = "ws://100.64.0.1:8787/api/worker/ws"
+token = "t"
+node = "w1"
+`)
+	cfg2, err := LoadWorker(p2, slog.Default())
+	if err != nil {
+		t.Fatalf("LoadWorker: %v", err)
+	}
+	if cfg2.Worker.MaxWarmProcs != nil {
+		t.Fatalf("expected nil worker MaxWarmProcs when unset, got %d", *cfg2.Worker.MaxWarmProcs)
+	}
+}
+
 func TestLoadSeedChannelVerifyTasks(t *testing.T) {
 	body := validBase + `
 [[seed_channels]]

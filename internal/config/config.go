@@ -42,15 +42,17 @@ func (c *Config) EffectiveWorkers() []WorkerConfig {
 
 // WorkerConfig holds standalone remote worker settings when configured via TOML.
 type WorkerConfig struct {
-	Hub             string `toml:"hub"`
-	Token           string `toml:"token"`
-	Node            string `toml:"node"`
-	Name            string `toml:"name"`
-	WorkspaceRoot   string `toml:"workspace_root"`
-	MaxIdleACP      int    `toml:"max_idle_acp"`
-	MaxWarmProcs    int    `toml:"max_warm_procs"`
-	ACPIdleTimeout  int    `toml:"acp_idle_timeout"`
-	ApprovalTimeout int    `toml:"approval_timeout"`
+	Hub           string `toml:"hub"`
+	Token         string `toml:"token"`
+	Node          string `toml:"node"`
+	Name          string `toml:"name"`
+	WorkspaceRoot string `toml:"workspace_root"`
+	MaxIdleACP    int    `toml:"max_idle_acp"`
+	// MaxWarmProcs is tri-state: nil (unset) defaults to 1 warm process per
+	// runtime; an explicit 0 disables warm processes; negative clamps to 0.
+	MaxWarmProcs    *int `toml:"max_warm_procs"`
+	ACPIdleTimeout  int  `toml:"acp_idle_timeout"`
+	ApprovalTimeout int  `toml:"approval_timeout"`
 }
 
 // LogConfig controls daemon log output format, minimum level, and ANSI colors.
@@ -147,13 +149,29 @@ func (s ServerConfig) EffectiveWorkerToken() string {
 
 // Defaults provides initial DB seed settings on cold start.
 type Defaults struct {
-	MaxConcurrentRuns  int `toml:"max_concurrent_runs"`
-	MaxIdleACPProcs    int `toml:"max_idle_acp_procs"`
-	MaxWarmProcs       int `toml:"max_warm_procs"`
-	TurnBudget         int `toml:"turn_budget"`
-	TurnTimeoutMin     int `toml:"turn_timeout_min"`
-	ApprovalTimeoutMin int `toml:"approval_timeout_min"`
-	ACPIdleTimeoutMin  int `toml:"acp_idle_timeout_min"`
+	MaxConcurrentRuns int `toml:"max_concurrent_runs"`
+	MaxIdleACPProcs   int `toml:"max_idle_acp_procs"`
+	// MaxWarmProcs is tri-state: nil (unset) seeds the default of 1 warm
+	// process per runtime; an explicit 0 disables warm processes; negative
+	// clamps to 0. See WarmProcsDefault.
+	MaxWarmProcs       *int `toml:"max_warm_procs"`
+	TurnBudget         int  `toml:"turn_budget"`
+	TurnTimeoutMin     int  `toml:"turn_timeout_min"`
+	ApprovalTimeoutMin int  `toml:"approval_timeout_min"`
+	ACPIdleTimeoutMin  int  `toml:"acp_idle_timeout_min"`
+}
+
+// WarmProcsDefault resolves the seed value for the max_warm_procs setting:
+// unset → 1 (one warm process per runtime), explicit 0 → disabled,
+// negative → 0.
+func (d Defaults) WarmProcsDefault() int {
+	if d.MaxWarmProcs == nil {
+		return 1
+	}
+	if *d.MaxWarmProcs < 0 {
+		return 0
+	}
+	return *d.MaxWarmProcs
 }
 
 // VerifyTask describes one automated verification command seeded for a
@@ -283,9 +301,8 @@ func (c *Config) applyDefaults() {
 	if c.Defaults.MaxIdleACPProcs <= 0 {
 		c.Defaults.MaxIdleACPProcs = 1
 	}
-	if c.Defaults.MaxWarmProcs <= 0 {
-		c.Defaults.MaxWarmProcs = 1
-	}
+	// MaxWarmProcs stays nil when unset so WarmProcsDefault can apply the
+	// default of 1; an explicit TOML 0 disables warm processes.
 	if c.Defaults.TurnBudget <= 0 {
 		c.Defaults.TurnBudget = 12
 	}

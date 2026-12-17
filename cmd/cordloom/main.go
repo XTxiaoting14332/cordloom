@@ -142,7 +142,7 @@ func runWithArgs(args []string) int {
 		return time.Duration(mins) * time.Minute
 	}
 	maxWarmFn := func() int {
-		return st.GetSettingInt(context.Background(), "max_warm_procs", cfg.Defaults.MaxWarmProcs)
+		return st.GetSettingInt(context.Background(), "max_warm_procs", cfg.Defaults.WarmProcsDefault())
 	}
 
 	acpRT := runtime.NewACPRuntime(runtime.ACPOptions{
