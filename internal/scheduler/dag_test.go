@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"cordloom/internal/prompt"
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
 	"cordloom/internal/workspace"
@@ -1764,4 +1765,108 @@ func TestDagEngineReadTaskNeverCommitsArtifacts(t *testing.T) {
 		t.Fatalf("parent HEAD moved: %q", head)
 	}
 	waitIdle(t, sched, "th-git2")
+}
+
+// TestDagEngineDrainGate proves graph ownership is held until every
+// in-flight task goroutine has fully exited: while an old task is still
+// draining (ignoring cancellation briefly), a superseding dispatch is
+// refused instead of overlapping, ResetThread fails bounded, and only
+// after the task exits can a new graph launch.
+func TestDagEngineDrainGate(t *testing.T) {
+	ctx := context.Background()
+	release := make(chan struct{})
+	handler := func(hctx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		// Ignore cancellation briefly: simulates a task still finishing
+		// artifact/worktree cleanup after the engine was cancelled.
+		select {
+		case <-release:
+		case <-time.After(400 * time.Millisecond):
+		case <-hctx.Done():
+			// keep holding until released or the fallback fires
+			select {
+			case <-release:
+			case <-time.After(400 * time.Millisecond):
+			}
+		}
+		return "late\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	seedDagGraph(t, st, "th-1", "g-old", "planner",
+		dagTask("a", "planner", "规划者", "read", "慢任务"),
+	)
+	sched.launchTaskGraph(ctx, "th-1", "g-old")
+	for i := 0; i < 200; i++ {
+		task, _ := st.GetDagTask(ctx, "g-old", "a")
+		if task.Status == "running" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Shrink the drain bound so the test doesn't wait minutes.
+	oldTimeout := dagEngineDrainTimeout
+	dagEngineDrainTimeout = 60 * time.Millisecond
+	defer func() { dagEngineDrainTimeout = oldTimeout }()
+
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	planner, err := st.GetAgent(ctx, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	act := &prompt.ActionBlock{
+		Action: "dispatch",
+		Dispatch: &prompt.ActionDispatch{Tasks: []prompt.ActionDispatchTask{
+			{ID: "n1", Agent: "规划者", Goal: "新任务"},
+		}},
+	}
+
+	// While the old task is still inside its handler, the superseding
+	// dispatch must fail — never start a graph that could overlap it.
+	if _, _, err := sched.dispatchGraph(ctx, th, planner, []store.Agent{planner}, act); err == nil ||
+		!strings.Contains(err.Error(), "draining") {
+		t.Fatalf("expected drain rejection, got %v", err)
+	}
+	graphs, _ := st.ListTaskGraphs(ctx, "th-1", 10)
+	if len(graphs) != 1 {
+		t.Fatalf("new graph persisted during drain: %+v", graphs)
+	}
+
+	// ResetThread with a tight context also refuses while draining.
+	rctx, rcancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	if err := sched.ResetThread(rctx, "th-1"); err == nil {
+		t.Fatal("ResetThread succeeded while dag engine still draining")
+	}
+	rcancel()
+
+	// Let the old task finish; the engine then converges and releases.
+	close(release)
+	waitDagTerminal(t, st, "g-old")
+	deadline := time.Now().Add(5 * time.Second)
+	for sched.dagEngineFor("th-1") != nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if e := sched.dagEngineFor("th-1"); e != nil {
+		t.Fatal("engine still registered after tasks drained")
+	}
+
+	// Now the same dispatch succeeds.
+	gid, n, err := sched.dispatchGraph(ctx, th, planner, []store.Agent{planner}, act)
+	if err != nil {
+		t.Fatalf("dispatch after drain: %v", err)
+	}
+	if gid == "" || n != 1 {
+		t.Fatalf("dispatch = %q/%d", gid, n)
+	}
+	g := waitDagTerminal(t, st, gid)
+	if g.Status != "done" {
+		t.Fatalf("new graph = %q", g.Status)
+	}
+	waitIdle(t, sched, "th-1")
 }

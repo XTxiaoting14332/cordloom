@@ -120,12 +120,20 @@ func (m *Manager) IntegrateTaskGraph(ctx context.Context, req IntegrationRequest
 	}
 
 	for _, dep := range req.Branches {
+		// Merge the VERIFIED immutable commit when a result SHA was
+		// recorded — the upfront drift check already proved the branch
+		// tip equals it, and a SHA cannot move between check and merge.
+		// Branches without an expectation merge by name (legacy).
+		mergeRef := dep
+		if want := strings.TrimSpace(req.ExpectedHeads[dep]); want != "" {
+			mergeRef = want
+		}
 		// Skip branches already contained in the result (shared
 		// ancestors from dependency merges must not be reintroduced).
-		if _, err := runGit(ctx, wsPath, "merge-base", "--is-ancestor", dep, "HEAD"); err == nil {
+		if _, err := runGit(ctx, wsPath, "merge-base", "--is-ancestor", mergeRef, "HEAD"); err == nil {
 			continue
 		}
-		if _, err := runGit(ctx, wsPath, "merge", "--no-ff", "--no-edit", dep); err != nil {
+		if _, err := runGit(ctx, wsPath, "merge", "--no-ff", "--no-edit", mergeRef); err != nil {
 			// Collect conflicted files BEFORE aborting — abort clears them.
 			conflicts, _ := runGit(ctx, wsPath, "diff", "--name-only", "--diff-filter=U")
 			_, _ = runGit(ctx, wsPath, "merge", "--abort")

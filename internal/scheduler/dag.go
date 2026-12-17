@@ -47,6 +47,12 @@ const (
 	dagTaskHumanRunes = 1500
 )
 
+// dagEngineDrainTimeout bounds how long a superseding dispatch or reset
+// waits for the previous engine's in-flight tasks to fully exit (turn
+// abort + artifact commit + worktree release) before allowing new work
+// that could conflict with it. A var so tests can shrink it.
+var dagEngineDrainTimeout = 2 * time.Minute
+
 // dagSessionScope returns the synthetic thread scope that isolates a DAG
 // task's runtime session and message cursor from the parent thread's
 // (agent, thread) session row. Two tasks for the same agent therefore get
@@ -77,6 +83,12 @@ type dagEngine struct {
 	baseMu   sync.Mutex
 	baseSHA  string
 	baseDone bool
+
+	// tasksWg tracks in-flight runTask goroutines. The engine only
+	// releases graph ownership (unregister + close(done)) after every
+	// task has fully exited — including worktree commit/release — so a
+	// superseding graph or reset can never overlap live task work.
+	tasksWg sync.WaitGroup
 
 	mu       sync.Mutex
 	active   map[string]bool
@@ -151,6 +163,10 @@ func (s *Scheduler) cancelDagEngine(threadID string) {
 func (e *dagEngine) run() {
 	defer close(e.done)
 	defer e.sched.unregisterDagEngine(e.threadID, e)
+	// Registered last → runs first: the engine does not release graph
+	// ownership until every in-flight task goroutine has exited (turn
+	// abort, artifact commit, worktree release all included).
+	defer e.tasksWg.Wait()
 
 	for {
 		if e.ctx.Err() != nil {
@@ -200,6 +216,7 @@ func (e *dagEngine) run() {
 			e.mu.Lock()
 			e.active[id] = true
 			e.mu.Unlock()
+			e.tasksWg.Add(1)
 			e.sched.wg.Add(1)
 			go func() {
 				defer e.sched.wg.Done()
@@ -250,6 +267,7 @@ func (e *dagEngine) run() {
 // isolated session turn, guarded finish. It always releases engine
 // bookkeeping and signals the loop, even on failure.
 func (e *dagEngine) runTask(t store.DagTask) {
+	defer e.tasksWg.Done()
 	defer func() {
 		e.mu.Lock()
 		delete(e.active, t.ID)
@@ -315,11 +333,16 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	wsOverride := ""
 	if tw != nil {
 		wsOverride = tw.Path
+		// The worktree coordinates MUST be persisted before the turn
+		// runs: without them a successful write task would have no
+		// recorded branch and integration could silently skip its
+		// artifacts. On persistence failure preserve the worktree and
+		// fail the task instead of running untracked.
 		if err := e.sched.store.SetDagTaskWorkspace(context.Background(), e.graphID, t.ID,
 			tw.BaseSHA, tw.Branch, tw.Path); err != nil {
-			e.sched.logger.Warn("dag task workspace record failed",
-				"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
-				"err", logging.Redact(err.Error()))
+			_ = e.finishTaskWorktree(t, tw, false)
+			e.finishTask(t, "failed", "", "record task workspace: "+err.Error())
+			return
 		}
 	} else {
 		e.sched.logger.Warn("dag task worktree unavailable; using shared workspace",
@@ -393,8 +416,12 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask) (*workspace.TaskWorktre
 	// Each branch carries its recorded result SHA; the node refuses to
 	// merge a branch whose tip drifted. Deps that ran degraded (no
 	// branch) contribute nothing to the tree — their text results still
-	// arrive via the prompt.
-	mergeBranches, expectedHeads := e.dependencyMergeRefs(t)
+	// arrive via the prompt. On a git-backed graph a missing dependency
+	// artifact is a hard failure, never a silent skip.
+	mergeBranches, expectedHeads, err := e.dependencyMergeRefs(t)
+	if err != nil {
+		return nil, err
+	}
 
 	tw, err := exec.PrepareTaskWorktree(ctx, workspace.TaskWorktreeRequest{
 		ParentWS:      th.WorkspacePath,
@@ -462,11 +489,17 @@ func (e *dagEngine) ensureBaseSHA() string {
 // returns the merge branches (declaration order, deduplicated) plus the
 // expected tip SHA recorded for each. Only succeeded write tasks with a
 // committed branch contribute — read tasks pass results via the prompt.
-func (e *dagEngine) dependencyMergeRefs(t store.DagTask) ([]string, map[string]string) {
+// Store read failures propagate; on a git-backed graph (pinned base
+// resolved) a succeeded write dependency without a recorded branch is
+// an error — its artifacts would be silently missing from this task's
+// tree. On non-git workspaces the whole graph degrades to the shared
+// workspace, where deps are visible directly, so refs stay empty.
+func (e *dagEngine) dependencyMergeRefs(t store.DagTask) ([]string, map[string]string, error) {
 	_, tasks, err := e.sched.store.GetTaskGraphWithTasks(context.Background(), e.graphID)
 	if err != nil {
-		return nil, nil
+		return nil, nil, fmt.Errorf("load graph tasks: %w", err)
 	}
+	gitBacked := e.ensureBaseSHA() != ""
 	byID := make(map[string]store.DagTask, len(tasks))
 	for _, dt := range tasks {
 		byID[dt.ID] = dt
@@ -493,7 +526,13 @@ func (e *dagEngine) dependencyMergeRefs(t store.DagTask) ([]string, map[string]s
 	var branches []string
 	heads := make(map[string]string)
 	for _, dt := range tasks { // declaration order = deterministic merge order
-		if !reach[dt.ID] || dt.Access != "write" || dt.Status != "succeeded" || dt.TaskBranch == "" {
+		if !reach[dt.ID] || dt.Access != "write" || dt.Status != "succeeded" {
+			continue
+		}
+		if dt.TaskBranch == "" {
+			if gitBacked {
+				return nil, nil, fmt.Errorf("dependency %s succeeded without an isolated branch; artifacts unavailable", dt.ID)
+			}
 			continue
 		}
 		branches = append(branches, dt.TaskBranch)
@@ -501,7 +540,7 @@ func (e *dagEngine) dependencyMergeRefs(t store.DagTask) ([]string, map[string]s
 			heads[dt.TaskBranch] = dt.ResultSHA
 		}
 	}
-	return branches, heads
+	return branches, heads, nil
 }
 
 // finishTaskWorktree commits a successful WRITE task's changes on its
@@ -1330,10 +1369,21 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 	}
 
 	// A newer dispatch supersedes the thread's current graph: stop its
-	// engine first so in-flight task turns abort before the store-level
-	// supersede marks remaining rows cancelled.
+	// engine and WAIT — bounded — for in-flight task goroutines to fully
+	// exit (worktree commit/release included) before the store-level
+	// supersede. e.done only closes after the engine's tasksWg drains,
+	// so a timeout means old task work may still be live: refuse to
+	// start a conflicting new graph rather than overlap it.
 	if e := s.dagEngineFor(th.ID); e != nil {
 		e.cancel()
+		wctx, wcancel := context.WithTimeout(ctx, dagEngineDrainTimeout)
+		select {
+		case <-e.done:
+		case <-wctx.Done():
+			wcancel()
+			return "", 0, fmt.Errorf("previous task graph is still draining; retry shortly")
+		}
+		wcancel()
 	}
 
 	graphID = fmt.Sprintf("dag-%d", time.Now().UnixNano())

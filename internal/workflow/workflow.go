@@ -402,7 +402,19 @@ func (m *Manager) VerifyWorkspace(ctx context.Context, th store.Thread, ch store
 			}
 			continue
 		}
-		_ = m.store.MarkWorkflowRunRunning(ctx, run.ID)
+		// A run whose lifecycle rows cannot be persisted can never prove
+		// verification — mark it failed-to-record instead of reporting a
+		// success RequiredGate would never see (or worse, a stale one).
+		if err := m.store.MarkWorkflowRunRunning(ctx, run.ID); err != nil {
+			m.logger.Warn("mark workflow run running failed", "component", "workflow", "run_id", run.ID, "err", err)
+			line := t.Name + "(状态记录失败)"
+			if t.Required {
+				requiredFailed = append(requiredFailed, line)
+			} else {
+				optionalFailed = append(optionalFailed, line)
+			}
+			continue
+		}
 
 		timeout := t.TimeoutSec
 		if timeout <= 0 {
@@ -433,8 +445,21 @@ func (m *Manager) VerifyWorkspace(ctx context.Context, th store.Thread, ch store
 		if isUnsupportedWorkerErr(rerr) {
 			out = "worker does not support automated verification (upgrade the worker node): " + out
 		}
-		_ = m.store.UpdateWorkflowRunStatus(context.Background(), run.ID, status, res.ExitCode, res.DurationMs,
-			store.SanitizeWorkflowOutput(out, 4096))
+		if uerr := m.store.UpdateWorkflowRunStatus(context.Background(), run.ID, status, res.ExitCode, res.DurationMs,
+			store.SanitizeWorkflowOutput(out, 4096)); uerr != nil {
+			// The terminal state could not be persisted: the command ran
+			// but its result is unverifiable — never report it as passed.
+			m.logger.Warn("update workflow run status failed", "component", "workflow", "run_id", run.ID, "err", uerr)
+			line := t.Name + "(结果记录失败)"
+			b.WriteString("- " + line + "\n")
+			if t.Required {
+				requiredFailed = append(requiredFailed, line)
+			} else {
+				optionalFailed = append(optionalFailed, line)
+			}
+			ran++
+			continue
+		}
 		ran++
 
 		line := fmt.Sprintf("- %s：%s", t.Name, status)

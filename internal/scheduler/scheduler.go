@@ -738,6 +738,18 @@ func (s *Scheduler) ResetThread(ctx context.Context, threadID string) error {
 		}
 	}
 
+	// A DAG engine cancelled by StopThread keeps draining in-flight task
+	// goroutines (turn abort + worktree release) before releasing graph
+	// ownership. Reset must not clear session/reset state while old task
+	// work may still be live — wait bounded by the caller's context.
+	if e := s.dagEngineFor(threadID); e != nil {
+		select {
+		case <-e.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	resetSeq, err := s.store.ResetThreadSeq(ctx, threadID)
 	if err != nil {
 		return err

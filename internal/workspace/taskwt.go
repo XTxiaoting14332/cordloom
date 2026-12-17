@@ -205,14 +205,20 @@ func (m *Manager) PrepareTaskWorktree(ctx context.Context, req TaskWorktreeReque
 			m.rollbackTaskWorktree(ctx, repoDir, wsPath, branch)
 			return nil, fmt.Errorf("%w: unsafe merge branch %q", ErrTaskWorktreeUnsupported, dep)
 		}
+		// Merge the VERIFIED immutable commit, not the mutable branch
+		// name: between the drift check and the merge the branch could
+		// move, but a SHA can never change. Branches without a recorded
+		// expectation merge by name (legacy callers).
+		mergeRef := dep
 		if want := strings.TrimSpace(req.ExpectedHeads[dep]); want != "" {
 			tip, terr := runGit(ctx, wsPath, "rev-parse", dep)
 			if terr != nil || strings.TrimSpace(tip) != want {
 				m.rollbackTaskWorktree(ctx, repoDir, wsPath, branch)
 				return nil, fmt.Errorf("task branch %s drifted: recorded %s, found %q", dep, want, strings.TrimSpace(tip))
 			}
+			mergeRef = want
 		}
-		if _, err := runGit(ctx, wsPath, "merge", "--no-ff", "--no-edit", dep); err != nil {
+		if _, err := runGit(ctx, wsPath, "merge", "--no-ff", "--no-edit", mergeRef); err != nil {
 			_, _ = runGit(ctx, wsPath, "merge", "--abort")
 			m.rollbackTaskWorktree(ctx, repoDir, wsPath, branch)
 			return nil, fmt.Errorf("%w: merge %s: %v", ErrTaskMergeConflict, dep, err)
