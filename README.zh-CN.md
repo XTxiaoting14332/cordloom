@@ -205,7 +205,11 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/var/lib/cordloom/work
 # no_reuse = true        # 有状态服务可关闭复用
 ```
 
-池语义：条目按有效连接配置（端点、参数、已解析凭证——凭证轮换即失效）加隔离作用域区分。默认 `scope = "agent"` 按 Agent+工作区+权限模式分池，服务端会话状态不会跨 Agent、工作区或权限上下文泄漏；`scope = "global"` 共享单条连接，仅限声明为无状态的服务；`no_reuse = true` 强制每回合新建连接。空闲连接在 `idle_timeout_sec` 后回收；连接上限驱逐最久空闲条目，超限条目在租约释放时立即回收；`tools/list_changed` 通知在原连接上刷新工具发现；传输层故障驱逐条目，下一回合自动重连（失败的调用绝不重试）。回合取消不会断开池化连接；守护进程关闭时排空连接池。
+池语义：条目按有效连接配置（端点、参数、已解析凭证——凭证轮换即失效）加隔离作用域区分。默认 `scope = "agent"` 按逻辑会话（Agent+工作区+权限模式+Thread+运行时会话）分池，服务端会话状态不会跨 Agent、工作区、Thread、权限上下文或会话重建泄漏（`!reset` 获得新的隔离边界，同一会话的各回合继续复用）；`scope = "global"` 共享单条连接，仅限声明为无状态的服务；`no_reuse = true` 强制每回合新建连接。空闲连接在 `idle_timeout_sec` 后回收；连接上限驱逐最久空闲条目，超限条目在租约释放时立即回收；`tools/list_changed` 通知在原连接上刷新工具发现；传输层故障驱逐条目，下一回合自动重连（失败的调用绝不重试）。回合取消不会断开池化连接；守护进程关闭时排空连接池。
+
+## 进程预热（ACP / Pi Runtime）
+
+`agy acp`/`devin`/`opencode`/`kimi acp`/`pi --mode rpc` 会话本身已跨回合保留常驻子进程。除此之外，每个 Runtime 还按作用域预留至多 `max_warm_procs`（默认 1，`0` 关闭，经 `max_warm_procs` 设置项管理）个已拉起但未绑定会话的进程——ACP 按工作区、Pi 按工作区+模式+系统提示词（这些参数在启动时写入 argv）。下一次 `EnsureSession`/会话恢复直接复用预热进程，跳过 exec 与协议初始化，把冷启动成本移出回合关键路径。预热进程不会发送提示词、不会执行工具、不产生模型费用；超过 `acp_idle_timeout_min` 未使用即回收，关闭时全部清理。
 
 ## 自动化验证（Workflow Runner）
 

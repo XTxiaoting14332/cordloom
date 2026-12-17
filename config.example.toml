@@ -31,6 +31,10 @@ color = "auto"
 [defaults]
 max_concurrent_runs = 1
 max_idle_acp_procs = 1
+# Pre-spawned warm ACP/Pi processes per runtime kept ready so the next
+# session skips exec+initialize. 0 disables warm-up; procs idle longer than
+# acp_idle_timeout_min are reaped. Warm procs run no model inference/tools.
+max_warm_procs = 1
 turn_budget = 12
 turn_timeout_min = 15
 approval_timeout_min = 5

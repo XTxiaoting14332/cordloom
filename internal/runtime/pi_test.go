@@ -582,3 +582,66 @@ func TestPiRuntimeConfirmedModel(t *testing.T) {
 		t.Fatalf("expected empty for unknown session, got %q", got)
 	}
 }
+
+func waitPiWarmProc(t *testing.T, rt *PiRuntime, key string) *piProc {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rt.mu.Lock()
+		if q := rt.warm[key]; len(q) > 0 && !q[0].proc.isDead() {
+			p := q[0].proc
+			rt.mu.Unlock()
+			return p
+		}
+		rt.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("warm proc did not appear for key")
+	return nil
+}
+
+func TestPiRuntimeWarmProcReusedByEnsureSession(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakePi(t)
+
+	opts := piTestOptions(script, "")
+	opts.MaxWarmProcs = func() int { return 2 }
+	rt := NewPiRuntime(opts)
+	t.Cleanup(rt.Shutdown)
+
+	agent := store.Agent{ID: "pi-agent", Name: "Pi", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: ws}
+
+	if _, err := rt.EnsureSession(ctx, agent, th, "sys prompt"); err != nil {
+		t.Fatalf("ensure1: %v", err)
+	}
+	mode := piModeFor(agent.Mode, false)
+	key := piWarmKey(ws, mode, "sys prompt")
+	warmProc := waitPiWarmProc(t, rt, key)
+
+	// Same spawn args -> warm proc is consumed by the next EnsureSession.
+	sid2, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-2", WorkspacePath: ws}, "sys prompt")
+	if err != nil {
+		t.Fatalf("ensure2: %v", err)
+	}
+	rt.mu.Lock()
+	got := rt.sessions[sid2].proc
+	rt.mu.Unlock()
+	if got != warmProc {
+		t.Fatal("expected EnsureSession to consume the warm proc")
+	}
+
+	// A different initPrompt changes the spawn argv (--append-system-prompt),
+	// so the warm entry for "sys prompt" must not be consumed.
+	sid3, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-3", WorkspacePath: ws}, "other prompt")
+	if err != nil {
+		t.Fatalf("ensure3: %v", err)
+	}
+	rt.mu.Lock()
+	got3 := rt.sessions[sid3].proc
+	rt.mu.Unlock()
+	if got3 == warmProc {
+		t.Fatal("warm proc must not be consumed across different init prompts")
+	}
+}

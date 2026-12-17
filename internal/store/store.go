@@ -273,6 +273,7 @@ func (s *Store) SeedIfEmpty(ctx context.Context, cfg *config.Config, defaultRunt
 		defaults := map[string]string{
 			"max_concurrent_runs":  strconv.Itoa(cfg.Defaults.MaxConcurrentRuns),
 			"max_idle_acp_procs":   strconv.Itoa(cfg.Defaults.MaxIdleACPProcs),
+			"max_warm_procs":       strconv.Itoa(cfg.Defaults.MaxWarmProcs),
 			"turn_budget":          strconv.Itoa(cfg.Defaults.TurnBudget),
 			"turn_timeout_min":     strconv.Itoa(cfg.Defaults.TurnTimeoutMin),
 			"approval_timeout_min": strconv.Itoa(cfg.Defaults.ApprovalTimeoutMin),

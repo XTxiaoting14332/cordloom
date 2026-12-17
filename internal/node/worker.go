@@ -30,6 +30,7 @@ type WorkerConfig struct {
 	NodeName        string
 	WorkspaceRoot   string
 	MaxIdleACPProcs int
+	MaxWarmProcs    int
 	ACPIdleTimeout  time.Duration
 	ApprovalTimeout time.Duration
 	Logger          *slog.Logger
@@ -114,6 +115,11 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if cfg.MaxIdleACPProcs <= 0 {
 		cfg.MaxIdleACPProcs = 1
 	}
+	if cfg.MaxWarmProcs < 0 {
+		cfg.MaxWarmProcs = 0
+	} else if cfg.MaxWarmProcs == 0 {
+		cfg.MaxWarmProcs = 1
+	}
 	if cfg.ACPIdleTimeout <= 0 {
 		cfg.ACPIdleTimeout = 10 * time.Minute
 	}
@@ -133,6 +139,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		w.runtimes = cfg.Runtimes
 	} else {
 		maxIdleFn := func() int { return cfg.MaxIdleACPProcs }
+		maxWarmFn := func() int { return cfg.MaxWarmProcs }
 		idleTimeoutFn := func() time.Duration { return cfg.ACPIdleTimeout }
 		approvalTimeoutFn := func() time.Duration { return cfg.ApprovalTimeout }
 
@@ -143,6 +150,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 			MaxIdleProcs:    maxIdleFn,
 			IdleTimeout:     idleTimeoutFn,
 			ApprovalTimeout: approvalTimeoutFn,
+			MaxWarmProcs:    maxWarmFn,
 		})
 		devinRT := runtime.NewACPRuntime(runtime.ACPOptions{
 			Command:         "devin",
@@ -152,6 +160,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 			MaxIdleProcs:    maxIdleFn,
 			IdleTimeout:     idleTimeoutFn,
 			ApprovalTimeout: approvalTimeoutFn,
+			MaxWarmProcs:    maxWarmFn,
 		})
 		opencodeRT := runtime.NewACPRuntime(runtime.ACPOptions{
 			Command:         "opencode",
@@ -161,6 +170,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 			MaxIdleProcs:    maxIdleFn,
 			IdleTimeout:     idleTimeoutFn,
 			ApprovalTimeout: approvalTimeoutFn,
+			MaxWarmProcs:    maxWarmFn,
 		})
 		kimiRT := runtime.NewACPRuntime(runtime.ACPOptions{
 			Command:          "kimi",
@@ -172,12 +182,14 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 			MaxIdleProcs:     maxIdleFn,
 			IdleTimeout:      idleTimeoutFn,
 			ApprovalTimeout:  approvalTimeoutFn,
+			MaxWarmProcs:     maxWarmFn,
 		})
 		piRT := runtime.NewPiRuntime(runtime.PiOptions{
 			Command:      "pi",
 			Args:         []string{"--mode", "rpc"},
 			MaxIdleProcs: maxIdleFn,
 			IdleTimeout:  idleTimeoutFn,
+			MaxWarmProcs: maxWarmFn,
 		})
 		w.runtimes = map[string]runtime.Runtime{
 			"acp":      acpRT,

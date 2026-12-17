@@ -1743,6 +1743,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	allowedInt := map[string]bool{
 		"max_concurrent_runs":  true,
 		"max_idle_acp_procs":   true,
+		"max_warm_procs":       true,
 		"turn_budget":          true,
 		"turn_timeout_min":     true,
 		"approval_timeout_min": true,

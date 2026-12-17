@@ -141,6 +141,9 @@ func runWithArgs(args []string) int {
 		mins := st.GetSettingInt(context.Background(), "approval_timeout_min", cfg.Defaults.ApprovalTimeoutMin)
 		return time.Duration(mins) * time.Minute
 	}
+	maxWarmFn := func() int {
+		return st.GetSettingInt(context.Background(), "max_warm_procs", cfg.Defaults.MaxWarmProcs)
+	}
 
 	acpRT := runtime.NewACPRuntime(runtime.ACPOptions{
 		Command:         "agy",
@@ -149,6 +152,7 @@ func runWithArgs(args []string) int {
 		MaxIdleProcs:    maxIdleFn,
 		IdleTimeout:     idleTimeoutFn,
 		ApprovalTimeout: approvalTimeoutFn,
+		MaxWarmProcs:    maxWarmFn,
 	})
 	devinRT := runtime.NewACPRuntime(runtime.ACPOptions{
 		Command:         "devin",
@@ -158,6 +162,7 @@ func runWithArgs(args []string) int {
 		MaxIdleProcs:    maxIdleFn,
 		IdleTimeout:     idleTimeoutFn,
 		ApprovalTimeout: approvalTimeoutFn,
+		MaxWarmProcs:    maxWarmFn,
 	})
 	opencodeRT := runtime.NewACPRuntime(runtime.ACPOptions{
 		Command:         "opencode",
@@ -167,6 +172,7 @@ func runWithArgs(args []string) int {
 		MaxIdleProcs:    maxIdleFn,
 		IdleTimeout:     idleTimeoutFn,
 		ApprovalTimeout: approvalTimeoutFn,
+		MaxWarmProcs:    maxWarmFn,
 	})
 	kimiRT := runtime.NewACPRuntime(runtime.ACPOptions{
 		Command:          "kimi",
@@ -180,12 +186,14 @@ func runWithArgs(args []string) int {
 		MaxIdleProcs:     maxIdleFn,
 		IdleTimeout:      idleTimeoutFn,
 		ApprovalTimeout:  approvalTimeoutFn,
+		MaxWarmProcs:     maxWarmFn,
 	})
 	piRT := runtime.NewPiRuntime(runtime.PiOptions{
 		Command:      "pi",
 		Args:         []string{"--mode", "rpc"},
 		MaxIdleProcs: maxIdleFn,
 		IdleTimeout:  idleTimeoutFn,
+		MaxWarmProcs: maxWarmFn,
 	})
 	codexRT := runtime.NewCodexRuntime("codex")
 	claudeRT := runtime.NewClaudeRuntime("claude")
@@ -529,6 +537,7 @@ func runWorker(args []string) int {
 			NodeName:        s.Name,
 			WorkspaceRoot:   s.WorkspaceRoot,
 			MaxIdleACPProcs: s.MaxIdleACP,
+			MaxWarmProcs:    s.MaxWarmProcs,
 			ACPIdleTimeout:  time.Duration(s.ACPIdleTimeout) * time.Minute,
 			ApprovalTimeout: time.Duration(s.ApprovalTimeout) * time.Minute,
 			Logger:          logger.With("hub", hubWS),

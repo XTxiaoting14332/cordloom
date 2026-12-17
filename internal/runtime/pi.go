@@ -23,6 +23,12 @@ type PiOptions struct {
 	Args         []string
 	MaxIdleProcs func() int
 	IdleTimeout  func() time.Duration
+	// MaxWarmProcs bounds pre-spawned warm processes kept per spawn-arg
+	// fingerprint (workspace + tool mode + system prompt) so the next
+	// EnsureSession skips exec. Warm procs run no model inference and no
+	// tools; they are reaped after IdleTimeout and on Shutdown. Nil or
+	// negative disables warm-up (0 warm procs).
+	MaxWarmProcs func() int
 }
 
 // PiRuntime drives a long-lived `pi --mode rpc` subprocess per session.
@@ -40,6 +46,23 @@ type PiRuntime struct {
 
 	mu       sync.Mutex
 	sessions map[string]*piSession
+
+	// warm holds pre-spawned, session-less processes keyed by spawn-arg
+	// fingerprint. Pi bakes --tools/--append-system-prompt/--session into
+	// argv at exec time, so a warm proc only serves an EnsureSession whose
+	// (workspace, mode, initPrompt) match exactly; session resumes always
+	// spawn fresh because they require --session.
+	warm       map[string][]*piWarmProc
+	warmCount  int
+	shutdown   bool
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+}
+
+// piWarmProc is an exec'd pi process awaiting its first session.
+type piWarmProc struct {
+	proc *piProc
+	stop *time.Timer
 }
 
 type piSession struct {
@@ -137,9 +160,13 @@ func NewPiRuntime(opts PiOptions) *PiRuntime {
 	if len(opts.Args) == 0 {
 		opts.Args = []string{"--mode", "rpc"}
 	}
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	return &PiRuntime{
-		opts:     opts,
-		sessions: make(map[string]*piSession),
+		opts:       opts,
+		sessions:   make(map[string]*piSession),
+		warm:       make(map[string][]*piWarmProc),
+		lifeCtx:    lifeCtx,
+		lifeCancel: lifeCancel,
 	}
 }
 
@@ -159,6 +186,96 @@ func (r *PiRuntime) idleTimeout() time.Duration {
 		}
 	}
 	return 10 * time.Minute
+}
+
+func (r *PiRuntime) maxWarm() int {
+	if r.opts.MaxWarmProcs != nil {
+		if n := r.opts.MaxWarmProcs(); n >= 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// piWarmKey fingerprints the spawn arguments a warm process is created with:
+// workspace dir, tool allowlist mode, and appended system prompt. Resume
+// keys are excluded — warm procs never carry --session.
+func piWarmKey(wsPath, mode, initPrompt string) string {
+	return wsPath + "\x1f" + mode + "\x1f" + initPrompt
+}
+
+func (r *PiRuntime) takeWarmProc(key string) *piProc {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for {
+		q := r.warm[key]
+		if len(q) == 0 {
+			return nil
+		}
+		w := q[0]
+		r.warm[key] = q[1:]
+		r.warmCount--
+		if len(r.warm[key]) == 0 {
+			delete(r.warm, key)
+		}
+		if w.stop != nil {
+			w.stop.Stop()
+		}
+		if w.proc.isDead() {
+			continue
+		}
+		return w.proc
+	}
+}
+
+// topUpWarm asynchronously keeps one warm process ready for the given spawn
+// arguments after a session creates its process. Bounded by MaxWarmProcs;
+// procs idle longer than IdleTimeout are reaped, Shutdown cancels spawns.
+func (r *PiRuntime) topUpWarm(wsPath, mode, initPrompt string) {
+	key := piWarmKey(wsPath, mode, initPrompt)
+	r.mu.Lock()
+	if r.shutdown || r.warmCount >= r.maxWarm() {
+		r.mu.Unlock()
+		return
+	}
+	r.warmCount++
+	r.mu.Unlock()
+
+	proc, err := r.startProc(r.lifeCtx, wsPath, mode, "", initPrompt)
+	if err != nil {
+		r.mu.Lock()
+		r.warmCount--
+		r.mu.Unlock()
+		return
+	}
+
+	r.mu.Lock()
+	if r.shutdown {
+		r.mu.Unlock()
+		r.closeProc(proc)
+		return
+	}
+	w := &piWarmProc{proc: proc}
+	w.stop = time.AfterFunc(r.idleTimeout(), func() { r.expireWarmProc(key, w) })
+	r.warm[key] = append(r.warm[key], w)
+	r.mu.Unlock()
+}
+
+func (r *PiRuntime) expireWarmProc(key string, w *piWarmProc) {
+	r.mu.Lock()
+	q := r.warm[key]
+	for i, x := range q {
+		if x == w {
+			r.warm[key] = append(q[:i], q[i+1:]...)
+			r.warmCount--
+			break
+		}
+	}
+	if len(r.warm[key]) == 0 {
+		delete(r.warm, key)
+	}
+	r.mu.Unlock()
+	r.closeProc(w.proc)
 }
 
 // piModeFor maps the logical agent mode (plus the per-thread bypass flag) to
@@ -214,9 +331,14 @@ func splitPiModel(id string) (provider, modelID string) {
 }
 
 func (r *PiRuntime) EnsureSession(ctx context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
-	proc, err := r.spawnProc(ctx, thread.WorkspacePath, piModeFor(agent.Mode, false), "", initPrompt)
-	if err != nil {
-		return "", err
+	mode := piModeFor(agent.Mode, false)
+	proc := r.takeWarmProc(piWarmKey(thread.WorkspacePath, mode, initPrompt))
+	if proc == nil {
+		var err error
+		proc, err = r.spawnProc(ctx, thread.WorkspacePath, mode, "", initPrompt)
+		if err != nil {
+			return "", err
+		}
 	}
 	state, err := r.readState(ctx, proc)
 	if err != nil {
@@ -248,6 +370,7 @@ func (r *PiRuntime) EnsureSession(ctx context.Context, agent store.Agent, thread
 	r.sessions[key] = sess
 	r.scheduleIdleLocked(sess)
 	r.mu.Unlock()
+	go r.topUpWarm(thread.WorkspacePath, mode, initPrompt)
 	return key, nil
 }
 
@@ -311,6 +434,10 @@ func (r *PiRuntime) ResumeSession(ctx context.Context, sessionID string, agent s
 	r.sessions[sessionID] = newSess
 	r.scheduleIdleLocked(newSess)
 	r.mu.Unlock()
+	// The respawned proc carries --session and cannot serve future
+	// EnsureSession calls, but a fresh warm proc for the same spawn args
+	// can — top up so the next new-session path skips exec.
+	go r.topUpWarm(thread.WorkspacePath, piModeFor(agent.Mode, false), initPrompt)
 	return sessionID, nil
 }
 
@@ -608,6 +735,7 @@ func (r *PiRuntime) ConfirmedModel(sessionID string) string {
 // Shutdown closes all pi subprocesses cleanly.
 func (r *PiRuntime) Shutdown() {
 	r.mu.Lock()
+	r.shutdown = true
 	var procs []*piProc
 	for _, s := range r.sessions {
 		if s.idleStop != nil {
@@ -619,7 +747,18 @@ func (r *PiRuntime) Shutdown() {
 			s.proc = nil
 		}
 	}
+	for _, q := range r.warm {
+		for _, w := range q {
+			if w.stop != nil {
+				w.stop.Stop()
+			}
+			procs = append(procs, w.proc)
+		}
+	}
+	r.warm = make(map[string][]*piWarmProc)
+	r.warmCount = 0
 	r.mu.Unlock()
+	r.lifeCancel()
 	for _, p := range procs {
 		r.closeProc(p)
 	}
@@ -687,7 +826,12 @@ func (r *PiRuntime) spawnProc(ctx context.Context, wsPath, mode, resumeKey, init
 	for _, p := range evict {
 		r.closeProc(p)
 	}
+	return r.startProc(ctx, wsPath, mode, resumeKey, initPrompt)
+}
 
+// startProc execs a pi process without touching session idle accounting;
+// used by both spawnProc and warm-process top-up.
+func (r *PiRuntime) startProc(ctx context.Context, wsPath, mode, resumeKey, initPrompt string) (*piProc, error) {
 	args := append([]string(nil), r.opts.Args...)
 	if tl := piToolsArg(mode); tl != "" {
 		args = append(args, "--tools", tl)

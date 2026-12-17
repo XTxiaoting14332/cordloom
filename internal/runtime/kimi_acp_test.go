@@ -617,3 +617,91 @@ func TestKimiACPConfirmedModel(t *testing.T) {
 		t.Fatalf("expected empty for unknown session, got %q", got)
 	}
 }
+
+func waitACPWarmProc(t *testing.T, rt *ACPRuntime, ws string) *acpProc {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rt.mu.Lock()
+		if q := rt.warm[ws]; len(q) > 0 && !q[0].proc.isDead() {
+			p := q[0].proc
+			rt.mu.Unlock()
+			return p
+		}
+		rt.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("warm proc did not appear for workspace")
+	return nil
+}
+
+func TestACPRuntimeWarmProcReusedByEnsureSession(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakeKimi(t)
+
+	rt := NewACPRuntime(ACPOptions{
+		Command:      "python3",
+		Args:         []string{script},
+		MaxIdleProcs: func() int { return 4 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+		MaxWarmProcs: func() int { return 2 },
+	})
+	t.Cleanup(rt.Shutdown)
+
+	agent := store.Agent{ID: "k", Name: "Kimi", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: ws}
+
+	if _, err := rt.EnsureSession(ctx, agent, th, "sys"); err != nil {
+		t.Fatalf("ensure1: %v", err)
+	}
+	// The session attach triggers an async warm top-up for the workspace.
+	warmProc := waitACPWarmProc(t, rt, ws)
+
+	// A second session on the same workspace must reuse the warm proc —
+	// ACP procs are workspace-scoped; session identity travels in
+	// session/new params, so no new exec+initialize is needed.
+	sid2, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-2", WorkspacePath: ws}, "sys")
+	if err != nil {
+		t.Fatalf("ensure2: %v", err)
+	}
+	rt.mu.Lock()
+	got := rt.sessions[sid2].proc
+	rt.mu.Unlock()
+	if got != warmProc {
+		t.Fatal("expected second EnsureSession to consume the warm proc")
+	}
+
+	// Shutdown must reap the replacement warm proc spawned after consumption.
+	repl := waitACPWarmProc(t, rt, ws)
+	rt.Shutdown()
+	deadline := time.Now().Add(3 * time.Second)
+	for !repl.isDead() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !repl.isDead() {
+		t.Fatal("warm proc still alive after Shutdown")
+	}
+}
+
+func TestACPRuntimeWarmProcDisabledByDefault(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakeKimi(t)
+
+	rt := NewACPRuntime(kimiTestOptions(script, "", nil))
+	t.Cleanup(rt.Shutdown)
+
+	agent := store.Agent{ID: "k", Name: "Kimi", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: ws}
+	if _, err := rt.EnsureSession(ctx, agent, th, "sys"); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	rt.mu.Lock()
+	n := rt.warmCount
+	rt.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("warm procs should stay empty without MaxWarmProcs, got %d", n)
+	}
+}

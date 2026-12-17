@@ -48,6 +48,7 @@ type WorkerConfig struct {
 	Name            string `toml:"name"`
 	WorkspaceRoot   string `toml:"workspace_root"`
 	MaxIdleACP      int    `toml:"max_idle_acp"`
+	MaxWarmProcs    int    `toml:"max_warm_procs"`
 	ACPIdleTimeout  int    `toml:"acp_idle_timeout"`
 	ApprovalTimeout int    `toml:"approval_timeout"`
 }
@@ -148,6 +149,7 @@ func (s ServerConfig) EffectiveWorkerToken() string {
 type Defaults struct {
 	MaxConcurrentRuns  int `toml:"max_concurrent_runs"`
 	MaxIdleACPProcs    int `toml:"max_idle_acp_procs"`
+	MaxWarmProcs       int `toml:"max_warm_procs"`
 	TurnBudget         int `toml:"turn_budget"`
 	TurnTimeoutMin     int `toml:"turn_timeout_min"`
 	ApprovalTimeoutMin int `toml:"approval_timeout_min"`
@@ -280,6 +282,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Defaults.MaxIdleACPProcs <= 0 {
 		c.Defaults.MaxIdleACPProcs = 1
+	}
+	if c.Defaults.MaxWarmProcs <= 0 {
+		c.Defaults.MaxWarmProcs = 1
 	}
 	if c.Defaults.TurnBudget <= 0 {
 		c.Defaults.TurnBudget = 12

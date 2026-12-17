@@ -35,6 +35,11 @@ type ACPOptions struct {
 	MaxIdleProcs     func() int
 	IdleTimeout      func() time.Duration
 	ApprovalTimeout  func() time.Duration
+	// MaxWarmProcs bounds pre-spawned warm processes kept per workspace so the
+	// next session creation skips exec+initialize. Warm procs run no model
+	// inference and no tools; they are reaped after IdleTimeout and on
+	// Shutdown. Nil or negative disables warm-up (0 warm procs).
+	MaxWarmProcs func() int
 }
 
 type ACPRuntime struct {
@@ -42,6 +47,22 @@ type ACPRuntime struct {
 
 	mu       sync.Mutex
 	sessions map[string]*acpSession
+
+	// warm holds pre-spawned, session-less processes keyed by workspace path.
+	// ACP procs are workspace-scoped only (session identity travels in
+	// session/new|resume params), so one warm proc serves any later session
+	// on the same workspace.
+	warm       map[string][]*acpWarmProc
+	warmCount  int
+	shutdown   bool
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+}
+
+// acpWarmProc is a fully initialized ACP process awaiting its first session.
+type acpWarmProc struct {
+	proc *acpProc
+	stop *time.Timer
 }
 
 type acpSession struct {
@@ -111,9 +132,13 @@ func NewACPRuntime(opts ACPOptions) *ACPRuntime {
 	if len(opts.Args) == 0 && opts.Command == "agy" {
 		opts.Args = []string{"acp"}
 	}
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	return &ACPRuntime{
-		opts:     opts,
-		sessions: make(map[string]*acpSession),
+		opts:       opts,
+		sessions:   make(map[string]*acpSession),
+		warm:       make(map[string][]*acpWarmProc),
+		lifeCtx:    lifeCtx,
+		lifeCancel: lifeCancel,
 	}
 }
 
@@ -133,6 +158,95 @@ func (a *ACPRuntime) idleTimeout() time.Duration {
 		}
 	}
 	return 10 * time.Minute
+}
+
+func (a *ACPRuntime) maxWarm() int {
+	if a.opts.MaxWarmProcs != nil {
+		if n := a.opts.MaxWarmProcs(); n >= 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// takeWarmProc pops a live warm process for wsPath, or nil. Dead entries are
+// discarded. Caller must check isDead-sensitive state before use; the proc is
+// fully initialized and ready for session/new|resume.
+func (a *ACPRuntime) takeWarmProc(wsPath string) *acpProc {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for {
+		q := a.warm[wsPath]
+		if len(q) == 0 {
+			return nil
+		}
+		w := q[0]
+		a.warm[wsPath] = q[1:]
+		a.warmCount--
+		if len(a.warm[wsPath]) == 0 {
+			delete(a.warm, wsPath)
+		}
+		if w.stop != nil {
+			w.stop.Stop()
+		}
+		if w.proc.isDead() {
+			continue // closeProc is a no-op on dead procs
+		}
+		return w.proc
+	}
+}
+
+// topUpWarm asynchronously keeps one warm process ready per workspace after a
+// session (re)creates its process, so the next EnsureSession/ResumeSession
+// respawn skips exec+initialize. Bounded by MaxWarmProcs; procs idle longer
+// than IdleTimeout are reaped, and Shutdown cancels in-flight spawns.
+func (a *ACPRuntime) topUpWarm(wsPath string) {
+	if wsPath == "" {
+		return
+	}
+	a.mu.Lock()
+	if a.shutdown || a.warmCount >= a.maxWarm() {
+		a.mu.Unlock()
+		return
+	}
+	a.warmCount++ // reserve the slot before the (slow) spawn
+	a.mu.Unlock()
+
+	proc, err := a.startProc(a.lifeCtx, wsPath)
+	if err != nil {
+		a.mu.Lock()
+		a.warmCount--
+		a.mu.Unlock()
+		return
+	}
+
+	a.mu.Lock()
+	if a.shutdown {
+		a.mu.Unlock()
+		a.closeProc(proc)
+		return
+	}
+	w := &acpWarmProc{proc: proc}
+	w.stop = time.AfterFunc(a.idleTimeout(), func() { a.expireWarmProc(wsPath, w) })
+	a.warm[wsPath] = append(a.warm[wsPath], w)
+	a.mu.Unlock()
+}
+
+func (a *ACPRuntime) expireWarmProc(wsPath string, w *acpWarmProc) {
+	a.mu.Lock()
+	q := a.warm[wsPath]
+	for i, x := range q {
+		if x == w {
+			a.warm[wsPath] = append(q[:i], q[i+1:]...)
+			a.warmCount--
+			break
+		}
+	}
+	if len(a.warm[wsPath]) == 0 {
+		delete(a.warm, wsPath)
+	}
+	a.mu.Unlock()
+	a.closeProc(w.proc)
 }
 
 func (a *ACPRuntime) approvalTimeout() time.Duration {
@@ -156,9 +270,13 @@ func acpSystemPromptMeta(initPrompt string) map[string]any {
 }
 
 func (a *ACPRuntime) EnsureSession(ctx context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
-	proc, err := a.spawnProc(ctx, thread.WorkspacePath)
-	if err != nil {
-		return "", err
+	proc := a.takeWarmProc(thread.WorkspacePath)
+	if proc == nil {
+		var err error
+		proc, err = a.spawnProc(ctx, thread.WorkspacePath)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	params := map[string]any{
@@ -198,6 +316,7 @@ func (a *ACPRuntime) EnsureSession(ctx context.Context, agent store.Agent, threa
 	a.sessions[res.SessionID] = sess
 	a.scheduleIdleLocked(sess)
 	a.mu.Unlock()
+	go a.topUpWarm(thread.WorkspacePath)
 
 	return res.SessionID, nil
 }
@@ -226,9 +345,13 @@ func (a *ACPRuntime) ResumeSession(ctx context.Context, sessionID string, agent 
 	a.mu.Unlock()
 
 	// Process was evicted or daemon restarted: spawn a fresh proc and call session/resume.
-	proc, err := a.spawnProc(ctx, thread.WorkspacePath)
-	if err != nil {
-		return "", err
+	proc := a.takeWarmProc(thread.WorkspacePath)
+	if proc == nil {
+		var perr error
+		proc, perr = a.spawnProc(ctx, thread.WorkspacePath)
+		if perr != nil {
+			return "", perr
+		}
 	}
 	params := map[string]any{
 		"sessionId":  sessionID,
@@ -276,6 +399,7 @@ func (a *ACPRuntime) ResumeSession(ctx context.Context, sessionID string, agent 
 	a.sessions[sessionID] = newSess
 	a.scheduleIdleLocked(newSess)
 	a.mu.Unlock()
+	go a.topUpWarm(thread.WorkspacePath)
 	return sessionID, nil
 }
 
@@ -402,9 +526,10 @@ func (a *ACPRuntime) Cancel(sessionID string) error {
 	return nil
 }
 
-// Shutdown closes all running or idle ACP processes cleanly.
+// Shutdown closes all running, idle, and warm ACP processes cleanly.
 func (a *ACPRuntime) Shutdown() {
 	a.mu.Lock()
+	a.shutdown = true
 	var procs []*acpProc
 	for _, s := range a.sessions {
 		if s.idleStop != nil {
@@ -416,7 +541,18 @@ func (a *ACPRuntime) Shutdown() {
 			s.proc = nil
 		}
 	}
+	for _, q := range a.warm {
+		for _, w := range q {
+			if w.stop != nil {
+				w.stop.Stop()
+			}
+			procs = append(procs, w.proc)
+		}
+	}
+	a.warm = make(map[string][]*acpWarmProc)
+	a.warmCount = 0
 	a.mu.Unlock()
+	a.lifeCancel()
 
 	for _, p := range procs {
 		a.closeProc(p)
@@ -486,7 +622,12 @@ func (a *ACPRuntime) spawnProc(ctx context.Context, wsPath string) (*acpProc, er
 	for _, p := range evict {
 		a.closeProc(p)
 	}
+	return a.startProc(ctx, wsPath)
+}
 
+// startProc execs and initializes an ACP process without touching session
+// idle accounting; used both by spawnProc and by warm-process top-up.
+func (a *ACPRuntime) startProc(ctx context.Context, wsPath string) (*acpProc, error) {
 	cmd := exec.Command(a.opts.Command, a.opts.Args...)
 	if wsPath != "" {
 		cmd.Dir = wsPath
