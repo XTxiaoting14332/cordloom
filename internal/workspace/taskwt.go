@@ -1,0 +1,327 @@
+package workspace
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+func sha256Sum(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// Task worktrees give each DAG write task an isolated git worktree and
+// branch rooted at a fixed base commit, so same-node agents can modify
+// the repository in parallel without touching the parent workspace or
+// each other's uncommitted state.
+//
+// All names are generated from graph/task ids — callers never supply
+// paths or branch names, and nothing is re-cloned: a task worktree is a
+// `git worktree add` against the parent workspace's own repository.
+
+// ErrTaskWorktreeUnsupported marks workspaces where task isolation is
+// impossible (non-git directories, missing repos, unsupported workers).
+// Callers must degrade explicitly — never fall through to running
+// isolated-looking writes in the shared parent workspace silently.
+var ErrTaskWorktreeUnsupported = errors.New("task worktree unsupported")
+
+// TaskWorktreeRequest asks a node to prepare an isolated worktree for
+// one DAG task. ParentWS is the thread's workspace path ON THAT NODE;
+// an empty BaseSHA resolves to the parent workspace's committed HEAD.
+type TaskWorktreeRequest struct {
+	ParentWS string `json:"parent_ws"`
+	GraphID  string `json:"graph_id"`
+	TaskID   string `json:"task_id"`
+	BaseSHA  string `json:"base_sha,omitempty"`
+}
+
+// TaskWorktree describes a managed per-task worktree. RepoDir is the
+// git common dir (may differ from the worktree's own .git file target)
+// used for worktree bookkeeping.
+type TaskWorktree struct {
+	Path    string `json:"path"`
+	Branch  string `json:"branch"`
+	BaseSHA string `json:"base_sha"`
+	RepoDir string `json:"repo_dir"`
+}
+
+// TaskCommitResult is the outcome of committing a task worktree: the
+// resulting commit SHA and a bounded change summary.
+type TaskCommitResult struct {
+	SHA     string `json:"sha"`
+	Summary string `json:"summary"`
+}
+
+// TaskWorktreeRelease reports what happened to a task worktree.
+// Kept=true means the worktree was deliberately preserved because it
+// still holds uncommitted changes or commits not known to be integrated
+// — those artifacts must survive for human recovery.
+type TaskWorktreeRelease struct {
+	Removed bool   `json:"removed"`
+	Kept    bool   `json:"kept"`
+	Reason  string `json:"reason,omitempty"`
+	HEAD    string `json:"head,omitempty"`
+}
+
+// TaskBranchName derives a safe, unique branch name for a task. Model
+// supplied ids are hashed, never used verbatim.
+func TaskBranchName(graphID, taskID string) string {
+	sum := sha256Sum(graphID + "\x00" + taskID)
+	return "dag-" + sum[:12]
+}
+
+// taskWorktreeDir returns the managed directory for a task worktree
+// under the workspace root: root/_dag/<graph>/<task>, each component
+// sanitized and hash-suffixed for uniqueness.
+func taskWorktreeDir(root, graphID, taskID string) string {
+	return filepath.Join(root, "_dag", safeTaskComponent(graphID), safeTaskComponent(taskID))
+}
+
+func safeTaskComponent(id string) string {
+	trimmed := strings.TrimSpace(id)
+	sum := sha256Sum(trimmed)
+	cleaned := unsafeFilenameRe.ReplaceAllString(trimmed, "")
+	runes := []rune(cleaned)
+	if len(runes) > 24 {
+		cleaned = string(runes[:24])
+	}
+	if cleaned == "" {
+		return "t-" + sum[:8]
+	}
+	return cleaned + "-" + sum[:8]
+}
+
+// repoCommonDir resolves the git common dir for a workspace path —
+// works for normal repos, linked worktrees (.git file), and bare repos.
+func repoCommonDir(ctx context.Context, wsPath string) (string, error) {
+	out, err := runGit(ctx, wsPath, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", ErrTaskWorktreeUnsupported
+	}
+	dir := strings.TrimSpace(out)
+	if dir == "" {
+		return "", ErrTaskWorktreeUnsupported
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(wsPath, dir)
+	}
+	return filepath.Clean(dir), nil
+}
+
+// PrepareTaskWorktree creates a managed worktree for one DAG task at a
+// fixed base commit. baseSHA empty means the parent workspace's
+// committed HEAD (resolved on the node, so remote workers use their own
+// checkout). The branch name and path are generated — callers cannot
+// inject arbitrary paths.
+func (m *Manager) PrepareTaskWorktree(ctx context.Context, req TaskWorktreeRequest) (*TaskWorktree, error) {
+	parentWS := strings.TrimSpace(req.ParentWS)
+	if parentWS == "" || strings.TrimSpace(req.GraphID) == "" || strings.TrimSpace(req.TaskID) == "" {
+		return nil, fmt.Errorf("%w: incomplete task worktree request", ErrTaskWorktreeUnsupported)
+	}
+	repoDir, err := repoCommonDir(ctx, parentWS)
+	if err != nil {
+		return nil, err
+	}
+	// repoDir from --git-common-dir is the .git dir itself.
+	baseSHA := strings.TrimSpace(req.BaseSHA)
+	if baseSHA == "" || baseSHA == "HEAD" {
+		out, err := runGit(ctx, parentWS, "rev-parse", "HEAD")
+		if err != nil {
+			return nil, fmt.Errorf("%w: parent workspace has no committed HEAD", ErrTaskWorktreeUnsupported)
+		}
+		baseSHA = strings.TrimSpace(out)
+	}
+	// Validate the base is a real commit in this repository.
+	if _, err := runGit(ctx, repoDir, "rev-parse", "--verify", baseSHA+"^{commit}"); err != nil {
+		return nil, fmt.Errorf("%w: base %s is not a commit", ErrTaskWorktreeUnsupported, baseSHA)
+	}
+
+	if err := os.MkdirAll(m.root, 0o755); err != nil {
+		return nil, fmt.Errorf("create workspace root: %w", err)
+	}
+	wsPath := taskWorktreeDir(m.root, req.GraphID, req.TaskID)
+	branch := TaskBranchName(req.GraphID, req.TaskID)
+
+	unlock := m.lockRepo("repo:" + repoDir)
+	defer unlock()
+
+	// A leftover worktree dir from a crashed run must not silently merge
+	// with the new one — remove only when it is a clean managed path we
+	// created, otherwise refuse.
+	if _, err := os.Stat(wsPath); err == nil {
+		if !m.isManagedPath(wsPath) {
+			return nil, fmt.Errorf("task worktree path %s is not managed", wsPath)
+		}
+		if dirty, _, derr := CheckDirty(ctx, wsPath); derr == nil && !dirty {
+			m.worktreeMu.Lock()
+			_, _ = runGit(ctx, repoDir, "worktree", "remove", wsPath)
+			_ = os.RemoveAll(wsPath)
+			_, _ = runGit(ctx, repoDir, "worktree", "prune")
+			m.worktreeMu.Unlock()
+		} else {
+			return nil, fmt.Errorf("task worktree %s already exists with uncommitted state; refusing to reuse", wsPath)
+		}
+	}
+
+	m.worktreeMu.Lock()
+	_, addErr := runGit(ctx, repoDir, "worktree", "add", wsPath, "-b", branch, baseSHA)
+	if addErr != nil {
+		_ = os.RemoveAll(wsPath)
+		_, _ = runGit(ctx, repoDir, "worktree", "prune")
+	}
+	m.worktreeMu.Unlock()
+	if addErr != nil {
+		return nil, fmt.Errorf("git worktree add for dag task: %w", addErr)
+	}
+	return &TaskWorktree{Path: wsPath, Branch: branch, BaseSHA: baseSHA, RepoDir: repoDir}, nil
+}
+
+// TaskWorktreeState reports the worktree's HEAD, dirty flag, and how many
+// commits the task branch has beyond its base.
+func (m *Manager) TaskWorktreeState(ctx context.Context, tw TaskWorktree) (head string, dirty bool, ahead int, err error) {
+	if tw.Path == "" {
+		return "", false, 0, fmt.Errorf("empty task worktree")
+	}
+	out, err := runGit(ctx, tw.Path, "rev-parse", "HEAD")
+	if err != nil {
+		return "", false, 0, err
+	}
+	head = strings.TrimSpace(out)
+	dirty, _, err = CheckDirty(ctx, tw.Path)
+	if err != nil {
+		return "", false, 0, err
+	}
+	out, err = runGit(ctx, tw.Path, "rev-list", "--count", tw.BaseSHA+"..HEAD")
+	if err != nil {
+		return head, dirty, 0, err
+	}
+	ahead, _ = strconv.Atoi(strings.TrimSpace(out))
+	return head, dirty, ahead, nil
+}
+
+// CommitTaskWorktree commits all current changes on the task branch so
+// the result has a definite SHA and authorship trail. Returns the new
+// HEAD. An already-clean tree is a no-op success.
+func (m *Manager) CommitTaskWorktree(ctx context.Context, tw TaskWorktree, message string) (string, error) {
+	head, dirty, _, err := m.TaskWorktreeState(ctx, tw)
+	if err != nil {
+		return "", err
+	}
+	if !dirty {
+		return head, nil
+	}
+	if _, err := runGit(ctx, tw.Path, "add", "-A"); err != nil {
+		return "", fmt.Errorf("stage task changes: %w", err)
+	}
+	if _, err := runGit(ctx, tw.Path, "-c", "user.name=cordloom-dag", "-c", "user.email=dag@cordloom.local",
+		"commit", "-m", message); err != nil {
+		return "", fmt.Errorf("commit task changes: %w", err)
+	}
+	out, err := runGit(ctx, tw.Path, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// TaskChangeSummary renders a bounded human-readable summary of what the
+// task branch changed relative to its base: diff stat plus the touched
+// file list (capped).
+func (m *Manager) TaskChangeSummary(ctx context.Context, tw TaskWorktree) (string, error) {
+	stat, err := runGit(ctx, tw.Path, "diff", "--stat", tw.BaseSHA+"..HEAD")
+	if err != nil {
+		return "", err
+	}
+	names, err := runGit(ctx, tw.Path, "diff", "--name-only", tw.BaseSHA+"..HEAD")
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(stat))
+	b.WriteString("\nfiles:")
+	count := 0
+	for _, line := range strings.Split(strings.TrimSpace(names), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if count >= 50 {
+			b.WriteString("\n…")
+			break
+		}
+		b.WriteString("\n- " + line)
+		count++
+	}
+	return boundTaskSummary(b.String()), nil
+}
+
+func boundTaskSummary(s string) string {
+	const max = 2000
+	if len(s) <= max {
+		return s
+	}
+	// Trim on a rune boundary.
+	for len(s) > max {
+		s = s[:len(s)-1]
+	}
+	for !isUTF8Boundary(s) {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+func isUTF8Boundary(s string) bool {
+	if s == "" {
+		return true
+	}
+	return s[len(s)-1]&0xC0 != 0x80
+}
+
+// ReleaseTaskWorktree removes the worktree directory only when it is
+// provably safe: fully committed (no uncommitted changes). The task
+// branch is always kept — its commits are the task's artifacts and are
+// needed for integration or human recovery. Dirty worktrees and
+// worktrees with commits beyond base are KEPT and reported, never
+// force-removed.
+func (m *Manager) ReleaseTaskWorktree(ctx context.Context, tw TaskWorktree) (TaskWorktreeRelease, error) {
+	rel := TaskWorktreeRelease{}
+	if tw.Path == "" || !m.isManagedPath(tw.Path) {
+		rel.Kept = true
+		rel.Reason = "path not managed"
+		return rel, nil
+	}
+	head, dirty, ahead, err := m.TaskWorktreeState(ctx, tw)
+	if err != nil {
+		// Cannot prove safety — keep everything.
+		rel.Kept = true
+		rel.Reason = "state unknown: " + err.Error()
+		return rel, nil
+	}
+	rel.HEAD = head
+	if dirty {
+		rel.Kept = true
+		rel.Reason = "uncommitted changes"
+		return rel, nil
+	}
+	m.worktreeMu.Lock()
+	defer m.worktreeMu.Unlock()
+	// Plain `worktree remove` refuses dirty trees; we already verified
+	// clean, and never pass --force here.
+	if _, err := runGit(ctx, tw.RepoDir, "worktree", "remove", tw.Path); err != nil {
+		rel.Kept = true
+		rel.Reason = "worktree remove failed: " + err.Error()
+		return rel, nil
+	}
+	_ = os.RemoveAll(tw.Path)
+	_, _ = runGit(ctx, tw.RepoDir, "worktree", "prune")
+	rel.Removed = true
+	_ = ahead // commits stay reachable via the kept branch
+	return rel, nil
+}

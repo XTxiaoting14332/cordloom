@@ -259,7 +259,35 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		return // graph/task moved on (e.g. bulk cancel)
 	}
 
-	result, runErr := e.executeTask(t, runID)
+	// Write tasks get a managed git worktree on the task's node when the
+	// workspace supports it; anything else (non-git dir, old worker,
+	// prepare failure) degrades to the shared parent workspace under the
+	// wsMu write exclusion — the same isolation level P2-1 provided.
+	var tw *workspace.TaskWorktree
+	wsOverride := ""
+	if t.Access == "write" {
+		if w, err := e.prepareTaskWorktree(t); err == nil {
+			tw = w
+			wsOverride = w.Path
+		} else {
+			e.sched.logger.Warn("dag task worktree unavailable; using shared workspace",
+				"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
+				"err", logging.Redact(err.Error()))
+		}
+	}
+
+	result, runErr := e.executeTask(t, runID, wsOverride)
+
+	// Persist the task artifact: commit whatever the turn produced on
+	// its branch (successful turns only — a failed/cancelled turn may
+	// hold partial work that must NOT be committed as a result), record
+	// SHA + change summary, then release the worktree. Release keeps
+	// dirty/uncommitted trees for human recovery; the branch always
+	// survives.
+	if tw != nil {
+		e.finishTaskWorktree(t, tw, runErr == nil)
+	}
+
 	switch {
 	case runErr != nil && isOutcomeUnknown(runErr) && e.ctx.Err() == nil:
 		// The remote side may have executed the turn but the result was
@@ -278,6 +306,87 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			errMsg = runErr.Error()
 		}
 		e.finishTask(t, status, result, errMsg)
+	}
+}
+
+// prepareTaskWorktree resolves the thread workspace's committed HEAD as
+// the fixed base and asks the task's node for a managed worktree.
+func (e *dagEngine) prepareTaskWorktree(t store.DagTask) (*workspace.TaskWorktree, error) {
+	s := e.sched
+	ctx := e.ctx
+	th, err := s.store.GetThread(ctx, e.threadID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(th.WorkspacePath) == "" {
+		return nil, workspace.ErrTaskWorktreeUnsupported
+	}
+	exec, err := s.nodeExecutorFor(e.nodeID)
+	if err != nil {
+		return nil, err
+	}
+	tw, err := exec.PrepareTaskWorktree(ctx, workspace.TaskWorktreeRequest{
+		ParentWS: th.WorkspacePath,
+		GraphID:  e.graphID,
+		TaskID:   t.ID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := s.store.SetDagTaskWorkspace(context.Background(), e.graphID, t.ID,
+		tw.BaseSHA, tw.Branch, tw.Path); err != nil {
+		// Persist failure must not leak the worktree.
+		_, _ = exec.ReleaseTaskWorktree(context.Background(), tw)
+		return nil, fmt.Errorf("record task workspace: %w", err)
+	}
+	return &tw, nil
+}
+
+// finishTaskWorktree commits a successful task's changes on its branch,
+// records the artifact fields, and releases the worktree. Every step
+// degrades to "kept for humans" rather than dropping work.
+func (e *dagEngine) finishTaskWorktree(t store.DagTask, tw *workspace.TaskWorktree, succeeded bool) {
+	s := e.sched
+	ctx := context.Background()
+	exec, err := s.nodeExecutorFor(e.nodeID)
+	if err != nil {
+		return
+	}
+	integration := "none"
+	if succeeded {
+		commit, err := exec.CommitTaskWorktree(ctx, *tw,
+			fmt.Sprintf("dag task %s (%s)", t.ID, t.AgentName))
+		if err != nil {
+			s.logger.Warn("dag task commit failed; worktree kept",
+				"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
+				"err", logging.Redact(err.Error()))
+			integration = "commit_failed"
+		} else {
+			integration = "pending"
+			if err := s.store.SetDagTaskArtifacts(ctx, e.graphID, t.ID,
+				commit.SHA, commit.Summary, integration); err != nil {
+				s.logger.Warn("dag task artifact record failed",
+					"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
+					"err", logging.Redact(err.Error()))
+			}
+		}
+	} else {
+		// Failed/cancelled turns may hold partial work — record that the
+		// workspace was preserved untouched for recovery.
+		integration = "preserved"
+		_ = s.store.SetDagTaskArtifacts(ctx, e.graphID, t.ID, "", "", integration)
+	}
+	rel, err := exec.ReleaseTaskWorktree(ctx, *tw)
+	if err != nil {
+		s.logger.Warn("dag task worktree release failed",
+			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
+			"err", logging.Redact(err.Error()))
+		return
+	}
+	if rel.Kept {
+		s.logger.Info("dag task worktree kept for recovery",
+			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
+			"reason", rel.Reason, "path", tw.Path)
 	}
 }
 
@@ -316,7 +425,7 @@ func (e *dagEngine) finishTask(t store.DagTask, status, result, errMsg string) {
 // engine is cancelled (stop/reset/shutdown/outcome_unknown) in-flight
 // tasks must still record run/task terminal state, exactly like the
 // serial path's post-turn writes.
-func (e *dagEngine) executeTask(t store.DagTask, runID string) (string, error) {
+func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride string) (string, error) {
 	s := e.sched
 	ctx := e.ctx
 	sctx := context.Background()
@@ -384,6 +493,9 @@ func (e *dagEngine) executeTask(t store.DagTask, runID string) (string, error) {
 	scope := dagSessionScope(e.threadID, e.graphID, t.ID)
 	rtThread := th
 	rtThread.ID = scope
+	if wsOverride != "" {
+		rtThread.WorkspacePath = wsOverride
+	}
 	sess, sessErr := s.store.GetSession(sctx, agent.ID, scope)
 	var runtimeSID string
 	needEnsure := true
@@ -665,6 +777,20 @@ func boundRunes(s string, n int) string {
 		return s
 	}
 	return string(r[:n])
+}
+
+// nodeExecutorFor resolves the Executor for a node — the same lookup
+// the serial path performs for workspace operations. Without a node
+// manager (tests/local-only setups) it wraps the hub workspace manager
+// as a LocalNode.
+func (s *Scheduler) nodeExecutorFor(nodeID string) (node.Executor, error) {
+	if nm := s.getNodeMgr(); nm != nil {
+		return nm.Get(nodeID)
+	}
+	if wm := s.getWSMgr(); wm != nil {
+		return node.NewLocalNode(wm, s.runtimes), nil
+	}
+	return nil, fmt.Errorf("no workspace executor for node %s", nodeID)
 }
 
 // runtimeForNode resolves a runtime by name on the thread's execution

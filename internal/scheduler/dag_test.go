@@ -3,6 +3,9 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -900,4 +903,90 @@ func TestDagTaskPromptInheritsThreadContext(t *testing.T) {
 			t.Fatalf("task prompt missing %q:\n%s", want, p)
 		}
 	}
+}
+
+// TestDagEngineWriteTaskWorktree verifies a write task runs inside a
+// managed git worktree: the task row records base SHA/branch/path, the
+// turn's file change is committed on the generated branch, artifacts
+// are persisted, and the clean worktree is released while the branch
+// survives for integration.
+func TestDagEngineWriteTaskWorktree(t *testing.T) {
+	ctx := context.Background()
+	// Real git repo as the thread workspace.
+	repo := t.TempDir()
+	git := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-b", "main")
+	git("config", "user.email", "test@test")
+	git("config", "user.name", "test")
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-A")
+	git("commit", "-m", "init")
+	baseSHA := git("rev-parse", "HEAD")
+
+	handler := func(_ context.Context, agent store.Agent, th store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		// The runtime-facing thread carries the TASK worktree path.
+		if err := os.WriteFile(filepath.Join(th.WorkspacePath, "task-"+agent.ID+".txt"), []byte("work\n"), 0o644); err != nil {
+			return "", err
+		}
+		return "wrote file\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: "th-git", ChannelID: "ch-1", Title: "git", WorkspacePath: repo, WorkspaceType: "dir",
+		Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedDagGraph(t, st, "th-git", "g-wt", "executor",
+		dagTask("w1", "executor", "执行者", "write", "写一个文件"),
+	)
+	sched.launchTaskGraph(ctx, "th-git", "g-wt")
+	g := waitDagTerminal(t, st, "g-wt")
+	if g.Status != "done" {
+		t.Fatalf("graph = %q summary=%q", g.Status, g.Summary)
+	}
+
+	task := graphTasks(t, st, "g-wt")["w1"]
+	if task.Status != "succeeded" {
+		t.Fatalf("task = %s err=%s", task.Status, task.Error)
+	}
+	if task.BaseSHA != baseSHA {
+		t.Fatalf("base_sha = %q, want %q", task.BaseSHA, baseSHA)
+	}
+	if !strings.HasPrefix(task.TaskBranch, "dag-") || task.WorkspacePath == "" {
+		t.Fatalf("missing branch/path: %+v", task)
+	}
+	if task.ResultSHA == "" || task.ResultSHA == baseSHA {
+		t.Fatalf("result_sha = %q", task.ResultSHA)
+	}
+	if task.IntegrationStatus != "pending" {
+		t.Fatalf("integration_status = %q", task.IntegrationStatus)
+	}
+	// Branch exists in the repo with the task commit.
+	if out := git("rev-parse", "--verify", task.TaskBranch); out != task.ResultSHA {
+		t.Fatalf("branch %s = %q, want %q", task.TaskBranch, out, task.ResultSHA)
+	}
+	if out := git("show", task.TaskBranch+":task-executor.txt"); strings.TrimSpace(out) != "work" {
+		t.Fatalf("branch content = %q", out)
+	}
+	// Clean committed worktree was released.
+	if _, err := os.Stat(task.WorkspacePath); !os.IsNotExist(err) {
+		t.Fatalf("worktree not released: %v", err)
+	}
+	// Parent HEAD untouched.
+	if head := git("rev-parse", "HEAD"); head != baseSHA {
+		t.Fatalf("parent HEAD moved to %q", head)
+	}
+	waitIdle(t, sched, "th-git")
 }

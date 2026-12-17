@@ -333,19 +333,26 @@ type TaskGraph struct {
 // task ids within the same graph; Status/RunID/Error track execution.
 // Status values mirror dag.Status.
 type DagTask struct {
-	GraphID    string `json:"graph_id"`
-	ID         string `json:"id"`
-	ThreadID   string `json:"thread_id"`
-	Goal       string `json:"goal"`
-	AgentID    string `json:"agent_id"`
-	AgentName  string `json:"agent_name"`
-	Access     string `json:"access"` // "read"|"write"
-	Deps       string `json:"deps"`   // JSON array
-	Status     string `json:"status"`
-	Result     string `json:"result"`
-	RunID      string `json:"run_id"`
-	Error      string `json:"error"`
-	CreatedAt  int64  `json:"created_at"`
-	StartedAt  int64  `json:"started_at"`
-	FinishedAt int64  `json:"finished_at"`
+	GraphID   string `json:"graph_id"`
+	ID        string `json:"id"`
+	ThreadID  string `json:"thread_id"`
+	Goal      string `json:"goal"`
+	AgentID   string `json:"agent_id"`
+	AgentName string `json:"agent_name"`
+	Access    string `json:"access"` // "read"|"write"
+	Deps      string `json:"deps"`   // JSON array
+	Status    string `json:"status"`
+	Result    string `json:"result"`
+	RunID     string `json:"run_id"`
+	Error     string `json:"error"`
+	// Worktree/artifact fields populated by P2-2 isolated writes.
+	BaseSHA           string `json:"base_sha"`
+	TaskBranch        string `json:"task_branch"`
+	WorkspacePath     string `json:"workspace_path"`
+	ResultSHA         string `json:"result_sha"`
+	ChangeSummary     string `json:"change_summary"`
+	IntegrationStatus string `json:"integration_status"`
+	CreatedAt         int64  `json:"created_at"`
+	StartedAt         int64  `json:"started_at"`
+	FinishedAt        int64  `json:"finished_at"`
 }

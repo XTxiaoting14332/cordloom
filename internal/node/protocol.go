@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"cordloom/internal/store"
+	"cordloom/internal/workspace"
 )
 
 const (
@@ -28,6 +29,9 @@ const (
 	methodWorkspaceVersion    = "workspace.version"
 	methodWorkspaceExec       = "workspace.exec"
 	methodWorkspaceExecCancel = "workspace.exec_cancel"
+	methodWorkspaceTaskPrep   = "workspace.task_prepare"
+	methodWorkspaceTaskCommit = "workspace.task_commit"
+	methodWorkspaceTaskRel    = "workspace.task_release"
 
 	methodRuntimeEnsureSession = "runtime.ensure_session"
 	methodRuntimeResumeSession = "runtime.resume_session"
@@ -79,6 +83,11 @@ type pushReq struct {
 type cleanupReq struct {
 	WSPath string `json:"ws_path"`
 	WSType string `json:"ws_type"`
+}
+
+type taskCommitReq struct {
+	TW      workspace.TaskWorktree `json:"tw"`
+	Message string                 `json:"message"`
 }
 
 type writeInboxReq struct {

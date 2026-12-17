@@ -72,6 +72,9 @@ type Executor interface {
 	CollectDiffSummary(ctx context.Context, wsPath, baseRef string) (workspace.DiffSummary, error)
 	PushBranch(ctx context.Context, wsPath, branchName string) error
 	CleanupWorkspace(ctx context.Context, wsPath, wsType string) error
+	PrepareTaskWorktree(ctx context.Context, req workspace.TaskWorktreeRequest) (workspace.TaskWorktree, error)
+	CommitTaskWorktree(ctx context.Context, tw workspace.TaskWorktree, message string) (workspace.TaskCommitResult, error)
+	ReleaseTaskWorktree(ctx context.Context, tw workspace.TaskWorktree) (workspace.TaskWorktreeRelease, error)
 	WriteInboxFile(ctx context.Context, wsPath, msgID, filename string, data []byte) (string, error)
 	WorkspaceVersion(ctx context.Context, wsPath string) (string, error)
 	RunCommand(ctx context.Context, wsPath, command string, timeoutSec int) (workspace.CommandResult, error)
@@ -185,6 +188,39 @@ func (l *LocalNode) CleanupWorkspace(ctx context.Context, wsPath, wsType string)
 		return nil
 	}
 	return l.wsMgr.Cleanup(ctx, wsPath, wsType)
+}
+
+func (l *LocalNode) PrepareTaskWorktree(ctx context.Context, req workspace.TaskWorktreeRequest) (workspace.TaskWorktree, error) {
+	if l.wsMgr == nil {
+		return workspace.TaskWorktree{}, errors.New("workspace manager not configured")
+	}
+	tw, err := l.wsMgr.PrepareTaskWorktree(ctx, req)
+	if err != nil {
+		return workspace.TaskWorktree{}, err
+	}
+	return *tw, nil
+}
+
+func (l *LocalNode) CommitTaskWorktree(ctx context.Context, tw workspace.TaskWorktree, message string) (workspace.TaskCommitResult, error) {
+	if l.wsMgr == nil {
+		return workspace.TaskCommitResult{}, errors.New("workspace manager not configured")
+	}
+	sha, err := l.wsMgr.CommitTaskWorktree(ctx, tw, message)
+	if err != nil {
+		return workspace.TaskCommitResult{}, err
+	}
+	summary, err := l.wsMgr.TaskChangeSummary(ctx, tw)
+	if err != nil {
+		return workspace.TaskCommitResult{SHA: sha}, err
+	}
+	return workspace.TaskCommitResult{SHA: sha, Summary: summary}, nil
+}
+
+func (l *LocalNode) ReleaseTaskWorktree(ctx context.Context, tw workspace.TaskWorktree) (workspace.TaskWorktreeRelease, error) {
+	if l.wsMgr == nil {
+		return workspace.TaskWorktreeRelease{}, errors.New("workspace manager not configured")
+	}
+	return l.wsMgr.ReleaseTaskWorktree(ctx, tw)
 }
 
 func (l *LocalNode) WriteInboxFile(_ context.Context, wsPath, msgID, filename string, data []byte) (string, error) {

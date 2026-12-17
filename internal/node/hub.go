@@ -672,6 +672,27 @@ func (rn *RemoteNode) CleanupWorkspace(ctx context.Context, wsPath, wsType strin
 	return rn.call(ctx, methodWorkspaceCleanup, cleanupReq{WSPath: wsPath, WSType: wsType}, nil)
 }
 
+func (rn *RemoteNode) PrepareTaskWorktree(ctx context.Context, req workspace.TaskWorktreeRequest) (workspace.TaskWorktree, error) {
+	var out workspace.TaskWorktree
+	// Older workers do not implement workspace.task_prepare; the call
+	// fails with an unknown-method error which callers treat as
+	// "unsupported" and degrade explicitly.
+	err := rn.call(ctx, methodWorkspaceTaskPrep, req, &out)
+	return out, err
+}
+
+func (rn *RemoteNode) CommitTaskWorktree(ctx context.Context, tw workspace.TaskWorktree, message string) (workspace.TaskCommitResult, error) {
+	var out workspace.TaskCommitResult
+	err := rn.call(ctx, methodWorkspaceTaskCommit, taskCommitReq{TW: tw, Message: message}, &out)
+	return out, err
+}
+
+func (rn *RemoteNode) ReleaseTaskWorktree(ctx context.Context, tw workspace.TaskWorktree) (workspace.TaskWorktreeRelease, error) {
+	var out workspace.TaskWorktreeRelease
+	err := rn.call(ctx, methodWorkspaceTaskRel, tw, &out)
+	return out, err
+}
+
 func (rn *RemoteNode) DiscoverModels(ctx context.Context, rtID string, refresh bool) (runtime.ModelListResult, error) {
 	var out runtime.ModelListResult
 	err := rn.call(ctx, methodRuntimeModels, runtimeModelsReq{Runtime: rtID, Refresh: refresh}, &out)

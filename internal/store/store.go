@@ -128,6 +128,12 @@ CREATE TABLE IF NOT EXISTS dag_tasks (
     result      TEXT NOT NULL DEFAULT '',
     run_id      TEXT NOT NULL DEFAULT '',
     error       TEXT NOT NULL DEFAULT '',
+    base_sha        TEXT NOT NULL DEFAULT '',
+    task_branch     TEXT NOT NULL DEFAULT '',
+    workspace_path  TEXT NOT NULL DEFAULT '',
+    result_sha      TEXT NOT NULL DEFAULT '',
+    change_summary  TEXT NOT NULL DEFAULT '',
+    integration_status TEXT NOT NULL DEFAULT '',
     created_at  INTEGER NOT NULL,
     started_at  INTEGER NOT NULL DEFAULT 0,
     finished_at INTEGER NOT NULL DEFAULT 0,
@@ -2270,6 +2276,12 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"sessions", "mem_hash", "ALTER TABLE sessions ADD COLUMN mem_hash TEXT NOT NULL DEFAULT ''"},
 		{"sessions", "batch_stable", "ALTER TABLE sessions ADD COLUMN batch_stable TEXT NOT NULL DEFAULT ''"},
 		{"sessions", "batch_prog", "ALTER TABLE sessions ADD COLUMN batch_prog TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "base_sha", "ALTER TABLE dag_tasks ADD COLUMN base_sha TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "task_branch", "ALTER TABLE dag_tasks ADD COLUMN task_branch TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "workspace_path", "ALTER TABLE dag_tasks ADD COLUMN workspace_path TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "result_sha", "ALTER TABLE dag_tasks ADD COLUMN result_sha TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "change_summary", "ALTER TABLE dag_tasks ADD COLUMN change_summary TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "integration_status", "ALTER TABLE dag_tasks ADD COLUMN integration_status TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))

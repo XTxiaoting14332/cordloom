@@ -22,13 +22,16 @@ func scanTaskGraph(row rowScanner) (TaskGraph, error) {
 }
 
 const dagTaskCols = `graph_id, id, thread_id, goal, agent_id, agent_name, access, deps,
-	status, result, run_id, error, created_at, started_at, finished_at`
+	status, result, run_id, error, base_sha, task_branch, workspace_path,
+	result_sha, change_summary, integration_status, created_at, started_at, finished_at`
 
 func scanDagTask(row rowScanner) (DagTask, error) {
 	var t DagTask
 	err := row.Scan(&t.GraphID, &t.ID, &t.ThreadID, &t.Goal, &t.AgentID,
 		&t.AgentName, &t.Access, &t.Deps, &t.Status, &t.Result, &t.RunID,
-		&t.Error, &t.CreatedAt, &t.StartedAt, &t.FinishedAt)
+		&t.Error, &t.BaseSHA, &t.TaskBranch, &t.WorkspacePath, &t.ResultSHA,
+		&t.ChangeSummary, &t.IntegrationStatus,
+		&t.CreatedAt, &t.StartedAt, &t.FinishedAt)
 	return t, err
 }
 
@@ -281,6 +284,41 @@ func (s *Store) FinishDagTask(ctx context.Context, graphID, taskID, status, resu
 		}
 		return nil
 	})
+}
+
+// SetDagTaskWorkspace records the managed worktree coordinates of a
+// running task: fixed base SHA, generated branch, and workspace path.
+// Guarded on 'running' so it can only annotate a live task.
+func (s *Store) SetDagTaskWorkspace(ctx context.Context, graphID, taskID, baseSHA, branch, wsPath string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE dag_tasks SET base_sha = ?, task_branch = ?, workspace_path = ?
+		WHERE graph_id = ? AND id = ? AND status = 'running'
+	`, baseSHA, branch, wsPath, graphID, taskID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// SetDagTaskArtifacts records the task's produced commit SHA, a bounded
+// change summary, and its integration status (e.g. "pending",
+// "integrated", "conflict", "skipped"). Allowed from running or
+// succeeded so post-finish integration can annotate the row.
+func (s *Store) SetDagTaskArtifacts(ctx context.Context, graphID, taskID, resultSHA, changeSummary, integrationStatus string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE dag_tasks SET result_sha = ?, change_summary = ?, integration_status = ?
+		WHERE graph_id = ? AND id = ? AND status IN ('running','succeeded')
+	`, resultSHA, changeSummary, integrationStatus, graphID, taskID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrConflict
+	}
+	return nil
 }
 
 // SkipDagTasks marks pending tasks skipped (dependency branch blocked).

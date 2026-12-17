@@ -634,6 +634,50 @@ func (wc *workerConn) handleReq(env Envelope) {
 		}
 		replyOK(versionResp{Version: version})
 
+	case methodWorkspaceTaskPrep:
+		var req workspace.TaskWorktreeRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		tw, err := w.wsMgr.PrepareTaskWorktree(ctx, req)
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(*tw)
+
+	case methodWorkspaceTaskCommit:
+		var req taskCommitReq
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		sha, err := w.wsMgr.CommitTaskWorktree(ctx, req.TW, req.Message)
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		summary, err := w.wsMgr.TaskChangeSummary(ctx, req.TW)
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(workspace.TaskCommitResult{SHA: sha, Summary: summary})
+
+	case methodWorkspaceTaskRel:
+		var tw workspace.TaskWorktree
+		if err := json.Unmarshal(env.Payload, &tw); err != nil {
+			replyErr(err)
+			return
+		}
+		rel, err := w.wsMgr.ReleaseTaskWorktree(ctx, tw)
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(rel)
+
 	case methodWorkspaceExec:
 		var req execReq
 		if err := json.Unmarshal(env.Payload, &req); err != nil {
