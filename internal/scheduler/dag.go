@@ -15,6 +15,7 @@ import (
 	"cordloom/internal/prompt"
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
+	"cordloom/internal/workspace"
 )
 
 // P2-1 DAG execution engine. A validated task graph runs under a single
@@ -35,6 +36,15 @@ const (
 	// dagEnginePoll is the safety-net wake interval if a completion signal
 	// is ever missed; normal progress is event-driven.
 	dagEnginePoll = 30 * time.Second
+	// dagDepResultsRunes bounds the aggregate dependency-results block a
+	// single task prompt may carry, so 16 large predecessors cannot flood
+	// one task's input.
+	dagDepResultsRunes = 12000
+	// dagTaskMemoryRunes bounds the channel-memory excerpt injected into
+	// each task prompt.
+	dagTaskMemoryRunes = 3000
+	// dagTaskHumanRunes bounds the latest human instruction excerpt.
+	dagTaskHumanRunes = 1500
 )
 
 // dagSessionScope returns the synthetic thread scope that isolates a DAG
@@ -250,13 +260,42 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	}
 
 	result, runErr := e.executeTask(t, runID)
-	status := "succeeded"
-	errMsg := ""
-	if runErr != nil {
-		status = "failed"
-		errMsg = runErr.Error()
+	switch {
+	case runErr != nil && isOutcomeUnknown(runErr) && e.ctx.Err() == nil:
+		// The remote side may have executed the turn but the result was
+		// never observed. Like the serial path this must freeze the
+		// thread for human verification — never auto-continue or replay
+		// the graph as a normal failure.
+		e.finishTask(t, "failed", "", "outcome_unknown: "+runErr.Error())
+		e.handleDagOutcomeUnknown(runErr)
+	case runErr != nil && e.ctx.Err() != nil:
+		e.finishTask(t, "cancelled", result, runErr.Error())
+	default:
+		status := "succeeded"
+		errMsg := ""
+		if runErr != nil {
+			status = "failed"
+			errMsg = runErr.Error()
+		}
+		e.finishTask(t, status, result, errMsg)
 	}
-	e.finishTask(t, status, result, errMsg)
+}
+
+// handleDagOutcomeUnknown freezes the parent thread exactly like the
+// serial outcome_unknown path, then stops the engine: remaining tasks
+// are cancelled by cancelGraph's bulk update and the graph never
+// aggregates into a coordinator turn, so nothing auto-continues while
+// the remote result is unverified.
+func (e *dagEngine) handleDagOutcomeUnknown(runErr error) {
+	s := e.sched
+	ctx := context.Background()
+	_ = s.store.UpdateThreadStatus(ctx, e.threadID, "outcome_unknown")
+	if th, err := s.store.GetThread(ctx, e.threadID); err == nil {
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 任务图执行期间执行节点断线，任务结果未知（`outcome_unknown`），已暂停自动调度。请核实远端状态后发送 `!confirm`（标记已生效并继续）或 `!reset` 后重新派发；也可在 WebUI 处理。错误：%v", runErr))
+		}
+	}
+	e.cancel()
 }
 
 func (e *dagEngine) finishTask(t store.DagTask, status, result, errMsg string) {
@@ -272,19 +311,25 @@ func (e *dagEngine) finishTask(t store.DagTask, status, result, errMsg string) {
 // executeTask runs the single runtime turn for a task and returns the
 // result text. It never touches the parent thread's session, message
 // cursor, or chain state.
+//
+// Store bookkeeping deliberately uses a detached context: once the
+// engine is cancelled (stop/reset/shutdown/outcome_unknown) in-flight
+// tasks must still record run/task terminal state, exactly like the
+// serial path's post-turn writes.
 func (e *dagEngine) executeTask(t store.DagTask, runID string) (string, error) {
 	s := e.sched
 	ctx := e.ctx
+	sctx := context.Background()
 
-	th, err := s.store.GetThread(ctx, e.threadID)
+	th, err := s.store.GetThread(sctx, e.threadID)
 	if err != nil {
 		return "", err
 	}
-	ch, err := s.store.GetChannel(ctx, th.ChannelID)
+	ch, err := s.store.GetChannel(sctx, th.ChannelID)
 	if err != nil {
 		return "", err
 	}
-	agent, err := s.store.GetAgent(ctx, t.AgentID)
+	agent, err := s.store.GetAgent(sctx, t.AgentID)
 	if err != nil {
 		return "", fmt.Errorf("agent %s: %w", t.AgentID, err)
 	}
@@ -292,21 +337,27 @@ func (e *dagEngine) executeTask(t store.DagTask, runID string) (string, error) {
 		return "", fmt.Errorf("agent %s is disabled", agent.Name)
 	}
 
-	// Turn budget: each task turn counts as one turn against the thread
-	// budget, checked fresh so concurrent tasks cannot overshoot silently.
-	budget := s.effectiveTurnBudget(ctx, th, ch)
-	if budget > 0 {
-		if cur, err := s.store.GetThread(ctx, th.ID); err == nil && cur.TurnsUsed >= budget {
-			return "", fmt.Errorf("thread turn budget exhausted (%d/%d)", cur.TurnsUsed, budget)
-		}
+	// Turn budget: reserve one turn atomically (check+increment in a
+	// single UPDATE) so concurrent frontier tasks can never overshoot
+	// the thread budget. The reservation stands even if the turn later
+	// fails or is cancelled — a possibly-delivered remote turn must
+	// still count.
+	budget := s.effectiveTurnBudget(sctx, th, ch)
+	reservedTurns, ok, err := s.store.ReserveThreadTurn(sctx, th.ID, budget)
+	if err != nil {
+		return "", fmt.Errorf("reserve turn: %w", err)
 	}
+	if !ok {
+		return "", fmt.Errorf("thread turn budget exhausted (%d/%d)", reservedTurns, budget)
+	}
+	turnsUsed := reservedTurns
 
 	rt, err := s.runtimeForNode(e.nodeID, agent.Runtime)
 	if err != nil {
 		return "", err
 	}
 
-	enabledAgents, err := s.store.ListAgents(ctx, true)
+	enabledAgents, err := s.store.ListAgents(sctx, true)
 	if err != nil {
 		return "", err
 	}
@@ -328,23 +379,24 @@ func (e *dagEngine) executeTask(t store.DagTask, runID string) (string, error) {
 	// share a runtime session or message cursor. The runtime-facing thread
 	// carries the scope id (workspace path and channel stay real) so
 	// runtimes that key session/proc identity on thread.ID cannot collide
-	// two concurrent tasks of the same agent.
+	// two concurrent tasks of the same agent. Approval routing still
+	// targets the real parent thread via TurnMeta.ThreadID.
 	scope := dagSessionScope(e.threadID, e.graphID, t.ID)
 	rtThread := th
 	rtThread.ID = scope
-	sess, sessErr := s.store.GetSession(ctx, agent.ID, scope)
+	sess, sessErr := s.store.GetSession(sctx, agent.ID, scope)
 	var runtimeSID string
 	needEnsure := true
 	if sessErr == nil && sess.RuntimeSessionID != "" {
 		if resumer, ok := rt.(runtime.SessionResumer); ok {
-			if resumed, rErr := resumer.ResumeSession(ctx, sess.RuntimeSessionID, agent, rtThread, sysPrompt); rErr == nil && resumed != "" {
+			if resumed, rErr := resumer.ResumeSession(sctx, sess.RuntimeSessionID, agent, rtThread, sysPrompt); rErr == nil && resumed != "" {
 				runtimeSID = resumed
 				needEnsure = false
 			}
 		}
 	}
 	if needEnsure {
-		sid, err := rt.EnsureSession(ctx, agent, rtThread, sysPrompt)
+		sid, err := rt.EnsureSession(sctx, agent, rtThread, sysPrompt)
 		if err != nil {
 			return "", fmt.Errorf("ensure session: %w", err)
 		}
@@ -355,10 +407,13 @@ func (e *dagEngine) executeTask(t store.DagTask, runID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	turnPrompt := buildDagTaskPrompt(t, depResults, th.TurnsUsed+1, budget)
+	turnPrompt, err := e.buildTaskPrompt(sctx, th, ch, t, depResults, turnsUsed, budget, agentNames)
+	if err != nil {
+		return "", err
+	}
 
 	startedAt := time.Now()
-	if err := s.store.CreateRun(ctx, store.Run{
+	if err := s.store.CreateRun(sctx, store.Run{
 		ID:        runID,
 		ThreadID:  th.ID,
 		AgentID:   agent.ID,
@@ -370,12 +425,47 @@ func (e *dagEngine) executeTask(t store.DagTask, runID string) (string, error) {
 
 	// Per-turn timeout mirrors runRuntimeWithProgress; expiry cancels the
 	// runtime session so remote work does not linger.
-	turnCtx := ctx
+	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
+		RunID:    runID,
+		ThreadID: th.ID,
+		IsBypass: func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if tc := s.threads[e.threadID]; tc != nil {
+				return tc.bypassApproval
+			}
+			return false
+		},
+		OnApprovalWait: func(waiting bool) {
+			s.mu.Lock()
+			if tc := s.threads[e.threadID]; tc != nil {
+				tc.waitingApproval = waiting
+				if waiting {
+					tc.waitReason = "等待人类审批"
+				} else {
+					tc.waitReason = ""
+				}
+			}
+			s.mu.Unlock()
+			if waiting {
+				s.logger.Info("dag task run waiting for approval",
+					"component", "scheduler",
+					"thread_id", th.ID,
+					"run_id", runID,
+					"task_id", t.ID,
+					"agent_id", agent.ID,
+				)
+				_ = s.store.UpdateRunStatus(sctx, runID, "waiting_approval", 0)
+			} else {
+				_ = s.store.UpdateRunStatus(sctx, runID, "running", 0)
+			}
+		},
+	})
 	cancelTurn := context.CancelFunc(func() {})
 	if s.turnTimeout > 0 {
-		turnCtx, cancelTurn = context.WithTimeout(ctx, s.turnTimeout)
-	} else if timeoutMin := s.store.GetSettingInt(ctx, "turn_timeout_min", 15); timeoutMin > 0 {
-		turnCtx, cancelTurn = context.WithTimeout(ctx, time.Duration(timeoutMin)*time.Minute)
+		turnCtx, cancelTurn = context.WithTimeout(turnCtx, s.turnTimeout)
+	} else if timeoutMin := s.store.GetSettingInt(sctx, "turn_timeout_min", 15); timeoutMin > 0 {
+		turnCtx, cancelTurn = context.WithTimeout(turnCtx, time.Duration(timeoutMin)*time.Minute)
 	}
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, func(runtime.Event) {})
 	cancelTurn()
@@ -384,21 +474,18 @@ func (e *dagEngine) executeTask(t store.DagTask, runID string) (string, error) {
 
 	if runErr != nil {
 		_ = rt.Cancel(runtimeSID)
-		_ = s.store.CompleteRun(ctx, runID, "failed", "dag_task", runErr.Error(), "", endedAt.Unix(), durationMs)
+		runStatus := "failed"
+		if isOutcomeUnknown(runErr) && ctx.Err() == nil {
+			runStatus = "outcome_unknown"
+		}
+		_ = s.store.CompleteRun(sctx, runID, runStatus, "dag_task", runErr.Error(), "", endedAt.Unix(), durationMs)
 		return "", fmt.Errorf("runtime turn: %w", runErr)
 	}
-	_ = s.store.CompleteRun(ctx, runID, "done", "dag_task", "", "", endedAt.Unix(), durationMs)
-
-	// Count the model call against the thread budget.
-	if _, err := s.store.IncrementThreadTurns(ctx, th.ID); err != nil {
-		s.logger.Warn("dag task turn count failed",
-			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
-			"err", logging.Redact(err.Error()))
-	}
+	_ = s.store.CompleteRun(sctx, runID, "done", "dag_task", "", "", endedAt.Unix(), durationMs)
 
 	// Persist the task-scoped session for forensics; tasks are one-shot so
 	// LastSeenMsgID stays 0 — the task prompt is self-contained.
-	_ = s.store.UpsertSession(ctx, store.Session{
+	_ = s.store.UpsertSession(sctx, store.Session{
 		AgentID:          agent.ID,
 		ThreadID:         scope,
 		RuntimeSessionID: runtimeSID,
@@ -444,7 +531,7 @@ func (e *dagEngine) dependencyResults(t store.DagTask) (string, error) {
 	if b.Len() == 0 {
 		return "（前置任务无结果）", nil
 	}
-	return b.String(), nil
+	return boundRunes(b.String(), dagDepResultsRunes), nil
 }
 
 // cancelGraph marks the graph cancelled after engine shutdown/cancel.
@@ -601,12 +688,36 @@ func (s *Scheduler) runtimeForNode(nodeID, runtimeName string) (runtime.Runtime,
 	return rt, nil
 }
 
-// buildDagTaskPrompt assembles the self-contained instruction for one
-// task: identity, goal, dependency results, and an explicit note that
-// action blocks carry no scheduling meaning inside a task.
-func buildDagTaskPrompt(t store.DagTask, depResults string, turnsUsed, budget int) string {
+// buildTaskPrompt assembles the self-contained instruction for one
+// task: identity, goal, the thread's standing context (channel memory,
+// active batch constraints, latest human instruction), and bounded
+// dependency results. Task sessions are one-shot with no dynamic-layer
+// history, so the durable context is inlined directly — every excerpt
+// is rune-bounded to keep one task's input predictable.
+func (e *dagEngine) buildTaskPrompt(sctx context.Context, th store.Thread, ch store.Channel, t store.DagTask, depResults string, turnsUsed, budget int, agentNames map[string]string) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "你正在执行任务图中的子任务「%s」。\n\n任务目标：\n%s\n\n", t.ID, t.Goal)
+
+	if wsMgr := e.sched.getWSMgr(); wsMgr != nil {
+		if mem, err := wsMgr.ReadChannelMemory(ch.ID, workspace.DefaultMemoryMax); err == nil && strings.TrimSpace(mem) != "" {
+			fmt.Fprintf(&b, "频道长期记忆（请遵守其中的约束）：\n%s\n\n", boundRunes(mem, dagTaskMemoryRunes))
+		}
+	}
+	if batch, err := e.sched.store.ActiveThreadBatch(sctx, th.ID); err == nil {
+		if ownerName := agentNames[batch.OwnerAgentID]; ownerName != "" {
+			if bt := prompt.BuildBatchContext(batch, ownerName); strings.TrimSpace(bt) != "" {
+				fmt.Fprintf(&b, "当前批次约束：\n%s\n\n", boundRunes(bt, dagTaskMemoryRunes))
+			}
+		}
+	}
+	if msgs, err := e.sched.store.ListThreadMessages(sctx, th.ID, 30); err == nil {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].AuthorType == "human" && strings.TrimSpace(msgs[i].Content) != "" {
+				fmt.Fprintf(&b, "最近的人类指令：\n%s\n\n", boundRunes(msgs[i].Content, dagTaskHumanRunes))
+				break
+			}
+		}
+	}
 	if strings.TrimSpace(depResults) != "" && depResults != "（无前置任务）" {
 		fmt.Fprintf(&b, "以下是前置任务的结果，请在此基础上完成本任务：\n\n%s\n\n", depResults)
 	}
@@ -614,7 +725,7 @@ func buildDagTaskPrompt(t store.DagTask, depResults string, turnsUsed, budget in
 		fmt.Fprintf(&b, "[系统: 本线程已用 %d/%d 步]\n", turnsUsed, budget)
 	}
 	b.WriteString("完成后直接输出任务结果文本。本任务不支持交棒或批次操作，结尾的 action 块会被忽略。")
-	return b.String()
+	return b.String(), nil
 }
 
 // buildDagSummary renders the bounded per-task digest used both for the

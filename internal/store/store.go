@@ -1317,6 +1317,33 @@ func (s *Store) IncrementThreadTurns(ctx context.Context, id string) (int, error
 	return turns, err
 }
 
+// ReserveThreadTurn atomically checks the budget and increments
+// turns_used in one statement, so concurrent DAG task turns cannot all
+// pass a stale read-then-increment check and overshoot the budget.
+// budget <= 0 means unlimited. Returns (newTurns, true) on success and
+// (current, false) when the budget is already exhausted — the caller
+// must not run the model turn in that case.
+func (s *Store) ReserveThreadTurn(ctx context.Context, id string, budget int) (int, bool, error) {
+	now := time.Now().Unix()
+	var turns int
+	err := s.db.QueryRowContext(ctx, `
+		UPDATE threads SET turns_used = turns_used + 1, updated_at = ?
+		WHERE id = ? AND (? <= 0 OR turns_used < ?)
+		RETURNING turns_used
+	`, now, id, budget, budget).Scan(&turns)
+	if errors.Is(err, sql.ErrNoRows) {
+		var cur int
+		if gerr := s.db.QueryRowContext(ctx, `SELECT turns_used FROM threads WHERE id = ?`, id).Scan(&cur); gerr != nil {
+			return 0, false, gerr
+		}
+		return cur, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return turns, true, nil
+}
+
 func (s *Store) ResetThreadTurns(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE threads

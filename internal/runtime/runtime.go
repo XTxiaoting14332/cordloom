@@ -73,7 +73,12 @@ type MCPPrepareStats struct {
 
 // TurnMeta passes run-level metadata (runID, approval pause hook, bypass flag) into Runtime.RunTurn via ctx.
 type TurnMeta struct {
-	RunID          string
+	RunID string
+	// ThreadID, when set, is the thread approvals should be recorded
+	// against. DAG task sessions run under a derived scope identity
+	// (thread::dag:graph:task) so their session key stays isolated, but
+	// approval routing must still reach the real parent thread.
+	ThreadID       string
 	OnApprovalWait func(waiting bool)
 	IsBypass       func() bool
 	// OnMCPPrepare, when set, receives this turn's MCP preparation stats.

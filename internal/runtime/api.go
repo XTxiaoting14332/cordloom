@@ -1158,7 +1158,11 @@ func (r *APIRuntime) execTool(ctx context.Context, agent store.Agent, thread sto
 			if meta.OnApprovalWait != nil {
 				meta.OnApprovalWait(true)
 			}
-			ok, _, err := r.opts.Coordinator.Request(ctx, meta.RunID, thread.ID, fmt.Sprintf("%s: `%s`", desc, command), r.approvalTimeout())
+			approvalThreadID := thread.ID
+			if meta.ThreadID != "" {
+				approvalThreadID = meta.ThreadID
+			}
+			ok, _, err := r.opts.Coordinator.Request(ctx, meta.RunID, approvalThreadID, fmt.Sprintf("%s: `%s`", desc, command), r.approvalTimeout())
 			if meta.OnApprovalWait != nil {
 				meta.OnApprovalWait(false)
 			}

@@ -742,7 +742,11 @@ func (r *APIRuntime) execMCPTool(ctx context.Context, agent store.Agent, thread 
 		if meta.OnApprovalWait != nil {
 			meta.OnApprovalWait(true)
 		}
-		ok, _, err := r.opts.Coordinator.Request(ctx, meta.RunID, thread.ID, actionDesc, r.approvalTimeout())
+		approvalThreadID := thread.ID
+		if meta.ThreadID != "" {
+			approvalThreadID = meta.ThreadID
+		}
+		ok, _, err := r.opts.Coordinator.Request(ctx, meta.RunID, approvalThreadID, actionDesc, r.approvalTimeout())
 		if meta.OnApprovalWait != nil {
 			meta.OnApprovalWait(false)
 		}

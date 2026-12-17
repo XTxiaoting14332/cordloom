@@ -10,6 +10,7 @@ import (
 
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
+	"cordloom/internal/workspace"
 )
 
 // seedDagGraph inserts an active graph with the given tasks directly —
@@ -642,5 +643,261 @@ func TestDagEngineParallelSpeedup(t *testing.T) {
 	// comfortable margin so CI jitter cannot flake the assertion.
 	if parallel*2 >= serial {
 		t.Fatalf("parallel (%v) not meaningfully faster than serial (%v)", parallel, serial)
+	}
+}
+
+// --- P2-2A: scheduling protection -------------------------------------
+
+// TestDagEngineTurnMetaAndBudget proves task turns carry real run
+// identity through TurnMeta (RunID + parent ThreadID for approval
+// routing) while the runtime-facing session stays scope-isolated, and
+// that every task turn is counted exactly once against the thread
+// budget via atomic reservation.
+func TestDagEngineTurnMetaAndBudget(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var metas []runtime.TurnMeta
+	var scopedThreadIDs []string
+	handler := func(ctx context.Context, agent store.Agent, th store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		metas = append(metas, runtime.TurnMetaFromContext(ctx))
+		scopedThreadIDs = append(scopedThreadIDs, th.ID)
+		mu.Unlock()
+		return "ok\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	seedDagGraph(t, st, "th-1", "g-meta", "planner",
+		dagTask("t1", "planner", "规划者", "read", "分析A"),
+		dagTask("t2", "reviewer", "审查者", "read", "分析B"),
+	)
+	sched.launchTaskGraph(ctx, "th-1", "g-meta")
+	g := waitDagTerminal(t, st, "g-meta")
+	if g.Status != "done" {
+		t.Fatalf("graph = %q summary=%q", g.Status, g.Summary)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// The coordinator's aggregation turn also runs with TurnMeta; keep
+	// only task-scoped turns (runtime-facing thread carries ::dag:).
+	var taskMetas []runtime.TurnMeta
+	var taskScoped []string
+	for i, m := range metas {
+		if strings.Contains(scopedThreadIDs[i], "::dag:") {
+			taskMetas = append(taskMetas, m)
+			taskScoped = append(taskScoped, scopedThreadIDs[i])
+		}
+	}
+	if len(taskMetas) != 2 {
+		t.Fatalf("expected 2 task turns, got %d", len(taskMetas))
+	}
+	for i, m := range taskMetas {
+		if m.RunID == "" {
+			t.Fatalf("meta[%d] missing RunID", i)
+		}
+		// Approvals must route to the REAL parent thread, not the
+		// scope-derived session identity.
+		if m.ThreadID != "th-1" {
+			t.Fatalf("meta[%d].ThreadID = %q, want th-1", i, m.ThreadID)
+		}
+		if !strings.Contains(taskScoped[i], "::dag:g-meta:") {
+			t.Fatalf("runtime-facing thread = %q, want dag scope", taskScoped[i])
+		}
+	}
+	// Each task's persisted RunID matches a TurnMeta RunID.
+	tasks := graphTasks(t, st, "g-meta")
+	seen := map[string]bool{}
+	for _, m := range taskMetas {
+		seen[m.RunID] = true
+	}
+	for id, task := range tasks {
+		if task.RunID == "" || !seen[task.RunID] {
+			t.Fatalf("task %s RunID %q not delivered via TurnMeta", id, task.RunID)
+		}
+	}
+	// Both task turns counted (the coordinator's aggregation turn adds
+	// its own serial-path turn on top).
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.TurnsUsed < 2 {
+		t.Fatalf("TurnsUsed = %d, want >= 2 task turns", th.TurnsUsed)
+	}
+}
+
+// TestDagEngineBudgetAtomic verifies the atomic reservation: with a
+// budget of 1 and two parallel tasks, exactly one turn may run — the
+// loser fails cleanly and the budget is never exceeded.
+func TestDagEngineBudgetAtomic(t *testing.T) {
+	ctx := context.Background()
+	rt := newRecRuntime(func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return "ok\n```action\n{\"action\":\"report\"}\n```", nil
+	})
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "turn_budget", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	seedDagGraph(t, st, "th-1", "g-budget", "planner",
+		dagTask("t1", "planner", "规划者", "read", "任务A"),
+		dagTask("t2", "reviewer", "审查者", "read", "任务B"),
+	)
+	sched.launchTaskGraph(ctx, "th-1", "g-budget")
+	g := waitDagTerminal(t, st, "g-budget")
+
+	tasks := graphTasks(t, st, "g-budget")
+	var succeeded, failedBudget int
+	for _, task := range tasks {
+		switch task.Status {
+		case "succeeded":
+			succeeded++
+		case "failed":
+			if strings.Contains(task.Error, "budget exhausted") {
+				failedBudget++
+			}
+		}
+	}
+	if succeeded != 1 || failedBudget != 1 {
+		t.Fatalf("statuses: succeeded=%d budget-failed=%d graph=%q", succeeded, failedBudget, g.Status)
+	}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.TurnsUsed != 1 {
+		t.Fatalf("TurnsUsed = %d, want exactly 1 (never exceed budget)", th.TurnsUsed)
+	}
+}
+
+// TestDagEngineOutcomeUnknownFreezesThread verifies that a task turn
+// whose remote outcome is unconfirmed does NOT degrade into a normal
+// failure: the thread is frozen as outcome_unknown, the run row records
+// outcome_unknown for !retry/!confirm handling, the graph is cancelled,
+// and no aggregation/coordinator turn auto-continues.
+func TestDagEngineOutcomeUnknownFreezesThread(t *testing.T) {
+	ctx := context.Background()
+	rt := newRecRuntime(func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return "", runtime.ErrOutcomeUnknown
+	})
+	st, sched, _ := setupContextLayerTest(t, rt)
+	fm, _ := sched.getMessenger().(*fakeMessenger)
+	if fm == nil {
+		t.Fatal("expected fakeMessenger")
+	}
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	seedDagGraph(t, st, "th-1", "g-unknown", "planner",
+		dagTask("t1", "planner", "规划者", "read", "任务A"),
+		dagTask("t2", "reviewer", "审查者", "read", "任务B"),
+	)
+	sched.launchTaskGraph(ctx, "th-1", "g-unknown")
+	g := waitDagTerminal(t, st, "g-unknown")
+
+	if g.Status != "cancelled" {
+		t.Fatalf("graph = %q, want cancelled (no auto-continue)", g.Status)
+	}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread status = %q, want outcome_unknown", th.Status)
+	}
+	// The failed task records the unknown outcome distinctly.
+	tasks := graphTasks(t, st, "g-unknown")
+	foundUnknown := false
+	for _, task := range tasks {
+		if strings.Contains(task.Error, "outcome_unknown") {
+			foundUnknown = true
+		}
+	}
+	if !foundUnknown {
+		t.Fatal("expected a task error mentioning outcome_unknown")
+	}
+	// The run row is discoverable by LatestUnknownOutcomeRun so the
+	// human can !retry/!confirm through the standard mechanism.
+	if _, err := st.LatestUnknownOutcomeRun(ctx, "th-1"); err != nil {
+		t.Fatalf("LatestUnknownOutcomeRun: %v", err)
+	}
+	// No aggregation system message was persisted — nothing resumed the chain.
+	msgs, err := st.ListThreadMessages(ctx, "th-1", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if strings.Contains(m.Content, "任务图「") {
+			t.Fatalf("unexpected aggregation message persisted: %q", m.Content)
+		}
+	}
+	if !fm.hasSystem("outcome_unknown") {
+		t.Fatal("expected Discord system notice about outcome_unknown")
+	}
+	waitIdle(t, sched, "th-1")
+}
+
+// TestDagTaskPromptInheritsThreadContext verifies tasks see the
+// thread's durable context: channel memory, active batch constraints,
+// and the latest human instruction — inlined because task sessions are
+// one-shot with no dynamic-layer history.
+func TestDagTaskPromptInheritsThreadContext(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var prompts []string
+	handler := func(_ context.Context, agent store.Agent, _ store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		prompts = append(prompts, prompt)
+		mu.Unlock()
+		return "done\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, wsMgr := setupContextLayerTest(t, rt)
+
+	if err := wsMgr.AppendChannelMemory("ch-1", "约束：不要修改 vendor/ 目录", workspace.DefaultMemoryMax); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThreadBatch(ctx, store.ThreadBatch{
+		ID: "batch-ctx", ThreadID: "th-1", Goal: "批次目标XYZ", OwnerAgentID: "planner",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.InsertMessage(ctx, store.Message{
+		ThreadID: "th-1", AuthorType: "human", AuthorID: "u1", Kind: "speech",
+		Content: "请用中文回复",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	seedDagGraph(t, st, "th-1", "g-ctx", "planner",
+		dagTask("t1", "planner", "规划者", "read", "分析现状"),
+	)
+	sched.launchTaskGraph(ctx, "th-1", "g-ctx")
+	g := waitDagTerminal(t, st, "g-ctx")
+	if g.Status != "done" {
+		t.Fatalf("graph = %q", g.Status)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	// The coordinator's aggregation turn also runs; pick the task prompt.
+	var p string
+	for _, pr := range prompts {
+		if strings.Contains(pr, "子任务") {
+			p = pr
+		}
+	}
+	if p == "" {
+		t.Fatalf("no task prompt captured: %v", prompts)
+	}
+	for _, want := range []string{"vendor/", "批次目标XYZ", "请用中文回复", "分析现状"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("task prompt missing %q:\n%s", want, p)
+		}
 	}
 }

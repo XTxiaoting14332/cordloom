@@ -1145,15 +1145,17 @@ func (a *ACPRuntime) handleReverseRequest(p *acpProc, env rpcEnvelope) {
 				if meta.OnApprovalWait != nil {
 					meta.OnApprovalWait(true)
 				}
-				threadID := ""
-				a.mu.Lock()
-				for _, s := range a.sessions {
-					if s.proc == p {
-						threadID = s.thread.ID
-						break
+				threadID := meta.ThreadID
+				if threadID == "" {
+					a.mu.Lock()
+					for _, s := range a.sessions {
+						if s.proc == p {
+							threadID = s.thread.ID
+							break
+						}
 					}
+					a.mu.Unlock()
 				}
-				a.mu.Unlock()
 				actionDesc := desc
 				if label := formatACPToolLabel(info, wsPath); label != "" && label != "执行工具" && !strings.Contains(desc, label) {
 					actionDesc = fmt.Sprintf("%s (%s)", desc, label)

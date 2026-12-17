@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"cordloom/internal/config"
@@ -761,5 +763,48 @@ func TestBatchRunStats(t *testing.T) {
 	empty, err := st.BatchRunStats(ctx, "batch-none")
 	if err != nil || empty.RunCount != 0 {
 		t.Fatalf("empty stats: %+v err=%v", empty, err)
+	}
+}
+
+func TestReserveThreadTurnAtomic(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	th := Thread{ID: "th-r", ChannelID: "ch-1", Title: "reserve", Status: "open"}
+	if err := st.CreateThread(ctx, th); err != nil {
+		t.Fatal(err)
+	}
+
+	// 32 concurrent reservations against budget 5: exactly 5 succeed,
+	// turns_used ends at 5 — never above budget.
+	const racers, budget = 32, 5
+	var wg sync.WaitGroup
+	var okCount atomic.Int32
+	start := make(chan struct{})
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, ok, err := st.ReserveThreadTurn(ctx, "th-r", budget); err == nil && ok {
+				okCount.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := okCount.Load(); got != budget {
+		t.Fatalf("successful reservations = %d, want %d", got, budget)
+	}
+	got, err := st.GetThread(ctx, "th-r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TurnsUsed != budget {
+		t.Fatalf("TurnsUsed = %d, want %d", got.TurnsUsed, budget)
+	}
+
+	// Unlimited budget (<=0) always succeeds.
+	if _, ok, err := st.ReserveThreadTurn(ctx, "th-r", 0); err != nil || !ok {
+		t.Fatalf("unlimited reserve: ok=%v err=%v", ok, err)
 	}
 }
