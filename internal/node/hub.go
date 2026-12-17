@@ -693,8 +693,22 @@ func (rn *RemoteNode) WorkspaceVersion(ctx context.Context, wsPath string) (stri
 }
 
 func (rn *RemoteNode) RunCommand(ctx context.Context, wsPath, command string, timeoutSec int) (workspace.CommandResult, error) {
+	if err := ctx.Err(); err != nil {
+		return workspace.CommandResult{}, err
+	}
+	// Assign an exec id so a hub-side cancellation can be relayed to the
+	// worker, which kills the remote process group instead of letting the
+	// command run to its own timeout while still writing the workspace.
+	execID := fmt.Sprintf("wexec-%s-%d", rn.connID, rn.mgr.reqSeq.Add(1))
+	stopWatch := context.AfterFunc(ctx, func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = rn.call(cctx, methodWorkspaceExecCancel, execCancelReq{ExecID: execID}, nil)
+	})
+	defer stopWatch()
+
 	var out execResp
-	err := rn.call(ctx, methodWorkspaceExec, execReq{WSPath: wsPath, Command: command, TimeoutSec: timeoutSec}, &out)
+	err := rn.call(ctx, methodWorkspaceExec, execReq{WSPath: wsPath, Command: command, TimeoutSec: timeoutSec, ExecID: execID}, &out)
 	return workspace.CommandResult{
 		ExitCode:   out.ExitCode,
 		TimedOut:   out.TimedOut,

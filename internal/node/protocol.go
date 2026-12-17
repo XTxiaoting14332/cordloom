@@ -27,6 +27,7 @@ const (
 	methodWorkspaceWriteInbox = "workspace.write_inbox"
 	methodWorkspaceVersion    = "workspace.version"
 	methodWorkspaceExec       = "workspace.exec"
+	methodWorkspaceExecCancel = "workspace.exec_cancel"
 
 	methodRuntimeEnsureSession = "runtime.ensure_session"
 	methodRuntimeResumeSession = "runtime.resume_session"
@@ -98,6 +99,13 @@ type execReq struct {
 	WSPath     string `json:"ws_path"`
 	Command    string `json:"command"`
 	TimeoutSec int    `json:"timeout_sec"`
+	ExecID     string `json:"exec_id,omitempty"` // hub-assigned id for exec_cancel
+}
+
+// execCancelReq asks the worker to kill the process group of a running
+// workspace.exec identified by ExecID. Unknown ids are ignored (idempotent).
+type execCancelReq struct {
+	ExecID string `json:"exec_id"`
 }
 
 type execResp struct {

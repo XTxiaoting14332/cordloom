@@ -209,6 +209,33 @@ func TestHubWorkerEndToEnd(t *testing.T) {
 		t.Fatalf("expected timeout result, got %+v", toRes)
 	}
 
+	// 3d. Hub-side cancel must propagate: the worker kills the remote process
+	// group, so a cancelled command never reaches its post-sleep marker.
+	marker := filepath.Join(repoDir, "cancel-marker.txt")
+	_ = os.Remove(marker)
+	cancelCtx, cancelFn := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, err := exec.RunCommand(cancelCtx, repoDir, "sleep 2 && touch cancel-marker.txt", 30)
+		done <- err
+	}()
+	time.Sleep(300 * time.Millisecond)
+	cancelFn()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunCommand did not return after cancel")
+	}
+	// Wait past the sleep duration; if the worker-side process survived the
+	// cancel it would create the marker file.
+	time.Sleep(2200 * time.Millisecond)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("remote command survived hub-side cancel (marker file created)")
+	}
+
 	// 4. Remote runtime session + turn with streamed events + bidirectional approval!
 	rt, ok := exec.Runtime("mock")
 	if !ok {

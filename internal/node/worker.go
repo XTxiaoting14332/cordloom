@@ -77,6 +77,9 @@ type workerConn struct {
 	turnMu   sync.Mutex
 	turns    map[string]context.CancelFunc // runID -> cancel
 	sessTurn map[string]context.CancelFunc // sessionID -> cancel
+	execMu   sync.Mutex
+	execs    map[string]context.CancelFunc // execID -> cancel (workspace.exec)
+	execDead map[string]struct{}           // cancel seen before exec registered
 }
 
 func newWorkerConn(w *Worker, conn *websocket.Conn, ctx context.Context, cancel context.CancelFunc) *workerConn {
@@ -88,6 +91,8 @@ func newWorkerConn(w *Worker, conn *websocket.Conn, ctx context.Context, cancel 
 		appWait:  make(map[string]chan approvalRespPayload),
 		turns:    make(map[string]context.CancelFunc),
 		sessTurn: make(map[string]context.CancelFunc),
+		execs:    make(map[string]context.CancelFunc),
+		execDead: make(map[string]struct{}),
 	}
 }
 
@@ -578,7 +583,31 @@ func (wc *workerConn) handleReq(env Envelope) {
 			replyErr(err)
 			return
 		}
-		res, err := workspace.RunCommand(ctx, req.WSPath, req.Command, req.TimeoutSec)
+		// execCtx derives from the connection ctx, so a worker disconnect
+		// still kills the process group; an explicit exec_id additionally
+		// lets the hub cancel a single command while the conn stays up.
+		execCtx := ctx
+		if req.ExecID != "" {
+			var execCancel context.CancelFunc
+			execCtx, execCancel = context.WithCancel(ctx)
+			wc.execMu.Lock()
+			wc.execs[req.ExecID] = execCancel
+			// A cancel envelope can overtake this exec on the wire; honour
+			// tombstoned cancels so the command still dies immediately.
+			_, dead := wc.execDead[req.ExecID]
+			delete(wc.execDead, req.ExecID)
+			wc.execMu.Unlock()
+			defer func() {
+				wc.execMu.Lock()
+				delete(wc.execs, req.ExecID)
+				wc.execMu.Unlock()
+				execCancel()
+			}()
+			if dead {
+				execCancel()
+			}
+		}
+		res, err := workspace.RunCommand(execCtx, req.WSPath, req.Command, req.TimeoutSec)
 		if err != nil {
 			replyErr(err)
 			return
@@ -589,6 +618,26 @@ func (wc *workerConn) handleReq(env Envelope) {
 			DurationMs: res.DurationMs,
 			OutputTail: res.OutputTail,
 		})
+
+	case methodWorkspaceExecCancel:
+		var req execCancelReq
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		wc.execMu.Lock()
+		cancel := wc.execs[req.ExecID]
+		if cancel == nil && len(wc.execDead) < 1024 {
+			// Exec not registered yet (envelope reorder) — tombstone it so
+			// the exec handler cancels on arrival. Capped: stray cancels
+			// for finished execs would otherwise accumulate.
+			wc.execDead[req.ExecID] = struct{}{}
+		}
+		wc.execMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		replyOK(nil)
 
 	case methodRuntimeEnsureSession:
 		var req ensureSessionReq
