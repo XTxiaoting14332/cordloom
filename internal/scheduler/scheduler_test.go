@@ -521,6 +521,7 @@ func TestRememberHandoffDiffAndReportReview(t *testing.T) {
 
 	var reviewerPrompt string
 	var plannerInit string
+	var plannerPrompt string
 	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, th store.Thread, initPrompt, prompt string, _ func(runtime.Event)) (string, error) {
 		switch agent.ID {
 		case "executor":
@@ -538,6 +539,7 @@ func TestRememberHandoffDiffAndReportReview(t *testing.T) {
 			return "审查通过。\n```action\n{\"action\":\"handoff\",\"to\":\"规划者\",\"summary\":\"通过\"}\n```", nil
 		default:
 			plannerInit = initPrompt
+			plannerPrompt = prompt
 			return "已验收。\n```action\n{\"action\":\"report\",\"summary\":\"完成\"}\n```", nil
 		}
 	})
@@ -571,8 +573,14 @@ func TestRememberHandoffDiffAndReportReview(t *testing.T) {
 	}
 	waitIdle(t, sched, "th-git")
 
-	if !strings.Contains(plannerInit, "提交前务必运行 go test -race") {
-		t.Fatalf("expected channel memory injected into system prompt, got: %s", plannerInit)
+	// Channel memory is a versioned dynamic layer: it must reach the turn
+	// prompt as an injection, not the stable system prompt.
+	if !strings.Contains(plannerPrompt, "提交前务必运行 go test -race") ||
+		!strings.Contains(plannerPrompt, "频道长期记忆") {
+		t.Fatalf("expected channel memory injected into turn prompt, got: %s", plannerPrompt)
+	}
+	if strings.Contains(plannerInit, "提交前务必运行 go test -race") {
+		t.Fatalf("memory must not leak into the stable system prompt: %s", plannerInit)
 	}
 	if !strings.Contains(reviewerPrompt, "[系统交棒附注 - 工作区变更现状]") || !strings.Contains(reviewerPrompt, "main.go") {
 		t.Fatalf("expected handoff git diff --stat injected into reviewer prompt, got: %s", reviewerPrompt)
@@ -1755,10 +1763,14 @@ func TestContinueBatchProgressWrittenBeforeNextTurn(t *testing.T) {
 	if len(execPrompts) != 2 {
 		t.Fatalf("expected 2 executor turns, got %d", len(execPrompts))
 	}
-	// The second turn's prompt is assembled after continue wrote progress, so
-	// it must already carry the updated 最近进度 line.
-	if !strings.Contains(execPrompts[1], "最近进度：步骤2进行中：写了一半") {
+	// The second turn's prompt is assembled after continue wrote progress.
+	// The batch stable block is unchanged, so only the compact progress
+	// note is re-injected — the fresh progress text must still arrive.
+	if !strings.Contains(execPrompts[1], "进度更新：步骤2进行中：写了一半") {
 		t.Fatalf("second executor turn missing fresh progress:\n%s", execPrompts[1])
+	}
+	if strings.Contains(execPrompts[1], "当前批次「两步任务」") {
+		t.Fatalf("unchanged batch stable block must not be re-injected:\n%s", execPrompts[1])
 	}
 	// Its run record must be tagged with the same batch.
 	runs, err := st.ListRuns(ctx, "th-1", 10)

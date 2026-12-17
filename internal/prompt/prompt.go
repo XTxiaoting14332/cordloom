@@ -59,8 +59,12 @@ func summarizeRole(role string, maxRunes int) string {
 	return clean
 }
 
-// AssembleSystemPrompt builds the 5-layer system prompt from §8 with optional project MEMORY.md.
-func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPrompt, memoryText string) string {
+// AssembleSystemPrompt builds the stable-layer system prompt: agent
+// identity, teammate roster, channel background, and the turn protocol.
+// Channel long-term memory is deliberately NOT part of this prompt — it is
+// versioned dynamic context injected per turn (see BuildMemoryInjection) so
+// memory updates never force a session rebuild.
+func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPrompt string) string {
 	var teamLines []string
 	for _, tm := range teammates {
 		if tm.ID == agent.ID || !tm.Enabled {
@@ -81,10 +85,6 @@ func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPro
 	if chBg == "" {
 		chBg = "（无额外背景）"
 	}
-	memBlock := ""
-	if trimmedMem := strings.TrimSpace(memoryText); trimmedMem != "" {
-		memBlock = "\n\n项目长期记忆（跨会话沉淀，务必遵守）：\n" + trimmedMem
-	}
 
 	return fmt.Sprintf(`你是「%s」（@%s），一个多 Agent 协作频道里的成员。
 频道最高决策者：人类（唯一拥有最终决策权）。
@@ -93,7 +93,7 @@ func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPro
 %s
 
 频道背景（若有）：
-%s%s
+%s
 
 频道礼仪：
 - 你的回复将公开发布在频道里。表达精简直接，不写长篇废话，不复述他人已知内容。
@@ -114,12 +114,27 @@ func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPro
   - handoff：确实需要将工作转交给其他队友时使用，需填写 "to":"队友名称或ID"（必须精确匹配上方「频道内当前可用的队友」列表）；可附 "batch":{"goal":"批次目标","scope":"修改范围","acceptance":"验收条件","progress":"进度说明"} 创建新批次（自动接管并取消旧活动批次），或仅带 "progress"/"status" 向当前活动批次追加进度或标记 done|cancelled；
   - continue：你自己还未完成，需继续下一回合；可附 "batch":{"progress":"进度说明"} 在下一回合开始前更新当前批次进度（中断接续时以此为准）；
   - silent：无需发言，结束本轮。
-- 批次协作（可选）：接手者每轮都会在提示词中看到当前批次的目标、范围、验收条件与最近进度；普通回合结束不会关闭批次。若提示词提示「上一回合超时中断」，请先核对批次进度与工作区改动，确认已完成步骤后从未完成处继续，避免重复执行。
+- 批次协作（可选）：接手批次、批次目标/范围/验收变化或会话重建时，提示词会注入完整批次上下文；此后仅在进度变化时收到精简进度更新，未变化内容不再重复携带。普通回合结束不会关闭批次。若提示词提示「上一回合超时中断」，请先核对批次进度与工作区改动，确认已完成步骤后从未完成处继续，避免重复执行。
 - 遇阻退回：计划假设与实际不符、需要扩大修改范围，或同一项验证连续两次因同一原因失败时，用 handoff 退回负责统筹规划的队友（不带 goal，不新建批次），并在 batch.progress 记录失败证据、当前改动与待决策事项；进度会先于交棒落库，接手者可直接据此重规划。
 - 日常寒暄、等待人类补充信息或回答完用户问题时，请使用 ask 或 report，不要随意 handoff。
 - 禁止用 @ 代替动作块；没有合法动作块的回复将被系统退回补发。
 - 同一问题在队友之间打回超过 2 次仍未收敛时，直接交棒给负责统筹规划的队友或使用 ask 请人类裁决。`,
-		agent.Name, agent.ID, teamBlock, chBg, memBlock, agent.Mode, strings.TrimSpace(agent.RolePrompt))
+		agent.Name, agent.ID, teamBlock, chBg, agent.Mode, strings.TrimSpace(agent.RolePrompt))
+}
+
+// BuildMemoryInjection renders the dynamic channel-memory block injected
+// into the turn prompt whenever the stored memory version differs from what
+// the runtime session has already seen. The full current content is always
+// sent (never a diff) so additions, edits, and deletions all take effect;
+// an empty memory still produces an explicit notice so stale memory held in
+// the session context is superseded.
+func BuildMemoryInjection(memoryText string) string {
+	trimmed := strings.TrimSpace(memoryText)
+	body := trimmed
+	if body == "" {
+		body = "（当前为空）"
+	}
+	return "[系统: 频道长期记忆（MEMORY.md）已更新 —— 以下为当前完整内容，有效替代此前注入的所有记忆版本；标记为空表示记忆已清空，请勿再沿用旧记忆]\n" + body
 }
 
 // BuildActionRepairPrompt builds a repair prompt when an agent omits a valid ```action block,
@@ -146,26 +161,17 @@ func BuildTurnIdentity(agent store.Agent) string {
 	return fmt.Sprintf("[系统: 你是「%s」（@%s）。职责：%s]", agent.Name, agent.ID, summarizeRole(agent.RolePrompt, 160))
 }
 
-// BuildBatchContext renders the active batch block injected into every turn
-// prompt so the owning agent sees goal/scope/acceptance/latest progress even
-// after a daemon restart or session rebuild.
+// BuildBatchContext renders the active batch block injected into a turn
+// prompt: goal/scope/acceptance plus the latest progress. Used on session
+// (re)builds and whenever the stable batch fields change — reliable
+// continuations inject only BuildBatchProgressNote instead.
 func BuildBatchContext(b store.ThreadBatch, ownerName string) string {
 	goal := strings.TrimSpace(b.Goal)
 	if goal == "" {
 		return ""
 	}
-	owner := strings.TrimSpace(ownerName)
-	if owner == "" {
-		owner = b.OwnerAgentID
-	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "[系统: 当前批次「%s」（负责人：%s）", goal, owner)
-	if scope := strings.TrimSpace(b.Scope); scope != "" {
-		fmt.Fprintf(&sb, "\n范围：%s", scope)
-	}
-	if acceptance := strings.TrimSpace(b.Acceptance); acceptance != "" {
-		fmt.Fprintf(&sb, "\n验收：%s", acceptance)
-	}
+	sb.WriteString(batchStableHeader(b, ownerName))
 	if progress := strings.TrimSpace(b.Progress); progress != "" {
 		fmt.Fprintf(&sb, "\n最近进度：%s", progress)
 	}
@@ -173,21 +179,169 @@ func BuildBatchContext(b store.ThreadBatch, ownerName string) string {
 	return sb.String()
 }
 
+// BuildBatchStableContext renders only the stable batch fields (goal,
+// scope, acceptance, owner) without the progress line.
+func BuildBatchStableContext(b store.ThreadBatch, ownerName string) string {
+	if strings.TrimSpace(b.Goal) == "" {
+		return ""
+	}
+	return batchStableHeader(b, ownerName) + "]"
+}
+
+func batchStableHeader(b store.ThreadBatch, ownerName string) string {
+	owner := strings.TrimSpace(ownerName)
+	if owner == "" {
+		owner = b.OwnerAgentID
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[系统: 当前批次「%s」（负责人：%s）", strings.TrimSpace(b.Goal), owner)
+	if scope := strings.TrimSpace(b.Scope); scope != "" {
+		fmt.Fprintf(&sb, "\n范围：%s", scope)
+	}
+	if acceptance := strings.TrimSpace(b.Acceptance); acceptance != "" {
+		fmt.Fprintf(&sb, "\n验收：%s", acceptance)
+	}
+	return sb.String()
+}
+
+// BuildBatchProgressNote renders the small progress-only injection used on
+// reliable continuations when just the batch progress changed. The goal is
+// included (truncated) so the note stays self-describing even if the full
+// stable block has scrolled out of the runtime's own context window.
+func BuildBatchProgressNote(b store.ThreadBatch, ownerName, progress string) string {
+	owner := strings.TrimSpace(ownerName)
+	if owner == "" {
+		owner = b.OwnerAgentID
+	}
+	goal := truncateRunes(strings.TrimSpace(b.Goal), 80)
+	prog := strings.TrimSpace(progress)
+	if prog == "" {
+		prog = "（已清空）"
+	}
+	return fmt.Sprintf("[系统: 批次「%s」（负责人：%s）进度更新：%s]", goal, owner, prog)
+}
+
 func ComputePromptHash(systemPrompt string) string {
 	sum := sha256.Sum256([]byte(systemPrompt))
 	return hex.EncodeToString(sum[:])
 }
 
-// BuildIncrementalPrompt formats unseen speech messages and appends current turn counter.
-func BuildIncrementalPrompt(msgs []store.Message, agentNames map[string]string, turnsUsed, turnBudget int) (string, int64) {
-	var b strings.Builder
+const (
+	// DefaultIncrementalBudgetRunes bounds the formatted size of unseen
+	// messages injected into a continued session. Human messages are never
+	// dropped (they are the authority channel); non-human entries compete
+	// for the remaining budget newest-first.
+	DefaultIncrementalBudgetRunes = 12000
+	// historyPerMsgRunes caps any single stored message inside prompt
+	// context, truncated on a rune boundary with an explicit marker.
+	historyPerMsgRunes = 4000
+)
+
+// truncateRunes shortens s to at most max runes on a rune boundary,
+// appending a truncation marker when content was dropped.
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "\n…[内容已截断]"
+}
+
+// historyEntry is one stored message formatted for prompt context.
+type historyEntry struct {
+	line  string
+	cost  int
+	human bool
+}
+
+// formatHistoryEntry renders one stored message for prompt history.
+// Agent messages have their trailing action block stripped — it is machine
+// metadata already reflected in channel state, batch context, and handoff
+// notes, and re-sending it every turn is pure duplication. Action-only
+// (silent) turns carry no speech and are dropped entirely. Human and
+// system messages are always kept verbatim; only agent content is parsed,
+// so legitimate code examples — including ```action fences quoted inside
+// human messages — are never touched.
+func formatHistoryEntry(m store.Message, agentNames map[string]string) (historyEntry, bool) {
+	content := strings.TrimSpace(m.Content)
+	if m.AuthorType == "agent" {
+		clean, _, _, valid := ParseAction(content)
+		if valid {
+			content = strings.TrimSpace(clean)
+			if content == "" {
+				return historyEntry{}, false
+			}
+		}
+	}
+	if content == "" {
+		return historyEntry{}, false
+	}
+	content = truncateRunes(content, historyPerMsgRunes)
+	line := fmt.Sprintf("[%s] %s", formatSpeaker(m, agentNames), content)
+	return historyEntry{
+		line:  line,
+		cost:  len([]rune(line)),
+		human: m.AuthorType == "human",
+	}, true
+}
+
+// selectHistoryEntries chooses which formatted entries fit maxRunes,
+// preferring newer entries. Human messages are always kept — dropping an
+// undelivered human instruction would lose the authority channel — while
+// agent/system entries fill the remaining budget newest-first. Kept
+// entries are returned in chronological (ascending id) order.
+func selectHistoryEntries(entries []historyEntry, maxRunes int) []string {
+	kept := make([]bool, len(entries))
+	total := 0
+	for i, e := range entries {
+		if e.human {
+			kept[i] = true
+			total += e.cost
+		}
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		if kept[i] {
+			continue
+		}
+		if total+entries[i].cost > maxRunes {
+			continue
+		}
+		kept[i] = true
+		total += entries[i].cost
+	}
+	out := make([]string, 0, len(entries))
+	for i, e := range entries {
+		if kept[i] {
+			out = append(out, e.line)
+		}
+	}
+	return out
+}
+
+// BuildIncrementalPrompt formats unseen speech messages within maxRunes and
+// appends the current turn counter. maxRunes <= 0 uses
+// DefaultIncrementalBudgetRunes.
+func BuildIncrementalPrompt(msgs []store.Message, agentNames map[string]string, turnsUsed, turnBudget, maxRunes int) (string, int64) {
+	if maxRunes <= 0 {
+		maxRunes = DefaultIncrementalBudgetRunes
+	}
+	entries := make([]historyEntry, 0, len(msgs))
 	var maxID int64
 	for _, m := range msgs {
 		if m.ID > maxID {
 			maxID = m.ID
 		}
-		speaker := formatSpeaker(m, agentNames)
-		b.WriteString(fmt.Sprintf("[%s] %s\n\n", speaker, strings.TrimSpace(m.Content)))
+		if e, ok := formatHistoryEntry(m, agentNames); ok {
+			entries = append(entries, e)
+		}
+	}
+	var b strings.Builder
+	for _, line := range selectHistoryEntries(entries, maxRunes) {
+		b.WriteString(line)
+		b.WriteString("\n\n")
 	}
 	if turnBudget > 0 {
 		b.WriteString(fmt.Sprintf("[系统: 本轮已用 %d/%d 步]", turnsUsed, turnBudget))
@@ -195,7 +349,9 @@ func BuildIncrementalPrompt(msgs []store.Message, agentNames map[string]string, 
 	return strings.TrimSpace(b.String()), maxID
 }
 
-// BuildRebuildHistory formats up to maxMsgs (and maxRunes) of recent speech after reset_seq.
+// BuildRebuildHistory formats up to maxMsgs (and maxRunes) of recent speech
+// after reset_seq, using the same entry cleaning and budget selection as
+// the incremental path.
 func BuildRebuildHistory(msgs []store.Message, agentNames map[string]string, maxMsgs, maxRunes int) (string, int64) {
 	if maxMsgs <= 0 {
 		maxMsgs = 20
@@ -206,24 +362,17 @@ func BuildRebuildHistory(msgs []store.Message, agentNames map[string]string, max
 	if len(msgs) > maxMsgs {
 		msgs = msgs[len(msgs)-maxMsgs:]
 	}
-	var lines []string
+	entries := make([]historyEntry, 0, len(msgs))
 	var maxID int64
-	totalRunes := 0
-	// Keep newest messages within rune budget
-	for i := len(msgs) - 1; i >= 0; i-- {
-		m := msgs[i]
+	for _, m := range msgs {
 		if m.ID > maxID {
 			maxID = m.ID
 		}
-		line := fmt.Sprintf("[%s] %s", formatSpeaker(m, agentNames), strings.TrimSpace(m.Content))
-		rLen := len([]rune(line))
-		if totalRunes > 0 && totalRunes+rLen > maxRunes {
-			break
+		if e, ok := formatHistoryEntry(m, agentNames); ok {
+			entries = append(entries, e)
 		}
-		totalRunes += rLen
-		lines = append([]string{line}, lines...)
 	}
-	return strings.Join(lines, "\n\n"), maxID
+	return strings.Join(selectHistoryEntries(entries, maxRunes), "\n\n"), maxID
 }
 
 func formatSpeaker(m store.Message, agentNames map[string]string) string {

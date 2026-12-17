@@ -28,6 +28,10 @@ type turnMetrics struct {
 	mcpReuseHits       int
 	mcpFailures        int
 	mcpInitMs          int64
+	contextChars       int64
+	systemChars        int64
+	contextPath        string
+	rebuildReason      string
 }
 
 func (m *turnMetrics) setQueue(d time.Duration) {
@@ -66,6 +70,18 @@ func (m *turnMetrics) setMCP(st runtime.MCPPrepareStats) {
 	m.mcpReuseHits = st.ReuseHits
 	m.mcpFailures = st.Failures
 	m.mcpInitMs = st.InitDuration.Milliseconds()
+	m.mu.Unlock()
+}
+
+// setContext records the assembled prompt context size and delivery path
+// for this run. chars is the rune count of the turn prompt; sysChars is the
+// stable system prompt size (only newly delivered on rebuild turns).
+func (m *turnMetrics) setContext(path, reason string, chars, sysChars int64) {
+	m.mu.Lock()
+	m.contextChars = chars
+	m.systemChars = sysChars
+	m.contextPath = path
+	m.rebuildReason = reason
 	m.mu.Unlock()
 }
 
@@ -127,5 +143,9 @@ func (m *turnMetrics) snapshot() store.RunMetrics {
 		MCPReuseHits:    m.mcpReuseHits,
 		MCPFailures:     m.mcpFailures,
 		MCPInitMs:       m.mcpInitMs,
+		ContextChars:    m.contextChars,
+		SystemChars:     m.systemChars,
+		ContextPath:     m.contextPath,
+		RebuildReason:   m.rebuildReason,
 	}
 }

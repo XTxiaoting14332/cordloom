@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1144,15 +1145,24 @@ func (s *Scheduler) executeSingleTurn(
 		batchID = activeBatch.ID
 	}
 
-	memoryText := ""
-	if wsMgr := s.getWSMgr(); wsMgr != nil {
-		memoryText, _ = wsMgr.ReadChannelMemory(ch.ID, workspace.DefaultMemoryMax)
-	}
-	sysPrompt := prompt.AssembleSystemPrompt(agent, routableAgents, ch.ChannelPrompt, memoryText)
+	// The system prompt carries only stable layers (identity, teammates,
+	// channel rules, protocol). Channel long-term memory and batch context
+	// are versioned dynamic layers injected per turn below, so their updates
+	// never force a session rebuild.
+	sysPrompt := prompt.AssembleSystemPrompt(agent, routableAgents, ch.ChannelPrompt)
 	pHash := prompt.ComputePromptHash(sysPrompt)
 
 	sess, sessErr := s.store.GetSession(ctx, agent.ID, th.ID)
-	needRebuild := sessErr != nil || sess.RuntimeSessionID == "" || sess.PromptHash != pHash
+	needRebuild := false
+	rebuildReason := ""
+	switch {
+	case sessErr != nil || sess.RuntimeSessionID == "":
+		needRebuild = true
+		rebuildReason = "new_session"
+	case sess.PromptHash != pHash:
+		needRebuild = true
+		rebuildReason = "prompt_changed"
+	}
 
 	var runtimeSID string
 	var turnPrompt string
@@ -1165,10 +1175,65 @@ func (s *Scheduler) executeSingleTurn(
 				runtimeSID = resumedID
 			} else {
 				needRebuild = true
+				rebuildReason = "resume_failed"
 			}
 		} else {
 			needRebuild = true
+			rebuildReason = "resume_unsupported"
 		}
+	}
+
+	// --- dynamic context layers -------------------------------------------
+	// Memory: inject the full current content whenever its version differs
+	// from what this runtime session last saw (add/edit/delete all covered;
+	// empty content still injects an explicit cleared notice). Rebuilds
+	// always inject the current version — a fresh session has seen nothing.
+	// The recorded hash only advances after a successful turn, so failed
+	// turns re-inject on retry.
+	memoryText := ""
+	if wsMgr := s.getWSMgr(); wsMgr != nil {
+		memoryText, _ = wsMgr.ReadChannelMemory(ch.ID, workspace.DefaultMemoryMax)
+	}
+	memHash := ""
+	if strings.TrimSpace(memoryText) != "" {
+		memHash = prompt.ComputePromptHash(memoryText)
+	}
+	pendingMemHash := sess.MemHash
+	injectMem := false
+	if needRebuild {
+		pendingMemHash = memHash
+		injectMem = memHash != ""
+	} else if sess.MemHash != memHash {
+		injectMem = true
+		pendingMemHash = memHash
+	}
+
+	// Batch: the stable block (goal/scope/acceptance) is injected on
+	// rebuilds and stable-field changes; progress-only updates inject a
+	// compact note. Unchanged batches inject nothing on reliable
+	// continuations. Hashes are per (agent, thread) session, so a batch
+	// first seen by a different agent is injected into that agent's session.
+	pendingBatchStable, pendingBatchProg := sess.BatchStable, sess.BatchProg
+	var batchInject string
+	if activeBatch != nil {
+		ownerName := agentNames[activeBatch.OwnerAgentID]
+		stableText := prompt.BuildBatchStableContext(*activeBatch, ownerName)
+		if stableText != "" {
+			stableHash := prompt.ComputePromptHash(activeBatch.ID + "\x00" + stableText)
+			progText := strings.TrimSpace(activeBatch.Progress)
+			progHash := prompt.ComputePromptHash(activeBatch.ID + "\x00" + progText + "\x00" +
+				strconv.FormatInt(activeBatch.ProgressAt, 10))
+			switch {
+			case needRebuild || sess.BatchStable != stableHash:
+				batchInject = prompt.BuildBatchContext(*activeBatch, ownerName)
+				pendingBatchStable, pendingBatchProg = stableHash, progHash
+			case sess.BatchProg != progHash:
+				batchInject = prompt.BuildBatchProgressNote(*activeBatch, ownerName, progText)
+				pendingBatchProg = progHash
+			}
+		}
+	} else {
+		pendingBatchStable, pendingBatchProg = "", ""
 	}
 
 	if needRebuild {
@@ -1219,7 +1284,7 @@ func (s *Scheduler) executeSingleTurn(
 		if maxID > maxSeenID {
 			maxSeenID = maxID
 		}
-		incText, _ := prompt.BuildIncrementalPrompt(promptMessages, agentNames, th.TurnsUsed+1, budget)
+		incText, _ := prompt.BuildIncrementalPrompt(promptMessages, agentNames, th.TurnsUsed+1, budget, prompt.DefaultIncrementalBudgetRunes)
 		if incText == "" {
 			incText = fmt.Sprintf("[系统: 本轮已用 %d/%d 步]\n请继续。", th.TurnsUsed+1, budget)
 		}
@@ -1227,10 +1292,11 @@ func (s *Scheduler) executeSingleTurn(
 	}
 	agent = agentForDisplay(rt, runtimeSID, agent)
 	identityPrefix := prompt.BuildTurnIdentity(agent)
-	if activeBatch != nil {
-		if bc := prompt.BuildBatchContext(*activeBatch, agentNames[activeBatch.OwnerAgentID]); bc != "" {
-			identityPrefix += "\n\n" + bc
-		}
+	if batchInject != "" {
+		identityPrefix += "\n\n" + batchInject
+	}
+	if injectMem {
+		identityPrefix += "\n\n" + prompt.BuildMemoryInjection(memoryText)
 	}
 	if timeoutCtx := s.buildTimeoutContext(ctx, th, ch, agentNames); timeoutCtx != "" {
 		identityPrefix += "\n\n" + timeoutCtx
@@ -1239,6 +1305,18 @@ func (s *Scheduler) executeSingleTurn(
 		identityPrefix += "\n\n" + handoffNote
 	}
 	turnPrompt = identityPrefix + "\n\n" + turnPrompt
+	// Record what actually reaches the runtime this turn: the turn prompt
+	// always, plus the system prompt when a fresh session receives it.
+	contextChars := int64(len([]rune(turnPrompt)))
+	systemChars := int64(len([]rune(sysPrompt)))
+	if needRebuild {
+		contextChars += systemChars
+	}
+	contextPath := "incremental"
+	if needRebuild {
+		contextPath = "rebuild"
+	}
+	mainMT.setContext(contextPath, rebuildReason, contextChars, systemChars)
 	s.mu.Lock()
 	if maxSeenID > tc.lastPromptMsgID {
 		tc.lastPromptMsgID = maxSeenID
@@ -1280,6 +1358,9 @@ func (s *Scheduler) executeSingleTurn(
 		RuntimeSessionID: runtimeSID,
 		PromptHash:       pHash,
 		LastSeenMsgID:    lastSeenMsgID,
+		MemHash:          pendingMemHash,
+		BatchStable:      pendingBatchStable,
+		BatchProg:        pendingBatchProg,
 	})
 
 	// Check human preemption BEFORE parsing/repair so interruptions always win.

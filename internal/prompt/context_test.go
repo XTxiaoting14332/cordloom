@@ -1,0 +1,175 @@
+package prompt
+
+import (
+	"strings"
+	"testing"
+
+	"cordloom/internal/store"
+)
+
+func TestBuildMemoryInjection(t *testing.T) {
+	got := BuildMemoryInjection("- 规则A\n- 规则B")
+	for _, want := range []string{"频道长期记忆", "已更新", "规则A", "规则B", "替代此前注入"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("memory injection missing %q: %s", want, got)
+		}
+	}
+	// Deletion must be signalled explicitly — an empty memory still injects
+	// a cleared notice so stale memory in the session is superseded.
+	empty := BuildMemoryInjection("")
+	if !strings.Contains(empty, "已清空") || !strings.Contains(empty, "（当前为空）") {
+		t.Fatalf("expected cleared-memory notice, got: %s", empty)
+	}
+}
+
+func TestBuildBatchStableAndProgress(t *testing.T) {
+	b := store.ThreadBatch{
+		ID: "b1", Goal: "实现X", Scope: "internal/", Acceptance: "go test",
+		OwnerAgentID: "executor", Progress: "步骤2完成",
+	}
+	stable := BuildBatchStableContext(b, "执行者")
+	for _, want := range []string{"当前批次「实现X」", "范围：internal/", "验收：go test"} {
+		if !strings.Contains(stable, want) {
+			t.Fatalf("stable batch context missing %q: %s", want, stable)
+		}
+	}
+	if strings.Contains(stable, "进度") {
+		t.Fatalf("stable context must not carry progress: %s", stable)
+	}
+	full := BuildBatchContext(b, "执行者")
+	if !strings.Contains(full, "最近进度：步骤2完成") {
+		t.Fatalf("full batch context lost progress: %s", full)
+	}
+	note := BuildBatchProgressNote(b, "执行者", "步骤3完成")
+	for _, want := range []string{"批次「实现X」", "负责人：执行者", "步骤3完成"} {
+		if !strings.Contains(note, want) {
+			t.Fatalf("progress note missing %q: %s", want, note)
+		}
+	}
+	if strings.Contains(note, "范围：") || strings.Contains(note, "验收：") {
+		t.Fatalf("progress note must stay compact: %s", note)
+	}
+	if BuildBatchStableContext(store.ThreadBatch{}, "x") != "" {
+		t.Fatal("empty goal must yield no stable context")
+	}
+}
+
+func TestHistoryEntryStripsAgentAction(t *testing.T) {
+	names := map[string]string{"exec": "执行者"}
+	raw := "代码已写完，测试通过。\n\n```action\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"请审查\"}\n```"
+	e, ok := formatHistoryEntry(store.Message{AuthorType: "agent", AuthorID: "exec", Content: raw}, names)
+	if !ok {
+		t.Fatal("agent speech with action should be kept")
+	}
+	if strings.Contains(e.line, "```action") || strings.Contains(e.line, "\"action\"") {
+		t.Fatalf("action block leaked into history: %s", e.line)
+	}
+	if !strings.Contains(e.line, "代码已写完") || !strings.Contains(e.line, "[执行者]") {
+		t.Fatalf("speech content lost: %s", e.line)
+	}
+
+	// Action-only (silent) turns carry no speech and are dropped.
+	if _, ok := formatHistoryEntry(store.Message{
+		AuthorType: "agent", AuthorID: "exec",
+		Content: "```action\n{\"action\":\"silent\"}\n```",
+	}, names); ok {
+		t.Fatal("silent action-only turn must be dropped from history")
+	}
+
+	// Human messages are never parsed: a quoted ```action example is
+	// legitimate content and must survive verbatim.
+	human := "示例写法：```action\n{\"action\":\"report\"}\n``` 注意格式"
+	he, ok := formatHistoryEntry(store.Message{AuthorType: "human", Content: human}, names)
+	if !ok || !strings.Contains(he.line, "```action") {
+		t.Fatalf("human action example must be preserved: %+v ok=%v", he, ok)
+	}
+}
+
+func TestHistoryEntryTruncatesRunes(t *testing.T) {
+	// Multi-byte content must truncate on a rune boundary, never mid-rune.
+	long := strings.Repeat("汉", historyPerMsgRunes+100)
+	e, ok := formatHistoryEntry(store.Message{AuthorType: "human", Content: long}, nil)
+	if !ok {
+		t.Fatal("expected entry")
+	}
+	if !strings.Contains(e.line, "已截断") {
+		t.Fatal("expected truncation marker")
+	}
+	if strings.ContainsRune(e.line, '\uFFFD') {
+		t.Fatal("truncation produced invalid UTF-8")
+	}
+}
+
+func TestSelectHistoryEntriesHumanPriority(t *testing.T) {
+	// Budget smaller than all entries: humans survive, newest non-humans fill.
+	entries := []historyEntry{
+		{line: "[人类] old-human", cost: 20, human: true},
+		{line: "[执行者] old-agent", cost: 20},
+		{line: "[人类] new-human", cost: 20, human: true},
+		{line: "[执行者] new-agent", cost: 20},
+	}
+	lines := selectHistoryEntries(entries, 65)
+	joined := strings.Join(lines, "|")
+	if !strings.Contains(joined, "old-human") || !strings.Contains(joined, "new-human") {
+		t.Fatalf("human messages must never be dropped: %v", lines)
+	}
+	if !strings.Contains(joined, "new-agent") {
+		t.Fatalf("newest non-human should fit remaining budget: %v", lines)
+	}
+	if strings.Contains(joined, "old-agent") {
+		t.Fatalf("oldest non-human should be dropped first: %v", lines)
+	}
+}
+
+func TestBuildIncrementalPromptBudget(t *testing.T) {
+	names := map[string]string{"exec": "执行者"}
+	var msgs []store.Message
+	for i := 0; i < 30; i++ {
+		kind := "agent"
+		author := "exec"
+		if i%5 == 0 {
+			kind = "human"
+			author = ""
+		}
+		msgs = append(msgs, store.Message{
+			ID: int64(i + 1), AuthorType: kind, AuthorID: author,
+			Content: "消息" + strings.Repeat("内容", 50),
+		})
+	}
+	out, maxID := BuildIncrementalPrompt(msgs, names, 3, 12, 500)
+	if maxID != 30 {
+		t.Fatalf("maxID must cover all unseen messages, got %d", maxID)
+	}
+	if len([]rune(out)) > 500+200 { // budget + human overflow allowance + counter
+		t.Fatalf("incremental prompt exceeded budget: %d runes", len([]rune(out)))
+	}
+	// Human messages (every 5th) must all be present.
+	for i := 0; i < 30; i += 5 {
+		if !strings.Contains(out, "[人类]") {
+			t.Fatal("missing human marker")
+		}
+		break
+	}
+	if strings.Count(out, "[人类]") != 6 {
+		t.Fatalf("expected all 6 human messages kept, got %d", strings.Count(out, "[人类]"))
+	}
+}
+
+func TestBuildRebuildHistoryStripsActions(t *testing.T) {
+	names := map[string]string{"exec": "执行者"}
+	msgs := []store.Message{
+		{ID: 1, AuthorType: "human", Content: "开始任务"},
+		{ID: 2, AuthorType: "agent", AuthorID: "exec", Content: "处理中。\n\n```action\n{\"action\":\"continue\",\"summary\":\"wip\"}\n```"},
+		{ID: 3, AuthorType: "agent", AuthorID: "exec", Content: "```action\n{\"action\":\"silent\"}\n```"},
+	}
+	out, maxID := BuildRebuildHistory(msgs, names, 20, 8000)
+	if maxID != 3 {
+		t.Fatalf("maxID = %d", maxID)
+	}
+	if strings.Contains(out, "```action") || strings.Contains(out, "silent") {
+		t.Fatalf("action metadata leaked into rebuild history: %s", out)
+	}
+	if !strings.Contains(out, "开始任务") || !strings.Contains(out, "处理中") {
+		t.Fatalf("speech content lost: %s", out)
+	}
+}
