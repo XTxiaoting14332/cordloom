@@ -2,12 +2,14 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1869,4 +1871,174 @@ func TestDagEngineDrainGate(t *testing.T) {
 		t.Fatalf("new graph = %q", g.Status)
 	}
 	waitIdle(t, sched, "th-1")
+}
+
+// faultDB opens a second SQLite connection to the test store's database
+// file so tests can install RAISE(ABORT) triggers — the same
+// fault-injection technique the store package tests use.
+func faultDB(t *testing.T, dbPath string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// TestDagEngineWorkspaceRecordFailsClosed proves a failed
+// SetDagTaskWorkspace write fails the task BEFORE the runtime turn
+// starts: nothing may run untracked (a successful write without branch
+// info would be silently skipped at integration), dependencies skip,
+// the graph fails, and the parent is untouched.
+func TestDagEngineWorkspaceRecordFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	repo, git := gitRepoForDagTest(t)
+	baseSHA := git("rev-parse", "HEAD")
+
+	var taskCalls atomic.Int32
+	handler := func(_ context.Context, agent store.Agent, th store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		// Only DAG task turns carry the goal marker — the coordinator's
+		// aggregation turn legitimately runs after the graph fails.
+		if !strings.Contains(prompt, "TASKMARK") {
+			return "ack\n```action\n{\"action\":\"report\"}\n```", nil
+		}
+		taskCalls.Add(1)
+		if err := os.WriteFile(filepath.Join(th.WorkspacePath, "untracked.txt"), []byte("x"), 0o644); err != nil {
+			return "", err
+		}
+		return "done\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _, dbPath := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": rt})
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Abort the workspace-coordinate record write only.
+	db := faultDB(t, dbPath)
+	if _, err := db.ExecContext(ctx, `
+		CREATE TRIGGER fail_dag_ws_record BEFORE UPDATE ON dag_tasks
+		WHEN NEW.workspace_path <> '' AND OLD.workspace_path = ''
+		BEGIN SELECT RAISE(ABORT, 'forced workspace record failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	seedGitThread(t, st, repo)
+	seedDagGraph(t, st, "th-git2", "g-wsrec", "executor",
+		dagTask("a", "executor", "执行者", "write", "TASKMARK-A 写文件"),
+		dagTask("b", "executor", "执行者", "write", "TASKMARK-B 依赖 a", "a"),
+	)
+	sched.launchTaskGraph(ctx, "th-git2", "g-wsrec")
+	g := waitDagTerminal(t, st, "g-wsrec")
+
+	if n := taskCalls.Load(); n != 0 {
+		t.Fatalf("task runtime ran %d turns despite workspace record failure", n)
+	}
+	tasks := graphTasks(t, st, "g-wsrec")
+	if tasks["a"].Status != "failed" || !strings.Contains(tasks["a"].Error, "record task workspace") {
+		t.Fatalf("task a = %s(%q), want failed/record task workspace", tasks["a"].Status, tasks["a"].Error)
+	}
+	if tasks["b"].Status != "skipped" {
+		t.Fatalf("task b = %s, want skipped", tasks["b"].Status)
+	}
+	if g.Status != "failed" {
+		t.Fatalf("graph = %q, want failed", g.Status)
+	}
+	if head := git("rev-parse", "HEAD"); head != baseSHA {
+		t.Fatalf("parent HEAD moved: %q", head)
+	}
+	// The prepared worktree must have been released, not leaked.
+	if out := git("worktree", "list"); strings.Count(out, "\n") != 0 {
+		t.Fatalf("worktrees leaked after record failure:\n%s", out)
+	}
+	waitIdle(t, sched, "th-git2")
+}
+
+// TestDagEngineVerifyPersistenceFailsClosed proves a failed terminal
+// workflow-run write during integration verification blocks the parent
+// update: the run is forced terminal best-effort (no zombie row left to
+// trip the in-flight dedup), the graph fails as verify_failed, and the
+// parent HEAD never moves.
+func TestDagEngineVerifyPersistenceFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	repo, git := gitRepoForDagTest(t)
+	baseSHA := git("rev-parse", "HEAD")
+
+	handler := func(_ context.Context, agent store.Agent, th store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if err := os.WriteFile(filepath.Join(th.WorkspacePath, "v.txt"), []byte("v\n"), 0o644); err != nil {
+			return "", err
+		}
+		return "done\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _, dbPath := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": rt})
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	channel, err := st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel.VerifyTasks = []store.VerifyTask{
+		{Name: "must-pass", Command: "true", Enabled: true, Required: true},
+	}
+	if err := st.UpdateChannel(ctx, channel); err != nil {
+		t.Fatal(err)
+	}
+
+	// The verify command succeeds, but persisting its 'success' terminal
+	// state aborts — the result is unverifiable and must not pass.
+	db := faultDB(t, dbPath)
+	if _, err := db.ExecContext(ctx, `
+		CREATE TRIGGER fail_wf_success BEFORE UPDATE ON workflow_runs
+		WHEN OLD.status = 'running' AND NEW.status = 'success'
+		BEGIN SELECT RAISE(ABORT, 'forced terminal record failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	seedGitThread(t, st, repo)
+	seedDagGraph(t, st, "th-git2", "g-vf", "executor",
+		dagTask("w1", "executor", "执行者", "write", "写文件"),
+	)
+	sched.launchTaskGraph(ctx, "th-git2", "g-vf")
+	g := waitDagTerminal(t, st, "g-vf")
+
+	if g.Status != "failed" {
+		t.Fatalf("graph = %q, want failed", g.Status)
+	}
+	task := graphTasks(t, st, "g-vf")["w1"]
+	if task.IntegrationStatus != "verify_failed" {
+		t.Fatalf("integration = %q, want verify_failed", task.IntegrationStatus)
+	}
+	if head := git("rev-parse", "HEAD"); head != baseSHA {
+		t.Fatalf("parent HEAD moved despite unverifiable verification: %q", head)
+	}
+	// The poisoned run must not remain queued/running: best-effort
+	// cleanup demotes it so HasActiveWorkflowRuns cannot block forever.
+	active, err := st.HasActiveWorkflowRuns(ctx, "th-git2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active {
+		t.Fatal("zombie workflow run still counts as active")
+	}
+	runs, err := st.ListWorkflowRuns(ctx, "th-git2", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawError bool
+	for _, r := range runs {
+		if r.TaskName == "must-pass" && r.Status == "error" {
+			sawError = true
+		}
+	}
+	if !sawError {
+		t.Fatalf("expected run forced to error status, got %+v", runs)
+	}
+	waitIdle(t, sched, "th-git2")
 }

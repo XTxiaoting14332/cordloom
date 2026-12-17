@@ -232,6 +232,31 @@ func (s *Store) LatestSuccessfulWorkflowRunsForVersion(ctx context.Context, thre
 	return out, rows.Err()
 }
 
+// InvalidateWorkflowRunSuccesses demotes the given runs from 'success' to
+// 'failed' so version+config dedup can never reuse them. VerifyWorkspace
+// calls it when post-run checks prove the tree no longer matches the
+// recorded workspace version — those "successes" were produced against
+// content that no longer exists and must not satisfy a later gate.
+func (s *Store) InvalidateWorkflowRunSuccesses(ctx context.Context, ids []string, reason string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	marks := make([]string, len(ids))
+	args := []any{reason, reason, time.Now().Unix()}
+	for i, id := range ids {
+		marks[i] = "?"
+		args = append(args, id)
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE workflow_runs
+		SET status='failed',
+		    output_tail = CASE WHEN output_tail = '' THEN ? ELSE output_tail || char(10) || ? END,
+		    finished_at = ?
+		WHERE id IN (`+strings.Join(marks, ",")+`) AND status='success'
+	`, args...)
+	return err
+}
+
 // SanitizeWorkflowOutput strips ANSI escape sequences, collapses control
 // characters, and keeps only the tail of command output for persistence.
 func SanitizeWorkflowOutput(raw string, maxBytes int) string {

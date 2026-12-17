@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -698,5 +699,181 @@ func TestNoteShowsLatestRunPerTask(t *testing.T) {
 	}
 	if strings.Contains(note, "❌ tests") {
 		t.Fatalf("note shows stale failure for tests: %q", note)
+	}
+}
+
+// verifyFixture builds a Manager+store pair with a known dbPath so tests
+// can install SQLite fault triggers, plus a thread/channel with a single
+// required verify task.
+func verifyFixture(t *testing.T, exec *fakeExec) (*Manager, *store.Store, store.Thread, store.Channel, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "db", "test.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+	m := New(st, func(nodeID string) (Executor, error) { return exec, nil }, nil)
+	t.Cleanup(func() { m.Shutdown(context.Background()) })
+	th := store.Thread{ID: "th-1", ChannelID: "ch-1", NodeID: "local", WorkspacePath: "/repo", BaseRef: "main", WorkspaceType: "worktree"}
+	ch := store.Channel{
+		ID: "ch-1", NodeID: "local",
+		VerifyTasks: []store.VerifyTask{
+			{Name: "tests", Command: "go test ./...", Enabled: true, Required: true},
+		},
+	}
+	return m, st, th, ch, dbPath
+}
+
+// faultDB opens a second SQLite connection to the store's file so tests
+// can install RAISE(ABORT) triggers — the same fault-injection technique
+// the store package tests use.
+func faultDB(t *testing.T, dbPath string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// TestVerifyWorkspacePersistenceFailures proves unverifiable run records
+// fail closed: when the lifecycle writes abort, required verification
+// reports failure (never success), the command does not run when it was
+// never marked started, zombie rows are forced terminal so they cannot
+// block later triggers, and verification recovers once writes succeed.
+func TestVerifyWorkspacePersistenceFailures(t *testing.T) {
+	ctx := context.Background()
+	exec := &fakeExec{version: "v1"}
+	m, st, th, ch, dbPath := verifyFixture(t, exec)
+
+	// Phase 1: MarkWorkflowRunRunning aborts — the command must not run
+	// and the stuck 'queued' row must be forced terminal.
+	fdb := faultDB(t, dbPath)
+	if _, err := fdb.ExecContext(ctx, `
+		CREATE TRIGGER fail_mark_running BEFORE UPDATE ON workflow_runs
+		WHEN NEW.status = 'running' AND OLD.status = 'queued'
+		BEGIN SELECT RAISE(ABORT, 'forced mark-running failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	report, ok := m.VerifyWorkspace(ctx, th, ch, "/repo", "dag_integration")
+	if ok {
+		t.Fatalf("VerifyWorkspace ok=true despite mark-running failure: %q", report)
+	}
+	if !strings.Contains(report, "状态记录失败") {
+		t.Fatalf("report missing record-failure marker: %q", report)
+	}
+	if n := len(exec.ranCommands()); n != 0 {
+		t.Fatalf("command ran %d times without a persisted running state", n)
+	}
+	if active, _ := st.HasActiveWorkflowRuns(ctx, th.ID); active {
+		t.Fatal("queued zombie still counts as active after mark-running failure")
+	}
+
+	// Phase 2: terminal 'success' write aborts — command runs but its
+	// result is unverifiable; cleanup still clears the zombie.
+	if _, err := fdb.ExecContext(ctx, "DROP TRIGGER IF EXISTS fail_mark_running"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fdb.ExecContext(ctx, `
+		CREATE TRIGGER fail_term_success BEFORE UPDATE ON workflow_runs
+		WHEN OLD.status = 'running' AND NEW.status = 'success'
+		BEGIN SELECT RAISE(ABORT, 'forced terminal failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	report, ok = m.VerifyWorkspace(ctx, th, ch, "/repo", "dag_integration")
+	if ok {
+		t.Fatalf("VerifyWorkspace ok=true despite terminal record failure: %q", report)
+	}
+	if !strings.Contains(report, "结果记录失败") {
+		t.Fatalf("report missing terminal-failure marker: %q", report)
+	}
+	if n := len(exec.ranCommands()); n != 1 {
+		t.Fatalf("expected exactly 1 command run, got %d", n)
+	}
+	if active, _ := st.HasActiveWorkflowRuns(ctx, th.ID); active {
+		t.Fatal("running zombie still counts as active after terminal failure")
+	}
+
+	// Phase 3: writes recovered — verification succeeds and failed
+	// records do not block or poison the retry.
+	if _, err := fdb.ExecContext(ctx, "DROP TRIGGER IF EXISTS fail_term_success"); err != nil {
+		t.Fatal(err)
+	}
+	report, ok = m.VerifyWorkspace(ctx, th, ch, "/repo", "dag_integration")
+	if !ok {
+		t.Fatalf("VerifyWorkspace still failing after recovery: %q", report)
+	}
+	if n := len(exec.ranCommands()); n != 2 {
+		t.Fatalf("expected re-run after recovery, commands=%d", n)
+	}
+	runs, err := st.ListWorkflowRuns(ctx, th.ID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var successes int
+	for _, r := range runs {
+		if r.TaskName == "tests" && r.Status == "success" {
+			successes++
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("expected exactly 1 persisted success after recovery, got %d (%+v)", successes, runs)
+	}
+}
+
+// TestVerifyWorkspaceTreeMutationInvalidatesSuccess proves that when a
+// verify command rewrites the tree, the 'success' rows persisted during
+// that call are demoted — a later verification of the original version
+// must re-run the commands instead of reusing poisoned results.
+func TestVerifyWorkspaceTreeMutationInvalidatesSuccess(t *testing.T) {
+	ctx := context.Background()
+	exec := &fakeExec{version: "v1"}
+	var flipped atomic.Bool
+	exec.runFn = func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+		// Simulate a verify command that rewrites the tree mid-run —
+		// only on the first invocation so the retry verifies cleanly.
+		if flipped.CompareAndSwap(false, true) {
+			exec.version = "v2"
+		}
+		return workspace.CommandResult{ExitCode: 0, DurationMs: 5, OutputTail: "ok"}, nil
+	}
+	m, st, th, ch, _ := verifyFixture(t, exec)
+
+	report, ok := m.VerifyWorkspace(ctx, th, ch, "/repo", "dag_integration")
+	if ok {
+		t.Fatalf("VerifyWorkspace ok=true despite tree mutation: %q", report)
+	}
+	if !strings.Contains(report, "改写") {
+		t.Fatalf("report missing mutation marker: %q", report)
+	}
+
+	// The recorded 'success' must have been demoted to failed.
+	runs, err := st.ListWorkflowRuns(ctx, th.ID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range runs {
+		if r.TaskName == "tests" && r.Status == "success" {
+			t.Fatalf("mutated-tree success was not invalidated: %+v", r)
+		}
+	}
+
+	// Tree returns to the original version: dedup must NOT reuse the
+	// poisoned success — the command has to run again.
+	exec.version = "v1"
+	exec.runFn = nil
+	before := len(exec.ranCommands())
+	report, ok = m.VerifyWorkspace(ctx, th, ch, "/repo", "dag_integration")
+	if !ok {
+		t.Fatalf("second VerifyWorkspace failed: %q", report)
+	}
+	if n := len(exec.ranCommands()); n != before+1 {
+		t.Fatalf("poisoned success was reused: commands %d -> %d", before, n)
 	}
 }

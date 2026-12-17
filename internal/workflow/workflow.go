@@ -371,6 +371,7 @@ func (m *Manager) VerifyWorkspace(ctx context.Context, th store.Thread, ch store
 
 	var b strings.Builder
 	var requiredFailed, optionalFailed []string
+	var ranIDs []string // runs executed this call — candidates for invalidation
 	base := time.Now().UnixNano()
 	ran := 0
 	for i, t := range tasks {
@@ -407,6 +408,14 @@ func (m *Manager) VerifyWorkspace(ctx context.Context, th store.Thread, ch store
 		// success RequiredGate would never see (or worse, a stale one).
 		if err := m.store.MarkWorkflowRunRunning(ctx, run.ID); err != nil {
 			m.logger.Warn("mark workflow run running failed", "component", "workflow", "run_id", run.ID, "err", err)
+			// Best-effort: move the row to a terminal state so a failed
+			// record cannot sit queued/running forever and block future
+			// triggers via the in-flight dedup. If writes are truly down
+			// this fails too — the zombie is then cleared on restart.
+			if cerr := m.store.UpdateWorkflowRunStatus(context.Background(), run.ID, "error", 0, 0,
+				"run lifecycle record failed; result unverifiable"); cerr != nil {
+				m.logger.Warn("workflow run zombie cleanup failed", "component", "workflow", "run_id", run.ID, "err", cerr)
+			}
 			line := t.Name + "(状态记录失败)"
 			if t.Required {
 				requiredFailed = append(requiredFailed, line)
@@ -415,6 +424,7 @@ func (m *Manager) VerifyWorkspace(ctx context.Context, th store.Thread, ch store
 			}
 			continue
 		}
+		ranIDs = append(ranIDs, run.ID)
 
 		timeout := t.TimeoutSec
 		if timeout <= 0 {
@@ -458,6 +468,12 @@ func (m *Manager) VerifyWorkspace(ctx context.Context, th store.Thread, ch store
 				optionalFailed = append(optionalFailed, line)
 			}
 			ran++
+			// Same zombie guard: the command ran but its terminal state
+			// could not be persisted — force the row terminal best-effort.
+			if cerr := m.store.UpdateWorkflowRunStatus(context.Background(), run.ID, "error", res.ExitCode, res.DurationMs,
+				"terminal state record failed; result unverifiable"); cerr != nil {
+				m.logger.Warn("workflow run zombie cleanup failed", "component", "workflow", "run_id", run.ID, "err", cerr)
+			}
 			continue
 		}
 		ran++
@@ -481,9 +497,22 @@ func (m *Manager) VerifyWorkspace(ctx context.Context, th store.Thread, ch store
 	if ran > 0 {
 		v2, verr := exec.WorkspaceVersion(ctx, wsPath)
 		if verr != nil {
+			// The tree cannot be re-fingerprinted: recorded successes are
+			// unverifiable — invalidate them rather than risk reuse.
+			if ierr := m.store.InvalidateWorkflowRunSuccesses(ctx, ranIDs,
+				"workspace version could not be re-verified"); ierr != nil {
+				m.logger.Warn("invalidate workflow runs failed", "component", "workflow", "err", ierr)
+			}
 			return b.String() + "集成验证：无法复核工作区版本：" + verr.Error(), false
 		}
 		if v2 != version {
+			// A verify command rewrote the tree: any 'success' persisted
+			// this call describes content that no longer exists. Demote
+			// them so dedup can never reuse them for `version`.
+			if ierr := m.store.InvalidateWorkflowRunSuccesses(ctx, ranIDs,
+				"verify command modified the workspace tree"); ierr != nil {
+				m.logger.Warn("invalidate workflow runs failed", "component", "workflow", "err", ierr)
+			}
 			return b.String() + "集成验证：验证命令改写了工作区内容，已验证版本与集成结果不一致", false
 		}
 	}
