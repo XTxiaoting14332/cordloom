@@ -40,7 +40,6 @@ type turnProgress struct {
 	running      bool
 	stopCh       chan struct{}
 	reqCh        chan struct{}
-	doneCh       chan struct{}
 	runLogURL    string
 }
 
@@ -58,7 +57,6 @@ func newTurnProgress(s *Scheduler, tc *threadCtrl, th store.Thread, agent store.
 		lastActivity: now,
 		stopCh:       make(chan struct{}),
 		reqCh:        make(chan struct{}, 1),
-		doneCh:       make(chan struct{}),
 		runLogURL:    runLogURL,
 	}
 	p.running = true
@@ -68,6 +66,9 @@ func newTurnProgress(s *Scheduler, tc *threadCtrl, th store.Thread, agent store.
 	// All Discord progress I/O runs on this dedicated goroutine: turn start,
 	// runtime events and shutdown never wait on a slow or queued send, while
 	// renders stay serialized so the progress message cannot be duplicated.
+	// The scheduler's progressWG tracks the loop so shutdown can bounded-wait
+	// for cleanup without holding the execution slot.
+	s.progressWG.Add(1)
 	go p.sendLoop()
 	p.requestRender()
 	return p
@@ -117,7 +118,7 @@ func (p *turnProgress) requestRender() {
 // final delete on stop — preserving message-ID, ordering and cleanup
 // semantics without coupling them to RunTurn.
 func (p *turnProgress) sendLoop() {
-	defer close(p.doneCh)
+	defer p.sched.progressWG.Done()
 	t := time.NewTicker(progressTickInterval)
 	defer t.Stop()
 	for {
@@ -131,6 +132,9 @@ func (p *turnProgress) sendLoop() {
 				p.render(false)
 			default:
 			}
+			p.mu.Lock()
+			p.running = false
+			p.mu.Unlock()
 			p.deleteProgress()
 			return
 		case <-t.C:
@@ -270,14 +274,14 @@ func (p *turnProgress) render(force bool) {
 	_ = m.EditProgress(context.Background(), p.thread, p.agent, msgID, text)
 }
 
-// stop asks the send loop to finish and waits for it. running stays true
-// until the loop exits so a pending initial render still produces the
-// progress message before its delete — preserving the create/edit/delete
-// lifecycle without ever blocking RunTurn or the event path on Discord I/O.
+// stop asks the send loop to finish its cleanup (final render drain and
+// progress delete) without waiting: the loop is tracked by the scheduler's
+// progressWG so shutdown can bounded-wait, while the execution slot is
+// released as soon as the Runtime turn completes. running stays true until
+// the loop exits so a pending initial render still produces the progress
+// message before its delete — preserving the create/edit/delete lifecycle
+// without ever blocking RunTurn, the event path, or slot release on Discord
+// I/O.
 func (p *turnProgress) stop() {
 	close(p.stopCh)
-	<-p.doneCh
-	p.mu.Lock()
-	p.running = false
-	p.mu.Unlock()
 }

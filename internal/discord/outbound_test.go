@@ -594,3 +594,149 @@ func TestOutboundQueue_SystemMessageOrderedWithSpeech(t *testing.T) {
 		t.Fatalf("second delivery should be the REST system message, got %+v", got[1])
 	}
 }
+
+// TestOutboundLane_SenderDoneWakesRetire pins down the retirement wakeup
+// protocol: when the last in-flight sender resolves on an empty lane, the
+// worker must be nudged to re-check retirement — otherwise it sleeps forever
+// because no new message will ever arrive.
+func TestOutboundLane_SenderDoneWakesRetire(t *testing.T) {
+	q := newOutboundQueue(nil, 1, time.Second)
+	lane := &outboundLane{
+		ch:   make(chan outboundItem, 1),
+		wake: make(chan struct{}, 1),
+	}
+
+	// Worker-side view: a sender is mid-flight, so the lane cannot retire.
+	lane.mu.Lock()
+	lane.pending++
+	lane.mu.Unlock()
+	if q.tryRetire("k", lane) {
+		t.Fatal("lane retired while a sender was in flight")
+	}
+
+	// The sender resolves without enqueueing (cancelled/rejected) on an
+	// empty lane: senderDone must leave a wake for the worker.
+	lane.senderDone()
+	select {
+	case <-lane.wake:
+	case <-time.After(time.Second):
+		t.Fatal("senderDone did not wake the worker on an emptied lane")
+	}
+	if !q.tryRetire("k", lane) {
+		t.Fatal("lane did not retire after the wake with an empty queue")
+	}
+
+	// A sender resolving while items remain must not produce a wake —
+	// the worker will consume the channel instead.
+	lane2 := &outboundLane{
+		ch:   make(chan outboundItem, 1),
+		wake: make(chan struct{}, 1),
+	}
+	lane2.ch <- outboundItem{desc: "queued"}
+	lane2.mu.Lock()
+	lane2.pending++
+	lane2.mu.Unlock()
+	lane2.senderDone()
+	if n := len(lane2.wake); n != 0 {
+		t.Fatalf("senderDone woke the worker with %d items still queued", n)
+	}
+}
+
+// TestOutboundQueue_StrandedLaneWakesOnSenderDone reproduces the stranded
+// worker end to end: the worker consumes the last item while a sender is
+// mid-flight (pending > 0), skips retirement, and parks in select. When that
+// sender then resolves without enqueueing — the cancelled-submit path — the
+// pending->0 transition must wake the worker so the lane retires without
+// any new message.
+func TestOutboundQueue_StrandedLaneWakesOnSenderDone(t *testing.T) {
+	ctx := context.Background()
+	q := newOutboundQueue(nil, 4, 5*time.Second)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	submitErr := make(chan error, 1)
+	go func() {
+		submitErr <- q.submit(ctx, "k", outboundItem{
+			desc: "blocker",
+			run: func(ctx context.Context) error {
+				close(started)
+				<-release
+				return nil
+			},
+		})
+	}()
+	<-started // worker is executing the blocker; the lane channel is empty
+
+	// Simulate a sender that passed the dead-check (pending++) but whose
+	// channel op resolved without enqueueing — exactly what a context-
+	// cancelled submit does when its send was also ready.
+	q.mu.Lock()
+	lane := q.lanes["k"]
+	q.mu.Unlock()
+	if lane == nil {
+		t.Fatal("lane was not created")
+	}
+	lane.mu.Lock()
+	lane.pending++
+	lane.mu.Unlock()
+
+	close(release) // worker finishes the last item, sees pending > 0, skips retire
+	if err := <-submitErr; err != nil {
+		t.Fatalf("blocker submit: %v", err)
+	}
+
+	// The in-flight sender resolves on the now-empty lane. The buffered
+	// wake is race-free: whether the worker already parked in select or is
+	// still finishing tryRetire, it observes the wake and retires.
+	lane.senderDone()
+	if !q.waitIdle(5 * time.Second) {
+		t.Fatal("lane worker stranded after pending dropped to zero")
+	}
+}
+
+// TestOutboundQueue_RetiresAfterCancelledSubmit exercises a real cancelled
+// submit against a saturated lane: the rejection must not strand the worker
+// — once the queue drains, the lane retires on its own.
+func TestOutboundQueue_RetiresAfterCancelledSubmit(t *testing.T) {
+	gate := make(chan struct{})
+	srv, _ := webhookTestServer(t, 0, gate, nil)
+	c, th, ag := newQueuedClient(t, srv)
+	c.outqSize = 1
+	ctx := context.Background()
+
+	// Item 1 occupies the worker on the transport gate; item 2 fills the
+	// single-slot lane buffer.
+	if _, err := c.SendAgentSpeech(ctx, th, ag, "one", ""); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // let the worker pick up item 1
+	if _, err := c.SendAgentSpeech(ctx, th, ag, "two", ""); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // let item 2 land in the lane buffer
+
+	// Item 3 parks on the full lane, then its context is cancelled: the
+	// submit fails without enqueueing anything.
+	cctx, cancel := context.WithCancel(ctx)
+	submitErr := make(chan error, 1)
+	go func() {
+		_, err := c.SendAgentSpeech(cctx, th, ag, "three", "")
+		submitErr <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // ensure it is parked on the full lane
+	cancel()
+	select {
+	case err := <-submitErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled submit did not return")
+	}
+
+	close(gate)
+	mustDrain(t, c)
+	// No new messages arrive; the lane must still retire on its own.
+	if !c.queue().waitIdle(5 * time.Second) {
+		t.Fatal("lane did not retire after the cancelled submit drained")
+	}
+}

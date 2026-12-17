@@ -37,8 +37,9 @@ type outboundItem struct {
 type outboundLane struct {
 	mu      sync.Mutex
 	ch      chan outboundItem
-	pending int  // senders past the dead-check whose channel op has not finished
-	dead    bool // guarded by mu; set when the lane retires on an empty queue
+	wake    chan struct{} // capacity-1 nudge so a pending->0 transition re-checks retirement
+	pending int           // senders past the dead-check whose channel op has not finished
+	dead    bool          // guarded by mu; set when the lane retires on an empty queue
 }
 
 // outboundQueue fans sends out to per-thread lanes. Lane workers are created
@@ -97,7 +98,10 @@ func (q *outboundQueue) submit(ctx context.Context, laneKey string, item outboun
 		}
 		lane := q.lanes[laneKey]
 		if lane == nil {
-			lane = &outboundLane{ch: make(chan outboundItem, q.queueSz)}
+			lane = &outboundLane{
+				ch:   make(chan outboundItem, q.queueSz),
+				wake: make(chan struct{}, 1),
+			}
 			q.lanes[laneKey] = lane
 			q.wg.Add(1)
 			go q.runLane(laneKey, lane)
@@ -121,11 +125,25 @@ func (q *outboundQueue) submit(ctx context.Context, laneKey string, item outboun
 		case <-q.done:
 			sendErr = errOutboundClosed
 		}
-
-		lane.mu.Lock()
-		lane.pending--
-		lane.mu.Unlock()
+		lane.senderDone()
 		return sendErr
+	}
+}
+
+// senderDone releases the sender's pending slot after its channel op
+// finished (sent, cancelled, or rejected). When that leaves the lane empty
+// it nudges the worker to re-check retirement — without this, a worker that
+// skipped tryRetire while pending > 0 would sleep forever on an idle lane.
+func (l *outboundLane) senderDone() {
+	l.mu.Lock()
+	l.pending--
+	empty := l.pending == 0 && len(l.ch) == 0
+	l.mu.Unlock()
+	if empty {
+		select {
+		case l.wake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -151,6 +169,11 @@ func (q *outboundQueue) runLane(key string, lane *outboundLane) {
 		select {
 		case item := <-lane.ch:
 			q.exec(item)
+			if q.tryRetire(key, lane) {
+				return
+			}
+		case <-lane.wake:
+			// A sender finished and the lane may now be retirable.
 			if q.tryRetire(key, lane) {
 				return
 			}

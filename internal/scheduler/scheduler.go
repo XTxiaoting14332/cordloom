@@ -84,6 +84,9 @@ type Scheduler struct {
 	semNotify         chan struct{}
 
 	wg sync.WaitGroup
+	// progressWG tracks in-flight turnProgress send loops so shutdown can
+	// bounded-wait for progress cleanup without holding execution slots.
+	progressWG sync.WaitGroup
 }
 
 func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordinator, msg Messenger, logDir string) *Scheduler {
@@ -703,6 +706,7 @@ func (s *Scheduler) Shutdown(ctx context.Context) {
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
+		s.progressWG.Wait()
 		close(done)
 	}()
 	select {

@@ -158,11 +158,29 @@ func waitIdle(t *testing.T, sched *Scheduler, threadID string) {
 		running := tc != nil && tc.running
 		sched.mu.Unlock()
 		if !running {
-			return
+			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	t.Fatalf("thread %s did not become idle in time", threadID)
+	// Progress cleanup runs asynchronously on send loops tracked by
+	// progressWG; wait for it so messenger event assertions stay deterministic.
+	progressDone := make(chan struct{})
+	go func() {
+		sched.progressWG.Wait()
+		close(progressDone)
+	}()
+	select {
+	case <-progressDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("progress cleanup did not finish in time")
+	}
+	sched.mu.Lock()
+	tc := sched.threads[threadID]
+	running := tc != nil && tc.running
+	sched.mu.Unlock()
+	if running {
+		t.Fatalf("thread %s did not become idle in time", threadID)
+	}
 }
 
 func TestReviewLoopRepairSelfHandoffAndBudget(t *testing.T) {
@@ -2605,12 +2623,16 @@ type gatedMessenger struct {
 	progressBlocked chan struct{}
 	speechGate      chan struct{}
 	blockOnce       sync.Once
+	deleteSeen      int32
+	unblockDelete   chan struct{}
+	deleteInFlight  chan struct{}
 }
 
 func (g *gatedMessenger) SendProgress(ctx context.Context, th store.Thread, a store.Agent, text string) (string, error) {
 	// Block only the executor turn's first progress create; instant turns may
 	// legitimately skip progress entirely, so gating on call count is flaky.
-	if a.ID == "executor" && atomic.CompareAndSwapInt32(&g.execProgress, 0, 1) {
+	// Each gate is opt-in via its channel so tests can enable only what they need.
+	if g.unblockProgress != nil && a.ID == "executor" && atomic.CompareAndSwapInt32(&g.execProgress, 0, 1) {
 		g.blockOnce.Do(func() { close(g.progressBlocked) })
 		<-g.unblockProgress
 	}
@@ -2619,10 +2641,20 @@ func (g *gatedMessenger) SendProgress(ctx context.Context, th store.Thread, a st
 
 func (g *gatedMessenger) SendAgentSpeech(ctx context.Context, th store.Thread, a store.Agent, clean, badge string) (string, error) {
 	id, err := g.fakeMessenger.SendAgentSpeech(ctx, th, a, clean, badge)
-	if err == nil {
+	if err == nil && g.speechGate != nil {
 		go func() { <-g.speechGate }()
 	}
 	return id, err
+}
+
+// DeleteProgress blocks the first delete call until unblockDelete is closed,
+// simulating a slow progress cleanup on the Discord side.
+func (g *gatedMessenger) DeleteProgress(ctx context.Context, th store.Thread, discordMsgID string) error {
+	if g.unblockDelete != nil && atomic.CompareAndSwapInt32(&g.deleteSeen, 0, 1) {
+		close(g.deleteInFlight)
+		<-g.unblockDelete
+	}
+	return g.fakeMessenger.DeleteProgress(ctx, th, discordMsgID)
 }
 
 // TestBlockedSpeechAndProgressDoNotDelayNextTurnStart reproduces the P0-3
@@ -2713,5 +2745,64 @@ func TestBlockedSpeechAndProgressDoNotDelayNextTurnStart(t *testing.T) {
 	th, _ := st.GetThread(ctx, "th-1")
 	if th.Status != "done" {
 		t.Fatalf("expected thread done, got status=%s", th.Status)
+	}
+}
+
+// TestProgressCleanupDoesNotBlockNextTurn covers P0-3 slot release: with
+// max_concurrent_runs=1 the next turn must start as soon as the Runtime
+// returns, even while the previous turn's progress delete is still blocked
+// inside the messenger. After the gate opens, cleanup must still complete.
+func TestProgressCleanupDoesNotBlockNextTurn(t *testing.T) {
+	ctx := context.Background()
+	executorStarted := make(chan struct{})
+	var startOnce sync.Once
+
+	_, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "executor" {
+			startOnce.Do(func() { close(executorStarted) })
+			return "执行完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+		}
+		return "已拆解。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"交给执行\"}\n```", nil
+	})
+
+	// Gate the first progress delete: planner's cleanup stays in-flight
+	// inside the messenger until unblockDelete closes.
+	gm := &gatedMessenger{
+		unblockDelete:  make(chan struct{}),
+		deleteInFlight: make(chan struct{}),
+	}
+	sched.messenger = gm
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "开始任务", "m-pc1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1's Runtime returned and the thread advanced to the executor
+	// while the planner's progress delete is still blocked.
+	select {
+	case <-gm.deleteInFlight:
+	case <-time.After(10 * time.Second):
+		t.Fatal("planner progress delete never reached the messenger")
+	}
+	select {
+	case <-executorStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("executor Runtime did not start while progress delete was blocked")
+	}
+
+	close(gm.unblockDelete)
+	waitIdle(t, sched, "th-1")
+
+	// Both turns created and deleted their transient progress messages.
+	gm.mu.Lock()
+	deletes := 0
+	for _, e := range gm.events {
+		if e.kind == "delete_progress" {
+			deletes++
+		}
+	}
+	gm.mu.Unlock()
+	if deletes != 2 {
+		t.Fatalf("expected 2 progress deletes (planner+executor), got %d", deletes)
 	}
 }
