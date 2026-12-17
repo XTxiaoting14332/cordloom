@@ -135,6 +135,14 @@ CREATE TABLE IF NOT EXISTS dag_tasks (
     result_sha      TEXT NOT NULL DEFAULT '',
     change_summary  TEXT NOT NULL DEFAULT '',
     integration_status TEXT NOT NULL DEFAULT '',
+    node_hint       TEXT NOT NULL DEFAULT '',
+    assigned_node   TEXT NOT NULL DEFAULT '',
+    assign_reason   TEXT NOT NULL DEFAULT '',
+    node_snapshot   TEXT NOT NULL DEFAULT '',
+    assigned_at     INTEGER NOT NULL DEFAULT 0,
+    lease_owner     TEXT NOT NULL DEFAULT '',
+    lease_expires_at INTEGER NOT NULL DEFAULT 0,
+    migrate_attempts INTEGER NOT NULL DEFAULT 0,
     created_at  INTEGER NOT NULL,
     started_at  INTEGER NOT NULL DEFAULT 0,
     finished_at INTEGER NOT NULL DEFAULT 0,
@@ -471,16 +479,27 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	res.InterruptedWorkflowRuns = int(wfAffected)
 
 	// Orphaned DAG task graphs: their engine goroutines died with the
-	// daemon. Cancel every non-terminal task and close the graph as
-	// 'cancelled' — running tasks are NOT blindly replayed because their
-	// remote side effects may be unknown (same conservative rule as
-	// outcome_unknown turns).
+	// daemon. Tasks that never started are cancelled; RUNNING tasks may
+	// have produced remote side effects whose outcome is unknowable, so
+	// they land on 'outcome_unknown' for human verification — never
+	// blindly replayed (same conservative rule as outcome_unknown turns).
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE dag_tasks
 		SET status = 'cancelled',
 		    finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END,
 		    error = CASE WHEN error = '' THEN 'daemon restarted' ELSE error END
-		WHERE status IN ('pending','ready','running')
+		WHERE status IN ('pending','ready','assigned')
+		  AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')
+	`, now); err != nil {
+		return res, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE dag_tasks
+		SET status = 'outcome_unknown',
+		    finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END,
+		    lease_owner = '', lease_expires_at = 0,
+		    error = CASE WHEN error = '' THEN 'daemon restarted while running' ELSE error END
+		WHERE status = 'running'
 		  AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')
 	`, now); err != nil {
 		return res, err
@@ -2284,6 +2303,14 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"dag_tasks", "change_summary", "ALTER TABLE dag_tasks ADD COLUMN change_summary TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "integration_status", "ALTER TABLE dag_tasks ADD COLUMN integration_status TEXT NOT NULL DEFAULT ''"},
 		{"task_graphs", "base_sha", "ALTER TABLE task_graphs ADD COLUMN base_sha TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "node_hint", "ALTER TABLE dag_tasks ADD COLUMN node_hint TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "assigned_node", "ALTER TABLE dag_tasks ADD COLUMN assigned_node TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "assign_reason", "ALTER TABLE dag_tasks ADD COLUMN assign_reason TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "node_snapshot", "ALTER TABLE dag_tasks ADD COLUMN node_snapshot TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "assigned_at", "ALTER TABLE dag_tasks ADD COLUMN assigned_at INTEGER NOT NULL DEFAULT 0"},
+		{"dag_tasks", "lease_owner", "ALTER TABLE dag_tasks ADD COLUMN lease_owner TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "lease_expires_at", "ALTER TABLE dag_tasks ADD COLUMN lease_expires_at INTEGER NOT NULL DEFAULT 0"},
+		{"dag_tasks", "migrate_attempts", "ALTER TABLE dag_tasks ADD COLUMN migrate_attempts INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))

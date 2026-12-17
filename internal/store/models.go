@@ -356,7 +356,18 @@ type DagTask struct {
 	ResultSHA         string `json:"result_sha"`
 	ChangeSummary     string `json:"change_summary"`
 	IntegrationStatus string `json:"integration_status"`
-	CreatedAt         int64  `json:"created_at"`
-	StartedAt         int64  `json:"started_at"`
-	FinishedAt        int64  `json:"finished_at"`
+	// Node assignment fields populated by P2-3 cross-node scheduling.
+	// NodeHint is the dispatch-specified preference ("" = thread-bound,
+	// "auto" = allocator, otherwise an explicit node id).
+	NodeHint      string `json:"node_hint"`
+	AssignedNode  string `json:"assigned_node"`
+	AssignReason  string `json:"assign_reason"`
+	NodeSnapshot  string `json:"node_snapshot"` // JSON capability snapshot at assign time
+	AssignedAt    int64  `json:"assigned_at"`
+	LeaseOwner    string `json:"lease_owner"`
+	LeaseExpireAt int64  `json:"lease_expires_at"`
+	MigrateTries  int    `json:"migrate_attempts"`
+	CreatedAt     int64  `json:"created_at"`
+	StartedAt     int64  `json:"started_at"`
+	FinishedAt    int64  `json:"finished_at"`
 }

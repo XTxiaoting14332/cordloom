@@ -23,14 +23,18 @@ func scanTaskGraph(row rowScanner) (TaskGraph, error) {
 
 const dagTaskCols = `graph_id, id, thread_id, goal, agent_id, agent_name, access, deps,
 	status, result, run_id, error, base_sha, task_branch, workspace_path,
-	result_sha, change_summary, integration_status, created_at, started_at, finished_at`
+	result_sha, change_summary, integration_status, node_hint, assigned_node,
+	assign_reason, node_snapshot, assigned_at, lease_owner, lease_expires_at,
+	migrate_attempts, created_at, started_at, finished_at`
 
 func scanDagTask(row rowScanner) (DagTask, error) {
 	var t DagTask
 	err := row.Scan(&t.GraphID, &t.ID, &t.ThreadID, &t.Goal, &t.AgentID,
 		&t.AgentName, &t.Access, &t.Deps, &t.Status, &t.Result, &t.RunID,
 		&t.Error, &t.BaseSHA, &t.TaskBranch, &t.WorkspacePath, &t.ResultSHA,
-		&t.ChangeSummary, &t.IntegrationStatus,
+		&t.ChangeSummary, &t.IntegrationStatus, &t.NodeHint, &t.AssignedNode,
+		&t.AssignReason, &t.NodeSnapshot, &t.AssignedAt, &t.LeaseOwner,
+		&t.LeaseExpireAt, &t.MigrateTries,
 		&t.CreatedAt, &t.StartedAt, &t.FinishedAt)
 	return t, err
 }
@@ -60,7 +64,7 @@ func (s *Store) CreateTaskGraph(ctx context.Context, g TaskGraph, tasks []DagTas
 		// under a dead graph id.
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE dag_tasks SET status = 'cancelled', finished_at = ?, error = 'superseded'
-			WHERE thread_id = ? AND status IN ('pending','ready','running')
+			WHERE thread_id = ? AND status IN ('pending','ready','assigned','running')
 			  AND graph_id IN (SELECT id FROM task_graphs WHERE thread_id = ? AND status = 'active')
 		`, now, g.ThreadID, g.ThreadID); err != nil {
 			return err
@@ -87,10 +91,14 @@ func (s *Store) CreateTaskGraph(ctx context.Context, g TaskGraph, tasks []DagTas
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO dag_tasks(graph_id, id, thread_id, goal, agent_id, agent_name, access, deps,
-				status, result, run_id, error, created_at, started_at, finished_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				status, result, run_id, error, node_hint, assigned_node, assign_reason,
+				node_snapshot, assigned_at, lease_owner, lease_expires_at, migrate_attempts,
+				created_at, started_at, finished_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, t.GraphID, t.ID, t.ThreadID, t.Goal, t.AgentID, t.AgentName, t.Access, t.Deps,
-			t.Status, t.Result, t.RunID, t.Error, t.CreatedAt, t.StartedAt, t.FinishedAt); err != nil {
+			t.Status, t.Result, t.RunID, t.Error, t.NodeHint, t.AssignedNode, t.AssignReason,
+			t.NodeSnapshot, t.AssignedAt, t.LeaseOwner, t.LeaseExpireAt, t.MigrateTries,
+			t.CreatedAt, t.StartedAt, t.FinishedAt); err != nil {
 			return err
 		}
 	}
@@ -248,14 +256,17 @@ func (s *Store) MarkDagTaskReady(ctx context.Context, graphID, taskID string) er
 	})
 }
 
-// StartDagTask transitions ready -> running and records the owning run id
-// and start timestamp. Returns ErrConflict on double-start or wrong state.
+// StartDagTask transitions ready|assigned -> running and records the
+// owning run id, start timestamp, and a refreshed lease expiry. Returns
+// ErrConflict on double-start or wrong state — the guarded UPDATE is the
+// atomic claim that prevents two nodes ever running the same task.
 func (s *Store) StartDagTask(ctx context.Context, graphID, taskID, runID string) error {
 	now := time.Now().Unix()
 	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"ready"},
-			"status = 'running', run_id = ?, started_at = ?", runID, now)
+			[]string{"ready", "assigned"},
+			"status = 'running', run_id = ?, started_at = ?, lease_expires_at = ?",
+			runID, now, now+dagLeaseTTLSeconds)
 		if err != nil {
 			return err
 		}
@@ -266,15 +277,46 @@ func (s *Store) StartDagTask(ctx context.Context, graphID, taskID, runID string)
 	})
 }
 
-// FinishDagTask transitions running -> succeeded|failed, persisting the
-// bounded result text, error, and finish timestamp. Returns ErrConflict if
-// the task is not running (double-finish or premature finish).
+// dagLeaseTTLSeconds bounds how long an assignment lease stays fresh
+// after claim/start. It is an observability horizon, not an eviction
+// timer: expiry marks a claim stale for audit and node-loss handling.
+const dagLeaseTTLSeconds int64 = 7200
+
+// ClaimDagTaskNode atomically moves ready -> assigned and records the
+// node selection: assigned node, human-readable reason, capability
+// snapshot JSON, assignment time, and the lease fields. Returns
+// ErrConflict when the task already moved on — this guarded UPDATE is
+// the single-claim guarantee.
+func (s *Store) ClaimDagTaskNode(ctx context.Context, graphID, taskID, nodeID, reason, snapshot string) error {
+	now := time.Now().Unix()
+	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"ready"},
+			`status = 'assigned', assigned_node = ?, assign_reason = ?,
+			 node_snapshot = ?, assigned_at = ?, lease_owner = ?, lease_expires_at = ?`,
+			nodeID, reason, snapshot, now, graphID+":"+taskID, now+dagLeaseTTLSeconds)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// FinishDagTask transitions ready|assigned|running -> a terminal task
+// status, persisting the bounded result text, error, and finish
+// timestamp, and releasing the lease. Returns ErrConflict if the task is
+// already terminal (double-finish or premature finish) — terminal rows
+// are never overwritten.
 func (s *Store) FinishDagTask(ctx context.Context, graphID, taskID, status, result, errMsg string) error {
 	now := time.Now().Unix()
 	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"running"},
-			"status = ?, result = ?, error = ?, finished_at = ?",
+			[]string{"ready", "assigned", "running"},
+			`status = ?, result = ?, error = ?, finished_at = ?,
+			 lease_owner = '', lease_expires_at = 0`,
 			status, result, errMsg, now)
 		if err != nil {
 			return err
@@ -284,6 +326,88 @@ func (s *Store) FinishDagTask(ctx context.Context, graphID, taskID, status, resu
 		}
 		return nil
 	})
+}
+
+// SetDagTaskNodeOutcome moves an assigned/running task to a node-loss
+// status (outcome_unknown | awaiting_human | interrupted) and releases
+// the lease. Guarded so a task that already finished is never
+// resurrected into an unknown state.
+func (s *Store) SetDagTaskNodeOutcome(ctx context.Context, graphID, taskID, status, errMsg string) error {
+	switch status {
+	case "outcome_unknown", "awaiting_human", "interrupted":
+	default:
+		return errors.New("dag: invalid node-outcome status " + status)
+	}
+	now := time.Now().Unix()
+	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"assigned", "running"},
+			`status = ?, error = ?, finished_at = ?,
+			 lease_owner = '', lease_expires_at = 0`,
+			status, errMsg, now)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// RequeueDagTaskNode returns an assigned (claimed but not yet running)
+// task to 'pending' so the engine re-assigns it — used only for read
+// tasks whose node vanished before any remote turn could start. The
+// attempt counter is bumped; callers enforce the migration cap.
+// assigned_node is kept for audit; the next claim overwrites it.
+func (s *Store) RequeueDagTaskNode(ctx context.Context, graphID, taskID string) error {
+	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"assigned"},
+			`status = 'pending', migrate_attempts = migrate_attempts + 1,
+			 lease_owner = '', lease_expires_at = 0`)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// ListDagTasksForNode returns non-terminal tasks claimed by nodeID —
+// assigned or running — across all graphs. Used by node-loss handling.
+func (s *Store) ListDagTasksForNode(ctx context.Context, nodeID string) ([]DagTask, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+dagTaskCols+` FROM dag_tasks
+		WHERE assigned_node = ? AND status IN ('assigned','running')
+		ORDER BY graph_id, rowid
+	`, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DagTask
+	for rows.Next() {
+		t, err := scanDagTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// CountActiveDagTasksForNode counts assigned/running tasks on a node —
+// the DAG-side load signal for deterministic assignment.
+func (s *Store) CountActiveDagTasksForNode(ctx context.Context, nodeID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM dag_tasks
+		WHERE assigned_node = ? AND status IN ('assigned','running')
+	`, nodeID).Scan(&n)
+	return n, err
 }
 
 // SetDagTaskWorkspace records the managed worktree coordinates of a
@@ -371,7 +495,7 @@ func (s *Store) CancelDagTasksBulk(ctx context.Context, graphID string) (int, er
 	now := time.Now().Unix()
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE dag_tasks SET status = 'cancelled', finished_at = ?, error = 'graph cancelled'
-		WHERE graph_id = ? AND status IN ('pending','ready','running')
+		WHERE graph_id = ? AND status IN ('pending','ready','assigned','running')
 	`, now, graphID)
 	if err != nil {
 		return 0, err
@@ -457,7 +581,7 @@ func (s *Store) UpdateDagTaskResult(ctx context.Context, graphID, taskID, result
 func (s *Store) ListActiveDagTasks(ctx context.Context, threadID string) ([]DagTask, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+dagTaskCols+` FROM dag_tasks
-		WHERE thread_id = ? AND status IN ('pending','ready','running')
+		WHERE thread_id = ? AND status IN ('pending','ready','assigned','running')
 		ORDER BY graph_id, rowid
 	`, threadID)
 	if err != nil {
