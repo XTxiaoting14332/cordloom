@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"cordloom/internal/store"
 )
@@ -494,6 +495,25 @@ func TestGitHubCompareURLAndChannelMemory(t *testing.T) {
 	}
 	if strings.Contains(mem, "first rule") || !strings.Contains(mem, "second much longer rule") {
 		t.Fatalf("expected oldest entry trimmed under 80 bytes, got %q", mem)
+	}
+}
+
+func TestReadChannelMemoryUTF8Boundary(t *testing.T) {
+	mgr := NewManager(t.TempDir())
+	// Multi-byte content whose tail cut can land mid-rune must still read
+	// back as valid UTF-8.
+	content := strings.Repeat("汉字规则", 600) // 2400 runes, 7200 bytes > 4096
+	if err := mgr.WriteChannelMemory("ch-1", content); err != nil {
+		t.Fatal(err)
+	}
+	for _, max := range []int{4096, 100, 7, 1} {
+		mem, err := mgr.ReadChannelMemory("ch-1", max)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !utf8.ValidString(mem) {
+			t.Fatalf("maxBytes=%d produced invalid UTF-8: %q", max, mem)
+		}
 	}
 }
 

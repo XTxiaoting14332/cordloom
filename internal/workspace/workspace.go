@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"cordloom/internal/store"
 )
@@ -562,6 +563,11 @@ func (m *Manager) ReadChannelMemory(channelID string, maxBytes int) (string, err
 	}
 	if len(b) > maxBytes {
 		b = b[len(b)-maxBytes:]
+		// The tail cut may land in the middle of a multi-byte rune; drop
+		// the partial leading sequence so the result stays valid UTF-8.
+		for len(b) > 0 && !utf8.RuneStart(b[0]) {
+			b = b[1:]
+		}
 	}
 	return strings.TrimSpace(string(b)), nil
 }
