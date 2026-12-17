@@ -463,6 +463,33 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	wfAffected, _ := wRes.RowsAffected()
 	res.InterruptedWorkflowRuns = int(wfAffected)
 
+	// Orphaned DAG task graphs: their engine goroutines died with the
+	// daemon. Cancel every non-terminal task and close the graph as
+	// 'cancelled' — running tasks are NOT blindly replayed because their
+	// remote side effects may be unknown (same conservative rule as
+	// outcome_unknown turns).
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE dag_tasks
+		SET status = 'cancelled',
+		    finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END,
+		    error = CASE WHEN error = '' THEN 'daemon restarted' ELSE error END
+		WHERE status IN ('pending','ready','running')
+		  AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')
+	`, now); err != nil {
+		return res, err
+	}
+	gRes, err := tx.ExecContext(ctx, `
+		UPDATE task_graphs
+		SET status = 'cancelled', summary = 'interrupted: daemon restarted',
+		    updated_at = ?, aggregated_at = ?
+		WHERE status = 'active'
+	`, now, now)
+	if err != nil {
+		return res, err
+	}
+	gAffected, _ := gRes.RowsAffected()
+	res.InterruptedTaskGraphs = int(gAffected)
+
 	if err := tx.Commit(); err != nil {
 		return res, err
 	}

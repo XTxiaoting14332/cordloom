@@ -93,6 +93,11 @@ type Scheduler struct {
 	// workflow runs channel-configured verification tasks in parallel with
 	// agent turns; it never occupies an execution slot.
 	workflow *workflow.Manager
+
+	// dagEngines tracks live P2-1 task-graph engines by thread id. An
+	// engine exists only while its graph is active; presence means the
+	// thread's workspace may be shared by parallel task turns.
+	dagEngines map[string]*dagEngine
 }
 
 func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordinator, msg Messenger, logDir string) *Scheduler {
@@ -107,6 +112,7 @@ func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordi
 		authErrors:        make(map[string]string),
 		activeSlotsByNode: make(map[string]int),
 		semNotify:         make(chan struct{}),
+		dagEngines:        make(map[string]*dagEngine),
 	}
 	s.workflow = workflow.New(st, s.workflowNodeExec, nil)
 	s.workflow.SetBatchDoneHandler(s.onWorkflowBatchDone)
@@ -303,6 +309,18 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("当前执行节点 `%s` 没有可参与本 Thread 的已启用 Agent，请检查频道默认 Agent 与节点 Runtime 配置。", node.NormalizeNodeID(th.NodeID)))
 		}
 		return fmt.Errorf("no enabled agent available for channel %s on node %s", ch.ID, node.NormalizeNodeID(th.NodeID))
+	}
+
+	// A live DAG engine owns the thread's workspace: queue the human
+	// message instead of starting a competing serial chain. The message is
+	// already persisted and will reach the coordinator via the session
+	// cursor when the graph aggregates; !stop/!reset still work because
+	// commands bypass this path.
+	if e := s.dagEngineFor(threadID); e != nil {
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, "任务图正在执行中，您的消息已记录，将在任务图汇聚后优先处理；如需立即中断请发 `!stop`。")
+		}
+		return nil
 	}
 
 	s.mu.Lock()
@@ -663,7 +681,12 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 		s.workflow.CancelThread(context.Background(), threadID)
 	}
 
-	if !running && !verifyActive {
+	// Stop covers the whole active task graph: cancel the engine so every
+	// in-flight task turn aborts and remaining tasks converge to cancelled.
+	s.cancelDagEngine(threadID)
+	dagActive := s.dagEngineFor(threadID) != nil
+
+	if !running && !verifyActive && !dagActive {
 		return false
 	}
 	if running {
@@ -754,6 +777,17 @@ func (s *Scheduler) Shutdown(ctx context.Context) {
 		if tc.activeRuntime != nil && tc.activeSessionID != "" {
 			_ = tc.activeRuntime.Cancel(tc.activeSessionID)
 		}
+	}
+	// DAG engines own their own contexts; cancel them all so in-flight task
+	// turns abort and graphs converge to cancelled before wg.Wait returns.
+	s.mu.Lock()
+	engines := make([]*dagEngine, 0, len(s.dagEngines))
+	for _, e := range s.dagEngines {
+		engines = append(engines, e)
+	}
+	s.mu.Unlock()
+	for _, e := range engines {
+		e.cancel()
 	}
 
 	done := make(chan struct{})

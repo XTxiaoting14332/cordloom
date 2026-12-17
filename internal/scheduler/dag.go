@@ -1,0 +1,670 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"cordloom/internal/dag"
+	"cordloom/internal/logging"
+	"cordloom/internal/node"
+	"cordloom/internal/prompt"
+	"cordloom/internal/runtime"
+	"cordloom/internal/store"
+)
+
+// P2-1 DAG execution engine. A validated task graph runs under a single
+// dagEngine goroutine per thread: the engine owns scheduling decisions
+// (dependency frontier, workspace read/write exclusion) while each task
+// executes on its own goroutine with an isolated runtime session scope.
+// The engine itself never holds a node execution slot — only leaf task
+// turns do — so MaxConcurrentRuns=1 degrades to plain serialization
+// without deadlock.
+
+const (
+	// dagTaskResultRunes bounds the result text persisted per task; the
+	// full reply remains in the run record/log.
+	dagTaskResultRunes = 4000
+	// dagSummaryRunes bounds the aggregation message posted back to the
+	// thread so the coordinator always gets a digestible summary.
+	dagSummaryRunes = 6000
+	// dagEnginePoll is the safety-net wake interval if a completion signal
+	// is ever missed; normal progress is event-driven.
+	dagEnginePoll = 30 * time.Second
+)
+
+// dagSessionScope returns the synthetic thread scope that isolates a DAG
+// task's runtime session and message cursor from the parent thread's
+// (agent, thread) session row. Two tasks for the same agent therefore get
+// independent sessions and cursors.
+func dagSessionScope(threadID, graphID, taskID string) string {
+	return threadID + "::dag:" + graphID + ":" + taskID
+}
+
+type dagEngine struct {
+	sched    *Scheduler
+	ctx      context.Context
+	cancel   context.CancelFunc
+	threadID string
+	graphID  string
+	nodeID   string
+
+	ctrl *threadCtrl // slot waitReason state shared by task goroutines
+
+	// wsMu enforces workspace access classes inside the graph: read tasks
+	// hold it concurrently (RLock), write tasks exclusively (Lock), so a
+	// write task excludes every other task in the graph.
+	wsMu sync.RWMutex
+
+	mu       sync.Mutex
+	active   map[string]bool
+	finished chan struct{}
+	done     chan struct{}
+}
+
+// launchTaskGraph registers and starts the engine for an active graph.
+// The graph must already be persisted; the engine re-reads state every
+// wake so store rows are the single source of truth.
+func (s *Scheduler) launchTaskGraph(ctx context.Context, threadID, graphID string) {
+	th, err := s.store.GetThread(ctx, threadID)
+	if err != nil {
+		return
+	}
+	nodeID := node.NormalizeNodeID(th.NodeID)
+	ectx, cancel := context.WithCancel(context.Background())
+	e := &dagEngine{
+		sched:    s,
+		ctx:      ectx,
+		cancel:   cancel,
+		threadID: threadID,
+		graphID:  graphID,
+		nodeID:   nodeID,
+		ctrl:     &threadCtrl{},
+		active:   make(map[string]bool),
+		finished: make(chan struct{}, 1),
+		done:     make(chan struct{}),
+	}
+
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		cancel()
+		return
+	}
+	s.dagEngines[threadID] = e
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		e.run()
+	}()
+}
+
+func (s *Scheduler) unregisterDagEngine(threadID string, e *dagEngine) {
+	s.mu.Lock()
+	if s.dagEngines[threadID] == e {
+		delete(s.dagEngines, threadID)
+	}
+	s.mu.Unlock()
+}
+
+// dagEngineFor returns the live engine of a thread, if any.
+func (s *Scheduler) dagEngineFor(threadID string) *dagEngine {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dagEngines[threadID]
+}
+
+// cancelDagEngine stops the thread's engine, if running. Used by
+// StopThread/ResetThread/Shutdown.
+func (s *Scheduler) cancelDagEngine(threadID string) {
+	if e := s.dagEngineFor(threadID); e != nil {
+		e.cancel()
+	}
+}
+
+// run is the engine loop: reload state, skip blocked tasks, launch the
+// ready frontier, wait for completions, finalize once.
+func (e *dagEngine) run() {
+	defer close(e.done)
+	defer e.sched.unregisterDagEngine(e.threadID, e)
+
+	for {
+		if e.ctx.Err() != nil {
+			e.cancelGraph("cancelled", "任务图已被取消")
+			return
+		}
+		g, tasks, err := e.sched.store.GetTaskGraphWithTasks(context.Background(), e.graphID)
+		if err != nil {
+			e.sched.logger.Warn("dag engine lost graph",
+				"component", "scheduler", "thread_id", e.threadID, "graph_id", e.graphID,
+				"err", logging.Redact(err.Error()))
+			return
+		}
+		if g.Status != "active" {
+			e.aggregate(g, tasks)
+			return
+		}
+
+		view := toDagGraph(g, tasks)
+
+		// Dep-blocked pending tasks can never run: mark them skipped so the
+		// frontier keeps moving and the graph can converge.
+		if blocked := view.BlockedTasks(); len(blocked) > 0 {
+			if _, err := e.sched.store.SkipDagTasks(context.Background(), e.graphID, blocked); err != nil {
+				e.sched.logger.Warn("dag skip blocked failed",
+					"component", "scheduler", "graph_id", e.graphID, "err", logging.Redact(err.Error()))
+			}
+			continue
+		}
+
+		// Launch the ready frontier. MarkDagTaskReady's guarded UPDATE is
+		// the claim: a racing/duplicate engine can never start a task twice.
+		for _, id := range view.ReadyTasks() {
+			task, ok := findDagTask(tasks, id)
+			if !ok {
+				continue
+			}
+			e.mu.Lock()
+			already := e.active[id]
+			e.mu.Unlock()
+			if already {
+				continue
+			}
+			if err := e.sched.store.MarkDagTaskReady(e.ctx, e.graphID, id); err != nil {
+				continue // lost the claim or state moved on
+			}
+			e.mu.Lock()
+			e.active[id] = true
+			e.mu.Unlock()
+			e.sched.wg.Add(1)
+			go func() {
+				defer e.sched.wg.Done()
+				e.runTask(task)
+			}()
+		}
+
+		// All tasks terminal but graph still active: finalize exactly once
+		// via the guarded graph transition.
+		if view.AllTerminal() {
+			final := string(view.FinalStatus())
+			summary := buildDagSummary(tasks)
+			if err := e.sched.store.SetTaskGraphStatus(context.Background(), e.graphID,
+				[]string{"active"}, final, summary); err != nil && !isStoreConflict(err) {
+				e.sched.logger.Warn("dag finalize failed",
+					"component", "scheduler", "graph_id", e.graphID, "err", logging.Redact(err.Error()))
+			}
+			continue
+		}
+
+		select {
+		case <-e.ctx.Done():
+		case <-e.finished:
+		case <-time.After(dagEnginePoll):
+		}
+	}
+}
+
+// runTask executes one claimed task end-to-end: workspace lock, node slot,
+// isolated session turn, guarded finish. It always releases engine
+// bookkeeping and signals the loop, even on failure.
+func (e *dagEngine) runTask(t store.DagTask) {
+	defer func() {
+		e.mu.Lock()
+		delete(e.active, t.ID)
+		e.mu.Unlock()
+		select {
+		case e.finished <- struct{}{}:
+		default:
+		}
+	}()
+
+	// Workspace access class: readers share, writers exclude everyone.
+	if t.Access == "write" {
+		e.wsMu.Lock()
+		defer e.wsMu.Unlock()
+	} else {
+		e.wsMu.RLock()
+		defer e.wsMu.RUnlock()
+	}
+
+	queueWait, err := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, t.AgentID, e.nodeID)
+	_ = queueWait // slot wait is reflected in run duration; per-stage metrics land with P2-1C
+	if err != nil {
+		// acquireSlot only fails on engine cancellation; cancelGraph's bulk
+		// update moves the still-'ready' row to cancelled.
+		return
+	}
+	defer e.sched.releaseSlot(e.nodeID)
+
+	// Claim ready -> running with the run id before any fallible work, so
+	// every later error path can still reach a guarded terminal finish.
+	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
+	if err := e.sched.store.StartDagTask(e.ctx, e.graphID, t.ID, runID); err != nil {
+		return // graph/task moved on (e.g. bulk cancel)
+	}
+
+	result, runErr := e.executeTask(t, runID)
+	status := "succeeded"
+	errMsg := ""
+	if runErr != nil {
+		status = "failed"
+		errMsg = runErr.Error()
+	}
+	e.finishTask(t, status, result, errMsg)
+}
+
+func (e *dagEngine) finishTask(t store.DagTask, status, result, errMsg string) {
+	result = boundRunes(result, dagTaskResultRunes)
+	errMsg = boundRunes(errMsg, 500)
+	if err := e.sched.store.FinishDagTask(context.Background(), e.graphID, t.ID, status, result, errMsg); err != nil {
+		e.sched.logger.Warn("dag task finish rejected",
+			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
+			"err", logging.Redact(err.Error()))
+	}
+}
+
+// executeTask runs the single runtime turn for a task and returns the
+// result text. It never touches the parent thread's session, message
+// cursor, or chain state.
+func (e *dagEngine) executeTask(t store.DagTask, runID string) (string, error) {
+	s := e.sched
+	ctx := e.ctx
+
+	th, err := s.store.GetThread(ctx, e.threadID)
+	if err != nil {
+		return "", err
+	}
+	ch, err := s.store.GetChannel(ctx, th.ChannelID)
+	if err != nil {
+		return "", err
+	}
+	agent, err := s.store.GetAgent(ctx, t.AgentID)
+	if err != nil {
+		return "", fmt.Errorf("agent %s: %w", t.AgentID, err)
+	}
+	if !agent.Enabled {
+		return "", fmt.Errorf("agent %s is disabled", agent.Name)
+	}
+
+	// Turn budget: each task turn counts as one turn against the thread
+	// budget, checked fresh so concurrent tasks cannot overshoot silently.
+	budget := s.effectiveTurnBudget(ctx, th, ch)
+	if budget > 0 {
+		if cur, err := s.store.GetThread(ctx, th.ID); err == nil && cur.TurnsUsed >= budget {
+			return "", fmt.Errorf("thread turn budget exhausted (%d/%d)", cur.TurnsUsed, budget)
+		}
+	}
+
+	rt, err := s.runtimeForNode(e.nodeID, agent.Runtime)
+	if err != nil {
+		return "", err
+	}
+
+	enabledAgents, err := s.store.ListAgents(ctx, true)
+	if err != nil {
+		return "", err
+	}
+	agentNames := make(map[string]string, len(enabledAgents))
+	for _, a := range enabledAgents {
+		agentNames[a.ID] = a.Name
+	}
+	routableAgents := s.dispatchableAgents(e.nodeID, enabledAgents)
+
+	sysPrompt := prompt.AssembleSystemPrompt(agent, routableAgents, ch.ChannelPrompt)
+	fingerprint := strings.Join([]string{
+		sysPrompt, agent.Runtime, e.nodeID, th.WorkspacePath,
+		agent.Mode, agent.Model, agent.Effort,
+	}, "\x00")
+	pHash := prompt.ComputePromptHash(fingerprint)
+
+	// Task sessions are scoped per (graph, task): a fresh EnsureSession
+	// gives every task an independent context — same-agent tasks never
+	// share a runtime session or message cursor. The runtime-facing thread
+	// carries the scope id (workspace path and channel stay real) so
+	// runtimes that key session/proc identity on thread.ID cannot collide
+	// two concurrent tasks of the same agent.
+	scope := dagSessionScope(e.threadID, e.graphID, t.ID)
+	rtThread := th
+	rtThread.ID = scope
+	sess, sessErr := s.store.GetSession(ctx, agent.ID, scope)
+	var runtimeSID string
+	needEnsure := true
+	if sessErr == nil && sess.RuntimeSessionID != "" {
+		if resumer, ok := rt.(runtime.SessionResumer); ok {
+			if resumed, rErr := resumer.ResumeSession(ctx, sess.RuntimeSessionID, agent, rtThread, sysPrompt); rErr == nil && resumed != "" {
+				runtimeSID = resumed
+				needEnsure = false
+			}
+		}
+	}
+	if needEnsure {
+		sid, err := rt.EnsureSession(ctx, agent, rtThread, sysPrompt)
+		if err != nil {
+			return "", fmt.Errorf("ensure session: %w", err)
+		}
+		runtimeSID = sid
+	}
+
+	depResults, err := e.dependencyResults(t)
+	if err != nil {
+		return "", err
+	}
+	turnPrompt := buildDagTaskPrompt(t, depResults, th.TurnsUsed+1, budget)
+
+	startedAt := time.Now()
+	if err := s.store.CreateRun(ctx, store.Run{
+		ID:        runID,
+		ThreadID:  th.ID,
+		AgentID:   agent.ID,
+		Status:    "running",
+		StartedAt: startedAt.Unix(),
+	}); err != nil {
+		return "", fmt.Errorf("record run: %w", err)
+	}
+
+	// Per-turn timeout mirrors runRuntimeWithProgress; expiry cancels the
+	// runtime session so remote work does not linger.
+	turnCtx := ctx
+	cancelTurn := context.CancelFunc(func() {})
+	if s.turnTimeout > 0 {
+		turnCtx, cancelTurn = context.WithTimeout(ctx, s.turnTimeout)
+	} else if timeoutMin := s.store.GetSettingInt(ctx, "turn_timeout_min", 15); timeoutMin > 0 {
+		turnCtx, cancelTurn = context.WithTimeout(ctx, time.Duration(timeoutMin)*time.Minute)
+	}
+	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, func(runtime.Event) {})
+	cancelTurn()
+	endedAt := time.Now()
+	durationMs := endedAt.Sub(startedAt).Milliseconds()
+
+	if runErr != nil {
+		_ = rt.Cancel(runtimeSID)
+		_ = s.store.CompleteRun(ctx, runID, "failed", "dag_task", runErr.Error(), "", endedAt.Unix(), durationMs)
+		return "", fmt.Errorf("runtime turn: %w", runErr)
+	}
+	_ = s.store.CompleteRun(ctx, runID, "done", "dag_task", "", "", endedAt.Unix(), durationMs)
+
+	// Count the model call against the thread budget.
+	if _, err := s.store.IncrementThreadTurns(ctx, th.ID); err != nil {
+		s.logger.Warn("dag task turn count failed",
+			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
+			"err", logging.Redact(err.Error()))
+	}
+
+	// Persist the task-scoped session for forensics; tasks are one-shot so
+	// LastSeenMsgID stays 0 — the task prompt is self-contained.
+	_ = s.store.UpsertSession(ctx, store.Session{
+		AgentID:          agent.ID,
+		ThreadID:         scope,
+		RuntimeSessionID: runtimeSID,
+		PromptHash:       pHash,
+		LastSeenMsgID:    0,
+	})
+
+	// Action blocks are protocol for the serial chain; inside a task they
+	// carry no scheduling meaning — strip them and keep the result text.
+	clean, _, _, _ := prompt.ParseAction(reply)
+	if strings.TrimSpace(clean) == "" {
+		clean = reply
+	}
+	return clean, nil
+}
+
+// dependencyResults collects the persisted results of a task's
+// dependencies (all succeeded by the time the task is ready).
+func (e *dagEngine) dependencyResults(t store.DagTask) (string, error) {
+	deps, err := store.DagTaskDeps(t)
+	if err != nil {
+		return "", fmt.Errorf("task %s deps decode: %w", t.ID, err)
+	}
+	if len(deps) == 0 {
+		return "（无前置任务）", nil
+	}
+	_, tasks, err := e.sched.store.GetTaskGraphWithTasks(context.Background(), e.graphID)
+	if err != nil {
+		return "", err
+	}
+	byID := make(map[string]store.DagTask, len(tasks))
+	for _, dt := range tasks {
+		byID[dt.ID] = dt
+	}
+	var b strings.Builder
+	for _, d := range deps {
+		dt, ok := byID[d]
+		if !ok {
+			continue
+		}
+		fmt.Fprintf(&b, "### 任务 %s（%s）\n%s\n\n", d, dt.AgentName, strings.TrimSpace(dt.Result))
+	}
+	if b.Len() == 0 {
+		return "（前置任务无结果）", nil
+	}
+	return b.String(), nil
+}
+
+// cancelGraph marks the graph cancelled after engine shutdown/cancel.
+func (e *dagEngine) cancelGraph(status, summary string) {
+	ctx := context.Background()
+	if _, err := e.sched.store.CancelDagTasksBulk(ctx, e.graphID); err != nil {
+		e.sched.logger.Warn("dag bulk cancel failed",
+			"component", "scheduler", "graph_id", e.graphID, "err", logging.Redact(err.Error()))
+	}
+	if err := e.sched.store.SetTaskGraphStatus(ctx, e.graphID, []string{"active"}, status, summary); err != nil {
+		e.sched.logger.Warn("dag graph cancel rejected",
+			"component", "scheduler", "graph_id", e.graphID, "err", logging.Redact(err.Error()))
+	}
+}
+
+// aggregate runs once when the graph reaches a terminal status: it posts
+// the bounded summary into the thread and hands the coordinator a turn so
+// the serial chain resumes with full results. The guarded graph
+// transition guarantees this happens at most once.
+func (e *dagEngine) aggregate(g store.TaskGraph, tasks []store.DagTask) {
+	summary := buildDagSummary(tasks)
+	if g.Summary != "" {
+		summary = g.Summary
+	}
+	ctx := context.Background()
+	if _, err := e.sched.store.GetThread(ctx, e.threadID); err != nil {
+		return
+	}
+	statusLabel := map[string]string{
+		"done":      "已完成",
+		"failed":    "已失败",
+		"cancelled": "已取消",
+	}[g.Status]
+	content := fmt.Sprintf("（系统提示）任务图「%s」%s。\n\n%s", g.ID, statusLabel, summary)
+	msg, _, err := e.sched.store.InsertMessage(ctx, store.Message{
+		ThreadID:   e.threadID,
+		AuthorType: "system",
+		AuthorID:   "dag",
+		Kind:       "speech",
+		Content:    content,
+	})
+	if err != nil {
+		e.sched.logger.Warn("dag aggregate message failed",
+			"component", "scheduler", "graph_id", e.graphID, "err", logging.Redact(err.Error()))
+		return
+	}
+
+	coordID := strings.TrimSpace(g.CoordinatorAgentID)
+	if coordID == "" {
+		return
+	}
+	agent, err := e.sched.store.GetAgent(ctx, coordID)
+	if err != nil || !agent.Enabled {
+		e.sched.logger.Warn("dag coordinator unavailable",
+			"component", "scheduler", "graph_id", e.graphID, "agent", coordID)
+		return
+	}
+	e.sched.triggerChainForMessage(e.threadID, agent.ID, msg.ID)
+}
+
+// triggerChainForMessage starts a serial chain turn for an agent on an
+// existing thread message — the same bookkeeping HandleHumanMessage does,
+// minus routing (the caller already resolved the target).
+func (s *Scheduler) triggerChainForMessage(threadID, agentID string, msgID int64) {
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		return
+	}
+	tc := s.getOrCreateThreadLocked(threadID)
+	if tc.running {
+		tc.humanPending = true
+		s.mu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	tc.running = true
+	tc.cancel = cancel
+	tc.doneCh = make(chan struct{})
+	tc.consecutiveAgentID = ""
+	tc.consecutiveCount = 0
+	tc.lastPromptMsgID = msgID
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runChain(runCtx, threadID, agentID, msgID)
+	}()
+}
+
+// --- helpers ---------------------------------------------------------------
+
+// toDagGraph adapts persisted rows to the pure dag.Graph view used for
+// frontier computation.
+func toDagGraph(g store.TaskGraph, tasks []store.DagTask) *dag.Graph {
+	out := &dag.Graph{ID: g.ID, ThreadID: g.ThreadID, Status: dag.GraphStatus(g.Status)}
+	for _, t := range tasks {
+		deps, _ := store.DagTaskDeps(t)
+		out.Tasks = append(out.Tasks, dag.Task{
+			ID:     t.ID,
+			Deps:   deps,
+			Status: dag.Status(t.Status),
+		})
+	}
+	return out
+}
+
+func findDagTask(tasks []store.DagTask, id string) (store.DagTask, bool) {
+	for _, t := range tasks {
+		if t.ID == id {
+			return t, true
+		}
+	}
+	return store.DagTask{}, false
+}
+
+func isStoreConflict(err error) bool {
+	return errors.Is(err, store.ErrConflict)
+}
+
+// boundRunes truncates s to at most n runes.
+func boundRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}
+
+// runtimeForNode resolves a runtime by name on the thread's execution
+// node — the same lookup executeSingleTurn performs inline.
+func (s *Scheduler) runtimeForNode(nodeID, runtimeName string) (runtime.Runtime, error) {
+	if nm := s.getNodeMgr(); nm != nil {
+		exec, err := nm.Get(nodeID)
+		if err != nil {
+			return nil, fmt.Errorf("execution node %s unavailable: %w", nodeID, err)
+		}
+		rt, ok := exec.Runtime(runtimeName)
+		if !ok {
+			return nil, fmt.Errorf("node %s has no runtime %q", nodeID, runtimeName)
+		}
+		return rt, nil
+	}
+	rt, ok := s.runtimes[runtimeName]
+	if !ok {
+		return nil, fmt.Errorf("runtime %q not configured", runtimeName)
+	}
+	return rt, nil
+}
+
+// buildDagTaskPrompt assembles the self-contained instruction for one
+// task: identity, goal, dependency results, and an explicit note that
+// action blocks carry no scheduling meaning inside a task.
+func buildDagTaskPrompt(t store.DagTask, depResults string, turnsUsed, budget int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "你正在执行任务图中的子任务「%s」。\n\n任务目标：\n%s\n\n", t.ID, t.Goal)
+	if strings.TrimSpace(depResults) != "" && depResults != "（无前置任务）" {
+		fmt.Fprintf(&b, "以下是前置任务的结果，请在此基础上完成本任务：\n\n%s\n\n", depResults)
+	}
+	if budget > 0 {
+		fmt.Fprintf(&b, "[系统: 本线程已用 %d/%d 步]\n", turnsUsed, budget)
+	}
+	b.WriteString("完成后直接输出任务结果文本。本任务不支持交棒或批次操作，结尾的 action 块会被忽略。")
+	return b.String()
+}
+
+// buildDagSummary renders the bounded per-task digest used both for the
+// graph row and the coordinator-facing aggregation message.
+func buildDagSummary(tasks []store.DagTask) string {
+	var b strings.Builder
+	for _, t := range tasks {
+		line := fmt.Sprintf("- [%s] %s（%s）：%s", t.ID, t.AgentName, t.Status, t.Access)
+		switch t.Status {
+		case "succeeded":
+			res := strings.TrimSpace(t.Result)
+			if res == "" {
+				res = "（无文本结果）"
+			}
+			line += " — " + boundRunes(res, 300)
+		case "failed", "cancelled", "skipped":
+			if t.Error != "" {
+				line += " — " + boundRunes(t.Error, 200)
+			}
+		}
+		if t.StartedAt > 0 && t.FinishedAt > t.StartedAt {
+			line += fmt.Sprintf("（耗时 %ds）", t.FinishedAt-t.StartedAt)
+		}
+		b.WriteString(line)
+		b.WriteString("\n")
+		if b.Len() > dagSummaryRunes {
+			break
+		}
+	}
+	return boundRunes(b.String(), dagSummaryRunes)
+}
+
+// dagTaskSpec converts a persisted dispatch payload into dag.Spec — used
+// by the protocol layer (P2-1C) when a dispatch action is accepted.
+func dagSpecFromDispatch(d *prompt.ActionDispatch) dag.Spec {
+	spec := dag.Spec{Tasks: make([]dag.TaskSpec, 0, len(d.Tasks))}
+	for _, t := range d.Tasks {
+		spec.Tasks = append(spec.Tasks, dag.TaskSpec{
+			ID:    t.ID,
+			Agent: t.Agent,
+			Goal:  t.Goal,
+			Deps:  t.Deps,
+		})
+	}
+	return spec
+}
+
+// marshalDeps encodes dependency ids for the deps JSON column.
+func marshalDeps(deps []string) string {
+	if len(deps) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(deps)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}

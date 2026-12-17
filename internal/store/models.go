@@ -293,6 +293,7 @@ type Approval struct {
 type RecoveryResult struct {
 	InterruptedRuns         int
 	InterruptedWorkflowRuns int
+	InterruptedTaskGraphs   int
 	CancelledApprovals      []Approval
 	UnconsumedThreads       []Thread
 }
