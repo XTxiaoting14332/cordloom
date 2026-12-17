@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,8 +18,9 @@ import (
 )
 
 var (
-	testMCPAgent  = store.Agent{ID: "agent-1", Mode: "auto"}
-	testMCPThread = store.Thread{ID: "th-1", WorkspacePath: "/tmp/ws-1"}
+	testMCPAgent   = store.Agent{ID: "agent-1", Mode: "auto"}
+	testMCPThread  = store.Thread{ID: "th-1", WorkspacePath: "/tmp/ws-1"}
+	testMCPSession = "openai-boot1-1"
 )
 
 // mcpProbe tracks in-flight requests; sharing one probe across servers yields
@@ -166,7 +168,7 @@ func newTestAPIRuntime(t *testing.T, servers []config.MCPServer, mutate func(*AP
 
 func prepareAndClose(t *testing.T, rt *APIRuntime) {
 	t.Helper()
-	st := rt.prepareMCPTools(context.Background(), testMCPAgent, testMCPThread, "auto", nil)
+	st := rt.prepareMCPTools(context.Background(), testMCPSession, testMCPAgent, testMCPThread, "auto", nil)
 	if st == nil {
 		t.Fatal("expected mcp turn state")
 	}
@@ -330,7 +332,7 @@ func TestMCPPoolSingleServerFailureDoesNotBlockOthers(t *testing.T) {
 	}, nil)
 
 	var notices []string
-	st := rt.prepareMCPTools(context.Background(), testMCPAgent, testMCPThread, "auto", func(ev Event) {
+	st := rt.prepareMCPTools(context.Background(), testMCPSession, testMCPAgent, testMCPThread, "auto", func(ev Event) {
 		if ev.Kind == "notice" {
 			notices = append(notices, ev.Text)
 		}
@@ -619,7 +621,7 @@ func benchmarkPrepare(b *testing.B, parallelism int) {
 		for _, e := range entries {
 			_ = e.session.Close()
 		}
-		st := rt.prepareMCPTools(context.Background(), testMCPAgent, testMCPThread, "auto", nil)
+		st := rt.prepareMCPTools(context.Background(), testMCPSession, testMCPAgent, testMCPThread, "auto", nil)
 		if st == nil {
 			b.Fatal("expected mcp turn state")
 		}
@@ -630,35 +632,38 @@ func benchmarkPrepare(b *testing.B, parallelism int) {
 func BenchmarkMCPPrepareParallel(b *testing.B)   { benchmarkPrepare(b, 4) }
 func BenchmarkMCPPrepareSequential(b *testing.B) { benchmarkPrepare(b, 1) }
 
-func TestMCPPoolAgentScopeIsolation(t *testing.T) {
+func TestMCPPoolLogicalSessionIsolation(t *testing.T) {
 	srv := newCountingMCPServer(t, countingTools())
-	cfg := httpMCPConfig("s1", srv.srv.URL) // default scope = agent
+	cfg := httpMCPConfig("s1", srv.srv.URL) // default scope = logical session
 	rt := newTestAPIRuntime(t, []config.MCPServer{cfg}, nil)
 
 	agentA := store.Agent{ID: "agent-a", Mode: "auto"}
 	agentB := store.Agent{ID: "agent-b", Mode: "auto"}
 	ws1 := store.Thread{ID: "th1", WorkspacePath: "/tmp/ws-1"}
 	ws2 := store.Thread{ID: "th2", WorkspacePath: "/tmp/ws-2"}
+	sameWSOtherThread := store.Thread{ID: "th-other", WorkspacePath: "/tmp/ws-1"}
 
-	prep := func(ag store.Agent, th store.Thread) {
-		st := rt.prepareMCPTools(context.Background(), ag, th, "auto", nil)
+	prep := func(sessID string, ag store.Agent, th store.Thread) {
+		st := rt.prepareMCPTools(context.Background(), sessID, ag, th, "auto", nil)
 		if st == nil {
 			t.Fatal("expected mcp turn state")
 		}
 		st.close()
 	}
 
-	prep(agentA, ws1)
-	prep(agentA, ws1)                                                 // same agent+workspace+mode -> reuse
-	prep(agentB, ws1)                                                 // different agent -> isolated connection
-	prep(agentA, ws2)                                                 // different workspace -> isolated connection
-	prep(agentA, store.Thread{ID: "th3", WorkspacePath: "/tmp/ws-1"}) // same ws path, diff thread id -> reuse (scope is agent+ws+mode)
+	prep("sess-1", agentA, ws1)
+	prep("sess-1", agentA, ws1)                                   // same logical session -> reuse
+	prep("sess-2", agentA, ws1)                                   // session rebuild (!reset/hash) -> new boundary
+	prep("sess-1", agentB, ws1)                                   // different agent -> isolated
+	prep("sess-1", agentA, ws2)                                   // different workspace -> isolated
+	prep("sess-1", agentA, sameWSOtherThread)                     // same workspace, different thread -> isolated
+	prep("sess-1", store.Agent{ID: "agent-a", Mode: "plan"}, ws1) // permission change -> isolated
 
-	if got := srv.initialize.Load(); got != 3 {
-		t.Fatalf("expected 3 scoped connections (A/ws1, B/ws1, A/ws2), got %d", got)
+	if got := srv.initialize.Load(); got != 6 {
+		t.Fatalf("expected 6 scoped connections, got %d", got)
 	}
-	if got := rt.MCPStats().ReuseHits; got != 2 {
-		t.Fatalf("expected 2 reuse hits, got %d", got)
+	if got := rt.MCPStats().ReuseHits; got != 1 {
+		t.Fatalf("expected 1 reuse hit, got %d", got)
 	}
 }
 
@@ -673,9 +678,9 @@ func TestMCPPoolGlobalScopeSharesAcrossAgents(t *testing.T) {
 	ws := store.Thread{ID: "th", WorkspacePath: "/tmp/ws"}
 
 	for i := 0; i < 2; i++ {
-		st := rt.prepareMCPTools(context.Background(), agentA, ws, "auto", nil)
+		st := rt.prepareMCPTools(context.Background(), "sess-x", agentA, ws, "auto", nil)
 		st.close()
-		st = rt.prepareMCPTools(context.Background(), agentB, ws, "plan", nil)
+		st = rt.prepareMCPTools(context.Background(), "sess-y", agentB, ws, "plan", nil)
 		st.close()
 	}
 	if got := srv.initialize.Load(); got != 1 {
@@ -725,13 +730,57 @@ func TestMCPPoolCapacityOverflowReclaimsOnRelease(t *testing.T) {
 	}
 }
 
+// openAICaptureMock records every decoded request body's messages array and
+// replies with scripted assistant contents in order.
+func openAICaptureMock(t *testing.T, replies []string) (*httptest.Server, *[][]map[string]any) {
+	t.Helper()
+	var idx atomic.Int32
+	var mu sync.Mutex
+	var captured [][]map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		if msgs, ok := req["messages"].([]any); ok {
+			mu.Lock()
+			snapshot := make([]map[string]any, 0, len(msgs))
+			for _, m := range msgs {
+				if mm, ok := m.(map[string]any); ok {
+					snapshot = append(snapshot, mm)
+				}
+			}
+			captured = append(captured, snapshot)
+			mu.Unlock()
+		}
+		n := int(idx.Add(1)) - 1
+		content := "ok"
+		if n < len(replies) {
+			content = replies[n]
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "chatcmpl-x",
+			"object":  "chat.completion",
+			"created": 1,
+			"model":   "gpt-4o",
+			"choices": []map[string]any{{
+				"index": 0,
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": content,
+				},
+				"finish_reason": "stop",
+			}},
+			"usage": map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &captured
+}
+
 func TestAPIRuntimeResumeSessionReusesHistory(t *testing.T) {
 	ctx := context.Background()
-	model := openAIMock(t, []scriptedResponse{
-		{content: "first reply"},
-		{content: "second reply"},
-	}, nil)
-	defer model.Close()
+	model, captured := openAICaptureMock(t, []string{"first reply", "second reply"})
 
 	rt := newTestAPIRuntime(t, nil, func(o *APIRuntimeOptions) {
 		o.ConfigFn = func(context.Context, string) ProviderConfig {
@@ -750,7 +799,7 @@ func TestAPIRuntimeResumeSessionReusesHistory(t *testing.T) {
 	}
 
 	// ResumeSession must return the same id and preserve accumulated history:
-	// the second turn is incremental, not a rebuild.
+	// the second request's payload must carry the first turn's exchange.
 	resumed, err := rt.ResumeSession(ctx, sid, agent, thread, "sys")
 	if err != nil {
 		t.Fatalf("ResumeSession: %v", err)
@@ -766,6 +815,37 @@ func TestAPIRuntimeResumeSessionReusesHistory(t *testing.T) {
 		t.Fatalf("unexpected output %q", out)
 	}
 
+	got := *captured
+	if len(got) != 2 {
+		t.Fatalf("expected 2 model calls, got %d", len(got))
+	}
+	// Second call must contain the first turn's user+assistant messages —
+	// proof the resumed session reused history instead of rebuilding.
+	var texts []string
+	for _, m := range got[1] {
+		if c, ok := m["content"].(string); ok {
+			texts = append(texts, c)
+		}
+	}
+	joined := strings.Join(texts, "\n")
+	if !strings.Contains(joined, "hello") || !strings.Contains(joined, "first reply") {
+		t.Fatalf("second request missing accumulated history: %v", texts)
+	}
+
+	// Ownership mismatches must be rejected so the scheduler rebuilds instead
+	// of leaking history across agents, threads, workspaces, or modes.
+	for name, mutate := range map[string]func(*store.Agent, *store.Thread){
+		"agent id":   func(a *store.Agent, _ *store.Thread) { a.ID = "other" },
+		"agent mode": func(a *store.Agent, _ *store.Thread) { a.Mode = "plan" },
+		"thread id":  func(_ *store.Agent, th *store.Thread) { th.ID = "other-th" },
+		"workspace":  func(_ *store.Agent, th *store.Thread) { th.WorkspacePath = "/tmp/other" },
+	} {
+		a2, th2 := agent, thread
+		mutate(&a2, &th2)
+		if _, err := rt.ResumeSession(ctx, sid, a2, th2, "sys"); err == nil {
+			t.Fatalf("expected ownership rejection for %s", name)
+		}
+	}
 	// Unknown session ids must fail so the scheduler falls back to rebuild.
 	if _, err := rt.ResumeSession(ctx, "missing", agent, thread, "sys"); err == nil {
 		t.Fatal("expected error for unknown session")

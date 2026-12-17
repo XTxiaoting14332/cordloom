@@ -127,11 +127,14 @@ func (r *APIRuntime) mcpConnectParallelism() int {
 }
 
 // mcpAgentScope is the default pool isolation identity: agent + permission
-// mode + workspace. Server-side session state can never leak across agents,
-// workspaces, or permission contexts; only cfg.Scope == "global" opts into
-// sharing, and only for servers declared stateless.
-func mcpAgentScope(agent store.Agent, thread store.Thread) string {
-	return agent.ID + "\x00" + agent.Mode + "\x00" + thread.WorkspacePath
+// mode + workspace + thread + logical session. Server-side session state can
+// never leak across agents, workspaces, permission contexts, threads, or
+// logical sessions — a session rebuild (!reset, prompt-hash change, restart)
+// mints a new runtime session id and therefore a fresh isolation boundary.
+// Only cfg.Scope == "global" opts into sharing, and only for servers declared
+// stateless.
+func mcpAgentScope(sessionID string, agent store.Agent, thread store.Thread) string {
+	return agent.ID + "\x00" + agent.Mode + "\x00" + thread.WorkspacePath + "\x00" + thread.ID + "\x00" + sessionID
 }
 
 // acquireMCPServer returns a session plus the discovered tool list for one
@@ -139,11 +142,11 @@ func mcpAgentScope(agent store.Agent, thread store.Thread) string {
 // discovery across turns within their isolation scope; no_reuse servers (or
 // runtimes with pooling disabled) keep the legacy per-turn connect/close
 // lifecycle.
-func (r *APIRuntime) acquireMCPServer(ctx context.Context, agent store.Agent, thread store.Thread, cfg config.MCPServer) mcpAcquireResult {
+func (r *APIRuntime) acquireMCPServer(ctx context.Context, sessionID string, agent store.Agent, thread store.Thread, cfg config.MCPServer) mcpAcquireResult {
 	if r.mcpPool != nil && !cfg.NoReuse {
 		scope := ""
 		if cfg.Scope != "global" {
-			scope = mcpAgentScope(agent, thread)
+			scope = mcpAgentScope(sessionID, agent, thread)
 		}
 		sess, err := r.mcpPool.acquire(ctx, cfg, scope)
 		if err != nil {
@@ -172,7 +175,7 @@ type mcpAcquireResult struct {
 // reported as notice events and never abort the turn: healthy servers and the
 // built-in tools remain usable. Candidate filtering, name assignment, and
 // notice ordering follow config order regardless of connect completion order.
-func (r *APIRuntime) prepareMCPTools(ctx context.Context, agent store.Agent, thread store.Thread, mode string, onEvent func(Event)) *mcpTurnState {
+func (r *APIRuntime) prepareMCPTools(ctx context.Context, sessionID string, agent store.Agent, thread store.Thread, mode string, onEvent func(Event)) *mcpTurnState {
 	if len(r.opts.MCPServers) == 0 {
 		return nil
 	}
@@ -197,7 +200,7 @@ func (r *APIRuntime) prepareMCPTools(ctx context.Context, agent store.Agent, thr
 				results[i].err = ctx.Err()
 				return
 			}
-			results[i] = r.acquireMCPServer(ctx, agent, thread, r.opts.MCPServers[i])
+			results[i] = r.acquireMCPServer(ctx, sessionID, agent, thread, r.opts.MCPServers[i])
 		}(i)
 	}
 	wg.Wait()

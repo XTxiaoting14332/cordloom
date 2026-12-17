@@ -190,6 +190,10 @@ type apiToolDef struct {
 type APIRuntime struct {
 	opts APIRuntimeOptions
 	seq  atomic.Int64
+	// bootID makes session IDs unique across daemon restarts: persisted
+	// RuntimeSessionIDs from a previous process can never collide with newly
+	// minted ones, so ResumeSession can't resurrect a stale logical session.
+	bootID string
 
 	mu       sync.Mutex
 	sessions map[string]*apiSession
@@ -205,6 +209,7 @@ func NewAPIRuntime(opts APIRuntimeOptions) *APIRuntime {
 	r := &APIRuntime{
 		opts:     opts,
 		sessions: make(map[string]*apiSession),
+		bootID:   fmt.Sprintf("%x", time.Now().UnixNano()),
 	}
 	if opts.MCPPool != nil {
 		r.mcpPool = opts.MCPPool
@@ -264,7 +269,7 @@ func (r *APIRuntime) resolveConfigForAgent(ctx context.Context, agent store.Agen
 }
 
 func (r *APIRuntime) EnsureSession(_ context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
-	id := fmt.Sprintf("%s-%d", r.opts.Provider, r.seq.Add(1))
+	id := fmt.Sprintf("%s-%s-%d", r.opts.Provider, r.bootID, r.seq.Add(1))
 	r.mu.Lock()
 	r.sessions[id] = &apiSession{
 		id:           id,
@@ -280,6 +285,9 @@ func (r *APIRuntime) EnsureSession(_ context.Context, agent store.Agent, thread 
 // runtimes there is no subprocess to resurrect: the session is the message
 // history itself, so resuming preserves the full context and lets the
 // scheduler use incremental prompts instead of rebuilding from scratch.
+// Ownership is verified: a session id presented with a different agent,
+// permission mode, thread, or workspace is rejected so stale history can
+// never leak across logical sessions — the scheduler falls back to rebuild.
 func (r *APIRuntime) ResumeSession(_ context.Context, sessionID string, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -287,8 +295,12 @@ func (r *APIRuntime) ResumeSession(_ context.Context, sessionID string, agent st
 	if !ok {
 		return "", fmt.Errorf("%s session %s not found", r.opts.Provider, sessionID)
 	}
-	// Refresh mutable fields: agent credentials/model and the assembled system
-	// prompt may have changed since the session was created.
+	if sess.agent.ID != agent.ID || sess.agent.Mode != agent.Mode ||
+		sess.thread.ID != thread.ID || sess.thread.WorkspacePath != thread.WorkspacePath {
+		return "", fmt.Errorf("%s session %s does not belong to agent %s/thread %s", r.opts.Provider, sessionID, agent.ID, thread.ID)
+	}
+	// Refresh mutable fields: credentials, model, effort, and the assembled
+	// system prompt may have changed since the session was created.
 	sess.agent = agent
 	sess.thread = thread
 	sess.systemPrompt = initPrompt
@@ -363,7 +375,7 @@ func (r *APIRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 	// Connect MCP servers for this turn. Connections live only for the turn
 	// and are always closed on return, so turn cancel and daemon shutdown
 	// reap stdio subprocesses through ClientSession.Close.
-	mcpState := r.prepareMCPTools(turnCtx, agent, thread, agent.Mode, onEvent)
+	mcpState := r.prepareMCPTools(turnCtx, sessionID, agent, thread, agent.Mode, onEvent)
 	defer mcpState.close()
 
 	tools := apiToolsForMode(agent.Mode)

@@ -1170,7 +1170,7 @@ func TestAPIRuntimeGeminiMCPSchemaSanitize(t *testing.T) {
 func TestAPIRuntimeMCPNoServerConfigured(t *testing.T) {
 	// Regression: no MCP servers -> prepareMCPTools is nil, builtins unaffected.
 	rt := NewAPIRuntime(APIRuntimeOptions{Provider: "openai"})
-	if st := rt.prepareMCPTools(context.Background(), testMCPAgent, testMCPThread, "auto", nil); st != nil {
+	if st := rt.prepareMCPTools(context.Background(), testMCPSession, testMCPAgent, testMCPThread, "auto", nil); st != nil {
 		t.Fatal("expected nil mcp state without servers")
 	}
 }
