@@ -73,6 +73,8 @@ type Executor interface {
 	PushBranch(ctx context.Context, wsPath, branchName string) error
 	CleanupWorkspace(ctx context.Context, wsPath, wsType string) error
 	WriteInboxFile(ctx context.Context, wsPath, msgID, filename string, data []byte) (string, error)
+	WorkspaceVersion(ctx context.Context, wsPath string) (string, error)
+	RunCommand(ctx context.Context, wsPath, command string, timeoutSec int) (workspace.CommandResult, error)
 	Runtime(name string) (runtime.Runtime, bool)
 	DiscoverModels(ctx context.Context, rtID string, refresh bool) (runtime.ModelListResult, error)
 }
@@ -194,6 +196,14 @@ func (l *LocalNode) WriteInboxFile(_ context.Context, wsPath, msgID, filename st
 		return "", err
 	}
 	return relPath, nil
+}
+
+func (l *LocalNode) WorkspaceVersion(ctx context.Context, wsPath string) (string, error) {
+	return workspace.WorkspaceVersion(ctx, wsPath)
+}
+
+func (l *LocalNode) RunCommand(ctx context.Context, wsPath, command string, timeoutSec int) (workspace.CommandResult, error) {
+	return workspace.RunCommand(ctx, wsPath, command, timeoutSec)
 }
 
 func (l *LocalNode) Runtime(name string) (runtime.Runtime, bool) {

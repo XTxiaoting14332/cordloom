@@ -686,6 +686,23 @@ func (rn *RemoteNode) WriteInboxFile(ctx context.Context, wsPath, msgID, filenam
 	return out.RelPath, err
 }
 
+func (rn *RemoteNode) WorkspaceVersion(ctx context.Context, wsPath string) (string, error) {
+	var out versionResp
+	err := rn.call(ctx, methodWorkspaceVersion, versionReq{WSPath: wsPath}, &out)
+	return out.Version, err
+}
+
+func (rn *RemoteNode) RunCommand(ctx context.Context, wsPath, command string, timeoutSec int) (workspace.CommandResult, error) {
+	var out execResp
+	err := rn.call(ctx, methodWorkspaceExec, execReq{WSPath: wsPath, Command: command, TimeoutSec: timeoutSec}, &out)
+	return workspace.CommandResult{
+		ExitCode:   out.ExitCode,
+		TimedOut:   out.TimedOut,
+		DurationMs: out.DurationMs,
+		OutputTail: out.OutputTail,
+	}, err
+}
+
 func (rn *RemoteNode) Runtime(name string) (runtime.Runtime, bool) {
 	rn.mu.Lock()
 	rts := rn.info.Runtimes

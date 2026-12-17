@@ -182,6 +182,33 @@ func TestHubWorkerEndToEnd(t *testing.T) {
 		t.Fatalf("summary stat mismatch:\nsummary=%q\nfull=%q", summary.Stat, full.Stat)
 	}
 
+	// 3c. Remote WorkspaceVersion + RunCommand (workflow verification path).
+	v1, err := exec.WorkspaceVersion(ctx, repoDir)
+	if err != nil || !strings.HasPrefix(v1, "tree:") {
+		t.Fatalf("unexpected remote version: %q err=%v", v1, err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "b.txt"), []byte("two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v2, err := exec.WorkspaceVersion(ctx, repoDir)
+	if err != nil || v2 == v1 {
+		t.Fatalf("expected version change after workspace edit, got %q -> %q err=%v", v1, v2, err)
+	}
+	cmdRes, err := exec.RunCommand(ctx, repoDir, "echo hello-verify && exit 3", 30)
+	if err != nil {
+		t.Fatalf("remote RunCommand failed: %v", err)
+	}
+	if cmdRes.ExitCode != 3 || !strings.Contains(cmdRes.OutputTail, "hello-verify") {
+		t.Fatalf("unexpected command result: %+v", cmdRes)
+	}
+	toRes, err := exec.RunCommand(ctx, repoDir, "sleep 5", 1)
+	if err != nil {
+		t.Fatalf("remote RunCommand timeout failed: %v", err)
+	}
+	if !toRes.TimedOut {
+		t.Fatalf("expected timeout result, got %+v", toRes)
+	}
+
 	// 4. Remote runtime session + turn with streamed events + bidirectional approval!
 	rt, ok := exec.Runtime("mock")
 	if !ok {

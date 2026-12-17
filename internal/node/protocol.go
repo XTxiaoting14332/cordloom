@@ -25,6 +25,8 @@ const (
 	methodWorkspacePush       = "workspace.push"
 	methodWorkspaceCleanup    = "workspace.cleanup"
 	methodWorkspaceWriteInbox = "workspace.write_inbox"
+	methodWorkspaceVersion    = "workspace.version"
+	methodWorkspaceExec       = "workspace.exec"
 
 	methodRuntimeEnsureSession = "runtime.ensure_session"
 	methodRuntimeResumeSession = "runtime.resume_session"
@@ -82,6 +84,27 @@ type writeInboxReq struct {
 
 type writeInboxResp struct {
 	RelPath string `json:"rel_path"`
+}
+
+type versionReq struct {
+	WSPath string `json:"ws_path"`
+}
+
+type versionResp struct {
+	Version string `json:"version"`
+}
+
+type execReq struct {
+	WSPath     string `json:"ws_path"`
+	Command    string `json:"command"`
+	TimeoutSec int    `json:"timeout_sec"`
+}
+
+type execResp struct {
+	ExitCode   int    `json:"exit_code"`
+	TimedOut   bool   `json:"timed_out"`
+	DurationMs int64  `json:"duration_ms"`
+	OutputTail string `json:"output_tail"`
 }
 
 type ensureSessionReq struct {

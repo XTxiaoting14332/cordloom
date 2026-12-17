@@ -559,6 +559,37 @@ func (wc *workerConn) handleReq(env Envelope) {
 		}
 		replyOK(writeInboxResp{RelPath: relPath})
 
+	case methodWorkspaceVersion:
+		var req versionReq
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		version, err := workspace.WorkspaceVersion(ctx, req.WSPath)
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(versionResp{Version: version})
+
+	case methodWorkspaceExec:
+		var req execReq
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		res, err := workspace.RunCommand(ctx, req.WSPath, req.Command, req.TimeoutSec)
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(execResp{
+			ExitCode:   res.ExitCode,
+			TimedOut:   res.TimedOut,
+			DurationMs: res.DurationMs,
+			OutputTail: res.OutputTail,
+		})
+
 	case methodRuntimeEnsureSession:
 		var req ensureSessionReq
 		if err := json.Unmarshal(env.Payload, &req); err != nil {

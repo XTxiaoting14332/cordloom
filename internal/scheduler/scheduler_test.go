@@ -20,6 +20,7 @@ import (
 	"cordloom/internal/node"
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
+	"cordloom/internal/workflow"
 	"cordloom/internal/workspace"
 )
 
@@ -2804,5 +2805,317 @@ func TestProgressCleanupDoesNotBlockNextTurn(t *testing.T) {
 	gm.mu.Unlock()
 	if deletes != 2 {
 		t.Fatalf("expected 2 progress deletes (planner+executor), got %d", deletes)
+	}
+}
+
+// schedWfExec is a fake workflow.Executor for scheduler integration tests.
+type schedWfExec struct {
+	mu       sync.Mutex
+	cmds     []string
+	onStart  func(cmd string)
+	runFn    func(ctx context.Context, cmd string) (workspace.CommandResult, error)
+	version  string
+	exitCode int
+}
+
+func (e *schedWfExec) WorkspaceVersion(context.Context, string) (string, error) {
+	if e.version != "" {
+		return e.version, nil
+	}
+	return "tree:v1", nil
+}
+
+func (e *schedWfExec) CollectDiffSummary(context.Context, string, string) (workspace.DiffSummary, error) {
+	return workspace.DiffSummary{Stat: " 1 file changed", HeadSHA: "abc123"}, nil
+}
+
+func (e *schedWfExec) RunCommand(ctx context.Context, _, cmd string, _ int) (workspace.CommandResult, error) {
+	e.mu.Lock()
+	e.cmds = append(e.cmds, cmd)
+	e.mu.Unlock()
+	if e.onStart != nil {
+		e.onStart(cmd)
+	}
+	if e.runFn != nil {
+		return e.runFn(ctx, cmd)
+	}
+	return workspace.CommandResult{ExitCode: e.exitCode, DurationMs: 3, OutputTail: "ok"}, nil
+}
+
+func (e *schedWfExec) ranCommands() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.cmds...)
+}
+
+// installFakeWorkflow swaps the scheduler's workflow manager for one backed
+// by the given executor, keeping the real batch-done Discord notification.
+func installFakeWorkflow(sched *Scheduler, st *store.Store, exec *schedWfExec) {
+	m := workflow.New(st, func(string) (workflow.Executor, error) { return exec, nil }, nil)
+	m.SetBatchDoneHandler(sched.onWorkflowBatchDone)
+	sched.workflow = m
+}
+
+func setChannelVerifyTasks(t *testing.T, st *store.Store, mutate func(*store.Channel)) {
+	t.Helper()
+	ch, err := st.GetChannel(context.Background(), "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutate(&ch)
+	if err := st.UpdateChannel(context.Background(), ch); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestWorkflowVerificationParallelWithReview proves executor→reviewer handoff
+// triggers configured verification runs concurrently with the review turn:
+// the review Runtime executes while verification commands are still blocked,
+// results persist, reviewers see the status note, and the batch summary is
+// posted without any agent turn being spent on it.
+func TestWorkflowVerificationParallelWithReview(t *testing.T) {
+	ctx := context.Background()
+	runGate := make(chan struct{})
+	verifyStarted := make(chan string, 4)
+
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		switch agent.ID {
+		case "executor":
+			return "实现完毕。\n```action\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"请审查\"}\n```", nil
+		case "reviewer":
+			// The review turn must observe verification already in-flight:
+			// if verification were serial, this would time out.
+			select {
+			case cmd := <-verifyStarted:
+				_ = cmd
+			case <-time.After(4 * time.Second):
+				t.Error("verification did not start while review turn was running")
+			}
+			if !strings.Contains(prompt, "自动化验证") {
+				t.Errorf("reviewer prompt missing verification note, got: %.400s", prompt)
+			}
+			return "审查通过。\n```action\n{\"action\":\"handoff\",\"to\":\"规划者\",\"summary\":\"通过\"}\n```", nil
+		default:
+			// Planner must also see verification state via the handoff note.
+			if !strings.Contains(prompt, "自动化验证") {
+				t.Errorf("planner prompt missing verification note, got: %.400s", prompt)
+			}
+			return "已验收。\n```action\n{\"action\":\"report\",\"summary\":\"完成\"}\n```", nil
+		}
+	})
+
+	setChannelVerifyTasks(t, st, func(ch *store.Channel) {
+		ch.VerifyTasks = []store.VerifyTask{
+			{Name: "tests", Command: "go test ./...", Enabled: true, TimeoutSec: 30},
+			{Name: "vet", Command: "go vet ./...", Enabled: true, TimeoutSec: 30},
+		}
+	})
+
+	wfExec := &schedWfExec{
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			select {
+			case verifyStarted <- cmd:
+			default:
+			}
+			select {
+			case <-runGate:
+			case <-ctx.Done():
+				return workspace.CommandResult{}, ctx.Err()
+			}
+			return workspace.CommandResult{ExitCode: 0, DurationMs: 5, OutputTail: "ok"}, nil
+		},
+	}
+	installFakeWorkflow(sched, st, wfExec)
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 实现功能", "m-wf1"); err != nil {
+		t.Fatal(err)
+	}
+	// Let the whole agent chain finish while verification is still blocked.
+	waitIdle(t, sched, "th-1")
+	close(runGate)
+
+	// Wait for workflow runs to reach terminal state.
+	deadline := time.Now().Add(5 * time.Second)
+	var runs []store.WorkflowRun
+	for time.Now().Before(deadline) {
+		runs, _ = st.ListWorkflowRuns(ctx, "th-1", 20)
+		terminal := 0
+		for _, r := range runs {
+			switch r.Status {
+			case "success", "failed", "timeout", "cancelled", "interrupted", "error":
+				terminal++
+			}
+		}
+		if terminal == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(runs) != 2 {
+		t.Fatalf("expected 2 workflow runs, got %d", len(runs))
+	}
+	for _, r := range runs {
+		if r.Status != "success" {
+			t.Fatalf("run %s status = %s tail=%q", r.TaskName, r.Status, r.OutputTail)
+		}
+		if r.WorkspaceVersion != "tree:v1" || r.NodeID != "local" {
+			t.Fatalf("run fields = %+v", r)
+		}
+	}
+	if got := len(wfExec.ranCommands()); got != 2 {
+		t.Fatalf("expected 2 verification commands, got %d", got)
+	}
+	// Batch-done summary posted to the thread without spending an agent turn.
+	deadline = time.Now().Add(3 * time.Second)
+	for !fm.hasSystem("自动化验证全部通过") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !fm.hasSystem("自动化验证全部通过") {
+		t.Fatal("expected batch-done system summary")
+	}
+}
+
+// TestWorkflowDisabledByDefault verifies a channel without verify_tasks keeps
+// the exact previous behavior: no runs, no notes, no system noise.
+func TestWorkflowDisabledByDefault(t *testing.T) {
+	ctx := context.Background()
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "executor" {
+			return "done\n```action\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"r\"}\n```", nil
+		}
+		if agent.ID == "reviewer" {
+			return "ok\n```action\n{\"action\":\"handoff\",\"to\":\"规划者\",\"summary\":\"ok\"}\n```", nil
+		}
+		return "done\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+	})
+	wfExec := &schedWfExec{}
+	installFakeWorkflow(sched, st, wfExec)
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 做事", "m-wf2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	// Drain any in-flight workflow bookkeeping.
+	sched.workflow.Shutdown(ctx)
+
+	if runs, _ := st.ListWorkflowRuns(ctx, "th-1", 10); len(runs) != 0 {
+		t.Fatalf("unexpected workflow runs: %+v", runs)
+	}
+	if got := len(wfExec.ranCommands()); got != 0 {
+		t.Fatalf("verification ran on unconfigured channel: %v", got)
+	}
+	if fm.hasSystem("自动化验证") {
+		t.Fatal("unexpected verification system message on unconfigured channel")
+	}
+}
+
+// TestWorkflowRequiredGateBlocksPush proves a failing required verification
+// blocks auto-push while preserving the human decision path: the report still
+// completes and a clear skip message is posted instead of pushing.
+func TestWorkflowRequiredGateBlocksPush(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	for _, c := range [][]string{
+		{"git", "init", "-b", "main"},
+		{"git", "config", "user.email", "t@example.com"},
+		{"git", "config", "user.name", "Test"},
+	} {
+		cmd := exec.Command(c[0], c[1:]...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v %s", c, err, out)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n"), 0o644)
+	for _, c := range [][]string{{"git", "add", "."}, {"git", "commit", "-m", "init"}} {
+		cmd := exec.Command(c[0], c[1:]...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v %s", c, err, out)
+		}
+	}
+
+	wsRoot := t.TempDir()
+	wsMgr := workspace.NewManager(wsRoot)
+	prep, err := wsMgr.Prepare(ctx, "th-wfgate", store.Channel{ID: "ch-1", RepoPath: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, th store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		switch agent.ID {
+		case "executor":
+			_ = os.WriteFile(filepath.Join(th.WorkspacePath, "main.go"), []byte("package main\n\nfunc Hello() {}\n"), 0o644)
+			for _, c := range [][]string{{"git", "add", "main.go"}, {"git", "commit", "-m", "add hello"}} {
+				cmd := exec.Command(c[0], c[1:]...)
+				cmd.Dir = th.WorkspacePath
+				if out, err := cmd.CombinedOutput(); err != nil {
+					return "", fmt.Errorf("%v: %v %s", c, err, out)
+				}
+			}
+			return "实现完毕。\n```action\n{\"action\":\"handoff\",\"to\":\"审查者\",\"summary\":\"请检查\"}\n```", nil
+		case "reviewer":
+			return "审查通过。\n```action\n{\"action\":\"handoff\",\"to\":\"规划者\",\"summary\":\"通过\"}\n```", nil
+		default:
+			return "已验收。\n```action\n{\"action\":\"report\",\"summary\":\"完成\"}\n```", nil
+		}
+	})
+	sched.SetWorkspaceManager(wsMgr)
+
+	if err := st.CreateThread(ctx, store.Thread{
+		ID:              "th-wfgate",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-wfgate",
+		Title:           "gate task",
+		WorkspacePath:   prep.WorkspacePath,
+		WorkspaceType:   prep.WorkspaceType,
+		BranchName:      prep.BranchName,
+		BaseRef:         prep.BaseRef,
+		Status:          "open",
+		TurnBudget:      12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Required verification that always fails + auto-push enabled.
+	setChannelVerifyTasks(t, st, func(ch *store.Channel) {
+		ch.AutoPushBranch = true
+		ch.RepoURL = "https://example.com/org/repo"
+		ch.VerifyTasks = []store.VerifyTask{
+			{Name: "tests", Command: "go test ./...", Enabled: true, Required: true, TimeoutSec: 30},
+		}
+	})
+	wfExec := &schedWfExec{exitCode: 1}
+	installFakeWorkflow(sched, st, wfExec)
+
+	if err := sched.HandleHumanMessage(ctx, "th-wfgate", "@执行者 实现功能", "m-wfg1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-wfgate")
+
+	// Wait for the failed run to persist, then the planner's report (which
+	// runs after reviewer handoff inside the same chain) must hit the gate.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, _ := st.ListWorkflowRuns(ctx, "th-wfgate", 10)
+		if len(runs) == 1 && runs[0].Status == "failed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	runs, _ := st.ListWorkflowRuns(ctx, "th-wfgate", 10)
+	if len(runs) != 1 || runs[0].Status != "failed" {
+		t.Fatalf("expected 1 failed workflow run, got %+v", runs)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for !fm.hasSystem("已跳过分支") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !fm.hasSystem("已跳过分支") {
+		t.Fatal("expected push to be skipped by required-verification gate")
+	}
+	if fm.hasSystem("推送分支") || fm.hasSystem("已推送至远端") {
+		t.Fatal("push was attempted despite failed required verification")
 	}
 }

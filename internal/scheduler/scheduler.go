@@ -16,6 +16,7 @@ import (
 	"cordloom/internal/prompt"
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
+	"cordloom/internal/workflow"
 	"cordloom/internal/workspace"
 )
 
@@ -87,10 +88,14 @@ type Scheduler struct {
 	// progressWG tracks in-flight turnProgress send loops so shutdown can
 	// bounded-wait for progress cleanup without holding execution slots.
 	progressWG sync.WaitGroup
+
+	// workflow runs channel-configured verification tasks in parallel with
+	// agent turns; it never occupies an execution slot.
+	workflow *workflow.Manager
 }
 
 func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordinator, msg Messenger, logDir string) *Scheduler {
-	return &Scheduler{
+	s := &Scheduler{
 		store:             st,
 		runtimes:          rts,
 		coord:             coord,
@@ -101,6 +106,34 @@ func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordi
 		authErrors:        make(map[string]string),
 		activeSlotsByNode: make(map[string]int),
 		semNotify:         make(chan struct{}),
+	}
+	s.workflow = workflow.New(st, s.workflowNodeExec, nil)
+	s.workflow.SetBatchDoneHandler(s.onWorkflowBatchDone)
+	return s
+}
+
+// workflowNodeExec resolves the executor for verification runs: the thread's
+// bound node via the node manager, or a local executor when no manager is
+// configured (tests / single-process setups).
+func (s *Scheduler) workflowNodeExec(nodeID string) (workflow.Executor, error) {
+	if nm := s.getNodeMgr(); nm != nil {
+		return nm.Get(nodeID)
+	}
+	if s.wsMgr == nil {
+		return nil, errors.New("workspace manager not configured")
+	}
+	return node.NewLocalNode(s.wsMgr, s.runtimes), nil
+}
+
+// onWorkflowBatchDone posts the verification summary to the Discord thread
+// once every run of a trigger group is terminal.
+func (s *Scheduler) onWorkflowBatchDone(ctx context.Context, threadID, summary string) {
+	th, err := s.store.GetThread(ctx, threadID)
+	if err != nil {
+		return
+	}
+	if m := s.getMessenger(); m != nil {
+		_ = m.SendSystemMessage(ctx, th, summary)
 	}
 }
 
@@ -621,6 +654,9 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 	if rt != nil && sid != "" {
 		_ = rt.Cancel(sid)
 	}
+	if s.workflow != nil {
+		s.workflow.CancelThread(context.Background(), threadID)
+	}
 	// Never downgrade an 'outcome_unknown' guard to 'stopped': the remote turn
 	// may still have executed, so the thread must keep waiting for !retry/!confirm.
 	if th, err := s.store.GetThread(context.Background(), threadID); err == nil && th.Status == "outcome_unknown" {
@@ -707,6 +743,9 @@ func (s *Scheduler) Shutdown(ctx context.Context) {
 	go func() {
 		s.wg.Wait()
 		s.progressWG.Wait()
+		if s.workflow != nil {
+			s.workflow.Shutdown(ctx)
+		}
 		close(done)
 	}()
 	select {
@@ -1377,9 +1416,34 @@ func (s *Scheduler) executeSingleTurn(
 		tc.consecutiveAgentID = target.ID
 		tc.consecutiveCount = 1
 		s.mu.Unlock()
+
+		// Automated verification: a code-producing agent (non-plan mode)
+		// handing off to a read-only reviewer/planner (plan mode) triggers the
+		// channel's configured checks in parallel with the review turn. Runs
+		// execute on the bound node without occupying an agent slot. The
+		// status note is attached to every handoff so downstream agents
+		// (reviewer AND planner) see verification state without extra turns.
+		var verifyNote string
+		if s.workflow != nil {
+			if agent.Mode != "plan" && target.Mode == "plan" {
+				if res := s.workflow.Trigger(ctx, th, ch, runID, "handoff"); res.Started+res.Reused > 0 {
+					s.logger.Info("workflow verification triggered",
+						"component", "scheduler", "thread_id", th.ID, "node_id", th.NodeID,
+						"started", res.Started, "reused", res.Reused)
+				}
+			}
+			verifyNote = s.workflow.Note(ctx, th, ch)
+		}
+		handoffNote := s.buildHandoffGitNote(ctx, th, ch)
+		if verifyNote != "" {
+			if handoffNote != "" {
+				handoffNote += "\n\n"
+			}
+			handoffNote += verifyNote
+		}
 		return turnOutcome{
 			nextAgentID: target.ID,
-			handoffNote: s.buildHandoffGitNote(ctx, th, ch),
+			handoffNote: handoffNote,
 		}
 	}
 
@@ -1664,6 +1728,17 @@ func (s *Scheduler) handleGitReportPush(ctx context.Context, th store.Thread, ch
 	}
 	if strings.TrimSpace(ch.RepoURL) == "" {
 		return
+	}
+
+	// Required automated verification must pass on the current workspace
+	// version before any push — auto or approved — goes through.
+	if s.workflow != nil {
+		if passed, detail := s.workflow.RequiredGate(ctx, th, ch); !passed {
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("已跳过分支 `%s` 推送：%s。验证完成后可由人类决定是否推送。", th.BranchName, detail))
+			}
+			return
+		}
 	}
 
 	shouldPush := ch.AutoPushBranch
