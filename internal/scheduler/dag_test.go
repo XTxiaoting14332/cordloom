@@ -990,3 +990,135 @@ func TestDagEngineWriteTaskWorktree(t *testing.T) {
 	}
 	waitIdle(t, sched, "th-git")
 }
+
+// gitRepoForDagTest builds a real git repo and returns it plus a runner.
+func gitRepoForDagTest(t *testing.T) (string, func(args ...string) string) {
+	t.Helper()
+	repo := t.TempDir()
+	git := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-b", "main")
+	git("config", "user.email", "test@test")
+	git("config", "user.name", "test")
+	if err := os.WriteFile(filepath.Join(repo, "seed.txt"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-A")
+	git("commit", "-m", "init")
+	return repo, git
+}
+
+func seedGitThread(t *testing.T, st *store.Store, repo string) {
+	t.Helper()
+	if err := st.CreateThread(context.Background(), store.Thread{
+		ID: "th-git2", ChannelID: "ch-1", Title: "git", WorkspacePath: repo, WorkspaceType: "dir",
+		Status: "open", TurnBudget: 50,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDagEngineDependentWriteSeesArtifacts proves dependency artifact
+// passing: t2's worktree starts with t1's committed change already
+// merged in, so the dependent agent builds on real files — not just
+// text summaries.
+func TestDagEngineDependentWriteSeesArtifacts(t *testing.T) {
+	ctx := context.Background()
+	repo, git := gitRepoForDagTest(t)
+	baseSHA := git("rev-parse", "HEAD")
+
+	handler := func(_ context.Context, agent store.Agent, th store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		if strings.Contains(prompt, "追加") {
+			// Dependent task: t1's artifact must already be in the tree.
+			b, err := os.ReadFile(filepath.Join(th.WorkspacePath, "dep.txt"))
+			if err != nil || !strings.Contains(string(b), "alpha") {
+				return "", fmt.Errorf("dependency artifact missing: %v %q", err, b)
+			}
+			if err := os.WriteFile(filepath.Join(th.WorkspacePath, "dep.txt"), []byte("alpha+beta\n"), 0o644); err != nil {
+				return "", err
+			}
+			return "extended\n```action\n{\"action\":\"report\"}\n```", nil
+		}
+		if err := os.WriteFile(filepath.Join(th.WorkspacePath, "dep.txt"), []byte("alpha\n"), 0o644); err != nil {
+			return "", err
+		}
+		return "created\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	seedGitThread(t, st, repo)
+	seedDagGraph(t, st, "th-git2", "g-depwt", "executor",
+		dagTask("t1", "executor", "执行者", "write", "创建 dep.txt 写 alpha"),
+		dagTask("t2", "executor", "执行者", "write", "追加：把 dep.txt 改成 alpha+beta", "t1"),
+	)
+	sched.launchTaskGraph(ctx, "th-git2", "g-depwt")
+	g := waitDagTerminal(t, st, "g-depwt")
+	if g.Status != "done" {
+		tasks := graphTasks(t, st, "g-depwt")
+		t.Fatalf("graph = %q t1=%s(%s) t2=%s(%s)", g.Status,
+			tasks["t1"].Status, tasks["t1"].Error, tasks["t2"].Status, tasks["t2"].Error)
+	}
+	tasks := graphTasks(t, st, "g-depwt")
+	if tasks["t2"].ResultSHA == "" {
+		t.Fatal("t2 missing result sha")
+	}
+	// t2's branch contains t1's change on top of base.
+	cmd := exec.Command("git", "show", tasks["t2"].TaskBranch+":dep.txt")
+	cmd.Dir = repo
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "alpha+beta") {
+		t.Fatalf("t2 branch dep.txt = %q err=%v", out, err)
+	}
+	// t2 started strictly after t1 finished.
+	if !(tasks["t2"].StartedAt >= tasks["t1"].FinishedAt) {
+		t.Fatal("dependent did not wait for dependency")
+	}
+	if head := git("rev-parse", "HEAD"); head != baseSHA {
+		t.Fatalf("parent HEAD moved: %q", head)
+	}
+	waitIdle(t, sched, "th-git2")
+}
+
+// TestDagEngineParallelWritesIsolated proves independent write tasks now
+// run in parallel inside their own worktrees — the old graph-wide wsMu
+// write exclusion no longer serializes them.
+func TestDagEngineParallelWritesIsolated(t *testing.T) {
+	ctx := context.Background()
+	repo, _ := gitRepoForDagTest(t)
+
+	handler := overlapHandler(2) // releases only when 2 turns overlap
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	seedGitThread(t, st, repo)
+	seedDagGraph(t, st, "th-git2", "g-pwt", "executor",
+		dagTask("w1", "executor", "执行者", "write", "任务A"),
+		dagTask("w2", "executor", "执行者", "write", "任务B"),
+	)
+	sched.launchTaskGraph(ctx, "th-git2", "g-pwt")
+	g := waitDagTerminal(t, st, "g-pwt")
+	if g.Status != "done" {
+		t.Fatalf("graph = %q (writes should overlap in worktrees)", g.Status)
+	}
+	tasks := graphTasks(t, st, "g-pwt")
+	if tasks["w1"].TaskBranch == "" || tasks["w2"].TaskBranch == "" ||
+		tasks["w1"].TaskBranch == tasks["w2"].TaskBranch {
+		t.Fatalf("expected distinct task branches: %+v / %+v", tasks["w1"], tasks["w2"])
+	}
+	if tasks["w1"].WorkspacePath == tasks["w2"].WorkspacePath {
+		t.Fatal("write tasks shared a workspace path")
+	}
+	waitIdle(t, sched, "th-git2")
+}

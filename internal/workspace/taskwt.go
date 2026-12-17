@@ -32,14 +32,25 @@ func sha256Sum(s string) string {
 // isolated-looking writes in the shared parent workspace silently.
 var ErrTaskWorktreeUnsupported = errors.New("task worktree unsupported")
 
+// ErrTaskMergeConflict marks a task whose dependency branches cannot be
+// merged into its worktree — the prerequisites genuinely collide. The
+// task must FAIL (dependents skip), never degrade to a shared workspace
+// that lacks the dependency artifacts.
+var ErrTaskMergeConflict = errors.New("task dependency merge conflict")
+
 // TaskWorktreeRequest asks a node to prepare an isolated worktree for
 // one DAG task. ParentWS is the thread's workspace path ON THAT NODE;
 // an empty BaseSHA resolves to the parent workspace's committed HEAD.
+// MergeBranches lists already-integrated dependency branches (generated
+// dag-* names only) that are merged into the new worktree in order, so
+// dependent tasks start from a tree containing their prerequisites'
+// artifacts.
 type TaskWorktreeRequest struct {
-	ParentWS string `json:"parent_ws"`
-	GraphID  string `json:"graph_id"`
-	TaskID   string `json:"task_id"`
-	BaseSHA  string `json:"base_sha,omitempty"`
+	ParentWS      string   `json:"parent_ws"`
+	GraphID       string   `json:"graph_id"`
+	TaskID        string   `json:"task_id"`
+	BaseSHA       string   `json:"base_sha,omitempty"`
+	MergeBranches []string `json:"merge_branches,omitempty"`
 }
 
 // TaskWorktree describes a managed per-task worktree. RepoDir is the
@@ -172,15 +183,57 @@ func (m *Manager) PrepareTaskWorktree(ctx context.Context, req TaskWorktreeReque
 
 	m.worktreeMu.Lock()
 	_, addErr := runGit(ctx, repoDir, "worktree", "add", wsPath, "-b", branch, baseSHA)
+	m.worktreeMu.Unlock()
 	if addErr != nil {
 		_ = os.RemoveAll(wsPath)
 		_, _ = runGit(ctx, repoDir, "worktree", "prune")
-	}
-	m.worktreeMu.Unlock()
-	if addErr != nil {
 		return nil, fmt.Errorf("git worktree add for dag task: %w", addErr)
 	}
+
+	// Merge dependency branches in order so the task starts from a
+	// deterministic tree containing its prerequisites' artifacts. A
+	// conflict here means the deps genuinely collide — surface it as a
+	// prepare failure (task fails with the conflict), never auto-resolve.
+	for _, dep := range req.MergeBranches {
+		if !validTaskBranchName(dep) {
+			m.rollbackTaskWorktree(ctx, repoDir, wsPath, branch)
+			return nil, fmt.Errorf("%w: unsafe merge branch %q", ErrTaskWorktreeUnsupported, dep)
+		}
+		if _, err := runGit(ctx, wsPath, "merge", "--no-ff", "--no-edit", dep); err != nil {
+			_, _ = runGit(ctx, wsPath, "merge", "--abort")
+			m.rollbackTaskWorktree(ctx, repoDir, wsPath, branch)
+			return nil, fmt.Errorf("%w: merge %s: %v", ErrTaskMergeConflict, dep, err)
+		}
+	}
 	return &TaskWorktree{Path: wsPath, Branch: branch, BaseSHA: baseSHA, RepoDir: repoDir}, nil
+}
+
+// validTaskBranchName accepts only the generated dag-<hex> shape (plus
+// ordinary ref-safe chars as a fallback) — never model supplied refs.
+func validTaskBranchName(b string) bool {
+	if b == "" || strings.Contains(b, "..") || strings.HasPrefix(b, "-") || strings.HasSuffix(b, "/") {
+		return false
+	}
+	for _, r := range b {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			r == '-' || r == '_' || r == '.' || r == '/') {
+			return false
+		}
+	}
+	return true
+}
+
+// rollbackTaskWorktree removes a just-created task worktree and its
+// branch after a failed prepare (e.g. dependency merge conflict). Only
+// used before the worktree is handed to a task, so force-removal of the
+// empty merge state is safe.
+func (m *Manager) rollbackTaskWorktree(ctx context.Context, repoDir, wsPath, branch string) {
+	m.worktreeMu.Lock()
+	defer m.worktreeMu.Unlock()
+	_, _ = runGit(ctx, repoDir, "worktree", "remove", "--force", wsPath)
+	_ = os.RemoveAll(wsPath)
+	_, _ = runGit(ctx, repoDir, "worktree", "prune")
+	_, _ = runGit(ctx, repoDir, "branch", "-D", branch)
 }
 
 // TaskWorktreeState reports the worktree's HEAD, dirty flag, and how many

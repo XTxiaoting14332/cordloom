@@ -234,13 +234,47 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		}
 	}()
 
-	// Workspace access class: readers share, writers exclude everyone.
-	if t.Access == "write" {
-		e.wsMu.Lock()
-		defer e.wsMu.Unlock()
-	} else {
-		e.wsMu.RLock()
-		defer e.wsMu.RUnlock()
+	// Claim ready -> running with the run id before any fallible work, so
+	// every later error path can still reach a guarded terminal finish.
+	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
+	if err := e.sched.store.StartDagTask(e.ctx, e.graphID, t.ID, runID); err != nil {
+		return // graph/task moved on (e.g. bulk cancel)
+	}
+
+	// Every task first tries an isolated worktree on its node — reads
+	// included, so a read task sees exactly the tree its dependencies
+	// produced. Dependency write-branches are merged in at prepare time.
+	// Workspaces without git support or old workers degrade to the
+	// shared parent workspace under the wsMu access classes; a
+	// dependency merge conflict fails the task outright (degrading would
+	// silently drop the prerequisites' artifacts).
+	tw, prepErr := e.prepareTaskWorktree(t)
+	switch {
+	case prepErr == nil:
+		// isolated
+	case errors.Is(prepErr, workspace.ErrTaskMergeConflict):
+		e.finishTask(t, "failed", "", prepErr.Error())
+		return
+	case errors.Is(prepErr, workspace.ErrTaskWorktreeUnsupported):
+		// degrade to shared workspace below
+	default:
+		e.finishTask(t, "failed", "", "task workspace prepare: "+prepErr.Error())
+		return
+	}
+	isolated := tw != nil
+
+	// Degraded tasks share the parent workspace: keep the P2-1 access
+	// classes so writers exclude every other degraded task there.
+	// Isolated tasks hold no workspace lock at all — their worktrees
+	// are private directories.
+	if !isolated {
+		if t.Access == "write" {
+			e.wsMu.Lock()
+			defer e.wsMu.Unlock()
+		} else {
+			e.wsMu.RLock()
+			defer e.wsMu.RUnlock()
+		}
 	}
 
 	queueWait, err := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, t.AgentID, e.nodeID)
@@ -252,28 +286,18 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	}
 	defer e.sched.releaseSlot(e.nodeID)
 
-	// Claim ready -> running with the run id before any fallible work, so
-	// every later error path can still reach a guarded terminal finish.
-	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
-	if err := e.sched.store.StartDagTask(e.ctx, e.graphID, t.ID, runID); err != nil {
-		return // graph/task moved on (e.g. bulk cancel)
-	}
-
-	// Write tasks get a managed git worktree on the task's node when the
-	// workspace supports it; anything else (non-git dir, old worker,
-	// prepare failure) degrades to the shared parent workspace under the
-	// wsMu write exclusion — the same isolation level P2-1 provided.
-	var tw *workspace.TaskWorktree
 	wsOverride := ""
-	if t.Access == "write" {
-		if w, err := e.prepareTaskWorktree(t); err == nil {
-			tw = w
-			wsOverride = w.Path
-		} else {
-			e.sched.logger.Warn("dag task worktree unavailable; using shared workspace",
+	if tw != nil {
+		wsOverride = tw.Path
+		if err := e.sched.store.SetDagTaskWorkspace(context.Background(), e.graphID, t.ID,
+			tw.BaseSHA, tw.Branch, tw.Path); err != nil {
+			e.sched.logger.Warn("dag task workspace record failed",
 				"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
 				"err", logging.Redact(err.Error()))
 		}
+	} else {
+		e.sched.logger.Warn("dag task worktree unavailable; using shared workspace",
+			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID)
 	}
 
 	result, runErr := e.executeTask(t, runID, wsOverride)
@@ -310,7 +334,11 @@ func (e *dagEngine) runTask(t store.DagTask) {
 }
 
 // prepareTaskWorktree resolves the thread workspace's committed HEAD as
-// the fixed base and asks the task's node for a managed worktree.
+// the fixed base and asks the task's node for a managed worktree. Write
+// dependencies' task branches are merged in (declared order) so the
+// task starts from a tree containing their artifacts; read dependencies
+// contribute results via the prompt only. Returns
+// ErrTaskWorktreeUnsupported when the workspace/node cannot isolate.
 func (e *dagEngine) prepareTaskWorktree(t store.DagTask) (*workspace.TaskWorktree, error) {
 	s := e.sched
 	ctx := e.ctx
@@ -325,19 +353,35 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask) (*workspace.TaskWorktre
 	if err != nil {
 		return nil, err
 	}
+
+	// Dependency artifacts: succeeded write tasks expose their result
+	// branch; merge them so this task sees prerequisite changes. Deps
+	// that ran degraded (no branch) contribute nothing to the tree —
+	// their text results still arrive via the prompt.
+	var mergeBranches []string
+	if _, tasks, err := s.store.GetTaskGraphWithTasks(context.Background(), e.graphID); err == nil {
+		byID := make(map[string]store.DagTask, len(tasks))
+		for _, dt := range tasks {
+			byID[dt.ID] = dt
+		}
+		if deps, derr := store.DagTaskDeps(t); derr == nil {
+			for _, d := range deps {
+				dt, ok := byID[d]
+				if ok && dt.Access == "write" && dt.Status == "succeeded" && dt.TaskBranch != "" {
+					mergeBranches = append(mergeBranches, dt.TaskBranch)
+				}
+			}
+		}
+	}
+
 	tw, err := exec.PrepareTaskWorktree(ctx, workspace.TaskWorktreeRequest{
-		ParentWS: th.WorkspacePath,
-		GraphID:  e.graphID,
-		TaskID:   t.ID,
+		ParentWS:      th.WorkspacePath,
+		GraphID:       e.graphID,
+		TaskID:        t.ID,
+		MergeBranches: mergeBranches,
 	})
 	if err != nil {
 		return nil, err
-	}
-	if err := s.store.SetDagTaskWorkspace(context.Background(), e.graphID, t.ID,
-		tw.BaseSHA, tw.Branch, tw.Path); err != nil {
-		// Persist failure must not leak the worktree.
-		_, _ = exec.ReleaseTaskWorktree(context.Background(), tw)
-		return nil, fmt.Errorf("record task workspace: %w", err)
 	}
 	return &tw, nil
 }

@@ -142,3 +142,67 @@ func TestPrepareTaskWorktreeUniqueNames(t *testing.T) {
 		t.Fatalf("task worktrees must be unique: %+v vs %+v", tw1, tw2)
 	}
 }
+
+func TestPrepareTaskWorktreeMergeConflict(t *testing.T) {
+	ctx := context.Background()
+	repo := initGitRepo(t)
+	mgr := NewManager(t.TempDir())
+
+	// Two task branches diverge on the same file.
+	mk := func(taskID, content string) *TaskWorktree {
+		tw, err := mgr.PrepareTaskWorktree(ctx, TaskWorktreeRequest{ParentWS: repo, GraphID: "gc", TaskID: taskID})
+		if err != nil {
+			t.Fatalf("prepare %s: %v", taskID, err)
+		}
+		if err := os.WriteFile(filepath.Join(tw.Path, "a.txt"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.CommitTaskWorktree(ctx, *tw, "task "+taskID); err != nil {
+			t.Fatalf("commit %s: %v", taskID, err)
+		}
+		return tw
+	}
+	twA := mk("a", "version-A\n")
+	twB := mk("b", "version-B\n")
+	defer func() { _, _ = mgr.ReleaseTaskWorktree(ctx, *twA) }()
+	defer func() { _, _ = mgr.ReleaseTaskWorktree(ctx, *twB) }()
+
+	// A dependent task merging both branches hits a real conflict.
+	_, err := mgr.PrepareTaskWorktree(ctx, TaskWorktreeRequest{
+		ParentWS: repo, GraphID: "gc", TaskID: "c",
+		MergeBranches: []string{twA.Branch, twB.Branch},
+	})
+	if err == nil {
+		t.Fatal("expected merge conflict")
+	}
+}
+
+func TestPrepareTaskWorktreeMergeDeps(t *testing.T) {
+	ctx := context.Background()
+	repo := initGitRepo(t)
+	mgr := NewManager(t.TempDir())
+
+	twA, err := mgr.PrepareTaskWorktree(ctx, TaskWorktreeRequest{ParentWS: repo, GraphID: "gd", TaskID: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(twA.Path, "new.txt"), []byte("from-a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CommitTaskWorktree(ctx, *twA, "task a"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = mgr.ReleaseTaskWorktree(ctx, *twA) }()
+
+	// Dependent worktree merges the dep branch cleanly.
+	twB, err := mgr.PrepareTaskWorktree(ctx, TaskWorktreeRequest{
+		ParentWS: repo, GraphID: "gd", TaskID: "b", MergeBranches: []string{twA.Branch},
+	})
+	if err != nil {
+		t.Fatalf("prepare with merge: %v", err)
+	}
+	defer func() { _, _ = mgr.ReleaseTaskWorktree(ctx, *twB) }()
+	if b, err := os.ReadFile(filepath.Join(twB.Path, "new.txt")); err != nil || string(b) != "from-a\n" {
+		t.Fatalf("merged content = %q err=%v", b, err)
+	}
+}

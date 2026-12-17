@@ -678,6 +678,9 @@ func (rn *RemoteNode) PrepareTaskWorktree(ctx context.Context, req workspace.Tas
 	// fails with an unknown-method error which callers treat as
 	// "unsupported" and degrade explicitly.
 	err := rn.call(ctx, methodWorkspaceTaskPrep, req, &out)
+	if err != nil && strings.Contains(err.Error(), "unknown method") {
+		return out, fmt.Errorf("%w: %v", workspace.ErrTaskWorktreeUnsupported, err)
+	}
 	return out, err
 }
 
