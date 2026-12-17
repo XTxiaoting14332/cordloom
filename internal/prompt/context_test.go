@@ -87,8 +87,9 @@ func TestHistoryEntryStripsAgentAction(t *testing.T) {
 
 func TestHistoryEntryTruncatesRunes(t *testing.T) {
 	// Multi-byte content must truncate on a rune boundary, never mid-rune.
+	// Agent/system machine output is capped per message.
 	long := strings.Repeat("汉", historyPerMsgRunes+100)
-	e, ok := formatHistoryEntry(store.Message{AuthorType: "human", Content: long}, nil)
+	e, ok := formatHistoryEntry(store.Message{AuthorType: "agent", AuthorID: "exec", Content: long}, nil)
 	if !ok {
 		t.Fatal("expected entry")
 	}
@@ -97,6 +98,100 @@ func TestHistoryEntryTruncatesRunes(t *testing.T) {
 	}
 	if strings.ContainsRune(e.line, '\uFFFD') {
 		t.Fatal("truncation produced invalid UTF-8")
+	}
+
+	// Human instructions are the authority channel: never truncated, so a
+	// long instruction is delivered complete rather than marked read with
+	// its tail silently dropped.
+	he, ok := formatHistoryEntry(store.Message{AuthorType: "human", Content: long}, nil)
+	if !ok {
+		t.Fatal("expected human entry")
+	}
+	if strings.Contains(he.line, "已截断") || len([]rune(he.line)) < historyPerMsgRunes+50 {
+		t.Fatalf("human message must not be truncated, got %d runes", len([]rune(he.line)))
+	}
+}
+
+func TestHistoryEntryActionOnlySemantic(t *testing.T) {
+	names := map[string]string{"exec": "执行者", "rev": "审查者"}
+
+	// Action-only handoff: the summary/to are the only cross-agent signal
+	// and must survive as a concise semantic line.
+	e, ok := formatHistoryEntry(store.Message{
+		AuthorType: "agent", AuthorID: "exec",
+		Content: "```action\n{\"action\":\"handoff\",\"to\":\"rev\",\"summary\":\"实现完成请审查\",\"batch\":{\"goal\":\"G\",\"progress\":\"p\"}}\n```",
+	}, names)
+	if !ok {
+		t.Fatal("action-only handoff must be preserved semantically")
+	}
+	for _, want := range []string{"交棒", "审查者", "实现完成请审查"} {
+		if !strings.Contains(e.line, want) {
+			t.Fatalf("semantic line missing %q: %s", want, e.line)
+		}
+	}
+	// Batch metadata is carried by the batch context layer — not repeated.
+	if strings.Contains(e.line, "\"batch\"") || strings.Contains(e.line, "goal") {
+		t.Fatalf("batch metadata must not be duplicated: %s", e.line)
+	}
+
+	// Action-only continue/report with a summary keeps the summary.
+	e2, ok := formatHistoryEntry(store.Message{
+		AuthorType: "agent", AuthorID: "exec",
+		Content: "{\"action\":\"continue\",\"summary\":\"等待CI结果\"}",
+	}, names)
+	if !ok || !strings.Contains(e2.line, "等待CI结果") {
+		t.Fatalf("bare-JSON action summary lost: %+v ok=%v", e2, ok)
+	}
+
+	// Silent / summary-less actions still drop entirely.
+	if _, ok := formatHistoryEntry(store.Message{
+		AuthorType: "agent", AuthorID: "exec",
+		Content: "```action\n{\"action\":\"silent\"}\n```",
+	}, names); ok {
+		t.Fatal("summary-less silent turn must be dropped")
+	}
+}
+
+func TestHistoryEntryActionFormats(t *testing.T) {
+	names := map[string]string{"exec": "执行者"}
+
+	// Mid-message ```action fences are code examples, not protocol: kept.
+	mid := "用法说明：回复末尾附加 ```action 块，例如 {\"action\":\"report\"}。\n\n正文完成。"
+	e, ok := formatHistoryEntry(store.Message{AuthorType: "agent", AuthorID: "exec", Content: mid}, names)
+	if !ok || !strings.Contains(e.line, "```action") {
+		t.Fatalf("mid-message action example must be preserved: %+v", e)
+	}
+
+	// Trailing bare-JSON action (local repair format) is stripped.
+	bare := "实现完毕。\n{\"action\":\"report\",\"summary\":\"done\"}"
+	e2, ok := formatHistoryEntry(store.Message{AuthorType: "agent", AuthorID: "exec", Content: bare}, names)
+	if !ok || strings.Contains(e2.line, "\"action\"") || !strings.Contains(e2.line, "实现完毕") {
+		t.Fatalf("trailing bare-JSON action not stripped: %+v", e2)
+	}
+
+	// Misspelled fence label is still protocol and gets stripped.
+	miss := "完成。\n\n```Action\n{\"action\":\"report\",\"summary\":\"done\"}\n```"
+	e3, ok := formatHistoryEntry(store.Message{AuthorType: "agent", AuthorID: "exec", Content: miss}, names)
+	if !ok || strings.Contains(e3.line, "```") || !strings.Contains(e3.line, "完成") {
+		t.Fatalf("misspelled action fence not stripped: %+v", e3)
+	}
+}
+
+func TestBuildRebuildHistoryHumanBypassWindow(t *testing.T) {
+	names := map[string]string{"exec": "执行者"}
+	var msgs []store.Message
+	// One old human instruction followed by enough agent chatter to push it
+	// outside any maxMsgs window.
+	msgs = append(msgs, store.Message{ID: 1, AuthorType: "human", Content: "远古但重要的指令：永远不要动 db/schema.sql"})
+	for i := 2; i <= 30; i++ {
+		msgs = append(msgs, store.Message{
+			ID: int64(i), AuthorType: "agent", AuthorID: "exec",
+			Content: "进度更新 " + strings.Repeat("x", 30),
+		})
+	}
+	out, _ := BuildRebuildHistory(msgs, names, 20, 8000)
+	if !strings.Contains(out, "永远不要动 db/schema.sql") {
+		t.Fatalf("human instruction outside recency window must still be delivered:\n%s", out)
 	}
 }
 

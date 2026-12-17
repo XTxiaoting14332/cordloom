@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"cordloom/internal/store"
@@ -257,34 +258,88 @@ type historyEntry struct {
 	human bool
 }
 
+// agentHistoryText removes the reply's terminal protocol action block from
+// stored agent speech for prompt history. Only a trailing, validated action
+// source counts as protocol — standard ```action fences, the misspelled or
+// unclosed variants local repair accepts, and standalone trailing action
+// JSON. Action-looking content mid-message or inside examples is kept
+// verbatim, so legitimate code samples survive.
+func agentHistoryText(raw string) (clean string, act *ActionBlock, hadAction bool) {
+	cands := repairFencedActions(raw)
+	cands = append(cands, repairStandaloneJSONs(raw)...)
+	if len(cands) == 0 {
+		return strings.TrimSpace(raw), nil, false
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].start < cands[j].start })
+	last := cands[len(cands)-1]
+	if strings.TrimSpace(raw[last.end:]) != "" || hasExampleContext(raw[:last.start]) {
+		return strings.TrimSpace(raw), nil, false
+	}
+	return strings.TrimSpace(raw[:last.start] + raw[last.end:]), last.act, true
+}
+
+// agentActionSemantic renders a concise history line for an action-only
+// agent turn whose speech was empty. Handoff targets and summaries are the
+// only cross-agent signal in such turns, so they are preserved; batch
+// metadata is omitted because the batch context layer already carries it.
+func agentActionSemantic(m store.Message, agentNames map[string]string, act *ActionBlock) (string, bool) {
+	speaker := formatSpeaker(m, agentNames)
+	to := strings.TrimSpace(act.To)
+	if act.Action == "handoff" && to != "" {
+		if name, ok := agentNames[to]; ok && name != "" {
+			to = name
+		}
+		line := fmt.Sprintf("[%s] 交棒 → %s", speaker, to)
+		if s := strings.TrimSpace(act.Summary); s != "" {
+			line += "：" + truncateRunes(s, 200)
+		}
+		return line, true
+	}
+	s := strings.TrimSpace(act.Summary)
+	if s == "" {
+		return "", false
+	}
+	return fmt.Sprintf("[%s] %s：%s", speaker, act.Action, truncateRunes(s, 200)), true
+}
+
 // formatHistoryEntry renders one stored message for prompt history.
-// Agent messages have their trailing action block stripped — it is machine
-// metadata already reflected in channel state, batch context, and handoff
-// notes, and re-sending it every turn is pure duplication. Action-only
-// (silent) turns carry no speech and are dropped entirely. Human and
-// system messages are always kept verbatim; only agent content is parsed,
-// so legitimate code examples — including ```action fences quoted inside
-// human messages — are never touched.
+// Agent messages have their trailing protocol action block stripped — it is
+// machine metadata already reflected in channel state, batch context, and
+// handoff notes, and re-sending it every turn is pure duplication.
+// Action-only turns keep a concise semantic line when the action carries
+// handoff/progress information, and are dropped entirely otherwise.
+// Human and system messages are never action-parsed, so legitimate code
+// examples — including ```action fences quoted inside human messages — are
+// never touched. Human messages are also exempt from per-message
+// truncation: they are the authority channel and a clipped instruction
+// marked as read would silently lose its tail.
 func formatHistoryEntry(m store.Message, agentNames map[string]string) (historyEntry, bool) {
 	content := strings.TrimSpace(m.Content)
+	human := m.AuthorType == "human"
 	if m.AuthorType == "agent" {
-		clean, _, _, valid := ParseAction(content)
-		if valid {
-			content = strings.TrimSpace(clean)
+		clean, act, hadAction := agentHistoryText(content)
+		if hadAction {
+			content = clean
 			if content == "" {
-				return historyEntry{}, false
+				line, ok := agentActionSemantic(m, agentNames, act)
+				if !ok {
+					return historyEntry{}, false
+				}
+				return historyEntry{line: line, cost: len([]rune(line))}, true
 			}
 		}
 	}
 	if content == "" {
 		return historyEntry{}, false
 	}
-	content = truncateRunes(content, historyPerMsgRunes)
+	if !human {
+		content = truncateRunes(content, historyPerMsgRunes)
+	}
 	line := fmt.Sprintf("[%s] %s", formatSpeaker(m, agentNames), content)
 	return historyEntry{
 		line:  line,
 		cost:  len([]rune(line)),
-		human: m.AuthorType == "human",
+		human: human,
 	}, true
 }
 
@@ -351,7 +406,10 @@ func BuildIncrementalPrompt(msgs []store.Message, agentNames map[string]string, 
 
 // BuildRebuildHistory formats up to maxMsgs (and maxRunes) of recent speech
 // after reset_seq, using the same entry cleaning and budget selection as
-// the incremental path.
+// the incremental path. Human messages bypass the recency count cap: they
+// are the authority channel and must be delivered even when they predate
+// the recent-N window, otherwise advancing last_seen_msg_id past them
+// would mark undelivered instructions as read.
 func BuildRebuildHistory(msgs []store.Message, agentNames map[string]string, maxMsgs, maxRunes int) (string, int64) {
 	if maxMsgs <= 0 {
 		maxMsgs = 20
@@ -359,9 +417,22 @@ func BuildRebuildHistory(msgs []store.Message, agentNames map[string]string, max
 	if maxRunes <= 0 {
 		maxRunes = 8000
 	}
-	if len(msgs) > maxMsgs {
-		msgs = msgs[len(msgs)-maxMsgs:]
+	var humans, others []store.Message
+	for _, m := range msgs {
+		if m.AuthorType == "human" {
+			humans = append(humans, m)
+		} else {
+			others = append(others, m)
+		}
 	}
+	if len(others) > maxMsgs {
+		others = others[len(others)-maxMsgs:]
+	}
+	merged := make([]store.Message, 0, len(humans)+len(others))
+	merged = append(merged, humans...)
+	merged = append(merged, others...)
+	sort.Slice(merged, func(i, j int) bool { return merged[i].ID < merged[j].ID })
+	msgs = merged
 	entries := make([]historyEntry, 0, len(msgs))
 	var maxID int64
 	for _, m := range msgs {
