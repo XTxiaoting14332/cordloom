@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -76,7 +77,7 @@ func (r *recRuntime) snapshot() (ensured, resumed, resumeErr int, turns []recTur
 	return r.ensured, r.resumed, r.resumeErr, append([]recTurnCall(nil), r.turns...)
 }
 
-func setupContextLayerTest(t *testing.T, rt *recRuntime) (*store.Store, *Scheduler, *workspace.Manager) {
+func setupContextLayerTest(t *testing.T, rt runtime.Runtime) (*store.Store, *Scheduler, *workspace.Manager) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "db", "test.db"))
@@ -450,5 +451,309 @@ func TestContextMetricsRecorded(t *testing.T) {
 	}
 	if !sawRebuild || !sawIncremental {
 		t.Fatalf("expected both rebuild and incremental runs, rebuild=%v inc=%v", sawRebuild, sawIncremental)
+	}
+}
+
+// trimRuntime marks the wrapped runtime as internally trimming its message
+// history, exercising the every-turn dynamic re-injection path.
+type trimRuntime struct{ *recRuntime }
+
+func (trimRuntime) TrimsMessageHistory() bool { return true }
+
+// noResumeRuntime implements runtime.Runtime but deliberately lacks
+// SessionResumer, exercising the resume_unsupported rebuild path.
+type noResumeRuntime struct {
+	inner *runtime.MockRuntime
+}
+
+func (r *noResumeRuntime) EnsureSession(ctx context.Context, a store.Agent, th store.Thread, init string) (string, error) {
+	return r.inner.EnsureSession(ctx, a, th, init)
+}
+func (r *noResumeRuntime) RunTurn(ctx context.Context, sid, prompt string, onEvent func(runtime.Event)) (string, error) {
+	return r.inner.RunTurn(ctx, sid, prompt, onEvent)
+}
+func (r *noResumeRuntime) Cancel(sessionID string) error { return r.inner.Cancel(sessionID) }
+
+// failResumeRuntime resumes always fail, exercising resume_failed.
+type failResumeRuntime struct{ *recRuntime }
+
+func (r *failResumeRuntime) ResumeSession(context.Context, string, store.Agent, store.Thread, string) (string, error) {
+	return "", errors.New("simulated resume failure")
+}
+
+func TestMemoryReadErrorDoesNotInjectCleared(t *testing.T) {
+	ctx := context.Background()
+	rt := newRecRuntime(reportHandler)
+	st, sched, wsMgr := setupContextLayerTest(t, rt)
+
+	send := func(text string) {
+		t.Helper()
+		if err := sched.HandleHumanMessage(ctx, "th-1", text, fmt.Sprintf("m-%d", time.Now().UnixNano())); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t, sched, "th-1")
+	}
+
+	if err := wsMgr.WriteChannelMemory("ch-1", "- 规则A"); err != nil {
+		t.Fatal(err)
+	}
+	send("@执行者 任务一")
+
+	// Corrupt the memory file into a directory: ReadChannelMemory must
+	// surface a real error, not an empty read.
+	memPath := wsMgr.MemoryPath("ch-1")
+	if err := os.Remove(memPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(memPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	send("@执行者 任务二")
+	_, _, _, turns := rt.snapshot()
+	last := turns[len(turns)-1].prompt
+	if strings.Contains(last, "频道长期记忆") {
+		t.Fatalf("read error must not inject cleared notice:\n%s", last)
+	}
+	sess, err := st.GetSession(ctx, "executor", "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.MemHash == "" {
+		t.Fatal("read error must not record an empty mem_hash")
+	}
+
+	// Recover: real content must inject on the next turn.
+	if err := os.Remove(memPath); err != nil { // remove the directory
+		t.Fatal(err)
+	}
+	if err := wsMgr.WriteChannelMemory("ch-1", "- 规则B"); err != nil {
+		t.Fatal(err)
+	}
+	send("@执行者 任务三")
+	_, _, _, turns = rt.snapshot()
+	if !strings.Contains(turns[len(turns)-1].prompt, "规则B") {
+		t.Fatal("memory injection missing after read recovery")
+	}
+}
+
+func TestHistoryTrimmerReinjectsEveryTurn(t *testing.T) {
+	ctx := context.Background()
+	rt := newRecRuntime(func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			return "下发批次。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"批次\",\"batch\":{\"goal\":\"常驻批次\",\"scope\":\"internal/\",\"acceptance\":\"tests\"}}\n```", nil
+		}
+		return reportAction("ok"), nil
+	})
+	trt := trimRuntime{rt}
+	_, sched, wsMgr := setupContextLayerTest(t, trt)
+
+	if err := wsMgr.WriteChannelMemory("ch-1", "- 常驻规则"); err != nil {
+		t.Fatal(err)
+	}
+	send := func(text string) {
+		t.Helper()
+		if err := sched.HandleHumanMessage(ctx, "th-1", text, fmt.Sprintf("m-%d", time.Now().UnixNano())); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t, sched, "th-1")
+	}
+
+	send("@执行者 任务一")
+	send("@执行者 任务二")
+	send("@规划者 下发批次")
+	send("@执行者 批次一")
+	send("@执行者 批次二")
+
+	_, _, _, turns := rt.snapshot()
+	if len(turns) < 5 {
+		t.Fatalf("expected >=5 turns, got %d", len(turns))
+	}
+	// Executor turns are indices 0,1,3,4 (planner handoff is index 2).
+	for _, i := range []int{0, 1, 3, 4} {
+		p := turns[i].prompt
+		if !strings.Contains(p, "常驻规则") {
+			t.Fatalf("trimming runtime must re-inject memory every turn, turn %d missing it", i)
+		}
+	}
+	for _, i := range []int{3, 4} {
+		if !strings.Contains(turns[i].prompt, "当前批次「常驻批次」") {
+			t.Fatalf("trimming runtime must re-inject batch every turn, turn %d missing it", i)
+		}
+	}
+	// Planner turn (index 2) has no batch of its own creation yet visible?
+	// It created the batch — its own next turn would see it; skip.
+}
+
+func TestBatchEndInvalidatesInjectedConstraints(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var execCalls int
+	rt := newRecRuntime(func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			return "下发批次。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"批次\",\"batch\":{\"goal\":\"待关闭批次\",\"scope\":\"internal/\",\"acceptance\":\"tests\"}}\n```", nil
+		}
+		mu.Lock()
+		execCalls++
+		n := execCalls
+		mu.Unlock()
+		switch n {
+		case 1:
+			return "开始。\n```action\n{\"action\":\"continue\",\"summary\":\"wip\"}\n```", nil
+		case 2:
+			return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\",\"batch\":{\"status\":\"done\"}}\n```", nil
+		default:
+			return reportAction("ok"), nil
+		}
+	})
+	_, sched, _ := setupContextLayerTest(t, rt)
+
+	send := func(text string) {
+		t.Helper()
+		if err := sched.HandleHumanMessage(ctx, "th-1", text, fmt.Sprintf("m-%d", time.Now().UnixNano())); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t, sched, "th-1")
+	}
+
+	send("@规划者 下发")  // planner creates batch -> executor turn 1 (full inject)
+	send("@执行者 继续")  // executor turn 2: continue, batch still active
+	send("@执行者 收尾")  // executor turn 3: report done -> batch closes
+	send("@执行者 之后")  // executor turn 4: expect invalidation notice
+	send("@执行者 再之后") // executor turn 5: notice must not repeat
+
+	_, _, _, turns := rt.snapshot()
+	var execPrompts []string
+	// recRuntime records all turns; filter executor prompts via session is
+	// complex — instead assert on the last two executor-visible prompts by
+	// checking the recorded sequence contains the notice exactly once.
+	var noticeCount int
+	for _, tc := range turns {
+		if strings.Contains(tc.prompt, "已无活动批次") {
+			noticeCount++
+		}
+	}
+	if noticeCount != 1 {
+		t.Fatalf("expected exactly one batch-end notice, got %d", noticeCount)
+	}
+	_ = execPrompts
+}
+
+func TestResumeFailureAndUnsupportedRebuild(t *testing.T) {
+	ctx := context.Background()
+
+	// resume_unsupported: runtime lacks SessionResumer entirely.
+	nr := &noResumeRuntime{inner: runtime.NewMockRuntime(reportHandler)}
+	st1, sched1, _ := setupContextLayerTest(t, nr)
+	_ = st1
+	if err := sched1.HandleHumanMessage(ctx, "th-1", "@执行者 任务一", "m-n1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched1, "th-1")
+	if err := sched1.HandleHumanMessage(ctx, "th-1", "@执行者 任务二", "m-n2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched1, "th-1")
+	runs, err := st1.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenUnsupported := false
+	for i, r := range runs {
+		if r.IsRepair || r.Metrics == nil {
+			continue
+		}
+		if r.Metrics.ContextPath != "rebuild" {
+			t.Fatalf("run %d: expected rebuild path, got %q", i, r.Metrics.ContextPath)
+		}
+		switch r.Metrics.RebuildReason {
+		case "new_session": // first turn only
+		case "resume_unsupported":
+			seenUnsupported = true
+		default:
+			t.Fatalf("run %d: unexpected rebuild reason %q", i, r.Metrics.RebuildReason)
+		}
+	}
+	if !seenUnsupported {
+		t.Fatal("expected resume_unsupported rebuilds after the first turn")
+	}
+
+	// resume_failed: ResumeSession returns an error -> rebuild fallback.
+	frt := newRecRuntime(reportHandler)
+	fr := &failResumeRuntime{frt}
+	st2, sched2, wsMgr := setupContextLayerTest(t, fr)
+	if err := wsMgr.WriteChannelMemory("ch-1", "- resume失败规则"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched2.HandleHumanMessage(ctx, "th-1", "@执行者 任务一", "m-f1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched2, "th-1")
+	if err := sched2.HandleHumanMessage(ctx, "th-1", "@执行者 任务二", "m-f2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched2, "th-1")
+	runs, err = st2.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawFailed bool
+	for _, r := range runs {
+		if r.IsRepair || r.Metrics == nil {
+			continue
+		}
+		if r.Metrics.RebuildReason == "resume_failed" {
+			sawFailed = true
+		}
+	}
+	if !sawFailed {
+		t.Fatal("expected at least one resume_failed rebuild")
+	}
+	// Rebuilds re-inject memory: the second turn's prompt must carry it.
+	_, _, _, turns := frt.snapshot()
+	if len(turns) < 2 || !strings.Contains(turns[len(turns)-1].prompt, "resume失败规则") {
+		t.Fatal("rebuild after resume failure must re-inject memory")
+	}
+}
+
+func TestRebuildDeliversHumanBeyondWindow(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var lastPrompt string
+	rt := newRecRuntime(func(_ context.Context, _ store.Agent, _ store.Thread, _, turnPrompt string, _ func(runtime.Event)) (string, error) {
+		mu.Lock()
+		lastPrompt = turnPrompt
+		mu.Unlock()
+		return reportAction("ok"), nil
+	})
+	st, sched, _ := setupContextLayerTest(t, rt)
+
+	// Seed: one old human instruction + 25 agent messages so the human
+	// falls outside the rebuild recent-20 window.
+	if _, _, err := st.InsertMessage(ctx, store.Message{
+		ThreadID: "th-1", AuthorType: "human", Kind: "speech",
+		Content: "远古指令MARKER：永远不要修改 vendor/ 目录",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 25; i++ {
+		if _, _, err := st.InsertMessage(ctx, store.Message{
+			ThreadID: "th-1", AuthorType: "agent", AuthorID: "planner", Kind: "speech",
+			Content: fmt.Sprintf("规划者进度 %d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 开始", "m-w1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	mu.Lock()
+	p := lastPrompt
+	mu.Unlock()
+	if !strings.Contains(p, "永远不要修改 vendor/ 目录") {
+		t.Fatalf("human instruction beyond rebuild window was not delivered:\n%.600s", p)
 	}
 }

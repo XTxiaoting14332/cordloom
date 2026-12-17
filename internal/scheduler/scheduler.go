@@ -1190,29 +1190,64 @@ func (s *Scheduler) executeSingleTurn(
 	// always inject the current version — a fresh session has seen nothing.
 	// The recorded hash only advances after a successful turn, so failed
 	// turns re-inject on retry.
+	//
+	// Runtimes that trim their own message history (HistoryTrimmer) lose
+	// injected context as the window slides, so for them the current memory
+	// is re-injected every turn; cleared/empty transitions still inject only
+	// once because older injections age out before or together with the
+	// notice that supersedes them.
+	//
+	// A real read error is NOT the same as empty memory: skip injection and
+	// keep the recorded hash so the next turn retries, never recording a
+	// phantom "cleared" version.
 	memoryText := ""
+	memReadOK := true
 	if wsMgr := s.getWSMgr(); wsMgr != nil {
-		memoryText, _ = wsMgr.ReadChannelMemory(ch.ID, workspace.DefaultMemoryMax)
+		var mErr error
+		memoryText, mErr = wsMgr.ReadChannelMemory(ch.ID, workspace.DefaultMemoryMax)
+		if mErr != nil {
+			memReadOK = false
+			s.logger.Warn("channel memory read failed; skipping memory injection this turn",
+				"component", "scheduler", "thread_id", th.ID, "channel_id", ch.ID, "err", mErr)
+		}
 	}
 	memHash := ""
-	if strings.TrimSpace(memoryText) != "" {
+	if memReadOK && strings.TrimSpace(memoryText) != "" {
 		memHash = prompt.ComputePromptHash(memoryText)
+	}
+	dynEveryTurn := false
+	if ht, ok := rt.(runtime.HistoryTrimmer); ok {
+		dynEveryTurn = ht.TrimsMessageHistory()
 	}
 	pendingMemHash := sess.MemHash
 	injectMem := false
-	if needRebuild {
-		pendingMemHash = memHash
-		injectMem = memHash != ""
-	} else if sess.MemHash != memHash {
-		injectMem = true
-		pendingMemHash = memHash
+	if memReadOK {
+		switch {
+		case needRebuild:
+			pendingMemHash = memHash
+			injectMem = memHash != ""
+		case dynEveryTurn:
+			pendingMemHash = memHash
+			injectMem = memHash != "" || sess.MemHash != ""
+		case sess.MemHash != memHash:
+			injectMem = true
+			pendingMemHash = memHash
+		}
+	} else if needRebuild {
+		// Unknown memory state on a fresh session: record "nothing seen" so
+		// the next successful read re-evaluates and injects if needed.
+		pendingMemHash = ""
 	}
 
 	// Batch: the stable block (goal/scope/acceptance) is injected on
 	// rebuilds and stable-field changes; progress-only updates inject a
 	// compact note. Unchanged batches inject nothing on reliable
-	// continuations. Hashes are per (agent, thread) session, so a batch
-	// first seen by a different agent is injected into that agent's session.
+	// continuations — except HistoryTrimmer runtimes, which re-receive the
+	// full block (it embeds the latest progress) every turn. Hashes are
+	// per (agent, thread) session, so a batch first seen by a different
+	// agent is injected into that agent's session. When the active batch
+	// ends, sessions that had it injected get a one-time invalidation
+	// notice so stale constraints are not silently reused.
 	pendingBatchStable, pendingBatchProg := sess.BatchStable, sess.BatchProg
 	var batchInject string
 	if activeBatch != nil {
@@ -1224,7 +1259,7 @@ func (s *Scheduler) executeSingleTurn(
 			progHash := prompt.ComputePromptHash(activeBatch.ID + "\x00" + progText + "\x00" +
 				strconv.FormatInt(activeBatch.ProgressAt, 10))
 			switch {
-			case needRebuild || sess.BatchStable != stableHash:
+			case needRebuild || sess.BatchStable != stableHash || dynEveryTurn:
 				batchInject = prompt.BuildBatchContext(*activeBatch, ownerName)
 				pendingBatchStable, pendingBatchProg = stableHash, progHash
 			case sess.BatchProg != progHash:
@@ -1233,12 +1268,35 @@ func (s *Scheduler) executeSingleTurn(
 			}
 		}
 	} else {
+		if sess.BatchStable != "" && !needRebuild {
+			batchInject = "[系统: 当前已无活动批次。此前注入的批次目标、范围与验收约束均已失效，请勿再沿用；如需继续请等待新批次下发。]"
+		}
 		pendingBatchStable, pendingBatchProg = "", ""
 	}
 
 	if needRebuild {
 		recent, _ := s.store.ListRecentSpeechSince(ctx, th.ID, th.ResetSeq, 20)
-		histText, maxID := prompt.BuildRebuildHistory(recent, agentNames, 20, 8000)
+		histMsgs := recent
+		// Human instructions are the authority channel: supplement any that
+		// fall outside the recent-N window so last_seen_msg_id never advances
+		// past an undelivered human message. The window holds the top-N ids,
+		// so supplemented humans are strictly older and prepend cleanly.
+		if humans, hErr := s.store.ListMessagesSince(ctx, th.ID, th.ResetSeq, "human"); hErr == nil && len(humans) > 0 {
+			inWindow := make(map[int64]struct{}, len(recent))
+			for _, m := range recent {
+				inWindow[m.ID] = struct{}{}
+			}
+			var extra []store.Message
+			for _, m := range humans {
+				if _, ok := inWindow[m.ID]; !ok {
+					extra = append(extra, m)
+				}
+			}
+			if len(extra) > 0 {
+				histMsgs = append(extra, recent...)
+			}
+		}
+		histText, maxID := prompt.BuildRebuildHistory(histMsgs, agentNames, 20, 8000)
 		maxSeenID = maxID
 		if maxSeenID < th.ResetSeq {
 			maxSeenID = th.ResetSeq
