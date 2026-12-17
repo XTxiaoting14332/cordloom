@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -406,12 +407,10 @@ func TestDagEngineNodeDisconnectFreezesRunningTask(t *testing.T) {
 	localRT := newRecRuntime(reportHandler)
 	remoteRT := runtime.NewMockRuntime(func(tctx context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
 		once.Do(func() { close(started) })
-		select {
-		case <-gate:
-			return "done", nil
-		case <-tctx.Done():
-			return "", tctx.Err()
-		}
+		// Same determinism as the retry test: never respond, so the
+		// disconnect is unambiguously outcome_unknown.
+		<-gate
+		return "done", nil
 	})
 	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
 	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
@@ -896,12 +895,13 @@ func TestDagUnknownRetryRefusedAndConfirmRecovers(t *testing.T) {
 	localRT := newRecRuntime(reportHandler)
 	remoteRT := runtime.NewMockRuntime(func(tctx context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
 		once.Do(func() { close(started) })
-		select {
-		case <-gate:
-			return "done\n```action\n{\"action\":\"report\"}\n```", nil
-		case <-tctx.Done():
-			return "", tctx.Err()
-		}
+		// Block WITHOUT honoring ctx: the only possible outcome is the
+		// connection dropping mid-turn — a ctx-aware return could race
+		// the socket close and deliver a normal error response, which
+		// the hub would (correctly) record as 'failed' instead of
+		// outcome_unknown, making the freeze assertions flaky.
+		<-gate
+		return "done\n```action\n{\"action\":\"report\"}\n```", nil
 	})
 	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
 	fm, _ := sched.getMessenger().(*fakeMessenger)
@@ -1076,5 +1076,150 @@ func TestDagUnknownRetryRefusedWithoutRunRow(t *testing.T) {
 	}
 	if got := graphTasks(t, st, "g-norun")["t1"]; got.Status != "outcome_unknown" {
 		t.Fatalf("confirm changed frozen task to %s", got.Status)
+	}
+}
+
+// TestDagEngineCrossNodeProbeFailRemoteGitZeroCalls is the regression for
+// the pre-call base gate: the parent workspace's git probe is
+// inconclusive (path unreachable) while the REMOTE node would happily
+// prepare a real git worktree from the channel repo — without the gate,
+// PrepareTaskWorktree would resolve an empty BaseSHA to the remote
+// HEAD and run the wrong version. The task must fail before any remote
+// side effect: zero runtime calls, no remote workspace created.
+func TestDagEngineCrossNodeProbeFailRemoteGitZeroCalls(t *testing.T) {
+	ctx := context.Background()
+	repo, _ := gitRepoForDagTest(t)
+	var remoteCalls atomic.Int32
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		remoteCalls.Add(1)
+		return "remote-ok\n```action\n{\"action\":\"report\"}\n```", nil
+	})
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	// Channel carries a real git repo so the remote workspace WOULD be
+	// a valid git worktree — the exact trap the gate must prevent.
+	if err := st.CreateChannel(ctx, store.Channel{
+		ID: "ch-git", DiscordChannelID: "dc-git", Name: "git",
+		RepoPath: repo, DefaultAgentID: "planner", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: "th-gx", ChannelID: "ch-git", Title: "gx",
+		WorkspacePath: missing, WorkspaceType: "empty", Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedRemoteAgent(t, st, "remoter-gx", "remote-mock", "plan")
+
+	task := dagTask("t1", "remoter-gx", "remoter-gx", "read", "远端git父探测失败")
+	task.NodeHint = "node-b"
+	seedDagGraph(t, st, "th-gx", "g-gx", "planner", task)
+	sched.launchTaskGraph(ctx, "th-gx", "g-gx")
+	waitDagTerminal(t, st, "g-gx")
+
+	got := graphTasks(t, st, "g-gx")["t1"]
+	if got.Status != "failed" || !strings.Contains(got.Error, "probe inconclusive") {
+		t.Fatalf("task = %s err=%s, want explicit probe-inconclusive failure", got.Status, got.Error)
+	}
+	if n := remoteCalls.Load(); n != 0 {
+		t.Fatalf("remote runtime called %d times — wrong-version worktree may have run", n)
+	}
+	// No remote workspace side effects either: nodeWorkspace runs after
+	// the gate, so the worker's PrepareWorkspace was never invoked.
+	if _, err := os.Stat(filepath.Join(workers[0].wsRoot, "th-gx")); !os.IsNotExist(err) {
+		t.Fatalf("remote workspace was prepared despite probe failure: %v", err)
+	}
+}
+
+// TestDagEngineCrossNodeGitBaseConsistency proves the happy path of the
+// same gate: a real git repo on both sides yields a confirmed base SHA,
+// the remote task worktree is created AT that commit (not remote HEAD),
+// and a second graph for the same thread reuses the prepared node
+// workspace idempotently.
+func TestDagEngineCrossNodeGitBaseConsistency(t *testing.T) {
+	ctx := context.Background()
+	repo, git := gitRepoForDagTest(t)
+	baseSHA := git("rev-parse", "HEAD")
+	pathSeen := make(chan string, 4)
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(func(_ context.Context, _ store.Agent, th store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		pathSeen <- th.WorkspacePath
+		return "remote-ok\n```action\n{\"action\":\"report\"}\n```", nil
+	})
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	if err := st.CreateChannel(ctx, store.Channel{
+		ID: "ch-git2", DiscordChannelID: "dc-git2", Name: "git2",
+		RepoPath: repo, DefaultAgentID: "planner", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: "th-gy", ChannelID: "ch-git2", Title: "gy",
+		WorkspacePath: repo, WorkspaceType: "dir", Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedRemoteAgent(t, st, "remoter-gy", "remote-mock", "plan")
+
+	// Two tasks in one graph: the second exercises repeated node
+	// workspace preparation (nodeWS cache + Manager.Prepare reuse).
+	t1 := dagTask("t1", "remoter-gy", "remoter-gy", "read", "基准一致A")
+	t1.NodeHint = "node-b"
+	t2 := dagTask("t2", "remoter-gy", "remoter-gy", "read", "基准一致B")
+	t2.NodeHint = "node-b"
+	seedDagGraph(t, st, "th-gy", "g-gy", "planner", t1, t2)
+	sched.launchTaskGraph(ctx, "th-gy", "g-gy")
+	waitDagTerminal(t, st, "g-gy")
+
+	tasks := graphTasks(t, st, "g-gy")
+	for _, id := range []string{"t1", "t2"} {
+		task := tasks[id]
+		if task.Status != "succeeded" {
+			t.Fatalf("task %s = %s err=%s", id, task.Status, task.Error)
+		}
+		if task.BaseSHA != baseSHA {
+			t.Fatalf("task %s base_sha = %q, want pinned %q — remote HEAD must not be used", id, task.BaseSHA, baseSHA)
+		}
+		if !strings.HasPrefix(task.WorkspacePath, workers[0].wsRoot) {
+			t.Fatalf("task %s workspace %q not under worker root %q", id, task.WorkspacePath, workers[0].wsRoot)
+		}
+	}
+	// Every remote turn ran inside a node-local task worktree.
+	for i := 0; i < 2; i++ {
+		select {
+		case seen := <-pathSeen:
+			if !strings.HasPrefix(seen, workers[0].wsRoot) || seen == repo {
+				t.Fatalf("remote turn workspace = %q, want node-local task worktree", seen)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("remote worker missing a turn")
+		}
+	}
+
+	// A second graph for the same thread must reuse the prepared node
+	// workspace (Manager.Prepare idempotent reuse) and still pin base.
+	t3 := dagTask("t3", "remoter-gy", "remoter-gy", "read", "二次图复用")
+	t3.NodeHint = "node-b"
+	seedDagGraph(t, st, "th-gy", "g-gy2", "planner", t3)
+	sched.launchTaskGraph(ctx, "th-gy", "g-gy2")
+	waitDagTerminal(t, st, "g-gy2")
+	if got := graphTasks(t, st, "g-gy2")["t3"]; got.Status != "succeeded" || got.BaseSHA != baseSHA {
+		t.Fatalf("second graph task = %+v", got)
 	}
 }

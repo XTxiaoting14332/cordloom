@@ -469,6 +469,15 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask, taskNode string) (*work
 	var expectedHeads map[string]string
 	crossNode := taskNode != e.nodeID
 	if crossNode {
+		// Resolve the base verdict BEFORE any remote side effects. An
+		// inconclusive probe must reject the task outright: with an
+		// empty BaseSHA the remote PrepareTaskWorktree would resolve
+		// the REMOTE parent's HEAD and silently run a different
+		// version than the graph's pinned base. Only a confirmed
+		// verdict (git SHA or confirmed non-git) may proceed.
+		if _, definitive := e.resolveBaseSHA(); !definitive {
+			return nil, "", fmt.Errorf("cross-node task on %s: workspace base probe inconclusive, refusing to schedule", taskNode)
+		}
 		// Cross-node task: th.WorkspacePath is a path on the workspace
 		// node and means nothing here — reuse (or prepare once) the
 		// thread workspace on the task's node so worktrees and degraded
@@ -670,7 +679,11 @@ func (e *dagEngine) resolveBaseSHA() (string, bool) {
 		return e.baseSHA, true
 	}
 	th, err := e.sched.store.GetThread(context.Background(), e.threadID)
-	if err != nil || strings.TrimSpace(th.WorkspacePath) == "" {
+	if err != nil {
+		// A store read failure is inconclusive — never confirmed non-git.
+		return "", false
+	}
+	if strings.TrimSpace(th.WorkspacePath) == "" {
 		e.baseDone = true
 		return "", true
 	}
@@ -679,17 +692,20 @@ func (e *dagEngine) resolveBaseSHA() (string, bool) {
 		return "", false // transient: let a later task retry
 	}
 	res, err := exec.RunCommand(context.Background(), th.WorkspacePath, "git rev-parse HEAD", 30)
-	if err != nil {
-		return "", false // transport failure: retry on the next task
+	if err != nil || res.TimedOut {
+		// Transport failure or command timeout: inconclusive, retry on
+		// the next task — a timeout is NOT a non-git verdict.
+		return "", false
 	}
-	sha := ""
-	if res.ExitCode == 0 {
-		sha = strings.TrimSpace(strings.SplitN(res.OutputTail, "\n", 2)[0])
-	}
-	e.baseDone = true // definitive answer: sha or confirmed non-git
-	if sha == "" {
+	if res.ExitCode != 0 {
+		e.baseDone = true // definitive answer: confirmed non-git
 		return "", true
 	}
+	sha := strings.TrimSpace(strings.SplitN(res.OutputTail, "\n", 2)[0])
+	if sha == "" {
+		return "", false // exit 0 with no SHA cannot confirm the repo type
+	}
+	e.baseDone = true
 	if err := e.sched.store.SetTaskGraphBaseSHA(context.Background(), e.graphID, sha); err != nil {
 		e.sched.logger.Warn("dag graph base persist failed",
 			"component", "scheduler", "graph_id", e.graphID,

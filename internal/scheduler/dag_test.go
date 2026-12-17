@@ -170,6 +170,22 @@ func TestDagEngineParallelReadTasks(t *testing.T) {
 	if !strings.Contains(agg.Content, "g-par") {
 		t.Fatalf("aggregation message missing graph id: %q", agg.Content)
 	}
+	// The coordinator continuation is queued via pendingChain and fires
+	// inside runChain's defer — there is a real (tiny) window where the
+	// thread reads idle before the next turn marks itself running, so
+	// waitIdle alone can return early under -race. Poll for the third
+	// turn, then settle and assert the exact count.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, _, _, turns := rt.snapshot()
+		if len(turns) >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 3 turns (2 tasks + coordinator), got %d", len(turns))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	waitIdle(t, sched, "th-1")
 	// Two task turns + exactly one coordinator continuation turn.
 	_, _, _, turns := rt.snapshot()
@@ -237,6 +253,20 @@ func TestDagEngineAggregationDuringRunningChain(t *testing.T) {
 	waitDagAggregateMsg(t, st, "th-1")
 
 	close(release)
+	// Same idle-gap as the parallel-read test: the coordinator
+	// continuation fires inside runChain's defer after the released
+	// turn ends, so poll for the fifth turn before settling.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, _, _, turns := rt.snapshot()
+		if len(turns) >= 5 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 5 turns (parent+2 tasks+human+coordinator), got %d", len(turns))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	waitIdle(t, sched, "th-1")
 
 	// Exactly 5 turns: parent + 2 tasks + human followup + coordinator
