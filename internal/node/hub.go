@@ -655,6 +655,12 @@ func (rn *RemoteNode) CollectDiff(ctx context.Context, wsPath, baseRef string, m
 	return out, err
 }
 
+func (rn *RemoteNode) CollectDiffSummary(ctx context.Context, wsPath, baseRef string) (workspace.DiffSummary, error) {
+	var out workspace.DiffSummary
+	err := rn.call(ctx, methodWorkspaceDiff, diffReq{WSPath: wsPath, BaseRef: baseRef, SummaryOnly: true}, &out)
+	return out, err
+}
+
 func (rn *RemoteNode) PushBranch(ctx context.Context, wsPath, branchName string) error {
 	return rn.call(ctx, methodWorkspacePush, pushReq{WSPath: wsPath, BranchName: branchName}, nil)
 }

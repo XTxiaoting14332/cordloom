@@ -12,7 +12,7 @@ import (
 	"cordloom/internal/store"
 )
 
-func initTestRepo(t *testing.T) string {
+func initTestRepo(t testing.TB) string {
 	t.Helper()
 	dir := t.TempDir()
 	cmds := [][]string{
@@ -290,6 +290,115 @@ func TestCollectDiffIncludesCommittedStagedUnstagedAndUntracked(t *testing.T) {
 		t.Fatalf("expected head sha %q, got %q", strings.TrimSpace(head), diff.HeadSHA)
 	}
 }
+
+func TestCollectDiffSummaryMatchesFullDiff(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr := NewManager(t.TempDir())
+	res, err := mgr.Prepare(ctx, "th-diff-summary", store.Channel{ID: "ch-ds", RepoPath: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Cleanup(ctx, res.WorkspacePath, res.WorkspaceType) }()
+
+	// Mixed state: committed, unstaged, staged, and two untracked files.
+	if err := os.WriteFile(filepath.Join(res.WorkspacePath, "README.md"), []byte("hello\nworld\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][]string{{"git", "add", "README.md"}, {"git", "commit", "-m", "update readme"}} {
+		cmd := exec.Command(c[0], c[1:]...)
+		cmd.Dir = res.WorkspacePath
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v failed: %v %s", c, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(res.WorkspacePath, "README.md"), []byte("hello\nworld\nunstaged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(res.WorkspacePath, "staged.txt"), []byte("staged content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, res.WorkspacePath, "add", "staged.txt"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"notes-a.txt", "notes-b.txt"} {
+		if err := os.WriteFile(filepath.Join(res.WorkspacePath, name), []byte("untracked "+name+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	full, err := CollectDiff(ctx, res.WorkspacePath, res.BaseRef, 64*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, err := CollectDiffSummary(ctx, res.WorkspacePath, res.BaseRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.Patch == "" {
+		t.Fatal("expected full diff to contain a patch for comparison")
+	}
+	if summary.Patch != "" || summary.LineCount != 0 || summary.Truncated {
+		t.Fatalf("summary must not contain patch data: %+v", summary)
+	}
+	for _, pair := range [][2]string{
+		{summary.Stat, full.Stat},
+		{summary.Commits, full.Commits},
+		{summary.DirtyStatus, full.DirtyStatus},
+		{summary.HeadSHA, full.HeadSHA},
+	} {
+		if pair[0] != pair[1] {
+			t.Fatalf("summary field mismatch:\nsummary=%q\nfull=%q", pair[0], pair[1])
+		}
+	}
+	if summary.Dirty != full.Dirty {
+		t.Fatalf("dirty mismatch: summary=%v full=%v", summary.Dirty, full.Dirty)
+	}
+	for _, want := range []string{"README.md", "staged.txt", "notes-a.txt", "notes-b.txt", "update readme"} {
+		if !strings.Contains(summary.Stat+summary.Commits+summary.DirtyStatus, want) {
+			t.Fatalf("expected summary to cover %q, got %+v", want, summary)
+		}
+	}
+}
+
+func benchmarkCollectDiff(b *testing.B, full bool) {
+	ctx := context.Background()
+	repo := initTestRepo(b)
+	mgr := NewManager(b.TempDir())
+	res, err := mgr.Prepare(ctx, "th-bench-diff", store.Channel{ID: "ch-bench", RepoPath: repo})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = mgr.Cleanup(ctx, res.WorkspacePath, res.WorkspaceType) }()
+
+	// Uncommitted churn plus several untracked files so patch generation and
+	// per-file no-index diffs are both measurably expensive.
+	for i := 0; i < 8; i++ {
+		name := "untracked-" + string(rune('a'+i)) + ".txt"
+		if err := os.WriteFile(filepath.Join(res.WorkspacePath, name), []byte(strings.Repeat("line\n", 200)), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(res.WorkspacePath, "README.md"), []byte(strings.Repeat("changed\n", 100)), 0o644); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		if full {
+			_, err = CollectDiff(ctx, res.WorkspacePath, res.BaseRef, 64*1024)
+		} else {
+			_, err = CollectDiffSummary(ctx, res.WorkspacePath, res.BaseRef)
+		}
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCollectDiff(b *testing.B)        { benchmarkCollectDiff(b, true) }
+func BenchmarkCollectDiffSummary(b *testing.B) { benchmarkCollectDiff(b, false) }
 
 func TestCollectDiffEmptyRepositoryIncludesUntracked(t *testing.T) {
 	ctx := context.Background()

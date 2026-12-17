@@ -57,9 +57,10 @@ type prepareReq struct {
 }
 
 type diffReq struct {
-	WSPath   string `json:"ws_path"`
-	BaseRef  string `json:"base_ref"`
-	MaxBytes int    `json:"max_bytes"`
+	WSPath      string `json:"ws_path"`
+	BaseRef     string `json:"base_ref"`
+	MaxBytes    int    `json:"max_bytes"`
+	SummaryOnly bool   `json:"summary_only,omitempty"`
 }
 
 type pushReq struct {

@@ -1458,6 +1458,20 @@ func (s *Scheduler) collectDiff(ctx context.Context, nodeID, wsPath, baseRef str
 	return workspace.CollectDiff(ctx, wsPath, baseRef, maxBytes)
 }
 
+// collectDiffSummary is the patch-free variant for consumers that only need
+// status/commits/stat (handoff notes), avoiding full patch generation on both
+// local and remote workers.
+func (s *Scheduler) collectDiffSummary(ctx context.Context, nodeID, wsPath, baseRef string) (workspace.DiffSummary, error) {
+	if nm := s.getNodeMgr(); nm != nil {
+		exec, err := nm.Get(nodeID)
+		if err != nil {
+			return workspace.DiffSummary{}, err
+		}
+		return exec.CollectDiffSummary(ctx, wsPath, baseRef)
+	}
+	return workspace.CollectDiffSummary(ctx, wsPath, baseRef)
+}
+
 func (s *Scheduler) pushBranch(ctx context.Context, nodeID, wsPath, branchName string) error {
 	if nm := s.getNodeMgr(); nm != nil {
 		exec, err := nm.Get(nodeID)
@@ -1496,7 +1510,7 @@ func (s *Scheduler) buildHandoffGitNote(ctx context.Context, th store.Thread, _ 
 	if th.WorkspaceType != "worktree" || th.WorkspacePath == "" || strings.TrimSpace(th.NodeID) == "" {
 		return ""
 	}
-	diff, err := s.collectDiff(ctx, th.NodeID, th.WorkspacePath, th.BaseRef, 64*1024)
+	diff, err := s.collectDiffSummary(ctx, th.NodeID, th.WorkspacePath, th.BaseRef)
 	if err != nil {
 		return ""
 	}

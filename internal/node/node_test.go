@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -137,6 +138,48 @@ func TestHubWorkerEndToEnd(t *testing.T) {
 	rel, err := exec.WriteInboxFile(ctx, repoDir, "m-1", "note.txt", []byte("hello-inbox"))
 	if err != nil || !strings.Contains(rel, "note.txt") {
 		t.Fatalf("unexpected remote write inbox: rel=%s err=%v", rel, err)
+	}
+
+	// 3b. Remote CollectDiffSummary honors summary_only; full CollectDiff unchanged.
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := osexec.Command("git", args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v %s", args, err, out)
+		}
+	}
+	gitRun("init", "-b", "main")
+	gitRun("config", "user.email", "test@example.com")
+	gitRun("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", ".")
+	gitRun("commit", "-m", "init")
+	if err := os.WriteFile(filepath.Join(repoDir, "untracked.txt"), []byte("new file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := exec.CollectDiffSummary(ctx, repoDir, "main")
+	if err != nil {
+		t.Fatalf("remote CollectDiffSummary failed: %v", err)
+	}
+	if summary.Patch != "" || summary.LineCount != 0 {
+		t.Fatalf("expected patch-free summary, got %+v", summary)
+	}
+	if !summary.Dirty || !strings.Contains(summary.DirtyStatus, "untracked.txt") {
+		t.Fatalf("expected dirty status covering untracked file, got %+v", summary)
+	}
+	full, err := exec.CollectDiff(ctx, repoDir, "main", 64*1024)
+	if err != nil {
+		t.Fatalf("remote CollectDiff failed: %v", err)
+	}
+	if !strings.Contains(full.Patch, "+new file") {
+		t.Fatalf("expected full diff patch, got:\n%s", full.Patch)
+	}
+	if summary.Stat != full.Stat {
+		t.Fatalf("summary stat mismatch:\nsummary=%q\nfull=%q", summary.Stat, full.Stat)
 	}
 
 	// 4. Remote runtime session + turn with streamed events + bidirectional approval!

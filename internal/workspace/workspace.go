@@ -368,6 +368,18 @@ func runSetupCmd(ctx context.Context, wsPath, setupCmd string) error {
 // staged, and unstaged tracked changes are all included. Untracked files are
 // appended as synthetic new-file diffs because plain git diff does not cover them.
 func CollectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int) (DiffSummary, error) {
+	return collectDiff(ctx, wsPath, baseRef, maxPatchBytes, true)
+}
+
+// CollectDiffSummary returns the same status/commit/stat fields as CollectDiff
+// but never generates patch content: it skips the tracked-file git diff and
+// the per-file patch half of untracked-file inspection. Use it for consumers
+// (handoff notes) that only need the summary fields.
+func CollectDiffSummary(ctx context.Context, wsPath, baseRef string) (DiffSummary, error) {
+	return collectDiff(ctx, wsPath, baseRef, 0, false)
+}
+
+func collectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int, includePatch bool) (DiffSummary, error) {
 	if maxPatchBytes <= 0 {
 		maxPatchBytes = 256 * 1024
 	}
@@ -403,11 +415,13 @@ func CollectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int)
 	if stat, err := runGit(ctx, wsPath, "diff", "--stat", diffBase, "--"); err == nil {
 		out.Stat = strings.TrimSpace(stat)
 	}
-	if patch, err := runGit(ctx, wsPath, "diff", diffBase, "--"); err == nil {
-		out.Patch = patch
+	if includePatch {
+		if patch, err := runGit(ctx, wsPath, "diff", diffBase, "--"); err == nil {
+			out.Patch = patch
+		}
 	}
 
-	untrackedStat, untrackedPatch := collectUntrackedDiffs(ctx, wsPath)
+	untrackedStat, untrackedPatch := collectUntrackedDiffs(ctx, wsPath, includePatch)
 	if untrackedStat != "" {
 		if out.Stat != "" {
 			out.Stat += "\n"
@@ -438,7 +452,7 @@ func CollectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int)
 	return out, nil
 }
 
-func collectUntrackedDiffs(ctx context.Context, wsPath string) (statOut, patchOut string) {
+func collectUntrackedDiffs(ctx context.Context, wsPath string, includePatch bool) (statOut, patchOut string) {
 	raw, err := runGit(ctx, wsPath, "ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil || raw == "" {
 		return "", ""
@@ -452,7 +466,7 @@ func collectUntrackedDiffs(ctx context.Context, wsPath string) (statOut, patchOu
 	sort.Strings(paths)
 	var stats, patches []string
 	for _, rel := range paths {
-		stat, patch, err := diffUntrackedFile(ctx, wsPath, rel)
+		stat, patch, err := diffUntrackedFile(ctx, wsPath, rel, includePatch)
 		if err != nil {
 			continue
 		}
@@ -466,22 +480,25 @@ func collectUntrackedDiffs(ctx context.Context, wsPath string) (statOut, patchOu
 	return strings.Join(stats, "\n"), strings.Join(patches, "")
 }
 
-func diffUntrackedFile(ctx context.Context, wsPath, rel string) (string, string, error) {
+func diffUntrackedFile(ctx context.Context, wsPath, rel string, includePatch bool) (string, string, error) {
 	cmd := exec.CommandContext(ctx, "git", "diff", "--no-index", "--stat", "--", "/dev/null", rel)
 	cmd.Dir = wsPath
 	var statOut bytes.Buffer
 	cmd.Stdout = &statOut
 	statErr := cmd.Run()
 
-	cmd = exec.CommandContext(ctx, "git", "diff", "--no-index", "--", "/dev/null", rel)
-	cmd.Dir = wsPath
 	var patchOut bytes.Buffer
-	cmd.Stdout = &patchOut
-	patchErr := cmd.Run()
-	// git diff --no-index exits 1 when differences exist, which is the expected case here.
-	if patchErr != nil {
-		if exitErr, ok := patchErr.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
-			return "", "", patchErr
+	var patchErr error
+	if includePatch {
+		cmd = exec.CommandContext(ctx, "git", "diff", "--no-index", "--", "/dev/null", rel)
+		cmd.Dir = wsPath
+		cmd.Stdout = &patchOut
+		patchErr = cmd.Run()
+		// git diff --no-index exits 1 when differences exist, which is the expected case here.
+		if patchErr != nil {
+			if exitErr, ok := patchErr.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
+				return "", "", patchErr
+			}
 		}
 	}
 	if statErr != nil {

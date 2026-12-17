@@ -69,6 +69,7 @@ type Executor interface {
 	InspectLocalPath(ctx context.Context, repoPath string) (workspace.LocalPathInfo, error)
 	PrepareWorkspace(ctx context.Context, threadID string, ch store.Channel) (workspace.PrepareResult, error)
 	CollectDiff(ctx context.Context, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error)
+	CollectDiffSummary(ctx context.Context, wsPath, baseRef string) (workspace.DiffSummary, error)
 	PushBranch(ctx context.Context, wsPath, branchName string) error
 	CleanupWorkspace(ctx context.Context, wsPath, wsType string) error
 	WriteInboxFile(ctx context.Context, wsPath, msgID, filename string, data []byte) (string, error)
@@ -167,6 +168,10 @@ func (l *LocalNode) PrepareWorkspace(ctx context.Context, threadID string, ch st
 
 func (l *LocalNode) CollectDiff(ctx context.Context, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error) {
 	return workspace.CollectDiff(ctx, wsPath, baseRef, maxBytes)
+}
+
+func (l *LocalNode) CollectDiffSummary(ctx context.Context, wsPath, baseRef string) (workspace.DiffSummary, error) {
+	return workspace.CollectDiffSummary(ctx, wsPath, baseRef)
 }
 
 func (l *LocalNode) PushBranch(ctx context.Context, wsPath, branchName string) error {

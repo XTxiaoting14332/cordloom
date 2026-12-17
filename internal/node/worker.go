@@ -500,7 +500,13 @@ func (wc *workerConn) handleReq(env Envelope) {
 			replyErr(err)
 			return
 		}
-		diff, err := workspace.CollectDiff(ctx, req.WSPath, req.BaseRef, req.MaxBytes)
+		var diff workspace.DiffSummary
+		var err error
+		if req.SummaryOnly {
+			diff, err = workspace.CollectDiffSummary(ctx, req.WSPath, req.BaseRef)
+		} else {
+			diff, err = workspace.CollectDiff(ctx, req.WSPath, req.BaseRef, req.MaxBytes)
+		}
 		if err != nil {
 			replyErr(err)
 			return
