@@ -12,12 +12,12 @@ import (
 // store layer enforces them only through guarded UPDATEs so concurrent or
 // replayed transitions fail instead of corrupting state.
 
-const taskGraphCols = `id, thread_id, coordinator_agent_id, status, summary, created_at, updated_at, aggregated_at`
+const taskGraphCols = `id, thread_id, coordinator_agent_id, status, summary, base_sha, created_at, updated_at, aggregated_at`
 
 func scanTaskGraph(row rowScanner) (TaskGraph, error) {
 	var g TaskGraph
 	err := row.Scan(&g.ID, &g.ThreadID, &g.CoordinatorAgentID, &g.Status,
-		&g.Summary, &g.CreatedAt, &g.UpdatedAt, &g.AggregatedAt)
+		&g.Summary, &g.BaseSHA, &g.CreatedAt, &g.UpdatedAt, &g.AggregatedAt)
 	return g, err
 }
 
@@ -414,6 +414,23 @@ func (s *Store) SetTaskGraphStatus(ctx context.Context, id string, from []string
 		if _, gerr := s.GetTaskGraph(ctx, id); errors.Is(gerr, ErrNotFound) {
 			return ErrNotFound
 		}
+		return ErrConflict
+	}
+	return nil
+}
+
+// SetTaskGraphBaseSHA records the single fixed base commit the graph's
+// task worktrees were cut from. Guarded on 'active' and only fills an
+// empty value — once pinned, the base can never drift mid-graph.
+func (s *Store) SetTaskGraphBaseSHA(ctx context.Context, id, baseSHA string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE task_graphs SET base_sha = ?, updated_at = ?
+		WHERE id = ? AND status = 'active' AND (base_sha = '' OR base_sha = ?)
+	`, baseSHA, time.Now().Unix(), id, baseSHA)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrConflict
 	}
 	return nil

@@ -332,6 +332,149 @@ func (m *Manager) launch(th store.Thread, task store.VerifyTask, run store.Workf
 	}()
 }
 
+// VerifyWorkspace synchronously verifies wsPath — an arbitrary workspace
+// path on the thread's execution node. The DAG engine uses it for its
+// integration worktree, which is NOT th.WorkspacePath. Every executed
+// task persists a WorkflowRun row keyed to the real parent thread, the
+// tree's content version, and the channel's current config hash, so once
+// the parent fast-forwards to the same tree RequiredGate recognizes the
+// results and identical versions are never re-run.
+//
+// ctx is the caller's lifecycle context: cancellation aborts in-flight
+// commands, and the caller must not update the parent afterwards. Only
+// required-task failures (or infrastructure errors) make ok=false;
+// optional failures are reported but do not block integration.
+func (m *Manager) VerifyWorkspace(ctx context.Context, th store.Thread, ch store.Channel, wsPath, trigger string) (report string, ok bool) {
+	tasks := ch.EnabledVerifyTasks()
+	if len(tasks) == 0 {
+		return "", true
+	}
+	if strings.TrimSpace(wsPath) == "" {
+		return "集成验证：无工作区路径", false
+	}
+	exec, err := m.getExec(node.NormalizeNodeID(th.NodeID))
+	if err != nil {
+		return fmt.Sprintf("集成验证：执行节点不可用：%v", err), false
+	}
+	version, err := exec.WorkspaceVersion(ctx, wsPath)
+	if err != nil {
+		return fmt.Sprintf("集成验证：无法获取工作区版本：%v", err), false
+	}
+	cfgHash := configHash(ch.VerifyTasks)
+
+	// Reuse prior successes on the identical tree+config — the same
+	// version is never verified twice.
+	prior, err := m.store.LatestSuccessfulWorkflowRunsForVersion(ctx, th.ID, version, cfgHash)
+	if err != nil {
+		m.logger.Warn("workflow dedup lookup failed", "component", "workflow", "thread_id", th.ID, "err", err)
+	}
+
+	var b strings.Builder
+	var requiredFailed, optionalFailed []string
+	base := time.Now().UnixNano()
+	ran := 0
+	for i, t := range tasks {
+		if _, reused := prior[t.Name]; reused {
+			fmt.Fprintf(&b, "- %s：复用已验证结果\n", t.Name)
+			continue
+		}
+		if ctx.Err() != nil {
+			return b.String() + "集成验证：已取消", false
+		}
+		run := store.WorkflowRun{
+			ID:               fmt.Sprintf("wfr-%d-%d", base, i),
+			ThreadID:         th.ID,
+			ChannelID:        th.ChannelID,
+			TaskName:         t.Name,
+			ConfigHash:       cfgHash,
+			WorkspaceVersion: version,
+			NodeID:           node.NormalizeNodeID(th.NodeID),
+			Status:           "queued",
+			Trigger:          trigger,
+		}
+		if err := m.store.CreateWorkflowRun(ctx, run); err != nil {
+			m.logger.Warn("create workflow run failed", "component", "workflow", "thread_id", th.ID, "task", t.Name, "err", err)
+			line := t.Name + "(记录失败)"
+			if t.Required {
+				requiredFailed = append(requiredFailed, line)
+			} else {
+				optionalFailed = append(optionalFailed, line)
+			}
+			continue
+		}
+		_ = m.store.MarkWorkflowRunRunning(ctx, run.ID)
+
+		timeout := t.TimeoutSec
+		if timeout <= 0 {
+			timeout = store.DefaultVerifyTimeoutSec
+		}
+		res, rerr := exec.RunCommand(ctx, wsPath, t.Command, timeout)
+		status := "success"
+		switch {
+		case errors.Is(rerr, context.Canceled):
+			status = "cancelled"
+		case errors.Is(rerr, context.DeadlineExceeded):
+			status = "timeout"
+		case rerr != nil:
+			if isNodeDisconnect(rerr) {
+				status = "interrupted"
+			} else {
+				status = "error"
+			}
+		case res.TimedOut:
+			status = "timeout"
+		case res.ExitCode != 0:
+			status = "failed"
+		}
+		out := res.OutputTail
+		if rerr != nil && out == "" {
+			out = rerr.Error()
+		}
+		if isUnsupportedWorkerErr(rerr) {
+			out = "worker does not support automated verification (upgrade the worker node): " + out
+		}
+		_ = m.store.UpdateWorkflowRunStatus(context.Background(), run.ID, status, res.ExitCode, res.DurationMs,
+			store.SanitizeWorkflowOutput(out, 4096))
+		ran++
+
+		line := fmt.Sprintf("- %s：%s", t.Name, status)
+		if status == "success" {
+			b.WriteString(line + "\n")
+			continue
+		}
+		b.WriteString(line + "\n")
+		if t.Required {
+			requiredFailed = append(requiredFailed, t.Name+"("+status+")")
+		} else {
+			optionalFailed = append(optionalFailed, t.Name+"("+status+")")
+		}
+	}
+
+	// Verification commands must not rewrite the tree: re-fingerprint and
+	// compare — a changed tree means the recorded version no longer
+	// describes what would be integrated into the parent.
+	if ran > 0 {
+		v2, verr := exec.WorkspaceVersion(ctx, wsPath)
+		if verr != nil {
+			return b.String() + "集成验证：无法复核工作区版本：" + verr.Error(), false
+		}
+		if v2 != version {
+			return b.String() + "集成验证：验证命令改写了工作区内容，已验证版本与集成结果不一致", false
+		}
+	}
+
+	switch {
+	case ctx.Err() != nil:
+		return b.String() + "集成验证：已取消", false
+	case len(requiredFailed) > 0:
+		return b.String() + "必需验证未通过：" + strings.Join(requiredFailed, "、"), false
+	case len(optionalFailed) > 0:
+		return b.String() + "可选验证未通过（不阻断集成）：" + strings.Join(optionalFailed, "、"), true
+	default:
+		return b.String(), true
+	}
+}
+
 // hasWorkspaceChanges mirrors the trigger predicate: commits, a diff stat,
 // or a dirty tree all count as code changes worth verifying.
 func hasWorkspaceChanges(diff workspace.DiffSummary) bool {

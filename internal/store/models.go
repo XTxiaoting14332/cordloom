@@ -324,9 +324,13 @@ type TaskGraph struct {
 	CoordinatorAgentID string `json:"coordinator_agent_id"`
 	Status             string `json:"status"` // "active"|"done"|"failed"|"cancelled"
 	Summary            string `json:"summary"`
-	CreatedAt          int64  `json:"created_at"`
-	UpdatedAt          int64  `json:"updated_at"`
-	AggregatedAt       int64  `json:"aggregated_at"`
+	// BaseSHA is the single committed HEAD every task worktree of this
+	// graph was cut from, resolved once on the execution node. Empty
+	// means the workspace is not git-backed (tasks degrade to shared).
+	BaseSHA      string `json:"base_sha"`
+	CreatedAt    int64  `json:"created_at"`
+	UpdatedAt    int64  `json:"updated_at"`
+	AggregatedAt int64  `json:"aggregated_at"`
 }
 
 // DagTask is one node of a persisted task graph. Deps is a JSON array of

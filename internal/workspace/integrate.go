@@ -21,6 +21,12 @@ type IntegrationRequest struct {
 	GraphID  string   `json:"graph_id"`
 	BaseSHA  string   `json:"base_sha"`
 	Branches []string `json:"branches"`
+	// ExpectedHeads maps each branch to the result SHA recorded when
+	// its task committed. A tip that no longer matches means the
+	// artifact drifted after the task finished — integration stops
+	// instead of merging an unverified commit. Old workers ignore the
+	// field and merge unchecked.
+	ExpectedHeads map[string]string `json:"expected_heads,omitempty"`
 }
 
 // IntegrationResult reports the outcome. Status is one of:
@@ -70,6 +76,17 @@ func (m *Manager) IntegrateTaskGraph(ctx context.Context, req IntegrationRequest
 	for _, b := range req.Branches {
 		if !validTaskBranchName(b) {
 			return nil, fmt.Errorf("%w: unsafe branch %q", ErrTaskWorktreeUnsupported, b)
+		}
+		// Artifact drift check runs before any worktree exists: a branch
+		// whose tip no longer matches its recorded result SHA must stop
+		// integration cleanly, not leave a half-built merge workspace.
+		if want := strings.TrimSpace(req.ExpectedHeads[b]); want != "" {
+			tip, terr := runGit(ctx, repoDir, "rev-parse", b)
+			if terr != nil || strings.TrimSpace(tip) != want {
+				res.Status = "failed"
+				res.Reason = fmt.Sprintf("branch %s drifted: recorded %s, found %q", b, want, strings.TrimSpace(tip))
+				return res, nil
+			}
 		}
 	}
 

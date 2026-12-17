@@ -70,6 +70,14 @@ type dagEngine struct {
 	// write task excludes every other task in the graph.
 	wsMu sync.RWMutex
 
+	// baseMu guards the graph's single pinned base SHA: resolved once on
+	// the execution node and persisted on the graph row so every task
+	// worktree and the integration start from the same committed HEAD
+	// even if the parent moves mid-graph.
+	baseMu   sync.Mutex
+	baseSHA  string
+	baseDone bool
+
 	mu       sync.Mutex
 	active   map[string]bool
 	finished chan struct{}
@@ -205,7 +213,20 @@ func (e *dagEngine) run() {
 			final := string(view.FinalStatus())
 			summary := buildDagSummary(tasks)
 			if final == "done" {
-				summary += e.integrateGraph(tasks)
+				report, integrated, aborted := e.integrateGraph(tasks)
+				if aborted {
+					// The engine was cancelled mid-integration (stop,
+					// reset, supersede, shutdown). Do NOT finalize — the
+					// loop head observes ctx.Done and cancels the graph.
+					continue
+				}
+				summary += report
+				if !integrated {
+					// Conflict, verify failure, parent drift, or any
+					// other stop condition: the graph did NOT reach a
+					// clean integrated state — it must not report done.
+					final = "failed"
+				}
 			} else {
 				e.markTasksNotIntegrated(tasks)
 			}
@@ -308,13 +329,20 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	result, runErr := e.executeTask(t, runID, wsOverride)
 
 	// Persist the task artifact: commit whatever the turn produced on
-	// its branch (successful turns only — a failed/cancelled turn may
-	// hold partial work that must NOT be committed as a result), record
-	// SHA + change summary, then release the worktree. Release keeps
-	// dirty/uncommitted trees for human recovery; the branch always
-	// survives.
+	// its branch (successful WRITE turns only — a failed/cancelled turn
+	// may hold partial work that must NOT be committed as a result, and
+	// a read task's unexpected modifications are never committed as
+	// write artifacts), record SHA + change summary, then release the
+	// worktree. Release keeps dirty/uncommitted trees for human
+	// recovery; the branch always survives. A commit or artifact-record
+	// failure fails the task so dependents never build on unverified
+	// output and integration never sees a half-recorded result.
+	var artErr error
 	if tw != nil {
-		e.finishTaskWorktree(t, tw, runErr == nil)
+		artErr = e.finishTaskWorktree(t, tw, runErr == nil)
+	}
+	if artErr != nil && runErr == nil {
+		runErr = artErr
 	}
 
 	switch {
@@ -359,31 +387,22 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask) (*workspace.TaskWorktre
 		return nil, err
 	}
 
-	// Dependency artifacts: succeeded write tasks expose their result
-	// branch; merge them so this task sees prerequisite changes. Deps
-	// that ran degraded (no branch) contribute nothing to the tree —
-	// their text results still arrive via the prompt.
-	var mergeBranches []string
-	if _, tasks, err := s.store.GetTaskGraphWithTasks(context.Background(), e.graphID); err == nil {
-		byID := make(map[string]store.DagTask, len(tasks))
-		for _, dt := range tasks {
-			byID[dt.ID] = dt
-		}
-		if deps, derr := store.DagTaskDeps(t); derr == nil {
-			for _, d := range deps {
-				dt, ok := byID[d]
-				if ok && dt.Access == "write" && dt.Status == "succeeded" && dt.TaskBranch != "" {
-					mergeBranches = append(mergeBranches, dt.TaskBranch)
-				}
-			}
-		}
-	}
+	// Dependency artifacts: every succeeded write task reachable through
+	// the dep chain contributes its result branch — transitively, so a
+	// write→read→write chain still hands the leaf the root artifacts.
+	// Each branch carries its recorded result SHA; the node refuses to
+	// merge a branch whose tip drifted. Deps that ran degraded (no
+	// branch) contribute nothing to the tree — their text results still
+	// arrive via the prompt.
+	mergeBranches, expectedHeads := e.dependencyMergeRefs(t)
 
 	tw, err := exec.PrepareTaskWorktree(ctx, workspace.TaskWorktreeRequest{
 		ParentWS:      th.WorkspacePath,
 		GraphID:       e.graphID,
 		TaskID:        t.ID,
+		BaseSHA:       e.ensureBaseSHA(),
 		MergeBranches: mergeBranches,
+		ExpectedHeads: expectedHeads,
 	})
 	if err != nil {
 		return nil, err
@@ -391,52 +410,154 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask) (*workspace.TaskWorktre
 	return &tw, nil
 }
 
-// finishTaskWorktree commits a successful task's changes on its branch,
-// records the artifact fields, and releases the worktree. Every step
-// degrades to "kept for humans" rather than dropping work.
-func (e *dagEngine) finishTaskWorktree(t store.DagTask, tw *workspace.TaskWorktree, succeeded bool) {
+// ensureBaseSHA resolves the graph's single fixed base commit — the
+// parent workspace's committed HEAD — once, persists it on the graph
+// row, and returns it for every task worktree request. An empty result
+// means the workspace is not git-backed (or the node is unreachable);
+// tasks then degrade to the shared workspace as before. Resolution is
+// retried by later tasks after transient failures.
+func (e *dagEngine) ensureBaseSHA() string {
+	e.baseMu.Lock()
+	defer e.baseMu.Unlock()
+	if e.baseDone {
+		return e.baseSHA
+	}
+	if g, err := e.sched.store.GetTaskGraph(context.Background(), e.graphID); err == nil &&
+		strings.TrimSpace(g.BaseSHA) != "" {
+		e.baseSHA = strings.TrimSpace(g.BaseSHA)
+		e.baseDone = true
+		return e.baseSHA
+	}
+	th, err := e.sched.store.GetThread(context.Background(), e.threadID)
+	if err != nil || strings.TrimSpace(th.WorkspacePath) == "" {
+		e.baseDone = true
+		return ""
+	}
+	exec, err := e.sched.nodeExecutorFor(e.nodeID)
+	if err != nil {
+		return "" // transient: let a later task retry
+	}
+	res, err := exec.RunCommand(context.Background(), th.WorkspacePath, "git rev-parse HEAD", 30)
+	if err != nil {
+		return "" // transport failure: retry on the next task
+	}
+	sha := ""
+	if res.ExitCode == 0 {
+		sha = strings.TrimSpace(strings.SplitN(res.OutputTail, "\n", 2)[0])
+	}
+	e.baseDone = true // definitive answer: sha or confirmed non-git
+	if sha == "" {
+		return ""
+	}
+	if err := e.sched.store.SetTaskGraphBaseSHA(context.Background(), e.graphID, sha); err != nil {
+		e.sched.logger.Warn("dag graph base persist failed",
+			"component", "scheduler", "graph_id", e.graphID,
+			"err", logging.Redact(err.Error()))
+	}
+	e.baseSHA = sha
+	return sha
+}
+
+// dependencyMergeRefs walks the task's transitive dependency closure and
+// returns the merge branches (declaration order, deduplicated) plus the
+// expected tip SHA recorded for each. Only succeeded write tasks with a
+// committed branch contribute — read tasks pass results via the prompt.
+func (e *dagEngine) dependencyMergeRefs(t store.DagTask) ([]string, map[string]string) {
+	_, tasks, err := e.sched.store.GetTaskGraphWithTasks(context.Background(), e.graphID)
+	if err != nil {
+		return nil, nil
+	}
+	byID := make(map[string]store.DagTask, len(tasks))
+	for _, dt := range tasks {
+		byID[dt.ID] = dt
+	}
+	// Collect the reachable dependency set (any depth).
+	reach := make(map[string]bool)
+	stack := make([]string, 0, 8)
+	if deps, derr := store.DagTaskDeps(t); derr == nil {
+		stack = append(stack, deps...)
+	}
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if reach[id] {
+			continue
+		}
+		reach[id] = true
+		if dt, ok := byID[id]; ok {
+			if deps, derr := store.DagTaskDeps(dt); derr == nil {
+				stack = append(stack, deps...)
+			}
+		}
+	}
+	var branches []string
+	heads := make(map[string]string)
+	for _, dt := range tasks { // declaration order = deterministic merge order
+		if !reach[dt.ID] || dt.Access != "write" || dt.Status != "succeeded" || dt.TaskBranch == "" {
+			continue
+		}
+		branches = append(branches, dt.TaskBranch)
+		if dt.ResultSHA != "" {
+			heads[dt.TaskBranch] = dt.ResultSHA
+		}
+	}
+	return branches, heads
+}
+
+// finishTaskWorktree commits a successful WRITE task's changes on its
+// branch, records the artifact fields, and releases the worktree. Read
+// tasks are never committed — unexpected modifications stay uncommitted
+// and the kept worktree preserves them for humans. Commit or artifact
+// persistence failures are returned so the task fails instead of
+// reporting a result whose artifacts were never recorded; every
+// preservation step degrades to "kept for humans", never dropped work.
+func (e *dagEngine) finishTaskWorktree(t store.DagTask, tw *workspace.TaskWorktree, succeeded bool) error {
 	s := e.sched
 	ctx := context.Background()
 	exec, err := s.nodeExecutorFor(e.nodeID)
 	if err != nil {
-		return
+		return fmt.Errorf("task worktree finish: %w", err)
 	}
-	integration := "none"
-	if succeeded {
+	switch {
+	case succeeded && t.Access == "write":
 		commit, err := exec.CommitTaskWorktree(ctx, *tw,
 			fmt.Sprintf("dag task %s (%s)", t.ID, t.AgentName))
 		if err != nil {
-			s.logger.Warn("dag task commit failed; worktree kept",
-				"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
-				"err", logging.Redact(err.Error()))
-			integration = "commit_failed"
-		} else {
-			integration = "pending"
-			if err := s.store.SetDagTaskArtifacts(ctx, e.graphID, t.ID,
-				commit.SHA, commit.Summary, integration); err != nil {
-				s.logger.Warn("dag task artifact record failed",
-					"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
-					"err", logging.Redact(err.Error()))
-			}
+			_ = s.store.SetDagTaskArtifacts(ctx, e.graphID, t.ID, "", "", "commit_failed")
+			return fmt.Errorf("commit task worktree: %w", err)
 		}
-	} else {
+		if err := s.store.SetDagTaskArtifacts(ctx, e.graphID, t.ID,
+			commit.SHA, commit.Summary, "pending"); err != nil {
+			return fmt.Errorf("record task artifacts: %w", err)
+		}
+	case !succeeded:
 		// Failed/cancelled turns may hold partial work — record that the
 		// workspace was preserved untouched for recovery.
-		integration = "preserved"
-		_ = s.store.SetDagTaskArtifacts(ctx, e.graphID, t.ID, "", "", integration)
+		_ = s.store.SetDagTaskArtifacts(ctx, e.graphID, t.ID, "", "", "preserved")
 	}
 	rel, err := exec.ReleaseTaskWorktree(ctx, *tw)
 	if err != nil {
 		s.logger.Warn("dag task worktree release failed",
 			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
 			"err", logging.Redact(err.Error()))
-		return
+		return nil
 	}
 	if rel.Kept {
 		s.logger.Info("dag task worktree kept for recovery",
 			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
 			"reason", rel.Reason, "path", tw.Path)
 	}
+	// A succeeded read task whose worktree was kept dirty modified files
+	// it was not allowed to change — flag the anomaly instead of letting
+	// it look like a clean read.
+	if succeeded && t.Access == "read" {
+		status := "none"
+		if rel.Kept {
+			status = "preserved"
+		}
+		_ = s.store.SetDagTaskArtifacts(ctx, e.graphID, t.ID, "", "", status)
+	}
+	return nil
 }
 
 // handleDagOutcomeUnknown freezes the parent thread exactly like the
@@ -909,11 +1030,19 @@ func (e *dagEngine) buildTaskPrompt(sctx context.Context, th store.Thread, ch st
 // fast-forwards the parent workspace only when the merge is clean, the
 // verification passes, and the parent is untouched. Every stop
 // condition preserves the integration worktree and task branches for
-// human recovery — nothing is force-pushed or auto-resolved. Returns a
-// bounded report appended to the graph summary.
-func (e *dagEngine) integrateGraph(tasks []store.DagTask) string {
+// human recovery — nothing is force-pushed or auto-resolved.
+//
+// It returns (report, integrated, aborted): integrated is true only
+// when the merged result was verified AND the parent fast-forwarded
+// (or there was nothing to merge); aborted is true when the engine's
+// lifecycle context was cancelled mid-integration, in which case the
+// caller must not finalize the graph — the loop head cancels it.
+// All node calls run on e.ctx so !stop/!reset/shutdown/supersede abort
+// integration and verification instead of letting them update the
+// parent afterwards.
+func (e *dagEngine) integrateGraph(tasks []store.DagTask) (string, bool, bool) {
 	s := e.sched
-	ctx := context.Background()
+	ctx := e.ctx
 
 	var writeTasks []store.DagTask
 	for _, t := range tasks {
@@ -922,113 +1051,137 @@ func (e *dagEngine) integrateGraph(tasks []store.DagTask) string {
 		}
 	}
 	if len(writeTasks) == 0 {
-		return "\n\n集成：无隔离写任务产出（降级任务的改动保留在父工作区）。"
+		return "\n\n集成：无隔离写任务产出（降级任务的改动保留在父工作区）。", true, false
 	}
-	// All isolated tasks share the same fixed base; a mismatch means the
-	// parent moved mid-graph — stop for humans.
-	baseSHA := writeTasks[0].BaseSHA
-	for _, t := range writeTasks[1:] {
-		if t.BaseSHA != baseSHA {
+	// The graph-pinned base is authoritative; every task's recorded base
+	// must match it — drift means the parent moved mid-graph.
+	baseSHA := ""
+	if g, err := s.store.GetTaskGraph(context.Background(), e.graphID); err == nil {
+		baseSHA = strings.TrimSpace(g.BaseSHA)
+	}
+	if baseSHA == "" {
+		baseSHA = writeTasks[0].BaseSHA
+	}
+	for _, t := range writeTasks {
+		if t.BaseSHA != "" && baseSHA != "" && t.BaseSHA != baseSHA {
 			e.setIntegrationStatus(writeTasks, "manual_required")
-			return fmt.Sprintf("\n\n集成：中止 —— 任务基准 SHA 不一致（%s vs %s），需人工处理。", baseSHA, t.BaseSHA)
+			return fmt.Sprintf("\n\n集成：中止 —— 任务基准 SHA 不一致（%s vs %s），需人工处理。", baseSHA, t.BaseSHA), false, false
 		}
 	}
-	branches := topoWriteBranches(writeTasks)
+	branches, expectedHeads := topoWriteBranches(writeTasks)
 
-	th, err := s.store.GetThread(ctx, e.threadID)
+	th, err := s.store.GetThread(context.Background(), e.threadID)
 	if err != nil {
-		return "\n\n集成：中止 —— 无法读取线程。"
+		return "\n\n集成：中止 —— 无法读取线程。", false, false
 	}
-	ch, err := s.store.GetChannel(ctx, th.ChannelID)
+	ch, err := s.store.GetChannel(context.Background(), th.ChannelID)
 	if err != nil {
-		return "\n\n集成：中止 —— 无法读取频道。"
+		return "\n\n集成：中止 —— 无法读取频道。", false, false
 	}
 	exec, err := s.nodeExecutorFor(e.nodeID)
 	if err != nil {
 		e.setIntegrationStatus(writeTasks, "failed")
-		return fmt.Sprintf("\n\n集成：失败 —— %v", err)
+		return fmt.Sprintf("\n\n集成：失败 —— %v", err), false, false
 	}
 
+	if ctx.Err() != nil {
+		return "", false, true
+	}
 	res, err := exec.IntegrateTaskGraph(ctx, workspace.IntegrationRequest{
-		ParentWS: th.WorkspacePath,
-		GraphID:  e.graphID,
-		BaseSHA:  baseSHA,
-		Branches: branches,
+		ParentWS:      th.WorkspacePath,
+		GraphID:       e.graphID,
+		BaseSHA:       baseSHA,
+		Branches:      branches,
+		ExpectedHeads: expectedHeads,
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", false, true
+		}
 		if errors.Is(err, workspace.ErrTaskWorktreeUnsupported) {
 			e.setIntegrationStatus(writeTasks, "unsupported")
-			return "\n\n集成：执行节点不支持工作区集成，任务分支已保留。"
+			return "\n\n集成：执行节点不支持工作区集成，任务分支已保留。", false, false
 		}
 		e.setIntegrationStatus(writeTasks, "failed")
-		return fmt.Sprintf("\n\n集成：失败 —— %v", err)
+		return fmt.Sprintf("\n\n集成：失败 —— %v", err), false, false
 	}
 
 	switch res.Status {
 	case "exists":
 		e.setIntegrationStatus(writeTasks, "manual_required")
-		return "\n\n集成：中止 —— " + res.Reason
+		return "\n\n集成：中止 —— " + res.Reason, false, false
 	case "failed":
 		e.setIntegrationStatus(writeTasks, "failed")
-		return "\n\n集成：失败 —— " + res.Reason
+		return "\n\n集成：失败 —— " + res.Reason, false, false
 	case "conflict":
 		e.setIntegrationStatus(writeTasks, "conflict")
 		return fmt.Sprintf("\n\n集成：冲突 —— %s，冲突文件：%s。集成工作区与任务分支均已保留，请人工处理。",
-			res.Reason, boundRunes(strings.Join(res.Conflicts, ", "), 500))
+			res.Reason, boundRunes(strings.Join(res.Conflicts, ", "), 500)), false, false
 	case "no_changes":
 		e.setIntegrationStatus(writeTasks, "integrated")
-		_ = exec.ReleaseIntegrationWorktree(ctx, res)
-		return "\n\n集成：无变更（任务分支均为祖先提交）。"
+		_ = exec.ReleaseIntegrationWorktree(context.Background(), res)
+		return "\n\n集成：无变更（任务分支均为祖先提交）。", true, false
 	}
 
 	// Merged cleanly: re-run the channel's verification on THIS tree —
-	// a success recorded for a different workspace version must never
-	// be reused as proof here.
-	if verr := e.verifyIntegration(ctx, exec, ch, res.Path); verr != "" {
+	// persisted as workflow runs on the real thread so the required
+	// gate recognizes them once the parent reaches the same version.
+	vreport, vok := e.verifyIntegration(ctx, th, ch, res.Path)
+	if !vok {
 		e.setIntegrationStatus(writeTasks, "verify_failed")
-		return "\n\n集成：验证失败 —— " + boundRunes(verr, 500) + "。集成工作区已保留。"
+		if ctx.Err() != nil {
+			return "", false, true
+		}
+		return "\n\n集成：验证失败 —— " + boundRunes(vreport, 800) + "。集成工作区已保留。", false, false
 	}
 
+	// Ownership + lifecycle re-check before touching the parent: the
+	// graph must still be active and the engine not cancelled — a
+	// superseding dispatch or !stop during merge/verify must never let
+	// this stale integration write the parent workspace.
+	if ctx.Err() != nil {
+		return "", false, true
+	}
+	if cur, gerr := s.store.GetTaskGraph(context.Background(), e.graphID); gerr != nil || cur.Status != "active" {
+		e.setIntegrationStatus(writeTasks, "manual_required")
+		return "\n\n集成：中止 —— 任务图已不再活跃，成果保留待人工处理。", false, false
+	}
 	if err := exec.UpdateParentWorkspace(ctx, th.WorkspacePath, baseSHA, res.HEAD); err != nil {
+		if ctx.Err() != nil {
+			return "", false, true
+		}
 		e.setIntegrationStatus(writeTasks, "blocked_parent")
-		return fmt.Sprintf("\n\n集成：父工作区未更新 —— %v。集成工作区与成果已保留。", err)
+		return fmt.Sprintf("\n\n集成：父工作区未更新 —— %v。集成工作区与成果已保留。", err), false, false
 	}
 	e.setIntegrationStatus(writeTasks, "integrated")
-	_ = exec.ReleaseIntegrationWorktree(ctx, res)
-	return fmt.Sprintf("\n\n集成：完成 —— %d 个任务分支已合并，父工作区快进至 %s。",
+	_ = exec.ReleaseIntegrationWorktree(context.Background(), res)
+	report := fmt.Sprintf("\n\n集成：完成 —— %d 个任务分支已合并，父工作区快进至 %s。",
 		len(writeTasks), res.HEAD[:min(12, len(res.HEAD))])
+	if strings.TrimSpace(vreport) != "" {
+		report += "\n集成验证：\n" + boundRunes(vreport, 800)
+	}
+	return report, true, false
 }
 
 // verifyIntegration runs the channel's enabled verify tasks inside the
-// integration worktree. Returns "" on success or a failure description.
-// Runs are sequential and bounded — integration is a single gate, not
-// a batch.
-func (e *dagEngine) verifyIntegration(ctx context.Context, exec node.Executor, ch store.Channel, wsPath string) string {
-	tasks := ch.EnabledVerifyTasks()
-	if len(tasks) == 0 {
-		return ""
+// integration worktree through the workflow manager, so results persist
+// as WorkflowRun rows on the real parent thread keyed to the merged
+// tree's version — RequiredGate reuses them after the parent
+// fast-forwards instead of demanding a second run. Returns (report, ok);
+// ok=false means a required task failed or verification could not run.
+func (e *dagEngine) verifyIntegration(ctx context.Context, th store.Thread, ch store.Channel, wsPath string) (string, bool) {
+	if e.sched.workflow == nil {
+		return "集成验证：验证管理器不可用", false
 	}
-	for _, vt := range tasks {
-		timeout := vt.TimeoutSec
-		if timeout <= 0 {
-			timeout = 300
-		}
-		res, err := exec.RunCommand(ctx, wsPath, vt.Command, timeout)
-		if err != nil {
-			return fmt.Sprintf("%s: %v", vt.Name, err)
-		}
-		if res.ExitCode != 0 {
-			return fmt.Sprintf("%s: exit %d — %s", vt.Name, res.ExitCode,
-				boundRunes(res.OutputTail, 300))
-		}
-	}
-	return ""
+	return e.sched.workflow.VerifyWorkspace(ctx, th, ch, wsPath, "dag_integration")
 }
 
 // topoWriteBranches orders write-task branches so every task's write
 // dependencies merge before it (Kahn over the write-task subgraph,
-// declaration order as tiebreak — deterministic).
-func topoWriteBranches(tasks []store.DagTask) []string {
+// declaration order as tiebreak — deterministic). It also returns the
+// recorded result SHA per branch so integration can refuse drifted
+// artifacts.
+func topoWriteBranches(tasks []store.DagTask) ([]string, map[string]string) {
 	writeIDs := make(map[string]bool, len(tasks))
 	for _, t := range tasks {
 		writeIDs[t.ID] = true
@@ -1048,6 +1201,7 @@ func topoWriteBranches(tasks []store.DagTask) []string {
 		}
 	}
 	var out []string
+	heads := make(map[string]string, len(tasks))
 	placed := make(map[string]bool, len(tasks))
 	for len(out) < len(tasks) {
 		progressed := false
@@ -1057,6 +1211,9 @@ func topoWriteBranches(tasks []store.DagTask) []string {
 			}
 			placed[t.ID] = true
 			out = append(out, t.TaskBranch)
+			if t.ResultSHA != "" {
+				heads[t.TaskBranch] = t.ResultSHA
+			}
 			for _, dep := range dependents[t.ID] {
 				indeg[dep]--
 			}
@@ -1069,11 +1226,14 @@ func topoWriteBranches(tasks []store.DagTask) []string {
 				if !placed[t.ID] {
 					placed[t.ID] = true
 					out = append(out, t.TaskBranch)
+					if t.ResultSHA != "" {
+						heads[t.TaskBranch] = t.ResultSHA
+					}
 				}
 			}
 		}
 	}
-	return out
+	return out, heads
 }
 
 func (e *dagEngine) setIntegrationStatus(tasks []store.DagTask, status string) {

@@ -51,6 +51,12 @@ type TaskWorktreeRequest struct {
 	TaskID        string   `json:"task_id"`
 	BaseSHA       string   `json:"base_sha,omitempty"`
 	MergeBranches []string `json:"merge_branches,omitempty"`
+	// ExpectedHeads maps each merge branch to the result SHA recorded
+	// for it at commit time. A branch whose tip no longer matches is
+	// drift — the prepare fails rather than silently merging whatever
+	// the branch happens to point at now. Old workers ignore the field
+	// and merge unchecked (same as before this field existed).
+	ExpectedHeads map[string]string `json:"expected_heads,omitempty"`
 }
 
 // TaskWorktree describes a managed per-task worktree. RepoDir is the
@@ -198,6 +204,13 @@ func (m *Manager) PrepareTaskWorktree(ctx context.Context, req TaskWorktreeReque
 		if !validTaskBranchName(dep) {
 			m.rollbackTaskWorktree(ctx, repoDir, wsPath, branch)
 			return nil, fmt.Errorf("%w: unsafe merge branch %q", ErrTaskWorktreeUnsupported, dep)
+		}
+		if want := strings.TrimSpace(req.ExpectedHeads[dep]); want != "" {
+			tip, terr := runGit(ctx, wsPath, "rev-parse", dep)
+			if terr != nil || strings.TrimSpace(tip) != want {
+				m.rollbackTaskWorktree(ctx, repoDir, wsPath, branch)
+				return nil, fmt.Errorf("task branch %s drifted: recorded %s, found %q", dep, want, strings.TrimSpace(tip))
+			}
 		}
 		if _, err := runGit(ctx, wsPath, "merge", "--no-ff", "--no-edit", dep); err != nil {
 			_, _ = runGit(ctx, wsPath, "merge", "--abort")
