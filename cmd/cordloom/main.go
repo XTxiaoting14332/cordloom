@@ -117,10 +117,11 @@ func runWithArgs(args []string) int {
 		logger.Error("startup recovery failed", "component", "store", "err", err)
 		return 1
 	}
-	if rec.InterruptedRuns > 0 || len(rec.CancelledApprovals) > 0 || len(rec.UnconsumedThreads) > 0 {
+	if rec.InterruptedRuns > 0 || rec.InterruptedWorkflowRuns > 0 || len(rec.CancelledApprovals) > 0 || len(rec.UnconsumedThreads) > 0 {
 		logger.Info("recovered unfinished state",
 			"component", "store",
 			"interrupted_runs", rec.InterruptedRuns,
+			"interrupted_workflow_runs", rec.InterruptedWorkflowRuns,
 			"cancelled_approvals", len(rec.CancelledApprovals),
 			"unconsumed_threads", len(rec.UnconsumedThreads),
 		)

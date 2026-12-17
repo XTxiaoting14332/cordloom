@@ -260,9 +260,10 @@ type Approval struct {
 }
 
 type RecoveryResult struct {
-	InterruptedRuns    int
-	CancelledApprovals []Approval
-	UnconsumedThreads  []Thread
+	InterruptedRuns         int
+	InterruptedWorkflowRuns int
+	CancelledApprovals      []Approval
+	UnconsumedThreads       []Thread
 }
 
 type PendingCleanup struct {

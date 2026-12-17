@@ -410,6 +410,22 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		return res, err
 	}
 
+	// Orphaned workflow verification runs: their goroutines died with the
+	// daemon, so queued/running rows must not keep HasActiveWorkflowRuns true
+	// forever (which would deadlock triggers and the required-verify push gate).
+	wRes, err := tx.ExecContext(ctx, `
+		UPDATE workflow_runs
+		SET status = 'interrupted',
+		    output_tail = CASE WHEN output_tail = '' THEN 'daemon restarted' ELSE output_tail END,
+		    finished_at = ?
+		WHERE status IN ('queued', 'running')
+	`, now)
+	if err != nil {
+		return res, err
+	}
+	wfAffected, _ := wRes.RowsAffected()
+	res.InterruptedWorkflowRuns = int(wfAffected)
+
 	if err := tx.Commit(); err != nil {
 		return res, err
 	}

@@ -195,3 +195,66 @@ func TestSanitizeWorkflowOutput(t *testing.T) {
 		t.Fatalf("missing truncation marker: %q", out[:30])
 	}
 }
+
+// TestRecoverOnStartupInterruptsWorkflowRuns guards against orphaned
+// queued/running verification rows after a daemon restart: they must be
+// marked interrupted so HasActiveWorkflowRuns cannot deadlock future
+// triggers or the required-verify push gate forever.
+func TestRecoverOnStartupInterruptsWorkflowRuns(t *testing.T) {
+	ctx := context.Background()
+	st := openWorkflowTestStore(t)
+	ch := seedWorkflowChannel(t, st)
+	if err := st.CreateThread(ctx, Thread{
+		ID: "th-1", ChannelID: ch.ID, DiscordThreadID: "dth-1", Title: "t",
+		WorkspacePath: "/tmp/ws", WorkspaceType: "empty", Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mk := func(id, status string) WorkflowRun {
+		return WorkflowRun{
+			ID: id, ThreadID: "th-1", ChannelID: ch.ID, TaskName: "tests",
+			ConfigHash: "h", WorkspaceVersion: "v1", NodeID: "local",
+			Status: status, Trigger: "handoff",
+		}
+	}
+	for _, r := range []WorkflowRun{
+		mk("wfr-q", "queued"), mk("wfr-r", "running"), mk("wfr-s", "success"),
+	} {
+		if err := st.CreateWorkflowRun(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if active, _ := st.HasActiveWorkflowRuns(ctx, "th-1"); !active {
+		t.Fatal("expected active runs before recovery")
+	}
+
+	rec, err := st.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.InterruptedWorkflowRuns != 2 {
+		t.Fatalf("InterruptedWorkflowRuns = %d, want 2", rec.InterruptedWorkflowRuns)
+	}
+	if active, _ := st.HasActiveWorkflowRuns(ctx, "th-1"); active {
+		t.Fatal("active workflow runs survived startup recovery")
+	}
+	runs, err := st.ListWorkflowRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]WorkflowRun{}
+	for _, r := range runs {
+		byID[r.ID] = r
+	}
+	for _, id := range []string{"wfr-q", "wfr-r"} {
+		if byID[id].Status != "interrupted" {
+			t.Fatalf("run %s status = %q, want interrupted", id, byID[id].Status)
+		}
+		if byID[id].FinishedAt == 0 {
+			t.Fatalf("run %s missing finished_at", id)
+		}
+	}
+	if byID["wfr-s"].Status != "success" {
+		t.Fatalf("terminal success run was touched: %+v", byID["wfr-s"])
+	}
+}
