@@ -236,6 +236,7 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("POST /api/threads/{id}/messages", s.requireAuth(http.HandlerFunc(s.handlePostThreadMessage)))
 	mux.Handle("GET /api/threads/{id}/diff", s.requireAuth(http.HandlerFunc(s.handleThreadDiff)))
 	mux.Handle("GET /api/threads/{id}/batches", s.requireAuth(http.HandlerFunc(s.handleListThreadBatches)))
+	mux.Handle("GET /api/threads/{id}/task-graphs", s.requireAuth(http.HandlerFunc(s.handleListThreadTaskGraphs)))
 	mux.Handle("GET /api/threads/{id}/workflow-runs", s.requireAuth(http.HandlerFunc(s.handleListThreadWorkflowRuns)))
 	mux.Handle("PUT /api/threads/{id}/node", s.requireAuth(http.HandlerFunc(s.handleUpdateThreadNode)))
 	mux.Handle("POST /api/threads/{id}/retry-unknown", s.requireAuth(http.HandlerFunc(s.handleRetryUnknownThread)))
@@ -1203,6 +1204,64 @@ func (s *Server) handleListThreadBatches(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		out = append(out, threadBatchWithStats{ThreadBatch: b, Stats: stats})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// dagTaskView is the API shape of one DAG task: deps decoded from JSON and
+// duration derived from start/finish timestamps.
+type dagTaskView struct {
+	store.DagTask
+	DepIDs    []string `json:"dep_ids"`
+	DurationS int64    `json:"duration_s"`
+}
+
+// taskGraphView pairs a persisted graph with its tasks for the WebUI DAG
+// display.
+type taskGraphView struct {
+	store.TaskGraph
+	Tasks []dagTaskView `json:"tasks"`
+}
+
+// handleListThreadTaskGraphs returns persisted DAG task graphs (newest
+// first) with their tasks — status, executor, deps, timing, results —
+// for the WebUI dependency view.
+func (s *Server) handleListThreadTaskGraphs(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetThread(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	graphs, err := s.store.ListTaskGraphs(r.Context(), id, 20)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	out := make([]taskGraphView, 0, len(graphs))
+	for _, g := range graphs {
+		tasks, err := s.store.ListDagTasks(r.Context(), g.ID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		view := taskGraphView{TaskGraph: g, Tasks: make([]dagTaskView, 0, len(tasks))}
+		for _, t := range tasks {
+			deps, _ := store.DagTaskDeps(t)
+			dur := int64(0)
+			if t.StartedAt > 0 && t.FinishedAt > t.StartedAt {
+				dur = t.FinishedAt - t.StartedAt
+			}
+			view.Tasks = append(view.Tasks, dagTaskView{
+				DagTask:   t,
+				DepIDs:    deps,
+				DurationS: dur,
+			})
+		}
+		out = append(out, view)
 	}
 	writeJSON(w, http.StatusOK, out)
 }

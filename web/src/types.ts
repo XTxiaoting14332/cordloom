@@ -243,6 +243,39 @@ export interface ThreadBatchWithStats extends ThreadBatch {
   stats: BatchStats
 }
 
+// DagTask mirrors store.DagTask plus API-computed fields.
+export interface DagTask {
+  graph_id: string
+  id: string
+  thread_id: string
+  goal: string
+  agent_id: string
+  agent_name: string
+  access: 'read' | 'write' | string
+  deps: string
+  dep_ids: string[]
+  status: 'pending' | 'ready' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'cancelled' | string
+  result: string
+  run_id: string
+  error: string
+  created_at: number
+  started_at: number
+  finished_at: number
+  duration_s: number
+}
+
+export interface TaskGraph {
+  id: string
+  thread_id: string
+  coordinator_agent_id: string
+  status: 'active' | 'done' | 'failed' | 'cancelled' | string
+  summary: string
+  created_at: number
+  updated_at: number
+  aggregated_at: number
+  tasks: DagTask[]
+}
+
 export interface Approval {
   id: string
   run_id: string

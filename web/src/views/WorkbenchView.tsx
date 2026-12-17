@@ -35,6 +35,7 @@ import type {
   ThreadBatchWithStats,
   ThreadDiffResponse,
   ThreadMessage,
+  TaskGraph,
   ToastType,
   WorkflowRun,
 } from '../types'
@@ -219,6 +220,89 @@ function BatchStatsCard({ batch, agentMap }: { batch: ThreadBatchWithStats; agen
   )
 }
 
+const dagTaskStatusMeta: Record<string, { label: string; tone: BadgeTone }> = {
+  pending: { label: '等待', tone: 'neutral' },
+  ready: { label: '就绪', tone: 'sky' },
+  running: { label: '执行中', tone: 'indigo' },
+  succeeded: { label: '成功', tone: 'emerald' },
+  failed: { label: '失败', tone: 'red' },
+  skipped: { label: '已跳过', tone: 'amber' },
+  cancelled: { label: '已取消', tone: 'neutral' },
+}
+
+const dagGraphStatusMeta: Record<string, { label: string; tone: BadgeTone }> = {
+  active: { label: '执行中', tone: 'indigo' },
+  done: { label: '已完成', tone: 'emerald' },
+  failed: { label: '已失败', tone: 'red' },
+  cancelled: { label: '已取消', tone: 'neutral' },
+}
+
+function dagTaskStatus(task: { status: string }) {
+  return dagTaskStatusMeta[task.status] || { label: task.status, tone: 'neutral' as BadgeTone }
+}
+
+function TaskGraphCard({ graph, agentMap }: { graph: TaskGraph; agentMap: Map<string, Agent> }) {
+  const gm = dagGraphStatusMeta[graph.status] || { label: graph.status, tone: 'neutral' as BadgeTone }
+  const coord = agentMap.get(graph.coordinator_agent_id)
+  const done = graph.tasks.filter((t) => t.status === 'succeeded' || t.status === 'failed' || t.status === 'skipped' || t.status === 'cancelled').length
+  return (
+    <div className="stripe-card px-4 py-3 space-y-2">
+      <div className="flex items-center gap-2 min-w-0">
+        <Badge tone={gm.tone} dot={graph.status === 'active'}>
+          {gm.label}
+        </Badge>
+        <span className="text-[13px] font-semibold text-[#0A2540] dark:text-slate-100 font-mono truncate" title={graph.id}>
+          {graph.id}
+        </span>
+        {coord && <span className="text-[11px] text-[#697386] dark:text-slate-400 shrink-0">协调 @{coord.name}</span>}
+        <span className="ml-auto font-mono text-[11px] text-[#8792A2] dark:text-slate-500 shrink-0">
+          {done}/{graph.tasks.length} · {fmtTime(graph.created_at)}
+        </span>
+      </div>
+      {graph.summary && (
+        <div className="text-[11px] leading-relaxed text-[#697386] dark:text-slate-400 whitespace-pre-wrap">{graph.summary}</div>
+      )}
+      <div className="space-y-1">
+        {graph.tasks.map((t) => {
+          const tm = dagTaskStatus(t)
+          const ag = agentMap.get(t.agent_id)
+          return (
+            <div key={t.id} className="rounded-lg border border-[#E3E8EE] dark:border-slate-800 px-2.5 py-1.5 text-[11px]">
+              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                <Badge tone={tm.tone} dot={t.status === 'running'}>
+                  {tm.label}
+                </Badge>
+                <span className="font-mono font-semibold text-[#0A2540] dark:text-slate-200">{t.id}</span>
+                <span className="text-[#697386] dark:text-slate-400">@{ag?.name || t.agent_name || t.agent_id}</span>
+                <Badge tone={t.access === 'read' ? 'sky' : 'amber'}>{t.access === 'read' ? '只读' : '写'}</Badge>
+                {t.dep_ids.length > 0 && (
+                  <span className="text-[#8792A2] dark:text-slate-500">← {t.dep_ids.join(', ')}</span>
+                )}
+                {t.duration_s > 0 && (
+                  <span className="ml-auto font-mono tabular-nums text-[#8792A2] dark:text-slate-500">{fmtDuration(t.duration_s * 1000)}</span>
+                )}
+              </div>
+              <div className="mt-0.5 text-[#425466] dark:text-slate-400 truncate" title={t.goal}>
+                {t.goal}
+              </div>
+              {t.status === 'failed' && t.error && (
+                <div className="mt-0.5 text-rose-600 dark:text-rose-400 font-mono truncate" title={t.error}>
+                  {t.error}
+                </div>
+              )}
+              {t.status === 'succeeded' && t.result && (
+                <div className="mt-0.5 text-[#697386] dark:text-slate-400 truncate" title={t.result}>
+                  {t.result}
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
 function fmtTokenUsage(raw: string): { label: string; title: string } {
   const trimmed = raw.trim()
   if (!trimmed) return { label: '', title: '' }
@@ -275,6 +359,7 @@ export function WorkbenchView({
   const [runsLoading, setRunsLoading] = useState(false)
   const threadRuns = runsPage.items
   const [batches, setBatches] = useState<ThreadBatchWithStats[]>([])
+  const [taskGraphs, setTaskGraphs] = useState<TaskGraph[]>([])
   const [wfRuns, setWfRuns] = useState<WorkflowRun[]>([])
 
   const [threadAppr, setThreadAppr] = useState<PageState<Approval>>(emptyPage())
@@ -298,6 +383,7 @@ export function WorkbenchView({
   const runPageGuard = useRequestGuard()
   const runMoreGuard = useRequestGuard()
   const batchGuard = useRequestGuard()
+  const dagGuard = useRequestGuard()
   const wfGuard = useRequestGuard()
   const apprThreadGuard = useRequestGuard()
   const apprAllGuard = useRequestGuard()
@@ -422,6 +508,20 @@ export function WorkbenchView({
     [batchGuard],
   )
 
+  const loadThreadTaskGraphs = useCallback(
+    async (tid: string) => {
+      const req = dagGuard.begin()
+      try {
+        const list = await api.threadTaskGraphs(tid, { signal: req.signal })
+        if (!req.isCurrent() || activeThreadRef.current !== tid) return
+        setTaskGraphs(Array.isArray(list) ? list : [])
+      } catch {
+        if (req.isCurrent() && activeThreadRef.current === tid) setTaskGraphs([])
+      }
+    },
+    [dagGuard],
+  )
+
   const loadThreadWorkflowRuns = useCallback(
     async (tid: string) => {
       const req = wfGuard.begin()
@@ -446,6 +546,7 @@ export function WorkbenchView({
         if (!req.isCurrent() || activeThreadRef.current !== tid) return
         setRunsPage((prev) => mergeFirstPage(prev, page, (r) => r.id, byRunOrder))
         void loadThreadBatches(tid)
+        void loadThreadTaskGraphs(tid)
         void loadThreadWorkflowRuns(tid)
       } catch {
         if (!silent && req.isCurrent() && activeThreadRef.current === tid) {
@@ -455,7 +556,7 @@ export function WorkbenchView({
         if (req.isCurrent()) setRunsLoading(false)
       }
     },
-    [runPageGuard, loadThreadBatches, loadThreadWorkflowRuns],
+    [runPageGuard, loadThreadBatches, loadThreadTaskGraphs, loadThreadWorkflowRuns],
   )
 
   const loadMoreRuns = useCallback(async () => {
@@ -1473,6 +1574,16 @@ export function WorkbenchView({
                     </div>
                     {batches.map((b) => (
                       <BatchStatsCard key={b.id} batch={b} agentMap={agentMap} />
+                    ))}
+                  </div>
+                )}
+                {taskGraphs.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8792A2] dark:text-slate-500">
+                      任务图
+                    </div>
+                    {taskGraphs.map((g) => (
+                      <TaskGraphCard key={g.id} graph={g} agentMap={agentMap} />
                     ))}
                   </div>
                 )}

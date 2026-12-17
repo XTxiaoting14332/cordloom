@@ -967,3 +967,88 @@ func TestChannelVerifyTasksValidation(t *testing.T) {
 		t.Fatalf("trimmed name not persisted: %+v", got.VerifyTasks)
 	}
 }
+
+func TestWebUIThreadTaskGraphsEndpoint(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	cfg := &config.Config{
+		Defaults:     config.Defaults{MaxConcurrentRuns: 1, MaxIdleACPProcs: 1, TurnBudget: 12, TurnTimeoutMin: 15, ApprovalTimeoutMin: 5, ACPIdleTimeoutMin: 10},
+		SeedChannels: []config.SeedChannel{{DiscordChannelID: "dc-1", Name: "dev"}},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: "th-1", ChannelID: "ch-1", DiscordThreadID: "dth-1", Title: "t",
+		WorkspacePath: "/tmp/ws", WorkspaceType: "empty", Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateTaskGraph(ctx,
+		store.TaskGraph{ID: "g-1", ThreadID: "th-1", CoordinatorAgentID: "planner", Status: "done", Summary: "all good"},
+		[]store.DagTask{
+			{GraphID: "g-1", ThreadID: "th-1", ID: "a", Goal: "分析", AgentID: "planner", AgentName: "规划者", Access: "read", Deps: "[]", Status: "succeeded", Result: "分析结果", CreatedAt: 100, StartedAt: 110, FinishedAt: 160},
+			{GraphID: "g-1", ThreadID: "th-1", ID: "b", Goal: "实现", AgentID: "executor", AgentName: "执行者", Access: "write", Deps: `["a"]`, Status: "failed", Error: "boom", CreatedAt: 100, StartedAt: 170, FinishedAt: 200},
+		}); err != nil {
+		t.Fatal(err)
+	}
+
+	coord := approval.NewCoordinator(st, nil)
+	srv := NewServer("127.0.0.1:0", "secret-tok", t.TempDir(), st, nil, coord, nil)
+	h := srv.Handler()
+
+	// Unauthenticated must fail.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/threads/th-1/task-graphs", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rec.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/threads/th-1/task-graphs", nil)
+	req.Header.Set("Authorization", "Bearer secret-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var graphs []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &graphs); err != nil {
+		t.Fatal(err)
+	}
+	if len(graphs) != 1 {
+		t.Fatalf("graphs = %d", len(graphs))
+	}
+	g := graphs[0]
+	if g["id"] != "g-1" || g["status"] != "done" || g["coordinator_agent_id"] != "planner" {
+		t.Fatalf("graph = %v", g)
+	}
+	tasks, _ := g["tasks"].([]any)
+	if len(tasks) != 2 {
+		t.Fatalf("tasks = %v", tasks)
+	}
+	t0 := tasks[0].(map[string]any)
+	if t0["id"] != "a" || t0["status"] != "succeeded" || t0["result"] != "分析结果" {
+		t.Fatalf("task0 = %v", t0)
+	}
+	if t0["duration_s"].(float64) != 50 {
+		t.Fatalf("duration_s = %v", t0["duration_s"])
+	}
+	depIDs, _ := t0["dep_ids"].([]any)
+	if len(depIDs) != 0 {
+		t.Fatalf("dep_ids = %v", depIDs)
+	}
+	t1 := tasks[1].(map[string]any)
+	deps, _ := t1["dep_ids"].([]any)
+	if len(deps) != 1 || deps[0] != "a" {
+		t.Fatalf("task1 dep_ids = %v", deps)
+	}
+	if t1["error"] != "boom" {
+		t.Fatalf("task1 error = %v", t1["error"])
+	}
+}

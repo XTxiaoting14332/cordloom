@@ -596,3 +596,51 @@ func TestDispatchActionWriteAgentClassifiedMutuallyExclusive(t *testing.T) {
 		}
 	}
 }
+
+// TestDagEngineParallelSpeedup runs the SAME 4-task graph twice: once with
+// max_concurrent_runs=4 (parallel) and once with =1 (serial degradation).
+// The parallel wall time must be clearly lower — the deterministic gate
+// makes overlap measurable rather than timing-noise.
+func TestDagEngineParallelSpeedup(t *testing.T) {
+	ctx := context.Background()
+	const taskSleep = 120 * time.Millisecond
+	handler := func(ctx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		select {
+		case <-time.After(taskSleep):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		return "ok\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+
+	run := func(t *testing.T, slots string, graphID string) time.Duration {
+		t.Helper()
+		rt := newRecRuntime(handler)
+		st, sched, _ := setupContextLayerTest(t, rt)
+		if err := st.SetSetting(ctx, "max_concurrent_runs", slots); err != nil {
+			t.Fatal(err)
+		}
+		seedDagGraph(t, st, "th-1", graphID, "executor",
+			dagTask("a", "planner", "规划者", "read", "任务A"),
+			dagTask("b", "reviewer", "审查者", "read", "任务B"),
+			dagTask("c", "planner", "规划者", "read", "任务C"),
+			dagTask("d", "reviewer", "审查者", "read", "任务D"),
+		)
+		start := time.Now()
+		sched.launchTaskGraph(ctx, "th-1", graphID)
+		g := waitDagTerminal(t, st, graphID)
+		if g.Status != "done" {
+			t.Fatalf("graph %s = %q", graphID, g.Status)
+		}
+		return time.Since(start)
+	}
+
+	serial := run(t, "1", "g-serial")
+	parallel := run(t, "4", "g-parallel")
+	t.Logf("DAGBENCH serial=%v parallel=%v speedup=%.1fx", serial, parallel, float64(serial)/float64(parallel))
+	// 4 tasks x 120ms: serial ~= 480ms+, parallel ~= 120-250ms. Require a
+	// comfortable margin so CI jitter cannot flake the assertion.
+	if parallel*2 >= serial {
+		t.Fatalf("parallel (%v) not meaningfully faster than serial (%v)", parallel, serial)
+	}
+}

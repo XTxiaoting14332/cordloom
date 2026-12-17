@@ -227,6 +227,28 @@ Behavior notes:
 - Statuses: `success` / `failed` / `timeout` / `cancelled` / `interrupted` / `error`. Run records (status, duration, exit code, sanitized output tail) are visible in **WebUI → thread → 执行记录 → 自动化验证**, and batch summaries are posted to the Discord thread.
 - `required` tasks gate auto-push and final acceptance: pushing is skipped with an explanatory message until every required task has passed on the current workspace version. The human keeps the final decision.
 
+## Parallel Task Graphs (DAG dispatch)
+
+Agents can fan work out into a dependency graph in a single turn via the structured `dispatch` action — the serial `handoff` flow is unchanged and remains the default. A dispatch is only honored when it is an explicit, well-formed action block; malformed or ambiguous graphs are rejected wholesale before anything runs.
+
+```action
+{"action":"dispatch","summary":"三路并行","dispatch":{"tasks":[
+  {"id":"analyze","agent":"规划者","goal":"分析影响面","deps":[]},
+  {"id":"tests","agent":"审查者","goal":"设计测试方案","deps":[]},
+  {"id":"implement","agent":"执行者","goal":"实现方案","deps":["analyze","tests"]}
+]}}
+```
+
+Semantics:
+
+- **Validation (all-or-nothing):** unique non-empty task ids, non-empty goals, every `agent` must resolve to an enabled agent with a runtime on the thread's node, every `deps` entry must reference another task in the same graph, self-dependencies and cycles are rejected, and graphs are capped at 16 tasks. Any violation rejects the entire graph with a system message explaining why.
+- **Access classes are derived, never declared:** tasks assigned to `plan`-mode agents are read-only and may run in parallel with each other; every other task is write-class and mutually exclusive with all other tasks in the graph on the shared workspace. P2-2 will add per-task worktrees for parallel writes.
+- **Scheduling:** a task starts only after all its dependencies succeed. A failed or cancelled task marks its dependents `skipped` while independent branches keep running; when every task is terminal the graph closes once and the coordinator gets a single bounded aggregation (per-task status, executor, duration, result head, error) as a normal turn.
+- **Isolation:** each task gets its own runtime session scope and message cursor — same-agent tasks never share a session — and each model call counts against the thread turn budget. Tasks never close the thread, end the batch, or trigger final push.
+- **Resources:** task turns use the same node execution slots as serial turns (`max_concurrent_runs`), so `1` degrades to plain serialization without deadlock; the coordinating turn holds no slot while the graph runs.
+- **Control:** `!stop`/`!reset`/shutdown cancel the whole graph and its in-flight turns; on daemon restart, orphaned graphs are cancelled (running tasks are not blindly replayed). Human messages sent during execution are recorded and handled by the coordinator after aggregation — commands still work immediately.
+- **Visibility:** graphs, per-task status/deps/timing/results are persisted in SQLite and shown in **WebUI → thread → 任务图**; each task also records a normal run entry.
+
 ## Operations
 
 - **Logging**: Configured under `[log]` (`format`: `text`/`json`/`logfmt`, `level`: `debug`/`info`/`warn`/`error`). Common credentials are redacted in daemon logs. Per-run logs are stored in `log_dir/<run_id>.log` (`GET /api/runs/{id}/log?tail=N`).
