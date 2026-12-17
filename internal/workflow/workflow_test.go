@@ -555,3 +555,148 @@ func TestTaskSlotIsolatedPerChannelAndRefreshesCap(t *testing.T) {
 	relC()
 	relA()
 }
+
+func TestBatchSummaryWaitsForAllTasksAndFiresOnce(t *testing.T) {
+	// vet returns instantly; tests stays gated. The first finisher must not
+	// emit a premature summary, and the completed batch must emit exactly one.
+	slowGate := make(chan struct{})
+	exec := &fakeExec{
+		version: "tree:v1",
+		diff:    changedDiff(),
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			if strings.Contains(cmd, "go vet") {
+				return workspace.CommandResult{ExitCode: 0, DurationMs: 1}, nil
+			}
+			select {
+			case <-slowGate:
+			case <-ctx.Done():
+				return workspace.CommandResult{}, ctx.Err()
+			}
+			return workspace.CommandResult{ExitCode: 0, DurationMs: 2}, nil
+		},
+	}
+	m, st, th, ch := wfFixture(t, exec)
+
+	var mu sync.Mutex
+	var summaries []string
+	m.SetBatchDoneHandler(func(ctx context.Context, threadID, summary string) {
+		mu.Lock()
+		summaries = append(summaries, summary)
+		mu.Unlock()
+	})
+
+	m.Trigger(context.Background(), th, ch, "run-1", "handoff")
+
+	// Wait until vet is terminal while tests is still gated: no summary yet.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, _ := st.ListWorkflowRuns(context.Background(), th.ID, 10)
+		vetDone := false
+		for _, r := range runs {
+			if r.TaskName == "lint" && r.Status == "success" {
+				vetDone = true
+			}
+		}
+		if vetDone {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // let the finisher's notify attempt run
+	mu.Lock()
+	if len(summaries) != 0 {
+		t.Fatalf("premature summary while sibling run in flight: %v", summaries)
+	}
+	mu.Unlock()
+
+	close(slowGate)
+	waitRuns(t, st, th.ID, 2)
+
+	// Concurrent finishers must still produce exactly one summary.
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(summaries)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(summaries) != 1 {
+		t.Fatalf("expected exactly 1 batch summary, got %d: %v", len(summaries), summaries)
+	}
+	if !strings.Contains(summaries[0], "全部通过") {
+		t.Fatalf("summary = %q", summaries[0])
+	}
+}
+
+func TestBatchSummaryReportsPersistFailures(t *testing.T) {
+	// A task whose run row never persisted must surface as an error in the
+	// summary — never silently counted as success.
+	exec := &fakeExec{version: "tree:v1", diff: changedDiff()}
+	m, _, th, _ := wfFixture(t, exec)
+	calls := 0
+	m.SetBatchDoneHandler(func(ctx context.Context, threadID, summary string) {
+		calls++
+		if !strings.Contains(summary, "ghost(error)") || !strings.Contains(summary, "未全部通过") {
+			t.Errorf("persist-failure summary = %q", summary)
+		}
+	})
+	tr := &batchTracker{
+		version:  "tree:v1",
+		cfgHash:  "h",
+		trigger:  "handoff",
+		expected: map[string]struct{}{},
+		missing:  []string{"ghost"},
+	}
+	m.batches["g1"] = tr
+	m.maybeNotifyBatchDone(context.Background(), th.ID, "g1")
+	// Second call must not re-notify.
+	m.maybeNotifyBatchDone(context.Background(), th.ID, "g1")
+	if calls != 1 {
+		t.Fatalf("batch summary fired %d times, want 1", calls)
+	}
+}
+
+func TestNoteShowsLatestRunPerTask(t *testing.T) {
+	// Same version retrigger: a failed task re-runs while the succeeded
+	// sibling is reused. The note must show the NEWEST result per task —
+	// an older failure must not mask the fresh success.
+	var mu sync.Mutex
+	testCalls := 0
+	exec := &fakeExec{
+		version: "tree:v1",
+		diff:    changedDiff(),
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			if strings.Contains(cmd, "go test") {
+				mu.Lock()
+				testCalls++
+				n := testCalls
+				mu.Unlock()
+				if n == 1 {
+					return workspace.CommandResult{ExitCode: 1, OutputTail: "boom"}, nil
+				}
+			}
+			return workspace.CommandResult{ExitCode: 0}, nil
+		},
+	}
+	m, st, th, ch := wfFixture(t, exec)
+	ctx := context.Background()
+
+	m.Trigger(ctx, th, ch, "run-1", "handoff")
+	waitRuns(t, st, th.ID, 2)
+
+	m.Trigger(ctx, th, ch, "run-2", "handoff")
+	waitRuns(t, st, th.ID, 3) // 2 original + 1 rerun
+
+	note := m.Note(ctx, th, ch)
+	if !strings.Contains(note, "✅ tests") {
+		t.Fatalf("note should show latest success for tests: %q", note)
+	}
+	if strings.Contains(note, "❌ tests") {
+		t.Fatalf("note shows stale failure for tests: %q", note)
+	}
+}

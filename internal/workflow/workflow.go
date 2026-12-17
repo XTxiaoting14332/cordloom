@@ -48,8 +48,23 @@ type Manager struct {
 	mu          sync.Mutex
 	cancels     map[string]context.CancelFunc // run ID -> cancel
 	taskSem     map[string]*taskSlot          // "channel\x00task" -> instance semaphore
+	batches     map[string]*batchTracker      // trigger group ID -> completion tracker
 	wg          sync.WaitGroup
 	onBatchDone func(ctx context.Context, threadID, summary string)
+}
+
+// batchTracker coordinates the exactly-once terminal summary for one Trigger
+// call. expected holds the run IDs this trigger persisted; missing lists
+// task names whose run rows failed to persist (reported as errors so a
+// partial write can never masquerade as full success); notified guarantees a
+// single summary per trigger.
+type batchTracker struct {
+	version  string
+	cfgHash  string
+	trigger  string
+	expected map[string]struct{}
+	missing  []string
+	notified bool
 }
 
 // New builds a Manager. getExec resolves the thread's bound node executor;
@@ -64,6 +79,7 @@ func New(st *store.Store, getExec func(nodeID string) (Executor, error), logger 
 		logger:  logger,
 		cancels: make(map[string]context.CancelFunc),
 		taskSem: make(map[string]*taskSlot),
+		batches: make(map[string]*batchTracker),
 	}
 }
 
@@ -187,7 +203,23 @@ func (m *Manager) Trigger(ctx context.Context, th store.Thread, ch store.Channel
 	}
 	batchSem := make(chan struct{}, batchCap)
 
+	// Phase 1: persist the complete run set before any goroutine starts, so
+	// the first finisher can never observe a partial batch and report a
+	// premature "all passed". Persistence failures are tracked as missing
+	// tasks — they surface as errors in the summary, never as success.
 	base := time.Now().UnixNano()
+	groupID := fmt.Sprintf("wfg-%d", base)
+	tracker := &batchTracker{
+		version:  version,
+		cfgHash:  cfgHash,
+		trigger:  trigger,
+		expected: make(map[string]struct{}, len(toRun)),
+	}
+	type pendingRun struct {
+		task store.VerifyTask
+		run  store.WorkflowRun
+	}
+	var created []pendingRun
 	for i, t := range toRun {
 		run := store.WorkflowRun{
 			ID:               fmt.Sprintf("wfr-%d-%d", base, i),
@@ -204,10 +236,24 @@ func (m *Manager) Trigger(ctx context.Context, th store.Thread, ch store.Channel
 		}
 		if err := m.store.CreateWorkflowRun(ctx, run); err != nil {
 			m.logger.Warn("create workflow run failed", "component", "workflow", "thread_id", th.ID, "task", t.Name, "err", err)
+			tracker.missing = append(tracker.missing, t.Name)
 			continue
 		}
+		tracker.expected[run.ID] = struct{}{}
+		created = append(created, pendingRun{task: t, run: run})
 		res.Started++
-		m.launch(th, t, run, batchSem)
+	}
+
+	// Phase 2: register the tracker, then launch. Every expected run reaches
+	// a terminal state exactly once; the tracker emits one summary.
+	m.mu.Lock()
+	m.batches[groupID] = tracker
+	m.mu.Unlock()
+	for _, p := range created {
+		m.launch(th, p.task, p.run, batchSem, groupID)
+	}
+	if len(created) == 0 {
+		m.maybeNotifyBatchDone(context.Background(), th.ID, groupID)
 	}
 	return res
 }
@@ -216,7 +262,7 @@ func (m *Manager) Trigger(ctx context.Context, th store.Thread, ch store.Channel
 // context derives from the manager's lifetime (not the triggering turn), so
 // progress outlives the handoff; cancellation comes from CancelThread or
 // Manager.Shutdown.
-func (m *Manager) launch(th store.Thread, task store.VerifyTask, run store.WorkflowRun, batchSem chan struct{}) {
+func (m *Manager) launch(th store.Thread, task store.VerifyTask, run store.WorkflowRun, batchSem chan struct{}, groupID string) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	m.mu.Lock()
 	m.cancels[run.ID] = cancel
@@ -230,7 +276,7 @@ func (m *Manager) launch(th store.Thread, task store.VerifyTask, run store.Workf
 			delete(m.cancels, run.ID)
 			m.mu.Unlock()
 			cancel()
-			m.maybeNotifyBatchDone(context.Background(), th.ID, run.WorkspaceVersion, run.ConfigHash, run.Trigger)
+			m.maybeNotifyBatchDone(context.Background(), th.ID, groupID)
 		}()
 
 		// Bound concurrent instances of the same task and total in-flight
@@ -373,45 +419,71 @@ func (m *Manager) acquireTaskSlot(ctx context.Context, channelID string, task st
 	}, true
 }
 
-// maybeNotifyBatchDone fires the batch callback once every run sharing the
-// trigger group's (version, config, trigger) key is terminal.
-func (m *Manager) maybeNotifyBatchDone(ctx context.Context, threadID, version, cfgHash, trigger string) {
+// maybeNotifyBatchDone emits the trigger group's summary exactly once, after
+// every run the trigger persisted reaches a terminal state. The tracker —
+// not a store re-derivation — defines completeness, so a fast first finisher
+// cannot report "all passed" while sibling runs are still queued, and
+// concurrent finishers cannot double-report. Tasks whose rows failed to
+// persist are folded into the summary as errors.
+func (m *Manager) maybeNotifyBatchDone(ctx context.Context, threadID, groupID string) {
 	m.mu.Lock()
+	tr := m.batches[groupID]
 	fn := m.onBatchDone
 	m.mu.Unlock()
-	if fn == nil {
+	if tr == nil || fn == nil {
 		return
 	}
-	runs, err := m.store.WorkflowRunsForVersion(context.Background(), threadID, version)
+
+	runs, err := m.store.WorkflowRunsForVersion(ctx, threadID, tr.version)
 	if err != nil {
 		return
 	}
+	byID := make(map[string]store.WorkflowRun, len(runs))
+	for _, r := range runs {
+		byID[r.ID] = r
+	}
+	for id := range tr.expected {
+		r, ok := byID[id]
+		if !ok {
+			return // row not visible yet — keep waiting
+		}
+		switch r.Status {
+		case "queued", "running":
+			return // still in flight
+		}
+	}
+
+	// Claim the single notification before building the summary so racing
+	// finishers cannot both pass the terminal check.
+	m.mu.Lock()
+	if tr.notified {
+		m.mu.Unlock()
+		return
+	}
+	tr.notified = true
+	delete(m.batches, groupID)
+	m.mu.Unlock()
+
 	// Runs arrive newest-first; keep only the latest run per task name so a
 	// retried batch's fresh results supersede earlier failures in the same
 	// version+config+trigger group.
 	latest := make(map[string]store.WorkflowRun)
 	for _, r := range runs {
-		if r.ConfigHash != cfgHash || r.Trigger != trigger {
+		if r.ConfigHash != tr.cfgHash || r.Trigger != tr.trigger {
 			continue
 		}
 		if _, seen := latest[r.TaskName]; !seen {
 			latest[r.TaskName] = r
 		}
 	}
-	if len(latest) == 0 {
-		return
-	}
-	group := make([]store.WorkflowRun, 0, len(latest))
+	group := make([]store.WorkflowRun, 0, len(latest)+len(tr.missing))
 	for _, r := range latest {
 		group = append(group, r)
 	}
-	sort.Slice(group, func(i, j int) bool { return group[i].TaskName < group[j].TaskName })
-	for _, r := range group {
-		switch r.Status {
-		case "queued", "running":
-			return // still in flight
-		}
+	for _, name := range tr.missing {
+		group = append(group, store.WorkflowRun{TaskName: name, Status: "error"})
 	}
+	sort.Slice(group, func(i, j int) bool { return group[i].TaskName < group[j].TaskName })
 	fn(context.Background(), threadID, formatBatchSummary(group))
 }
 
@@ -466,7 +538,11 @@ func (m *Manager) Note(ctx context.Context, th store.Thread, ch store.Channel) s
 
 	byName := make(map[string]store.WorkflowRun, len(group))
 	for _, r := range group {
-		byName[r.TaskName] = r
+		// Newest-first: keep the first (latest) run per task so a retried
+		// success supersedes an earlier failure on the same version.
+		if _, seen := byName[r.TaskName]; !seen {
+			byName[r.TaskName] = r
+		}
 	}
 	var sb strings.Builder
 	sb.WriteString("[系统: 自动化验证结果]")
