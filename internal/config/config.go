@@ -53,6 +53,11 @@ type WorkerConfig struct {
 	MaxWarmProcs    *int `toml:"max_warm_procs"`
 	ACPIdleTimeout  int  `toml:"acp_idle_timeout"`
 	ApprovalTimeout int  `toml:"approval_timeout"`
+	// MaxConcurrent advertises the worker's own execution-slot ceiling
+	// to the Hub (capabilities.max_concurrent). 0 means "use the Hub's
+	// max_concurrent_runs setting" — the effective per-node cap is the
+	// smaller of the two.
+	MaxConcurrent int `toml:"max_concurrent"`
 }
 
 // LogConfig controls daemon log output format, minimum level, and ANSI colors.

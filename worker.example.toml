@@ -16,6 +16,9 @@ max_idle_acp = 1
 # max_warm_procs = 1
 acp_idle_timeout = 10                 # Minutes
 approval_timeout = 5                  # Minutes
+# Advertised to the Hub as this node's execution-slot ceiling; the
+# effective per-node limit is min(this, hub max_concurrent_runs).
+# max_concurrent = 0                  # 0 = no node-specific cap
 
 # Repeat [[workers]] to connect the same Worker process to additional Hub instances:
 # [[workers]]

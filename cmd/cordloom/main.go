@@ -436,6 +436,7 @@ func runWorker(args []string) int {
 	maxIdleACP := fs.Int("max-idle-acp", 1, "Maximum idle ACP subprocesses")
 	acpIdleMin := fs.Int("acp-idle-timeout", 10, "Idle ACP timeout in minutes")
 	approvalMin := fs.Int("approval-timeout", 5, "Approval timeout in minutes")
+	maxConc := fs.Int("max-concurrent", 0, "Node execution-slot ceiling advertised to the Hub (0 = Hub default)")
 	logFormat := fs.String("log-format", "text", "Log format (text|json|logfmt)")
 	logLevel := fs.String("log-level", "info", "Log level (debug|info|warn|error)")
 	if err := fs.Parse(args); err != nil {
@@ -476,6 +477,7 @@ func runWorker(args []string) int {
 			MaxIdleACP:      *maxIdleACP,
 			ACPIdleTimeout:  *acpIdleMin,
 			ApprovalTimeout: *approvalMin,
+			MaxConcurrent:   *maxConc,
 		}}
 	} else if len(specs) == 1 {
 		if explicit["hub"] {
@@ -501,6 +503,9 @@ func runWorker(args []string) int {
 		}
 		if explicit["approval-timeout"] {
 			specs[0].ApprovalTimeout = *approvalMin
+		}
+		if explicit["max-concurrent"] {
+			specs[0].MaxConcurrent = *maxConc
 		}
 	}
 
@@ -543,6 +548,9 @@ func runWorker(args []string) int {
 		if s.ApprovalTimeout <= 0 {
 			s.ApprovalTimeout = 5
 		}
+		if s.MaxConcurrent < 0 {
+			s.MaxConcurrent = 0
+		}
 		hubWS := normalizeHubWSURL(s.Hub)
 		w, err := node.NewWorker(node.WorkerConfig{
 			HubURL:          hubWS,
@@ -554,6 +562,7 @@ func runWorker(args []string) int {
 			MaxWarmProcs:    s.MaxWarmProcs,
 			ACPIdleTimeout:  time.Duration(s.ACPIdleTimeout) * time.Minute,
 			ApprovalTimeout: time.Duration(s.ApprovalTimeout) * time.Minute,
+			MaxConcurrent:   s.MaxConcurrent,
 			Logger:          logger.With("hub", hubWS),
 		})
 		if err != nil {

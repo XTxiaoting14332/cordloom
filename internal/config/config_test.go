@@ -173,6 +173,7 @@ workspace_root = "/opt/cordloom/workspaces"
 max_idle_acp = 2
 acp_idle_timeout = 15
 approval_timeout = 8
+max_concurrent = 3
 
 [log]
 format = "json"
@@ -187,6 +188,9 @@ level = "debug"
 	}
 	if cfg.Worker.Hub != "ws://100.64.0.1:8787/api/worker/ws" || cfg.Worker.Node != "gpu-box" || cfg.Worker.MaxIdleACP != 2 {
 		t.Fatalf("unexpected worker config: %+v", cfg.Worker)
+	}
+	if cfg.Worker.MaxConcurrent != 3 {
+		t.Fatalf("expected worker max_concurrent=3, got %d", cfg.Worker.MaxConcurrent)
 	}
 	if cfg.Log.Format != "json" || cfg.Log.Level != "debug" {
 		t.Fatalf("unexpected worker log config: %+v", cfg.Log)
