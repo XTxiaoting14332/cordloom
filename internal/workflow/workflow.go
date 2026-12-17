@@ -47,7 +47,7 @@ type Manager struct {
 
 	mu          sync.Mutex
 	cancels     map[string]context.CancelFunc // run ID -> cancel
-	taskSem     map[string]chan struct{}      // task name -> instance semaphore
+	taskSem     map[string]*taskSlot          // "channel\x00task" -> instance semaphore
 	wg          sync.WaitGroup
 	onBatchDone func(ctx context.Context, threadID, summary string)
 }
@@ -63,7 +63,7 @@ func New(st *store.Store, getExec func(nodeID string) (Executor, error), logger 
 		getExec: getExec,
 		logger:  logger,
 		cancels: make(map[string]context.CancelFunc),
-		taskSem: make(map[string]chan struct{}),
+		taskSem: make(map[string]*taskSlot),
 	}
 }
 
@@ -80,7 +80,8 @@ func (m *Manager) SetBatchDoneHandler(fn func(ctx context.Context, threadID, sum
 type TriggerResult struct {
 	Started int    // newly queued runs
 	Reused  int    // tasks satisfied by a prior success on the same version
-	Skipped string // reason nothing ran ("")
+	Skipped string // benign reason nothing ran ("" when runs started/reused)
+	Failed  string // infrastructure failure — must be surfaced, never silent
 }
 
 // configHash fingerprints the enabled task set so config edits invalidate
@@ -115,22 +116,22 @@ func (m *Manager) Trigger(ctx context.Context, th store.Thread, ch store.Channel
 	nodeID := node.NormalizeNodeID(th.NodeID)
 	exec, err := m.getExec(nodeID)
 	if err != nil {
-		return TriggerResult{Skipped: fmt.Sprintf("execution node %s unavailable: %v", nodeID, err)}
+		return TriggerResult{Failed: fmt.Sprintf("执行节点 %s 不可用：%v", nodeID, err)}
 	}
 
 	// Only run when the workspace actually changed relative to base — an
 	// unchanged tree has nothing new to verify.
 	diff, err := exec.CollectDiffSummary(ctx, th.WorkspacePath, th.BaseRef)
 	if err != nil {
-		return TriggerResult{Skipped: fmt.Sprintf("diff summary failed: %v", err)}
+		return TriggerResult{Failed: fmt.Sprintf("无法获取工作区变更摘要：%v", probeErrHint(err))}
 	}
-	if strings.TrimSpace(diff.Commits) == "" && strings.TrimSpace(diff.Stat) == "" && !diff.Dirty {
+	if !hasWorkspaceChanges(diff) {
 		return TriggerResult{Skipped: "no code changes"}
 	}
 
 	version, err := exec.WorkspaceVersion(ctx, th.WorkspacePath)
 	if err != nil {
-		return TriggerResult{Skipped: fmt.Sprintf("workspace version failed: %v", err)}
+		return TriggerResult{Failed: fmt.Sprintf("无法获取工作区版本：%v", probeErrHint(err))}
 	}
 
 	cfgHash := configHash(ch.VerifyTasks)
@@ -232,9 +233,15 @@ func (m *Manager) launch(th store.Thread, task store.VerifyTask, run store.Workf
 			m.maybeNotifyBatchDone(context.Background(), th.ID, run.WorkspaceVersion, run.ConfigHash, run.Trigger)
 		}()
 
-		// Bound concurrent instances of the same task name manager-wide and
-		// total in-flight tasks of this trigger batch.
-		release := m.acquireTaskSlot(runCtx, task, batchSem)
+		// Bound concurrent instances of the same task and total in-flight
+		// tasks of this trigger batch. A run cancelled while queued exits
+		// here without running the command and without touching tokens it
+		// never acquired.
+		release, acquired := m.acquireTaskSlot(runCtx, run.ChannelID, task, batchSem)
+		if !acquired {
+			m.finish(run.ID, "cancelled", 0, 0, "cancelled while waiting for a concurrency slot")
+			return
+		}
 		defer release()
 
 		_ = m.store.MarkWorkflowRunRunning(context.Background(), run.ID)
@@ -279,6 +286,21 @@ func (m *Manager) launch(th store.Thread, task store.VerifyTask, run store.Workf
 	}()
 }
 
+// hasWorkspaceChanges mirrors the trigger predicate: commits, a diff stat,
+// or a dirty tree all count as code changes worth verifying.
+func hasWorkspaceChanges(diff workspace.DiffSummary) bool {
+	return strings.TrimSpace(diff.Commits) != "" || strings.TrimSpace(diff.Stat) != "" || diff.Dirty
+}
+
+// probeErrHint appends an upgrade hint when the bound worker predates the
+// workspace.version/diff-summary protocol methods.
+func probeErrHint(err error) error {
+	if isUnsupportedWorkerErr(err) {
+		return fmt.Errorf("%w（执行节点 Worker 版本过旧，不支持自动化验证协议，请升级 worker）", err)
+	}
+	return err
+}
+
 func isNodeDisconnect(err error) bool {
 	var disc *node.InFlightDisconnectError
 	return errors.Is(err, node.ErrNodeOffline) || errors.As(err, &disc)
@@ -300,40 +322,55 @@ func (m *Manager) finish(runID, status string, exitCode int, durationMs int64, o
 	}
 }
 
+// taskSlot pairs a semaphore with the capacity it was built for, so a
+// config change to MaxConcurrent replaces the slot instead of leaving a
+// stale cap in effect forever.
+type taskSlot struct {
+	sem chan struct{}
+	cap int
+}
+
 // acquireTaskSlot enforces two bounds: the trigger batch semaphore
-// (batchSem, sized by the channel's verify_max_concurrent) and the per-task
-// MaxConcurrent cap (defaulting to the same bound when unset).
-func (m *Manager) acquireTaskSlot(ctx context.Context, task store.VerifyTask, batchSem chan struct{}) func() {
-	batchRelease := func() {}
+// (batchSem, sized by the channel's verify_max_concurrent) and the
+// per-(channel, task-name) MaxConcurrent cap (defaulting to
+// DefaultVerifyMaxConcurrent when unset). It returns acquired=false when
+// ctx is cancelled first; the release func then only returns tokens this
+// call actually took, so a cancelled waiter can never steal another
+// task's slot.
+func (m *Manager) acquireTaskSlot(ctx context.Context, channelID string, task store.VerifyTask, batchSem chan struct{}) (func(), bool) {
 	select {
 	case batchSem <- struct{}{}:
-		batchRelease = func() { <-batchSem }
 	case <-ctx.Done():
+		return func() {}, false
 	}
+	batchRelease := func() { <-batchSem }
 
 	cap := task.MaxConcurrent
 	if cap <= 0 {
 		cap = store.DefaultVerifyMaxConcurrent
 	}
-	key := task.Name
+	// Quotas are per channel: identically named tasks on different channels
+	// never share a semaphore.
+	key := channelID + "\x00" + task.Name
 	m.mu.Lock()
-	sem, ok := m.taskSem[key]
-	if !ok {
-		sem = make(chan struct{}, cap)
-		m.taskSem[key] = sem
+	slot, ok := m.taskSem[key]
+	if !ok || slot.cap != cap {
+		slot = &taskSlot{sem: make(chan struct{}, cap), cap: cap}
+		m.taskSem[key] = slot
 	}
+	sem := slot.sem
 	m.mu.Unlock()
+
 	select {
 	case sem <- struct{}{}:
 	case <-ctx.Done():
+		batchRelease()
+		return func() {}, false
 	}
 	return func() {
-		select {
-		case <-sem:
-		default:
-		}
+		<-sem
 		batchRelease()
-	}
+	}, true
 }
 
 // maybeNotifyBatchDone fires the batch callback once every run sharing the
@@ -409,12 +446,37 @@ func (m *Manager) Note(ctx context.Context, th store.Thread, ch store.Channel) s
 		return fmt.Sprintf("[系统: 自动化验证] 本频道已配置 %d 个验证任务（%s），代码变更交棒时将自动并行执行，结果会汇总到后续交棒附注。",
 			len(tasks), taskNameList(tasks))
 	}
+
+	// A group's runs share one (version, config, trigger) key. Flag results
+	// that no longer match the current workspace version or task config so
+	// stale successes are never presented as verification of the current
+	// tree; when the version cannot be determined say so explicitly.
+	cfgHash := configHash(ch.VerifyTasks)
+	versionKnown := false
+	currentVersion := ""
+	if th.WorkspaceType == "worktree" && th.WorkspacePath != "" {
+		if exec, gerr := m.getExec(node.NormalizeNodeID(th.NodeID)); gerr == nil {
+			if v, verr := exec.WorkspaceVersion(ctx, th.WorkspacePath); verr == nil {
+				currentVersion, versionKnown = v, true
+			}
+		}
+	}
+	stale := group[0].ConfigHash != cfgHash || (versionKnown && group[0].WorkspaceVersion != currentVersion)
+	versionUnknown := !versionKnown && th.WorkspaceType == "worktree" && th.WorkspacePath != ""
+
 	byName := make(map[string]store.WorkflowRun, len(group))
 	for _, r := range group {
 		byName[r.TaskName] = r
 	}
 	var sb strings.Builder
-	sb.WriteString("[系统: 自动化验证结果]\n")
+	sb.WriteString("[系统: 自动化验证结果]")
+	switch {
+	case stale:
+		sb.WriteString("（⚠️ 以下结果对应旧版本或旧配置，当前工作区变更后需重新验证）")
+	case versionUnknown:
+		sb.WriteString("（当前工作区版本获取失败，以下结果时效未确认）")
+	}
+	sb.WriteString("\n")
 	for _, t := range tasks {
 		r, ok := byName[t.Name]
 		if !ok {
@@ -424,6 +486,9 @@ func (m *Manager) Note(ctx context.Context, th store.Thread, ch store.Channel) s
 		icon := "✅"
 		switch r.Status {
 		case "success":
+			if stale {
+				icon = "⚠️"
+			}
 		case "failed", "timeout", "error", "interrupted":
 			icon = "❌"
 		default:
@@ -468,8 +533,12 @@ func indentBlock(s, prefix string) string {
 
 // RequiredGate reports whether all channel-required verification tasks have a
 // successful run on the thread's current workspace version. It is consulted
-// before auto-push/final acceptance so required checks cannot be bypassed.
-// detail explains the first unmet requirement for user-facing messages.
+// before success is recorded (thread/batch done) and before auto-push so
+// required checks cannot be bypassed. Conservative by design: when the
+// current workspace version cannot be determined, or required runs are
+// missing/running/failed, the gate blocks — a stale success on an older
+// version or config never satisfies it. detail explains the first unmet
+// requirement for user-facing messages.
 func (m *Manager) RequiredGate(ctx context.Context, th store.Thread, ch store.Channel) (bool, string) {
 	var required []store.VerifyTask
 	for _, t := range ch.EnabledVerifyTasks() {
@@ -480,23 +549,31 @@ func (m *Manager) RequiredGate(ctx context.Context, th store.Thread, ch store.Ch
 	if len(required) == 0 {
 		return true, ""
 	}
-
-	version := ""
-	if exec, err := m.getExec(node.NormalizeNodeID(th.NodeID)); err == nil {
-		if v, verr := exec.WorkspaceVersion(ctx, th.WorkspacePath); verr == nil {
-			version = v
-		}
+	// Threads without a worktree workspace have nothing verifiable — same
+	// skip rule as Trigger's "no workspace binding".
+	if th.WorkspaceType != "worktree" || th.WorkspacePath == "" {
+		return true, ""
 	}
+
+	exec, err := m.getExec(node.NormalizeNodeID(th.NodeID))
+	if err != nil {
+		return false, fmt.Sprintf("执行节点不可用，必需验证状态未知：%v", err)
+	}
+
+	// No code changes → nothing new to verify; plain Q&A threads pass.
+	if diff, derr := exec.CollectDiffSummary(ctx, th.WorkspacePath, th.BaseRef); derr == nil && !hasWorkspaceChanges(diff) {
+		return true, ""
+	}
+
+	// Version is authoritative: when it cannot be computed the gate blocks —
+	// falling back to historical results could release a stale success.
+	version, verr := exec.WorkspaceVersion(ctx, th.WorkspacePath)
+	if verr != nil {
+		return false, fmt.Sprintf("无法获取当前工作区版本，必需验证状态未知：%v", probeErrHint(verr))
+	}
+
+	runs, _ := m.store.WorkflowRunsForVersion(ctx, th.ID, version)
 	cfgHash := configHash(ch.VerifyTasks)
-
-	var runs []store.WorkflowRun
-	if version != "" {
-		runs, _ = m.store.WorkflowRunsForVersion(ctx, th.ID, version)
-	} else {
-		// Version unknown (node offline): fall back to the latest group so a
-		// recorded success can still satisfy the gate; absence still blocks.
-		runs, _ = m.store.LatestWorkflowGroup(ctx, th.ID)
-	}
 	latest := make(map[string]store.WorkflowRun)
 	for _, r := range runs {
 		if r.ConfigHash != cfgHash {
@@ -545,7 +622,7 @@ func (m *Manager) CancelRuns(runIDs []string) {
 
 // ActiveRunIDs returns the IDs of currently executing runs for a thread.
 func (m *Manager) ActiveRunIDs(ctx context.Context, threadID string) []string {
-	runs, err := m.store.ListWorkflowRuns(ctx, threadID, 50)
+	runs, err := m.store.ListActiveWorkflowRuns(ctx, threadID)
 	if err != nil {
 		return nil
 	}

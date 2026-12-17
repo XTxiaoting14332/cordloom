@@ -220,11 +220,29 @@ func TestTriggerSkipsWithoutChangesOrTasks(t *testing.T) {
 func TestTriggerNodeOfflineSkips(t *testing.T) {
 	m, st, th, ch := wfFixture(t, nil) // getExec returns error
 	res := m.Trigger(context.Background(), th, ch, "r", "handoff")
-	if res.Skipped == "" || !strings.Contains(res.Skipped, "unavailable") {
-		t.Fatalf("expected node-unavailable skip, got %+v", res)
+	if res.Failed == "" || !strings.Contains(res.Failed, "不可用") {
+		t.Fatalf("expected node-unavailable failure, got %+v", res)
 	}
 	if runs, _ := st.ListWorkflowRuns(context.Background(), th.ID, 10); len(runs) != 0 {
 		t.Fatal("runs persisted despite node offline")
+	}
+}
+
+func TestTriggerProbeFailureIsExplicit(t *testing.T) {
+	// An old worker without workspace.version must surface a clear failure
+	// (with upgrade hint), not a silent skip.
+	exec := &fakeExec{
+		version:    "",
+		versionErr: errors.New("unknown method: workspace.version"),
+		diff:       changedDiff(),
+	}
+	m, _, th, ch := wfFixture(t, exec)
+	res := m.Trigger(context.Background(), th, ch, "r", "handoff")
+	if res.Failed == "" || !strings.Contains(res.Failed, "升级") {
+		t.Fatalf("expected explicit upgrade-hint failure, got %+v", res)
+	}
+	if res.Skipped != "" {
+		t.Fatalf("probe failure must not be reported as benign skip: %+v", res)
 	}
 }
 
@@ -408,4 +426,132 @@ func TestOldWorkerUnsupportedError(t *testing.T) {
 			t.Fatalf("run %s status = %s, want interrupted", r.TaskName, r.Status)
 		}
 	}
+}
+
+func TestRequiredGateVersionFailureNeverFallsBack(t *testing.T) {
+	exec := &fakeExec{version: "tree:v1", diff: changedDiff()}
+	m, st, th, ch := wfFixture(t, exec)
+	ctx := context.Background()
+
+	m.Trigger(ctx, th, ch, "run-1", "handoff")
+	waitRuns(t, st, th.ID, 2)
+	if ok, _ := m.RequiredGate(ctx, th, ch); !ok {
+		t.Fatal("gate should pass after success on current version")
+	}
+
+	// Version can no longer be computed (e.g. old worker, node lost): the
+	// gate must block — historical success on the same version string is
+	// not proof for an unverifiable current tree.
+	exec.mu.Lock()
+	exec.versionErr = errors.New("unknown method: workspace.version")
+	exec.mu.Unlock()
+	if ok, detail := m.RequiredGate(ctx, th, ch); ok {
+		t.Fatal("gate passed while workspace version was unverifiable")
+	} else if !strings.Contains(detail, "版本") {
+		t.Fatalf("gate detail should mention version failure, got %q", detail)
+	}
+}
+
+func TestRequiredGateNoChangesPasses(t *testing.T) {
+	// Required tasks configured but the thread has no code changes (plain
+	// Q&A): the gate must not demand verification that can never run.
+	exec := &fakeExec{version: "tree:v1", diff: workspace.DiffSummary{HeadSHA: "abc"}}
+	m, _, th, ch := wfFixture(t, exec)
+	if ok, detail := m.RequiredGate(context.Background(), th, ch); !ok {
+		t.Fatalf("gate blocked a no-change thread: %v %q", ok, detail)
+	}
+}
+
+func TestNoteMarksStaleResults(t *testing.T) {
+	exec := &fakeExec{version: "tree:v1", diff: changedDiff()}
+	m, st, th, ch := wfFixture(t, exec)
+	ctx := context.Background()
+
+	m.Trigger(ctx, th, ch, "run-1", "handoff")
+	waitRuns(t, st, th.ID, 2)
+
+	// Fresh results on the current version: plain success icons.
+	note := m.Note(ctx, th, ch)
+	if !strings.Contains(note, "✅") || strings.Contains(note, "已过期") {
+		t.Fatalf("fresh note = %q", note)
+	}
+
+	// Workspace moved on → same stored successes must be flagged stale,
+	// never presented as verification of the current tree.
+	exec.mu.Lock()
+	exec.version = "tree:v2"
+	exec.mu.Unlock()
+	note = m.Note(ctx, th, ch)
+	if !strings.Contains(note, "⚠️") || !strings.Contains(note, "旧版本") {
+		t.Fatalf("stale note missing expiry warning: %q", note)
+	}
+}
+
+func TestAcquireTaskSlotCancelDoesNotStealTokens(t *testing.T) {
+	st := openWFStore(t)
+	m := New(st, nil, nil)
+	ctx := context.Background()
+	task := store.VerifyTask{Name: "tests", MaxConcurrent: 1}
+
+	// Holder A occupies the only task slot; waiter B queues behind it.
+	batchSem := make(chan struct{}, 4)
+	relA, okA := m.acquireTaskSlot(ctx, "ch-1", task, batchSem)
+	if !okA {
+		t.Fatal("holder failed to acquire slot")
+	}
+	ctxB, cancelB := context.WithCancel(ctx)
+	bDone := make(chan bool, 1)
+	go func() {
+		_, ok := m.acquireTaskSlot(ctxB, "ch-1", task, batchSem)
+		bDone <- ok
+	}()
+	time.Sleep(50 * time.Millisecond) // let B reach the task-sem wait
+	cancelB()
+	if ok := <-bDone; ok {
+		t.Fatal("cancelled waiter reported acquired")
+	}
+
+	// B's release path must not have drained A's token: a fresh acquirer
+	// with a short timeout still cannot get in while A holds the slot.
+	ctxC, cancelC := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancelC()
+	if _, ok := m.acquireTaskSlot(ctxC, "ch-1", task, batchSem); ok {
+		t.Fatal("cancelled waiter's release stole the holder's slot")
+	}
+
+	// After A releases, acquisition succeeds normally.
+	relA()
+	relC, okC := m.acquireTaskSlot(ctx, "ch-1", task, batchSem)
+	if !okC {
+		t.Fatal("slot not released after holder finished")
+	}
+	relC()
+}
+
+func TestTaskSlotIsolatedPerChannelAndRefreshesCap(t *testing.T) {
+	st := openWFStore(t)
+	m := New(st, nil, nil)
+	ctx := context.Background()
+	task := store.VerifyTask{Name: "tests", MaxConcurrent: 1}
+	batchSem := make(chan struct{}, 8)
+
+	// Same task name on different channels gets independent quotas.
+	relA, _ := m.acquireTaskSlot(ctx, "ch-A", task, batchSem)
+	relB, okB := m.acquireTaskSlot(ctx, "ch-B", task, batchSem)
+	if !okB {
+		t.Fatal("same-named task on another channel was blocked")
+	}
+	relB()
+
+	// Raising MaxConcurrent replaces the slot: the new cap takes effect
+	// instead of the first-seen cap sticking forever.
+	task2 := store.VerifyTask{Name: "tests", MaxConcurrent: 2}
+	ctxT, cancelT := context.WithTimeout(ctx, time.Second)
+	defer cancelT()
+	relC, okC := m.acquireTaskSlot(ctxT, "ch-A", task2, batchSem)
+	if !okC {
+		t.Fatal("raised cap did not take effect")
+	}
+	relC()
+	relA()
 }

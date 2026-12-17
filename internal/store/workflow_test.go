@@ -196,6 +196,19 @@ func TestSanitizeWorkflowOutput(t *testing.T) {
 	}
 }
 
+func TestSanitizeWorkflowOutputRedactsSecrets(t *testing.T) {
+	// Command output is untrusted text: recognizable credentials must be
+	// masked before the tail is persisted or shown to agents/users.
+	raw := "connecting with api_key=sk-live-abcdef123456 and token: \"ghp_secretvalue99\" ok"
+	out := SanitizeWorkflowOutput(raw, 4096)
+	if strings.Contains(out, "sk-live-abcdef123456") || strings.Contains(out, "ghp_secretvalue99") {
+		t.Fatalf("secret leaked into sanitized output: %q", out)
+	}
+	if !strings.Contains(out, "***") {
+		t.Fatalf("expected redaction marker, got %q", out)
+	}
+}
+
 // TestRecoverOnStartupInterruptsWorkflowRuns guards against orphaned
 // queued/running verification rows after a daemon restart: they must be
 // marked interrupted so HasActiveWorkflowRuns cannot deadlock future

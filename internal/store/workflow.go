@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"cordloom/internal/config"
+	"cordloom/internal/logging"
 )
 
 // verifyTasksFromConfig converts config-file seed tasks into persisted
@@ -169,6 +170,31 @@ func (s *Store) WorkflowRunsForVersion(ctx context.Context, threadID, version st
 	return out, rows.Err()
 }
 
+// ListActiveWorkflowRuns returns queued/running runs for a thread regardless
+// of history depth — used by cancellation so active runs are never missed
+// behind a window of older terminal records.
+func (s *Store) ListActiveWorkflowRuns(ctx context.Context, threadID string) ([]WorkflowRun, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+workflowRunCols+`
+		FROM workflow_runs
+		WHERE thread_id=? AND status IN ('queued','running')
+		ORDER BY created_at DESC, id DESC
+	`, threadID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WorkflowRun
+	for rows.Next() {
+		r, err := scanWorkflowRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // HasActiveWorkflowRuns reports whether any queued/running verification runs
 // exist for a thread — used to deduplicate trigger attempts.
 func (s *Store) HasActiveWorkflowRuns(ctx context.Context, threadID string) (bool, error) {
@@ -244,6 +270,9 @@ func SanitizeWorkflowOutput(raw string, maxBytes int) string {
 		i++
 	}
 	out := strings.TrimSpace(b.String())
+	// Mask recognizable credentials before the tail is persisted or shown to
+	// agents/users — verification output is untrusted command text.
+	out = logging.Redact(out)
 	if len(out) > maxBytes {
 		out = "…(truncated)…\n" + out[len(out)-maxBytes:]
 	}
