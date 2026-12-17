@@ -405,3 +405,81 @@ func TestUnboundNodeThreadPausesAndBindResumes(t *testing.T) {
 		t.Fatal("expected a run after binding the node")
 	}
 }
+
+// TestRetryUnknownDagAttributionQueryFailsClosed injects a SQLite
+// failure into the DAG-attribution lookup: when ThreadHasUnknownDagRuns
+// cannot answer, !retry must fail closed — keep the outcome_unknown
+// guard, never reach ResolveUnknownOutcome or run a serial turn.
+func TestRetryUnknownDagAttributionQueryFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	handler := func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return okActionReply, nil
+	}
+	st, sched, fm, _, dbPath := setupHardeningTest(t, handler)
+
+	// Frozen DAG state WITH a run row: task outcome_unknown linked to an
+	// outcome_unknown run, thread guarded.
+	seedDagGraph(t, st, "th-1", "g-fail", "planner",
+		dagTask("t1", "planner", "规划者", "read", "归属查询故障"),
+	)
+	if err := st.MarkDagTaskReady(ctx, "g-fail", "t1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ClaimDagTaskNode(ctx, "g-fail", "t1", "node-b", "explicit:node-b", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.StartDagTask(ctx, "g-fail", "t1", "run-dag-lost"); err != nil {
+		t.Fatal(err)
+	}
+	lost, _, err := st.InsertMessage(ctx, store.Message{
+		ThreadID: "th-1", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "TASK-DAG-LOST",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, store.Run{
+		ID: "run-dag-lost", ThreadID: "th-1", AgentID: "planner", TriggerMsgID: lost.ID, Status: "outcome_unknown",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetDagTaskNodeOutcome(ctx, "g-fail", "t1", "outcome_unknown", "node lost"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateThreadStatus(ctx, "th-1", "outcome_unknown"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Break the dag_tasks table so the attribution JOIN cannot run.
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, "DROP TABLE dag_tasks"); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// !retry must return an explicit error and leave EVERYTHING frozen:
+	// thread status, run status, and zero new runs.
+	err = sched.RetryUnknownThread(ctx, "th-1")
+	if err == nil || !strings.Contains(err.Error(), "任务图归属") {
+		t.Fatalf("retry = %v, want attribution failure", err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "!retry", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !fm.hasSystem("重试失败") {
+		t.Fatal("expected !retry failure notice")
+	}
+	if th, _ := st.GetThread(ctx, "th-1"); th.Status != "outcome_unknown" {
+		t.Fatalf("guard lifted on attribution failure: %s", th.Status)
+	}
+	if run, _ := st.GetRun(ctx, "run-dag-lost"); run.Status != "outcome_unknown" {
+		t.Fatalf("unknown run mutated on attribution failure: %s", run.Status)
+	}
+	if got := runCount(t, st, "th-1"); got != 1 {
+		t.Fatalf("attribution failure spawned %d runs, want the single frozen run", got)
+	}
+}

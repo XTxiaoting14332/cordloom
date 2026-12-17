@@ -507,7 +507,11 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 		if m := s.getMessenger(); m != nil {
 			_ = m.SendSystemMessage(ctx, th, "上下文已重置（`reset_seq` 已推进，Session 已清空），后续仅看到重置后的新消息。")
 			if cur, err := s.store.GetThread(ctx, threadID); err == nil && cur.Status == "outcome_unknown" {
-				_ = m.SendSystemMessage(ctx, th, "ℹ️ 该 Thread 处于「执行结果未知（`outcome_unknown`）」状态，重置不会解除该保护；请继续发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续）。")
+				hint := "ℹ️ 该 Thread 处于「执行结果未知（`outcome_unknown`）」状态，重置不会解除该保护；请继续发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续）。"
+				if n, derr := s.store.CountOutcomeUnknownDagTasks(ctx, threadID); derr == nil && n > 0 {
+					hint = "ℹ️ 该 Thread 的未知结果来自任务图子任务，重置不会解除保护；`!retry` 不支持将其作为普通回合重放——请核实远端状态后发送 `!confirm` 标记已处理，再重新派发任务图。"
+				}
+				_ = m.SendSystemMessage(ctx, th, hint)
 			}
 		}
 	case "!remember":
@@ -571,7 +575,14 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 		// the task froze before executeTask created its run record. There
 		// is no serial instruction to re-drive; the actionable path is
 		// !confirm after verifying remote state (or !reset + re-dispatch).
-		if n, derr := s.store.CountOutcomeUnknownDagTasks(ctx, threadID); derr == nil && n > 0 {
+		// The attribution query MUST succeed: when it fails we cannot
+		// rule out DAG work, so keep the guard and report the error
+		// rather than risk an unverifiable serial replay.
+		n, derr := s.store.CountOutcomeUnknownDagTasks(ctx, threadID)
+		if derr != nil {
+			return fmt.Errorf("无法确认任务图归属，保持保护: %w", derr)
+		}
+		if n > 0 {
 			return errDagRetryUnsupported
 		}
 		return err
@@ -585,7 +596,11 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 	// default). ResolveUnknownOutcome would also batch-flip every
 	// unknown run on the thread — including graph work a human has not
 	// verified. Keep the guard and point at !confirm + re-dispatch.
-	if dag, derr := s.store.ThreadHasUnknownDagRuns(ctx, threadID); derr == nil && dag {
+	// Like the run-less branch, an attribution query failure must fail
+	// closed: ResolveUnknownOutcome and RunTurn are never reached.
+	if dag, derr := s.store.ThreadHasUnknownDagRuns(ctx, threadID); derr != nil {
+		return fmt.Errorf("无法确认任务图归属，保持保护: %w", derr)
+	} else if dag {
 		return errDagRetryUnsupported
 	}
 	routableAgents := s.dispatchableAgents(th.NodeID, enabledAgents)
