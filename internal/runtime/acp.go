@@ -35,10 +35,11 @@ type ACPOptions struct {
 	MaxIdleProcs     func() int
 	IdleTimeout      func() time.Duration
 	ApprovalTimeout  func() time.Duration
-	// MaxWarmProcs bounds pre-spawned warm processes kept per workspace so the
-	// next session creation skips exec+initialize. Warm procs run no model
-	// inference and no tools; they are reaped after IdleTimeout and on
-	// Shutdown. Nil or negative disables warm-up (0 warm procs).
+	// MaxWarmProcs bounds pre-spawned warm processes — a total cap across all
+	// workspaces for this runtime — so the next session creation skips
+	// exec+initialize. Warm procs run no model inference and no tools; they
+	// are reaped after IdleTimeout and on Shutdown. Nil or negative disables
+	// warm-up (0 warm procs).
 	MaxWarmProcs func() int
 }
 
@@ -235,10 +236,12 @@ func (a *ACPRuntime) topUpWarm(wsPath string) {
 func (a *ACPRuntime) expireWarmProc(wsPath string, w *acpWarmProc) {
 	a.mu.Lock()
 	q := a.warm[wsPath]
+	found := false
 	for i, x := range q {
 		if x == w {
 			a.warm[wsPath] = append(q[:i], q[i+1:]...)
 			a.warmCount--
+			found = true
 			break
 		}
 	}
@@ -246,7 +249,12 @@ func (a *ACPRuntime) expireWarmProc(wsPath string, w *acpWarmProc) {
 		delete(a.warm, wsPath)
 	}
 	a.mu.Unlock()
-	a.closeProc(w.proc)
+	// Only close when this callback actually reclaimed the entry. If
+	// takeWarmProc already consumed it into a session, the proc is live
+	// session state and must not be killed by a late timer.
+	if found {
+		a.closeProc(w.proc)
+	}
 }
 
 func (a *ACPRuntime) approvalTimeout() time.Duration {
@@ -277,6 +285,10 @@ func (a *ACPRuntime) EnsureSession(ctx context.Context, agent store.Agent, threa
 		if err != nil {
 			return "", err
 		}
+	} else {
+		// A warm proc becoming a session proc counts against the idle
+		// budget just like a fresh spawn would.
+		a.evictIdleProcs()
 	}
 
 	params := map[string]any{
@@ -352,6 +364,8 @@ func (a *ACPRuntime) ResumeSession(ctx context.Context, sessionID string, agent 
 		if perr != nil {
 			return "", perr
 		}
+	} else {
+		a.evictIdleProcs()
 	}
 	params := map[string]any{
 		"sessionId":  sessionID,
@@ -615,13 +629,20 @@ func (a *ACPRuntime) evictIdleIfNeededLocked() []*acpProc {
 	return toClose
 }
 
-func (a *ACPRuntime) spawnProc(ctx context.Context, wsPath string) (*acpProc, error) {
+// evictIdleProcs closes enough idle session processes to keep the idle
+// budget; called before any new session process materializes — whether
+// freshly spawned or consumed from the warm pool.
+func (a *ACPRuntime) evictIdleProcs() {
 	a.mu.Lock()
 	evict := a.evictIdleIfNeededLocked()
 	a.mu.Unlock()
 	for _, p := range evict {
 		a.closeProc(p)
 	}
+}
+
+func (a *ACPRuntime) spawnProc(ctx context.Context, wsPath string) (*acpProc, error) {
+	a.evictIdleProcs()
 	return a.startProc(ctx, wsPath)
 }
 

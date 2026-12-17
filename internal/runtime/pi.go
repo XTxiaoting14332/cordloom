@@ -23,11 +23,11 @@ type PiOptions struct {
 	Args         []string
 	MaxIdleProcs func() int
 	IdleTimeout  func() time.Duration
-	// MaxWarmProcs bounds pre-spawned warm processes kept per spawn-arg
-	// fingerprint (workspace + tool mode + system prompt) so the next
-	// EnsureSession skips exec. Warm procs run no model inference and no
-	// tools; they are reaped after IdleTimeout and on Shutdown. Nil or
-	// negative disables warm-up (0 warm procs).
+	// MaxWarmProcs bounds pre-spawned warm processes — a total cap across all
+	// spawn-arg fingerprints (workspace + tool mode + system prompt) for this
+	// runtime — so the next EnsureSession skips exec. Warm procs run no model
+	// inference and no tools; they are reaped after IdleTimeout and on
+	// Shutdown. Nil or negative disables warm-up (0 warm procs).
 	MaxWarmProcs func() int
 }
 
@@ -264,10 +264,12 @@ func (r *PiRuntime) topUpWarm(wsPath, mode, initPrompt string) {
 func (r *PiRuntime) expireWarmProc(key string, w *piWarmProc) {
 	r.mu.Lock()
 	q := r.warm[key]
+	found := false
 	for i, x := range q {
 		if x == w {
 			r.warm[key] = append(q[:i], q[i+1:]...)
 			r.warmCount--
+			found = true
 			break
 		}
 	}
@@ -275,7 +277,11 @@ func (r *PiRuntime) expireWarmProc(key string, w *piWarmProc) {
 		delete(r.warm, key)
 	}
 	r.mu.Unlock()
-	r.closeProc(w.proc)
+	// Only close when this callback actually reclaimed the entry; a warm
+	// proc already consumed by EnsureSession is live session state.
+	if found {
+		r.closeProc(w.proc)
+	}
 }
 
 // piModeFor maps the logical agent mode (plus the per-thread bypass flag) to
@@ -339,6 +345,10 @@ func (r *PiRuntime) EnsureSession(ctx context.Context, agent store.Agent, thread
 		if err != nil {
 			return "", err
 		}
+	} else {
+		// A warm proc becoming a session proc counts against the idle
+		// budget just like a fresh spawn would.
+		r.evictIdleProcs()
 	}
 	state, err := r.readState(ctx, proc)
 	if err != nil {
@@ -819,13 +829,20 @@ func (r *PiRuntime) evictIdleIfNeededLocked() []*piProc {
 	return toClose
 }
 
-func (r *PiRuntime) spawnProc(ctx context.Context, wsPath, mode, resumeKey, initPrompt string) (*piProc, error) {
+// evictIdleProcs closes enough idle session processes to keep the idle
+// budget; called before any new session process materializes — whether
+// freshly spawned or consumed from the warm pool.
+func (r *PiRuntime) evictIdleProcs() {
 	r.mu.Lock()
 	evict := r.evictIdleIfNeededLocked()
 	r.mu.Unlock()
 	for _, p := range evict {
 		r.closeProc(p)
 	}
+}
+
+func (r *PiRuntime) spawnProc(ctx context.Context, wsPath, mode, resumeKey, initPrompt string) (*piProc, error) {
+	r.evictIdleProcs()
 	return r.startProc(ctx, wsPath, mode, resumeKey, initPrompt)
 }
 

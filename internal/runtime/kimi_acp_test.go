@@ -684,6 +684,114 @@ func TestACPRuntimeWarmProcReusedByEnsureSession(t *testing.T) {
 	}
 }
 
+func TestACPRuntimeWarmProcLateExpiryKeepsConsumedProc(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakeKimi(t)
+
+	rt := NewACPRuntime(ACPOptions{
+		Command:      "python3",
+		Args:         []string{script},
+		MaxIdleProcs: func() int { return 4 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+		MaxWarmProcs: func() int { return 1 },
+	})
+	t.Cleanup(rt.Shutdown)
+
+	agent := store.Agent{ID: "k", Name: "Kimi", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: ws}
+	if _, err := rt.EnsureSession(ctx, agent, th, "sys"); err != nil {
+		t.Fatalf("ensure1: %v", err)
+	}
+	warmProc := waitACPWarmProc(t, rt, ws)
+	rt.mu.Lock()
+	var entry *acpWarmProc
+	for _, w := range rt.warm[ws] {
+		if w.proc == warmProc {
+			entry = w
+			break
+		}
+	}
+	rt.mu.Unlock()
+	if entry == nil {
+		t.Fatal("warm queue entry not found")
+	}
+
+	// Consume the warm proc into a real session.
+	sid2, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-2", WorkspacePath: ws}, "sys")
+	if err != nil {
+		t.Fatalf("ensure2: %v", err)
+	}
+	rt.mu.Lock()
+	got := rt.sessions[sid2].proc
+	rt.mu.Unlock()
+	if got != warmProc {
+		t.Fatal("expected warm proc consumption")
+	}
+
+	// A late idle-timer callback for the consumed entry must not find it
+	// in the queue and must not kill the now-session-owned proc.
+	rt.expireWarmProc(ws, entry)
+	if warmProc.isDead() {
+		t.Fatal("late warm expiry killed a proc owned by a live session")
+	}
+	rt.mu.Lock()
+	stillAttached := rt.sessions[sid2].proc == warmProc
+	rt.mu.Unlock()
+	if !stillAttached {
+		t.Fatal("session lost its proc after late warm expiry")
+	}
+}
+
+func TestACPRuntimeWarmConsumeEvictsIdleSessions(t *testing.T) {
+	ctx := context.Background()
+	wsA := t.TempDir()
+	wsB := t.TempDir()
+	script := writeFakeKimi(t)
+
+	rt := NewACPRuntime(ACPOptions{
+		Command:      "python3",
+		Args:         []string{script},
+		MaxIdleProcs: func() int { return 2 }, // idle target = 1
+		IdleTimeout:  func() time.Duration { return time.Minute },
+		MaxWarmProcs: func() int { return 2 },
+	})
+	t.Cleanup(rt.Shutdown)
+
+	agent := store.Agent{ID: "k", Name: "Kimi", Mode: "auto"}
+	sidA, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-a", WorkspacePath: wsA}, "sys")
+	if err != nil {
+		t.Fatalf("ensureA: %v", err)
+	}
+	sidB, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-b", WorkspacePath: wsB}, "sys")
+	if err != nil {
+		t.Fatalf("ensureB: %v", err)
+	}
+	// Both sessions are idle with live procs -> 2 idle > target 1.
+	warmB := waitACPWarmProc(t, rt, wsB)
+
+	// Consuming the warm proc for wsB must evict the oldest idle session
+	// proc (sidA), keeping the idle budget just like a fresh spawn would.
+	sidC, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-c", WorkspacePath: wsB}, "sys")
+	if err != nil {
+		t.Fatalf("ensureC: %v", err)
+	}
+	rt.mu.Lock()
+	procA := rt.sessions[sidA].proc
+	procB := rt.sessions[sidB].proc
+	procC := rt.sessions[sidC].proc
+	rt.mu.Unlock()
+	if procA != nil {
+		t.Fatal("expected oldest idle session proc evicted on warm consume")
+	}
+	if procB == nil {
+		t.Fatal("younger idle session proc should have survived")
+	}
+	if procC != warmB {
+		t.Fatal("expected warm proc consumed by third session")
+	}
+}
+
 func TestACPRuntimeWarmProcDisabledByDefault(t *testing.T) {
 	ctx := context.Background()
 	ws := t.TempDir()

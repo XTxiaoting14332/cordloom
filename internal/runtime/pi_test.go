@@ -633,7 +633,7 @@ func TestPiRuntimeWarmProcReusedByEnsureSession(t *testing.T) {
 	}
 
 	// A different initPrompt changes the spawn argv (--append-system-prompt),
-	// so the warm entry for "sys prompt" must not be consumed.
+	// so its warm entries live under a different fingerprint.
 	sid3, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-3", WorkspacePath: ws}, "other prompt")
 	if err != nil {
 		t.Fatalf("ensure3: %v", err)
@@ -643,5 +643,133 @@ func TestPiRuntimeWarmProcReusedByEnsureSession(t *testing.T) {
 	rt.mu.Unlock()
 	if got3 == warmProc {
 		t.Fatal("warm proc must not be consumed across different init prompts")
+	}
+
+	// The "other prompt" warm proc spawned after sid3's ensure must remain
+	// unconsumed — and alive — when a later "sys prompt" ensure runs.
+	otherKey := piWarmKey(ws, mode, "other prompt")
+	warmOther := waitPiWarmProc(t, rt, otherKey)
+	sid4, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-4", WorkspacePath: ws}, "sys prompt")
+	if err != nil {
+		t.Fatalf("ensure4: %v", err)
+	}
+	rt.mu.Lock()
+	got4 := rt.sessions[sid4].proc
+	rt.mu.Unlock()
+	if got4 == warmOther {
+		t.Fatal("sys-prompt ensure consumed the other-prompt warm proc")
+	}
+	if warmOther.isDead() {
+		t.Fatal("unconsumed warm proc was killed")
+	}
+	rt.mu.Lock()
+	stillQueued := false
+	for _, w := range rt.warm[otherKey] {
+		if w.proc == warmOther {
+			stillQueued = true
+			break
+		}
+	}
+	rt.mu.Unlock()
+	if !stillQueued {
+		t.Fatal("other-prompt warm proc missing from its fingerprint queue")
+	}
+}
+
+func TestPiRuntimeWarmProcLateExpiryKeepsConsumedProc(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakePi(t)
+
+	opts := piTestOptions(script, "")
+	opts.MaxWarmProcs = func() int { return 1 }
+	rt := NewPiRuntime(opts)
+	t.Cleanup(rt.Shutdown)
+
+	agent := store.Agent{ID: "pi-agent", Name: "Pi", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: ws}
+	if _, err := rt.EnsureSession(ctx, agent, th, "sys prompt"); err != nil {
+		t.Fatalf("ensure1: %v", err)
+	}
+	mode := piModeFor(agent.Mode, false)
+	key := piWarmKey(ws, mode, "sys prompt")
+	warmProc := waitPiWarmProc(t, rt, key)
+	rt.mu.Lock()
+	var entry *piWarmProc
+	for _, w := range rt.warm[key] {
+		if w.proc == warmProc {
+			entry = w
+			break
+		}
+	}
+	rt.mu.Unlock()
+	if entry == nil {
+		t.Fatal("warm queue entry not found")
+	}
+
+	sid2, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-2", WorkspacePath: ws}, "sys prompt")
+	if err != nil {
+		t.Fatalf("ensure2: %v", err)
+	}
+	rt.mu.Lock()
+	got := rt.sessions[sid2].proc
+	rt.mu.Unlock()
+	if got != warmProc {
+		t.Fatal("expected warm proc consumption")
+	}
+
+	// A late idle-timer callback for the consumed entry must not find it
+	// and must not kill the session-owned proc.
+	rt.expireWarmProc(key, entry)
+	if warmProc.isDead() {
+		t.Fatal("late warm expiry killed a proc owned by a live session")
+	}
+}
+
+func TestPiRuntimeWarmConsumeEvictsIdleSessions(t *testing.T) {
+	ctx := context.Background()
+	wsA := t.TempDir()
+	wsB := t.TempDir()
+	script := writeFakePi(t)
+
+	opts := piTestOptions(script, "")
+	opts.MaxIdleProcs = func() int { return 2 } // idle target = 1
+	opts.MaxWarmProcs = func() int { return 2 }
+	rt := NewPiRuntime(opts)
+	t.Cleanup(rt.Shutdown)
+
+	agent := store.Agent{ID: "pi-agent", Name: "Pi", Mode: "auto"}
+	mode := piModeFor(agent.Mode, false)
+	keyB := piWarmKey(wsB, mode, "sys prompt")
+
+	sidA, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-a", WorkspacePath: wsA}, "sys prompt")
+	if err != nil {
+		t.Fatalf("ensureA: %v", err)
+	}
+	sidB, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-b", WorkspacePath: wsB}, "sys prompt")
+	if err != nil {
+		t.Fatalf("ensureB: %v", err)
+	}
+	warmB := waitPiWarmProc(t, rt, keyB)
+
+	// Two idle sessions exceed the budget of 1; consuming the warm proc
+	// must evict the oldest idle session proc like a fresh spawn would.
+	sidC, err := rt.EnsureSession(ctx, agent, store.Thread{ID: "th-c", WorkspacePath: wsB}, "sys prompt")
+	if err != nil {
+		t.Fatalf("ensureC: %v", err)
+	}
+	rt.mu.Lock()
+	procA := rt.sessions[sidA].proc
+	procB := rt.sessions[sidB].proc
+	procC := rt.sessions[sidC].proc
+	rt.mu.Unlock()
+	if procA != nil {
+		t.Fatal("expected oldest idle session proc evicted on warm consume")
+	}
+	if procB == nil {
+		t.Fatal("younger idle session proc should have survived")
+	}
+	if procC != warmB {
+		t.Fatal("expected warm proc consumed by third session")
 	}
 }
