@@ -533,6 +533,14 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 	return nil
 }
 
+// errDagRetryUnsupported rejects !retry when the thread's unknown
+// outcome involves DAG graph work: a task's goal, dependencies and
+// isolated worktree cannot be reconstructed as a serial turn, its agent
+// may only exist on a foreign node, and resolving in bulk would flip
+// unverified graph runs. The human path is !confirm after verifying
+// remote state, then re-dispatch — or !reset.
+var errDagRetryUnsupported = errors.New("未知回合来自任务图子任务，无法按普通串行回合重试（原任务目标、依赖与隔离工作区无法完整还原，执行 Agent 可能只在外节点可用）。请核实远端状态后发送 `!confirm` 标记已处理，再重新派发任务图；或发送 `!reset`。Thread 保持 outcome_unknown 保护中。")
+
 // RetryUnknownThread confirms re-running the last 'outcome_unknown' turn for a thread.
 // All preconditions (bound node online, agent runtime available, agent enabled) are
 // validated BEFORE the outcome_unknown guard is lifted, so a failed precondition
@@ -557,8 +565,28 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 	// Peek the unknown run without mutating state so agent/runtime preconditions
 	// can be checked while the thread is still guarded.
 	peek, err := s.store.LatestUnknownOutcomeRun(ctx, threadID)
-	if err != nil {
+	switch {
+	case errors.Is(err, store.ErrNoUnknownOutcome):
+		// A thread frozen by DAG node loss can have NO unknown run row —
+		// the task froze before executeTask created its run record. There
+		// is no serial instruction to re-drive; the actionable path is
+		// !confirm after verifying remote state (or !reset + re-dispatch).
+		if n, derr := s.store.CountOutcomeUnknownDagTasks(ctx, threadID); derr == nil && n > 0 {
+			return errDagRetryUnsupported
+		}
 		return err
+	case err != nil:
+		return err
+	}
+	// DAG-sourced unknown runs cannot be retried as serial turns: the
+	// original task goal, dependencies and isolated worktree are not
+	// reconstructable here, and the agent may only exist on a foreign
+	// node (the fallback below would silently substitute the channel
+	// default). ResolveUnknownOutcome would also batch-flip every
+	// unknown run on the thread — including graph work a human has not
+	// verified. Keep the guard and point at !confirm + re-dispatch.
+	if dag, derr := s.store.ThreadHasUnknownDagRuns(ctx, threadID); derr == nil && dag {
+		return errDagRetryUnsupported
 	}
 	routableAgents := s.dispatchableAgents(th.NodeID, enabledAgents)
 	target := findAgentByID(peek.AgentID, routableAgents)

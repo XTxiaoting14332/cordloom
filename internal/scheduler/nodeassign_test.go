@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 // manager, with controllable advertised runtimes and concurrency cap.
 type dagNodeWorker struct {
 	id      string
+	wsRoot  string
 	cancel  context.CancelFunc
 	done    chan error
 	manager *node.Manager
@@ -45,11 +47,12 @@ func startDagNodeWorkers(t *testing.T, sched *Scheduler, wsMgr *workspace.Manage
 
 	workers := make([]*dagNodeWorker, 0, len(specs))
 	for _, spec := range specs {
+		wsRoot := filepath.Join(t.TempDir(), "ws-"+spec.id)
 		w, err := node.NewWorker(node.WorkerConfig{
 			HubURL:          wsURL,
 			Token:           "tok",
 			NodeID:          spec.id,
-			WorkspaceRoot:   filepath.Join(t.TempDir(), "ws-"+spec.id),
+			WorkspaceRoot:   wsRoot,
 			Runtimes:        spec.runtimes,
 			MaxConcurrent:   spec.maxConc,
 			ApprovalTimeout: time.Minute,
@@ -60,7 +63,7 @@ func startDagNodeWorkers(t *testing.T, sched *Scheduler, wsMgr *workspace.Manage
 		wctx, wcancel := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		go func() { done <- w.Run(wctx) }()
-		workers = append(workers, &dagNodeWorker{id: spec.id, cancel: wcancel, done: done, manager: mgr, server: srv, worker: w})
+		workers = append(workers, &dagNodeWorker{id: spec.id, wsRoot: wsRoot, cancel: wcancel, done: done, manager: mgr, server: srv, worker: w})
 	}
 	for _, w := range workers {
 		deadline := time.Now().Add(5 * time.Second)
@@ -782,5 +785,296 @@ func TestNodeReconnectNewConnectionGeneration(t *testing.T) {
 	}
 	if !strings.Contains(a.snapshot, `"conn_id":"`+second+`"`) {
 		t.Fatalf("snapshot missing new conn generation %q: %s", second, a.snapshot)
+	}
+}
+
+// TestDagEngineCrossNodeDegradeUsesNodeLocalPath proves the non-git
+// cross-node degrade carries the WORKER-LOCAL workspace path: the remote
+// runtime must see <worker-root>/th-1, never the hub-local th.WorkspacePath
+// (a meaningless path on a foreign node).
+func TestDagEngineCrossNodeDegradeUsesNodeLocalPath(t *testing.T) {
+	ctx := context.Background()
+	pathSeen := make(chan string, 2)
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(func(_ context.Context, _ store.Agent, th store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		pathSeen <- th.WorkspacePath
+		return "remote-ok\n```action\n{\"action\":\"report\"}\n```", nil
+	})
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter-path", "remote-mock", "plan")
+
+	th, _ := st.GetThread(ctx, "th-1")
+	hubWS := th.WorkspacePath
+
+	// th-1's workspace is a plain non-git tempdir → the remote
+	// PrepareTaskWorktree reports unsupported and the task degrades to
+	// the node-local shared workspace.
+	task := dagTask("t1", "remoter-path", "remoter-path", "read", "非git跨节点")
+	task.NodeHint = "node-b"
+	seedDagGraph(t, st, "th-1", "g-ngpath", "planner", task)
+	sched.launchTaskGraph(ctx, "th-1", "g-ngpath")
+	waitDagTerminal(t, st, "g-ngpath")
+
+	got := graphTasks(t, st, "g-ngpath")["t1"]
+	if got.Status != "succeeded" {
+		t.Fatalf("task = %s err=%s", got.Status, got.Error)
+	}
+	var seen string
+	select {
+	case seen = <-pathSeen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("remote worker never saw the turn")
+	}
+	want := filepath.Join(workers[0].wsRoot, "th-1")
+	if seen != want {
+		t.Fatalf("remote turn workspace = %q, want node-local %q (hub path was %q)", seen, want, hubWS)
+	}
+	if seen == hubWS {
+		t.Fatal("remote turn received the hub-local workspace path")
+	}
+}
+
+// TestDagEngineCrossNodeProbeFailureRefusesDegrade covers the inconclusive
+// base-SHA probe: when the workspace-node probe cannot reach a verdict
+// (workspace path unreachable), a cross-node task must fail explicitly —
+// degrading could silently run against a tree that is not confirmed
+// non-git.
+func TestDagEngineCrossNodeProbeFailureRefusesDegrade(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter-pf", "remote-mock", "plan")
+
+	// A thread whose workspace path does not exist: `git rev-parse HEAD`
+	// cannot even start on the workspace node → probe is inconclusive.
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: "th-bad", ChannelID: "ch-1", Title: "bad",
+		WorkspacePath: missing, WorkspaceType: "empty", Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	task := dagTask("t1", "remoter-pf", "remoter-pf", "read", "探测失败")
+	task.NodeHint = "node-b"
+	seedDagGraph(t, st, "th-bad", "g-probe", "planner", task)
+	sched.launchTaskGraph(ctx, "th-bad", "g-probe")
+	waitDagTerminal(t, st, "g-probe")
+
+	got := graphTasks(t, st, "g-probe")["t1"]
+	if got.Status != "failed" || !strings.Contains(got.Error, "probe inconclusive") {
+		t.Fatalf("probe-failure task = %s err=%s, want explicit failure", got.Status, got.Error)
+	}
+}
+
+// TestDagUnknownRetryRefusedAndConfirmRecovers is the command-level
+// regression for DAG-sourced outcome_unknown: the remote agent exists
+// only on the (now dead) worker node, so !retry must refuse to replay
+// the task as a serial turn on the parent node — no silent fallback to
+// the channel default agent. !confirm lifts the guard and a fresh
+// dispatch recovers.
+func TestDagUnknownRetryRefusedAndConfirmRecovers(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{})
+	var once sync.Once
+	gate := make(chan struct{})
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(func(tctx context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		once.Do(func() { close(started) })
+		select {
+		case <-gate:
+			return "done\n```action\n{\"action\":\"report\"}\n```", nil
+		case <-tctx.Done():
+			return "", tctx.Err()
+		}
+	})
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	fm, _ := sched.getMessenger().(*fakeMessenger)
+	if fm == nil {
+		t.Fatal("expected fakeMessenger")
+	}
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter-unk", "remote-mock", "plan")
+
+	task := dagTask("t1", "remoter-unk", "remoter-unk", "read", "断线未知")
+	task.NodeHint = "node-b"
+	seedDagGraph(t, st, "th-1", "g-unk", "planner", task)
+	sched.launchTaskGraph(ctx, "th-1", "g-unk")
+
+	<-started
+	time.Sleep(100 * time.Millisecond)
+	workers[0].cancel()
+	select {
+	case <-workers[0].done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		th, _ := st.GetThread(ctx, "th-1")
+		if th.Status == "outcome_unknown" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("thread never froze, status=%s", th.Status)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// !retry must refuse: the run belongs to graph work whose agent,
+	// goal and workspace cannot be reconstructed as a serial turn.
+	err := sched.RetryUnknownThread(ctx, "th-1")
+	if !errors.Is(err, errDagRetryUnsupported) {
+		t.Fatalf("retry = %v, want errDagRetryUnsupported", err)
+	}
+	if th, _ := st.GetThread(ctx, "th-1"); th.Status != "outcome_unknown" {
+		t.Fatalf("refused retry unlocked thread: %s", th.Status)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "!retry", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !fm.hasSystem("任务图子任务") {
+		t.Fatal("expected !retry refusal explaining the DAG origin")
+	}
+	if th, _ := st.GetThread(ctx, "th-1"); th.Status != "outcome_unknown" {
+		t.Fatalf("command retry unlocked thread: %s", th.Status)
+	}
+	// No auto-replay: the frozen task and run stay untouched.
+	unk := graphTasks(t, st, "g-unk")["t1"]
+	if unk.Status != "outcome_unknown" {
+		t.Fatalf("frozen task moved to %s", unk.Status)
+	}
+	runs, _ := st.ListRuns(ctx, "th-1", 10)
+	for _, r := range runs {
+		if r.Status != "outcome_unknown" {
+			t.Fatalf("unknown run auto-resolved to %s", r.Status)
+		}
+	}
+
+	// !confirm marks the unknown run handled and lifts the guard.
+	if err := sched.HandleHumanMessage(ctx, "th-1", "!confirm", ""); err != nil {
+		t.Fatal(err)
+	}
+	if th, _ := st.GetThread(ctx, "th-1"); th.Status != "open" {
+		t.Fatalf("expected open after !confirm, got %s", th.Status)
+	}
+	for _, r := range runs {
+		rr, _ := st.GetRun(ctx, r.ID)
+		if rr.Status != "confirmed_done" {
+			t.Fatalf("run %s = %s after confirm", r.ID, rr.Status)
+		}
+	}
+	// The frozen graph task is NOT resurrected — recovery means a fresh
+	// dispatch, not replaying the uncertain task.
+	if got := graphTasks(t, st, "g-unk")["t1"]; got.Status != "outcome_unknown" {
+		t.Fatalf("confirm resurrected frozen task to %s", got.Status)
+	}
+
+	// Reconnect a worker under the same node id and re-dispatch: the
+	// remote-only agent runs again on its own node.
+	localRT2 := newRecRuntime(reportHandler)
+	remoteRT2 := runtime.NewMockRuntime(func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return "recovered\n```action\n{\"action\":\"report\"}\n```", nil
+	})
+	startDagNodeWorkers(t, sched, wsMgr, localRT2,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-b", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT2}},
+	)
+	task2 := dagTask("t2", "remoter-unk", "remoter-unk", "read", "恢复后重派")
+	task2.NodeHint = "auto"
+	seedDagGraph(t, st, "th-1", "g-unk2", "planner", task2)
+	sched.launchTaskGraph(ctx, "th-1", "g-unk2")
+	g2 := waitDagTerminal(t, st, "g-unk2")
+	if g2.Status != "done" {
+		tasks := graphTasks(t, st, "g-unk2")
+		t.Fatalf("redispatch graph = %q t2=%s(%s)", g2.Status, tasks["t2"].Status, tasks["t2"].Error)
+	}
+	if got := graphTasks(t, st, "g-unk2")["t2"]; got.AssignedNode != "node-b" || got.Status != "succeeded" {
+		t.Fatalf("redispatched task = %+v", got)
+	}
+}
+
+// TestDagUnknownRetryRefusedWithoutRunRow covers node loss that froze a
+// DAG task BEFORE its run row existed: the thread is guarded with no
+// outcome_unknown run to peek, so !retry must still recognize the DAG
+// origin and refuse, while !confirm remains the recovery path.
+func TestDagUnknownRetryRefusedWithoutRunRow(t *testing.T) {
+	ctx := context.Background()
+	handler := func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return okActionReply, nil
+	}
+	st, sched, fm, _, _ := setupHardeningTest(t, handler)
+
+	// Simulate the post-loss state: task claimed by a vanished node,
+	// frozen outcome_unknown before executeTask could CreateRun.
+	seedDagGraph(t, st, "th-1", "g-norun", "planner",
+		dagTask("t1", "planner", "规划者", "read", "未建run即失联"),
+	)
+	if err := st.MarkDagTaskReady(ctx, "g-norun", "t1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ClaimDagTaskNode(ctx, "g-norun", "t1", "node-b", "explicit:node-b", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetDagTaskNodeOutcome(ctx, "g-norun", "t1", "outcome_unknown", "node lost"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateThreadStatus(ctx, "th-1", "outcome_unknown"); err != nil {
+		t.Fatal(err)
+	}
+
+	// No unknown run exists — the old code returned ErrNoUnknownOutcome
+	// and the command claimed "无需重试", which is wrong guidance for a
+	// frozen DAG task.
+	err := sched.RetryUnknownThread(ctx, "th-1")
+	if !errors.Is(err, errDagRetryUnsupported) {
+		t.Fatalf("retry = %v, want errDagRetryUnsupported", err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "!retry", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !fm.hasSystem("任务图子任务") {
+		t.Fatal("expected !retry refusal for run-less DAG freeze")
+	}
+	if th, _ := st.GetThread(ctx, "th-1"); th.Status != "outcome_unknown" {
+		t.Fatalf("thread unlocked by refused retry: %s", th.Status)
+	}
+	if got := runCount(t, st, "th-1"); got != 0 {
+		t.Fatalf("retry created %d runs for a run-less DAG freeze", got)
+	}
+
+	// !confirm still resolves the guard (no run rows to flip).
+	if err := sched.HandleHumanMessage(ctx, "th-1", "!confirm", ""); err != nil {
+		t.Fatal(err)
+	}
+	if th, _ := st.GetThread(ctx, "th-1"); th.Status != "open" {
+		t.Fatalf("expected open after !confirm, got %s", th.Status)
+	}
+	if got := graphTasks(t, st, "g-norun")["t1"]; got.Status != "outcome_unknown" {
+		t.Fatalf("confirm changed frozen task to %s", got.Status)
 	}
 }

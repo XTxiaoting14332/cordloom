@@ -396,6 +396,34 @@ func (s *Store) MarkDagRunOutcomeUnknown(ctx context.Context, runID, errMsg stri
 	return err
 }
 
+// CountOutcomeUnknownDagTasks counts tasks frozen as outcome_unknown on
+// a thread. Node loss can freeze a task before its run row exists, so
+// the thread may be guarded with NO unknown run to retry — callers use
+// this to offer the verify-then-confirm path instead of a serial retry.
+func (s *Store) CountOutcomeUnknownDagTasks(ctx context.Context, threadID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM dag_tasks
+		WHERE thread_id = ? AND status = 'outcome_unknown'
+	`, threadID).Scan(&n)
+	return n, err
+}
+
+// ThreadHasUnknownDagRuns reports whether any 'outcome_unknown' run on
+// the thread is referenced by an outcome_unknown DAG task. Such runs are
+// graph work that cannot be replayed as a serial turn, and resolving
+// them in bulk would mislabel side effects a human has not verified.
+func (s *Store) ThreadHasUnknownDagRuns(ctx context.Context, threadID string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM runs r
+		JOIN dag_tasks d ON d.run_id = r.id
+		WHERE r.thread_id = ? AND r.status = 'outcome_unknown'
+		  AND d.status = 'outcome_unknown'
+	`, threadID).Scan(&n)
+	return n > 0, err
+}
+
 // ListDagTasksForNode returns non-terminal tasks claimed by nodeID —
 // assigned or running — across all graphs. Used by node-loss handling.
 func (s *Store) ListDagTasksForNode(ctx context.Context, nodeID string) ([]DagTask, error) {

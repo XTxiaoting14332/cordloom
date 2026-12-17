@@ -525,12 +525,29 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask, taskNode string) (*work
 		ExpectedHeads: expectedHeads,
 	})
 	if err != nil {
-		// On a git-backed graph the pinned base SHA is the contract: a
-		// cross-node task that cannot get an isolated worktree at that
-		// commit must fail, never degrade to a shared directory whose
-		// tree may not contain the base (or the dependency artifacts).
-		if crossNode && e.ensureBaseSHA() != "" {
-			return nil, "", fmt.Errorf("cross-node task worktree on git-backed graph: %w", err)
+		if crossNode {
+			switch e.baseSHAState() {
+			case baseProbeGit:
+				// On a git-backed graph the pinned base SHA is the
+				// contract: a cross-node task that cannot get an
+				// isolated worktree at that commit must fail, never
+				// degrade to a shared directory whose tree may not
+				// contain the base.
+				return nil, "", fmt.Errorf("cross-node task worktree on git-backed graph: %w", err)
+			case baseProbeUnknown:
+				// The probe could not reach a verdict — we cannot prove
+				// the workspace is non-git, so degrading to a shared
+				// dir risks an inconsistent tree. Fail explicitly.
+				return nil, "", fmt.Errorf("cross-node task worktree: base SHA probe inconclusive, refusing degrade: %w", err)
+			}
+			// Confirmed non-git: degrade is allowed, but the override
+			// MUST carry the node-local workspace path — returning an
+			// empty sharedWS would make executeTask fall back to the
+			// hub-local th.WorkspacePath on a foreign node.
+			if sharedWS == "" {
+				return nil, "", fmt.Errorf("cross-node task on %s has no node-local workspace path", taskNode)
+			}
+			return nil, sharedWS, err
 		}
 		return nil, "", err
 	}
@@ -562,11 +579,40 @@ func (e *dagEngine) taskHasWriteDeps(t store.DagTask) bool {
 
 // canDegradeToShared reports whether a task may run in its node's shared
 // workspace when worktree isolation is unavailable. Same-node tasks keep
-// the P2-1 degrade; cross-node tasks may only degrade on non-git graphs —
-// on a git-backed graph the pinned base SHA is the consistency contract
-// and a foreign shared directory cannot prove it holds that commit.
+// the P2-1 degrade; cross-node tasks may only degrade on CONFIRMED
+// non-git workspaces — on a git-backed graph the pinned base SHA is the
+// consistency contract and a foreign shared directory cannot prove it
+// holds that commit, and an inconclusive probe must fail rather than
+// risk an inconsistent tree.
 func (e *dagEngine) canDegradeToShared(taskNode string) bool {
-	return taskNode == e.nodeID || e.ensureBaseSHA() == ""
+	if taskNode == e.nodeID {
+		return true
+	}
+	return e.baseSHAState() == baseProbeNonGit
+}
+
+// Base-probe verdicts: a confirmed non-git workspace is the ONLY state
+// that permits cross-node shared-dir degrade. baseProbeGit means the
+// pinned BaseSHA is authoritative; baseProbeUnknown means the probe
+// failed transiently (node unreachable, transport error) and callers
+// must not treat "" as confirmed non-git.
+const (
+	baseProbeUnknown = iota
+	baseProbeNonGit
+	baseProbeGit
+)
+
+// baseSHAState reports whether the workspace is git-backed, confirmed
+// non-git, or unknown — atomically with the probe itself.
+func (e *dagEngine) baseSHAState() int {
+	sha, definitive := e.resolveBaseSHA()
+	if sha != "" {
+		return baseProbeGit
+	}
+	if definitive {
+		return baseProbeNonGit
+	}
+	return baseProbeUnknown
 }
 
 // nodeWorkspace returns the thread's workspace path ON the given foreign
@@ -599,33 +645,42 @@ func (e *dagEngine) nodeWorkspace(ctx context.Context, taskNode string, ch store
 // ensureBaseSHA resolves the graph's single fixed base commit — the
 // parent workspace's committed HEAD — once, persists it on the graph
 // row, and returns it for every task worktree request. An empty result
-// means the workspace is not git-backed (or the node is unreachable);
-// tasks then degrade to the shared workspace as before. Resolution is
-// retried by later tasks after transient failures.
+// means the workspace is not git-backed; tasks then degrade to the
+// shared workspace as before. Resolution is retried by later tasks
+// after transient failures.
 func (e *dagEngine) ensureBaseSHA() string {
+	sha, _ := e.resolveBaseSHA()
+	return sha
+}
+
+// resolveBaseSHA probes the parent workspace's HEAD under baseMu and
+// reports (sha, definitive): definitive=false means the probe could not
+// reach a verdict (transient node/transport failure) and a later task
+// may retry — callers must NOT treat "" as confirmed non-git.
+func (e *dagEngine) resolveBaseSHA() (string, bool) {
 	e.baseMu.Lock()
 	defer e.baseMu.Unlock()
 	if e.baseDone {
-		return e.baseSHA
+		return e.baseSHA, true
 	}
 	if g, err := e.sched.store.GetTaskGraph(context.Background(), e.graphID); err == nil &&
 		strings.TrimSpace(g.BaseSHA) != "" {
 		e.baseSHA = strings.TrimSpace(g.BaseSHA)
 		e.baseDone = true
-		return e.baseSHA
+		return e.baseSHA, true
 	}
 	th, err := e.sched.store.GetThread(context.Background(), e.threadID)
 	if err != nil || strings.TrimSpace(th.WorkspacePath) == "" {
 		e.baseDone = true
-		return ""
+		return "", true
 	}
 	exec, err := e.sched.nodeExecutorFor(e.nodeID)
 	if err != nil {
-		return "" // transient: let a later task retry
+		return "", false // transient: let a later task retry
 	}
 	res, err := exec.RunCommand(context.Background(), th.WorkspacePath, "git rev-parse HEAD", 30)
 	if err != nil {
-		return "" // transport failure: retry on the next task
+		return "", false // transport failure: retry on the next task
 	}
 	sha := ""
 	if res.ExitCode == 0 {
@@ -633,7 +688,7 @@ func (e *dagEngine) ensureBaseSHA() string {
 	}
 	e.baseDone = true // definitive answer: sha or confirmed non-git
 	if sha == "" {
-		return ""
+		return "", true
 	}
 	if err := e.sched.store.SetTaskGraphBaseSHA(context.Background(), e.graphID, sha); err != nil {
 		e.sched.logger.Warn("dag graph base persist failed",
@@ -641,7 +696,7 @@ func (e *dagEngine) ensureBaseSHA() string {
 			"err", logging.Redact(err.Error()))
 	}
 	e.baseSHA = sha
-	return sha
+	return sha, true
 }
 
 // dependencyMergeRefs walks the task's transitive dependency closure and
