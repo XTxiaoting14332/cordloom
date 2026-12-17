@@ -481,6 +481,34 @@ func (wc *workerConn) requestApproval(ctx context.Context, runID, threadID, acti
 	}
 }
 
+// registerExec records the cancel func for a running workspace.exec and
+// reports whether a cancel envelope for this execID arrived before
+// registration (tombstoned) — in that case the caller must cancel the
+// fresh execCtx immediately.
+func (wc *workerConn) registerExec(execID string, cancel context.CancelFunc) bool {
+	wc.execMu.Lock()
+	defer wc.execMu.Unlock()
+	wc.execs[execID] = cancel
+	_, dead := wc.execDead[execID]
+	delete(wc.execDead, execID)
+	return dead
+}
+
+// cancelExec cancels a running exec, or tombstones the cancel so a
+// not-yet-registered exec dies on arrival. Tombstones are capped so
+// stray cancels for long-finished execs cannot grow the map unboundedly.
+func (wc *workerConn) cancelExec(execID string) {
+	wc.execMu.Lock()
+	cancel := wc.execs[execID]
+	if cancel == nil && len(wc.execDead) < 1024 {
+		wc.execDead[execID] = struct{}{}
+	}
+	wc.execMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (wc *workerConn) handleReq(env Envelope) {
 	w := wc.w
 	ctx := wc.ctx
@@ -619,22 +647,17 @@ func (wc *workerConn) handleReq(env Envelope) {
 		if req.ExecID != "" {
 			var execCancel context.CancelFunc
 			execCtx, execCancel = context.WithCancel(ctx)
-			wc.execMu.Lock()
-			wc.execs[req.ExecID] = execCancel
 			// A cancel envelope can overtake this exec on the wire; honour
 			// tombstoned cancels so the command still dies immediately.
-			_, dead := wc.execDead[req.ExecID]
-			delete(wc.execDead, req.ExecID)
-			wc.execMu.Unlock()
+			if wc.registerExec(req.ExecID, execCancel) {
+				execCancel()
+			}
 			defer func() {
 				wc.execMu.Lock()
 				delete(wc.execs, req.ExecID)
 				wc.execMu.Unlock()
 				execCancel()
 			}()
-			if dead {
-				execCancel()
-			}
 		}
 		res, err := workspace.RunCommand(execCtx, req.WSPath, req.Command, req.TimeoutSec)
 		if err != nil {
@@ -654,18 +677,7 @@ func (wc *workerConn) handleReq(env Envelope) {
 			replyErr(err)
 			return
 		}
-		wc.execMu.Lock()
-		cancel := wc.execs[req.ExecID]
-		if cancel == nil && len(wc.execDead) < 1024 {
-			// Exec not registered yet (envelope reorder) — tombstone it so
-			// the exec handler cancels on arrival. Capped: stray cancels
-			// for finished execs would otherwise accumulate.
-			wc.execDead[req.ExecID] = struct{}{}
-		}
-		wc.execMu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
+		wc.cancelExec(req.ExecID)
 		replyOK(nil)
 
 	case methodRuntimeEnsureSession:

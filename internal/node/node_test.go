@@ -214,16 +214,26 @@ func TestHubWorkerEndToEnd(t *testing.T) {
 	}
 
 	// 3d. Hub-side cancel must propagate: the worker kills the remote process
-	// group, so a cancelled command never reaches its post-sleep marker.
-	marker := filepath.Join(repoDir, "cancel-marker.txt")
-	_ = os.Remove(marker)
+	// group, so a cancelled command never reaches its post-gate marker.
+	// The command announces its start, then blocks on a release gate file
+	// before touching the marker — a surviving process proceeds as soon as
+	// the gate opens, so the marker's absence proves the kill landed.
+	started := filepath.Join(repoDir, "exec-started.txt")
+	release := filepath.Join(repoDir, "exec-release.txt")
+	marker := filepath.Join(repoDir, "exec-marker.txt")
+	for _, f := range []string{started, release, marker} {
+		_ = os.Remove(f)
+	}
 	cancelCtx, cancelFn := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() {
-		_, err := exec.RunCommand(cancelCtx, repoDir, "sleep 2 && touch cancel-marker.txt", 30)
+		_, err := exec.RunCommand(cancelCtx, repoDir,
+			"touch exec-started.txt && while [ ! -f exec-release.txt ]; do sleep 0.05; done && touch exec-marker.txt", 60)
 		done <- err
 	}()
-	time.Sleep(300 * time.Millisecond)
+	// Wait until the remote command has actually started — deterministic,
+	// no fixed sleep guessing at registration timing.
+	waitForFile(t, started, 5*time.Second)
 	cancelFn()
 	select {
 	case err := <-done:
@@ -233,11 +243,27 @@ func TestHubWorkerEndToEnd(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("RunCommand did not return after cancel")
 	}
-	// Wait past the sleep duration; if the worker-side process survived the
-	// cancel it would create the marker file.
-	time.Sleep(2200 * time.Millisecond)
+	// Open the gate: a process that survived the cancel observes it within
+	// ~100ms and creates the marker.
+	if err := os.WriteFile(release, []byte("go"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("remote command survived hub-side cancel (marker file created)")
+	}
+
+	// A context cancelled before the call must not dispatch the command at
+	// all — no exec envelope, no remote side effects.
+	preCancelled, preCancel := context.WithCancel(ctx)
+	preCancel()
+	neverRan := filepath.Join(repoDir, "pre-cancelled-marker.txt")
+	_ = os.Remove(neverRan)
+	if _, err := exec.RunCommand(preCancelled, repoDir, "touch pre-cancelled-marker.txt", 30); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for pre-cancelled RunCommand, got %v", err)
+	}
+	if _, err := os.Stat(neverRan); err == nil {
+		t.Fatal("pre-cancelled RunCommand still executed remotely")
 	}
 
 	// 4. Remote runtime session + turn with streamed events + bidirectional approval!
@@ -334,5 +360,65 @@ func TestResolveMaxWarmProcs(t *testing.T) {
 		if got := resolveMaxWarmProcs(tc.in); got != tc.want {
 			t.Fatalf("%s: got %d, want %d", tc.name, got, tc.want)
 		}
+	}
+}
+
+func waitForFile(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", path)
+}
+
+func TestWorkerExecCancelTombstone(t *testing.T) {
+	wc := &workerConn{
+		execs:    make(map[string]context.CancelFunc),
+		execDead: make(map[string]struct{}),
+	}
+
+	// Cancel arriving before the exec registers is tombstoned; the later
+	// registration reports the pending cancel so the exec dies at once.
+	wc.cancelExec("exec-early")
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	if !wc.registerExec("exec-early", cancel1) {
+		t.Fatal("expected tombstoned cancel to be reported on registration")
+	}
+	if _, ok := wc.execDead["exec-early"]; ok {
+		t.Fatal("tombstone was not consumed by registration")
+	}
+	cancel1() // what the exec handler does when registerExec reports dead
+	if ctx1.Err() == nil {
+		t.Fatal("exec ctx not cancelled after tombstoned cancel")
+	}
+
+	// Cancel after registration cancels the live exec directly.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	if wc.registerExec("exec-live", cancel2) {
+		t.Fatal("unexpected tombstone report for clean registration")
+	}
+	wc.cancelExec("exec-live")
+	if ctx2.Err() == nil {
+		t.Fatal("registered exec was not cancelled")
+	}
+
+	// Stray cancels for never-registered execs tombstone, but the map is
+	// capped so finished execs cannot accumulate entries forever.
+	wc.cancelExec("exec-stray")
+	if _, ok := wc.execDead["exec-stray"]; !ok {
+		t.Fatal("expected tombstone for unregistered exec")
+	}
+	for i := 0; i < 1024; i++ {
+		wc.execDead[fmt.Sprintf("fill-%d", i)] = struct{}{}
+	}
+	wc.cancelExec("exec-overflow")
+	if _, ok := wc.execDead["exec-overflow"]; ok {
+		t.Fatal("tombstone map grew past its cap")
 	}
 }

@@ -703,15 +703,30 @@ func (rn *RemoteNode) RunCommand(ctx context.Context, wsPath, command string, ti
 	// worker, which kills the remote process group instead of letting the
 	// command run to its own timeout while still writing the workspace.
 	execID := fmt.Sprintf("wexec-%s-%d", rn.connID, rn.mgr.reqSeq.Add(1))
-	stopWatch := context.AfterFunc(ctx, func() {
-		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = rn.call(cctx, methodWorkspaceExecCancel, execCancelReq{ExecID: execID}, nil)
-	})
-	defer stopWatch()
 
 	var out execResp
 	err := rn.call(ctx, methodWorkspaceExec, execReq{WSPath: wsPath, Command: command, TimeoutSec: timeoutSec, ExecID: execID}, &out)
+	if err != nil && ctx.Err() != nil {
+		// ctx fired while the exec request was in flight, so it may
+		// already have been delivered and the remote process may still be
+		// running. Relay the cancel synchronously on an independent
+		// bounded context: a context.AfterFunc racing stopWatch could be
+		// suppressed the moment call returns, silently leaving the
+		// command alive. The worker's execDead tombstone covers a cancel
+		// that overtakes the exec envelope, and a finished exec simply
+		// ignores the stray cancel.
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cerr := rn.call(cctx, methodWorkspaceExecCancel, execCancelReq{ExecID: execID}, nil)
+		cancel()
+		if cerr != nil {
+			rn.mgr.logger.Warn("remote exec cancel failed",
+				"component", "node",
+				"node_id", rn.info.ID,
+				"exec_id", execID,
+				"err", cerr,
+			)
+		}
+	}
 	return workspace.CommandResult{
 		ExitCode:   out.ExitCode,
 		TimedOut:   out.TimedOut,
