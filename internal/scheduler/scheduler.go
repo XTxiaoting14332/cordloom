@@ -1042,6 +1042,24 @@ type turnOutcome struct {
 	handoffNote   string
 }
 
+// abortTurnOnHistoryError handles a real failure reading prompt history.
+// The turn must not run on partial context: last_seen_msg_id would otherwise
+// advance past undelivered messages (including human instructions) and the
+// agent would answer without them. Aborting leaves the cursor untouched so
+// the next trigger redelivers everything; stop:true prevents any automatic
+// retry loop — recovery happens on the next human/handoff trigger.
+func (s *Scheduler) abortTurnOnHistoryError(ctx context.Context, th store.Thread, what string, err error) {
+	s.logger.Warn("history read failed; aborting turn",
+		"component", "scheduler",
+		"thread_id", th.ID,
+		"what", what,
+		"err", logging.Redact(err.Error()),
+	)
+	if m := s.getMessenger(); m != nil {
+		_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("读取%s失败：%v，已中止本回合以避免上下文缺失；请稍后重试。", what, err))
+	}
+}
+
 func (s *Scheduler) executeSingleTurn(
 	ctx context.Context,
 	tc *threadCtrl,
@@ -1150,7 +1168,24 @@ func (s *Scheduler) executeSingleTurn(
 	// are versioned dynamic layers injected per turn below, so their updates
 	// never force a session rebuild.
 	sysPrompt := prompt.AssembleSystemPrompt(agent, routableAgents, ch.ChannelPrompt)
-	pHash := prompt.ComputePromptHash(sysPrompt)
+	// The session fingerprint binds the stable prompt to the execution
+	// environment: runtime implementation, execution node, workspace, and
+	// the agent config proc-based runtimes bake into session identity
+	// (mode/model/effort — the same tuple claudeProcKey uses). Switching any
+	// of them must rebuild: a session id minted for one runtime or node must
+	// never be handed to another. Credentials and dynamic fields are
+	// excluded; pre-existing rows carry the old prompt-only hash and rebuild
+	// once on upgrade.
+	fingerprint := strings.Join([]string{
+		sysPrompt,
+		agent.Runtime,
+		nodeID,
+		th.WorkspacePath,
+		agent.Mode,
+		agent.Model,
+		agent.Effort,
+	}, "\x00")
+	pHash := prompt.ComputePromptHash(fingerprint)
 
 	sess, sessErr := s.store.GetSession(ctx, agent.ID, th.ID)
 	needRebuild := false
@@ -1275,13 +1310,24 @@ func (s *Scheduler) executeSingleTurn(
 	}
 
 	if needRebuild {
-		recent, _ := s.store.ListRecentSpeechSince(ctx, th.ID, th.ResetSeq, 20)
+		recent, rErr := s.store.ListRecentSpeechSince(ctx, th.ID, th.ResetSeq, 20)
+		if rErr != nil {
+			s.abortTurnOnHistoryError(ctx, th, "recent history", rErr)
+			return turnOutcome{stop: true}
+		}
 		histMsgs := recent
 		// Human instructions are the authority channel: supplement any that
 		// fall outside the recent-N window so last_seen_msg_id never advances
 		// past an undelivered human message. The window holds the top-N ids,
-		// so supplemented humans are strictly older and prepend cleanly.
-		if humans, hErr := s.store.ListMessagesSince(ctx, th.ID, th.ResetSeq, "human"); hErr == nil && len(humans) > 0 {
+		// so supplemented humans are strictly older and prepend cleanly. A
+		// read failure here must abort the turn — proceeding would mark
+		// those instructions as read without delivering them.
+		humans, hErr := s.store.ListMessagesSince(ctx, th.ID, th.ResetSeq, "human")
+		if hErr != nil {
+			s.abortTurnOnHistoryError(ctx, th, "human message supplement", hErr)
+			return turnOutcome{stop: true}
+		}
+		if len(humans) > 0 {
 			inWindow := make(map[int64]struct{}, len(recent))
 			for _, m := range recent {
 				inWindow[m.ID] = struct{}{}
@@ -1326,7 +1372,11 @@ func (s *Scheduler) executeSingleTurn(
 		if th.ResetSeq > afterID {
 			afterID = th.ResetSeq
 		}
-		unseen, _ := s.store.ListMessagesSince(ctx, th.ID, afterID, "")
+		unseen, uErr := s.store.ListMessagesSince(ctx, th.ID, afterID, "")
+		if uErr != nil {
+			s.abortTurnOnHistoryError(ctx, th, "incremental history", uErr)
+			return turnOutcome{stop: true}
+		}
 		maxSeenID = afterID
 		var promptMessages []store.Message
 		var maxID int64

@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -79,8 +80,15 @@ func (r *recRuntime) snapshot() (ensured, resumed, resumeErr int, turns []recTur
 
 func setupContextLayerTest(t *testing.T, rt runtime.Runtime) (*store.Store, *Scheduler, *workspace.Manager) {
 	t.Helper()
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": rt})
+	return st, sched, wsMgr
+}
+
+func setupContextLayerTestRuntimes(t *testing.T, rts map[string]runtime.Runtime) (*store.Store, *Scheduler, *workspace.Manager, string) {
+	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(filepath.Join(t.TempDir(), "db", "test.db"))
+	dbPath := filepath.Join(t.TempDir(), "db", "test.db")
+	st, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +122,7 @@ func setupContextLayerTest(t *testing.T, rt runtime.Runtime) (*store.Store, *Sch
 	}
 	fm := &fakeMessenger{}
 	coord := approval.NewCoordinator(st, nil)
-	sched := New(st, map[string]runtime.Runtime{"mock": rt}, coord, fm, t.TempDir())
+	sched := New(st, rts, coord, fm, t.TempDir())
 	t.Cleanup(func() {
 		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -122,7 +130,7 @@ func setupContextLayerTest(t *testing.T, rt runtime.Runtime) (*store.Store, *Sch
 	})
 	wsMgr := workspace.NewManager(t.TempDir())
 	sched.SetWorkspaceManager(wsMgr)
-	return st, sched, wsMgr
+	return st, sched, wsMgr, dbPath
 }
 
 func TestMemoryDynamicInjectionNoRebuild(t *testing.T) {
@@ -755,5 +763,180 @@ func TestRebuildDeliversHumanBeyondWindow(t *testing.T) {
 	mu.Unlock()
 	if !strings.Contains(p, "永远不要修改 vendor/ 目录") {
 		t.Fatalf("human instruction beyond rebuild window was not delivered:\n%.600s", p)
+	}
+}
+
+func TestRuntimeSwitchForcesSessionRebuild(t *testing.T) {
+	ctx := context.Background()
+	rtA := newRecRuntime(reportHandler)
+	rtB := newRecRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{
+		"mock":  rtA,
+		"mock2": rtB,
+	})
+
+	if err := wsMgr.WriteChannelMemory("ch-1", "- 切换后规则"); err != nil {
+		t.Fatal(err)
+	}
+	send := func(text string) {
+		t.Helper()
+		if err := sched.HandleHumanMessage(ctx, "th-1", text, fmt.Sprintf("m-%d", time.Now().UnixNano())); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t, sched, "th-1")
+	}
+
+	// Turn 1 on runtime "mock" (rtA): fresh session.
+	send("@执行者 任务一")
+	ensA, resA, _, turnsA := rtA.snapshot()
+	if ensA != 1 || len(turnsA) != 1 {
+		t.Fatalf("expected rtA ensure+turn, got ensured=%d turns=%d", ensA, len(turnsA))
+	}
+
+	// Switch the agent's runtime: the session fingerprint must change, so
+	// the next turn rebuilds on rtB via EnsureSession — never ResumeSession
+	// with rtA's session id.
+	agent, err := st.GetAgent(ctx, "executor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent.Runtime = "mock2"
+	if err := st.UpdateAgent(ctx, agent); err != nil {
+		t.Fatal(err)
+	}
+
+	send("@执行者 任务二")
+	ensB, resB, _, turnsB := rtB.snapshot()
+	if ensB != 1 || resB != 0 || len(turnsB) != 1 {
+		t.Fatalf("runtime switch must EnsureSession on new runtime only, got ensured=%d resumed=%d turns=%d",
+			ensB, resB, len(turnsB))
+	}
+	// Dynamic layers re-inject fully into the fresh session.
+	if !strings.Contains(turnsB[0].prompt, "切换后规则") {
+		t.Fatal("memory injection missing after runtime-switch rebuild")
+	}
+	// rtA was never asked to resume anything.
+	_, resA2, _, _ := rtA.snapshot()
+	if resA != resA2 {
+		t.Fatal("rtA resume count changed unexpectedly")
+	}
+
+	// Same identity continues incrementally on rtB.
+	send("@执行者 任务三")
+	ensB2, resB2, _, turnsB2 := rtB.snapshot()
+	if ensB2 != 1 || resB2 != 1 || len(turnsB2) != 2 {
+		t.Fatalf("same runtime must resume incrementally, got ensured=%d resumed=%d turns=%d",
+			ensB2, resB2, len(turnsB2))
+	}
+	// Unchanged memory is not re-injected on the reliable continuation.
+	if strings.Contains(turnsB2[1].prompt, "频道长期记忆") {
+		t.Fatal("unchanged memory must not re-inject on resume")
+	}
+}
+
+// injectHistoryReadFault swaps the messages table for a view that fails
+// every SELECT while an INSTEAD OF trigger keeps INSERT working — a real
+// read failure that does not block the triggering human message.
+func injectHistoryReadFault(t *testing.T, db *sql.DB) {
+	t.Helper()
+	for _, q := range []string{
+		"ALTER TABLE messages RENAME TO messages_real",
+		"CREATE VIEW messages AS SELECT * FROM messages_real WHERE 1 = raise(ABORT, 'injected history read failure')",
+		"CREATE TRIGGER messages_ins INSTEAD OF INSERT ON messages BEGIN INSERT INTO messages_real(thread_id, author_type, author_id, kind, content, discord_msg_id, created_at) VALUES (NEW.thread_id, NEW.author_type, NEW.author_id, NEW.kind, NEW.content, NEW.discord_msg_id, NEW.created_at); END",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("inject fault %q: %v", q, err)
+		}
+	}
+}
+
+func clearHistoryReadFault(t *testing.T, db *sql.DB) {
+	t.Helper()
+	for _, q := range []string{
+		"DROP VIEW IF EXISTS messages",
+		"ALTER TABLE messages_real RENAME TO messages",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("clear fault %q: %v", q, err)
+		}
+	}
+}
+
+func TestHistoryReadFailureAbortsAndRedelivers(t *testing.T) {
+	ctx := context.Background()
+	rt := newRecRuntime(reportHandler)
+	st, sched, wsMgr, dbPath := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": rt})
+	_ = wsMgr
+
+	send := func(text string) {
+		t.Helper()
+		if err := sched.HandleHumanMessage(ctx, "th-1", text, fmt.Sprintf("m-%d", time.Now().UnixNano())); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t, sched, "th-1")
+	}
+
+	send("@执行者 任务一")
+	_, _, _, turns := rt.snapshot()
+	if len(turns) != 1 {
+		t.Fatalf("expected 1 turn, got %d", len(turns))
+	}
+	sessBefore, err := st.GetSession(ctx, "executor", "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	faultDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer faultDB.Close()
+	injectHistoryReadFault(t, faultDB)
+
+	// Incremental path: the trigger message inserts fine through the view's
+	// INSTEAD OF trigger, but the turn must abort on the history read
+	// failure — no RunTurn, cursor untouched.
+	send("@执行者 任务二")
+	_, _, _, turns = rt.snapshot()
+	if len(turns) != 1 {
+		t.Fatalf("turn ran on failed history read, turns=%d", len(turns))
+	}
+	sessAfter, err := st.GetSession(ctx, "executor", "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sessAfter.LastSeenMsgID != sessBefore.LastSeenMsgID {
+		t.Fatalf("cursor advanced on aborted turn: %d -> %d", sessBefore.LastSeenMsgID, sessAfter.LastSeenMsgID)
+	}
+
+	// Rebuild path: force prompt_changed while the fault is active; the
+	// recent-history read must abort before EnsureSession.
+	ch, err := st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.ChannelPrompt = "故障注入期间的频道规则"
+	if err := st.UpdateChannel(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+	ensBefore, _, _, _ := rt.snapshot()
+	send("@执行者 任务三")
+	ensAfter, _, _, turns := rt.snapshot()
+	if ensAfter != ensBefore {
+		t.Fatal("rebuild ran EnsureSession on failed history read")
+	}
+	if len(turns) != 1 {
+		t.Fatalf("turn ran on failed rebuild history, turns=%d", len(turns))
+	}
+
+	// Recovery: the previously undelivered human messages must arrive.
+	clearHistoryReadFault(t, faultDB)
+	send("@执行者 任务四")
+	_, _, _, turns = rt.snapshot()
+	last := turns[len(turns)-1].prompt
+	for _, want := range []string{"任务二", "任务三", "任务四"} {
+		if !strings.Contains(last, want) {
+			t.Fatalf("recovered turn missing undelivered message %q:\n%.800s", want, last)
+		}
 	}
 }
