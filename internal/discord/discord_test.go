@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"cordloom/internal/store"
@@ -330,5 +331,77 @@ func TestSendAgentSpeech_FormatsDiscordMarkdownAndPreservesRawAttachment(t *test
 	}
 	if strings.Contains(got[1].content, "#### 详情") {
 		t.Fatalf("expected summary formatted for discord (not raw ####), got:\n%s", got[1].content)
+	}
+}
+
+// TestSendAgentSpeech_UnpairedBacktickDoesNotHang reproduces the production
+// hang: agent speech containing an unpaired backtick used to spin forever in
+// formatInlineMarkdown, blocking the Discord send and pinning the run slot.
+func TestSendAgentSpeech_UnpairedBacktickDoesNotHang(t *testing.T) {
+	var mu sync.Mutex
+	var contents []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Content string `json:"content"`
+		}
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+			if err := r.ParseMultipartForm(4 << 20); err == nil {
+				_ = json.Unmarshal([]byte(r.FormValue("payload_json")), &payload)
+			}
+		} else {
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+		}
+		mu.Lock()
+		contents = append(contents, payload.Content)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"msg-1"}`))
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "db", "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	ctx := context.Background()
+	if err := st.CreateChannel(ctx, store.Channel{
+		ID:               "ch-1",
+		DiscordChannelID: "dc-1",
+		Name:             "proj",
+		WebhookURL:       srv.URL + "/webhooks/1/tok",
+	}); err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+
+	c := &Client{store: st, session: &discordgo.Session{}, httpClient: srv.Client()}
+	th := store.Thread{ID: "th-1", ChannelID: "ch-1", DiscordThreadID: "dth-1", WorkspacePath: "/repo"}
+	ag := store.Agent{ID: "ag-1", Name: "执行者"}
+
+	// The screenshot scenario: work finished, reply text carries a stray
+	// unpaired backtick (e.g. a truncated inline-code example).
+	text := "已完成修复，详见 `internal/discord/markdown.go:523` 处。\n\n注意：上面的 ` 只是示例说明，没有闭合。"
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.SendAgentSpeech(ctx, th, ag, text, "↳ 汇报完成")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("SendAgentSpeech failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SendAgentSpeech hung on unpaired backtick")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(contents) == 0 {
+		t.Fatal("expected at least one webhook call")
+	}
+	if !strings.Contains(contents[len(contents)-1], "只是示例说明") {
+		t.Fatalf("expected speech content delivered, got:\n%s", contents[len(contents)-1])
 	}
 }

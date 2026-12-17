@@ -522,6 +522,11 @@ func stripMarkdownForCodeTable(s string) string {
 
 func formatInlineMarkdown(line, workspacePath string, inTableCell bool) string {
 	var out strings.Builder
+	// noClose remembers backtick run lengths that already failed to find a
+	// matching closer; a later opener of the same length searches a strict
+	// subset of that range, so it cannot succeed either. This keeps
+	// pathological inputs (many unmatched runs) from rescanning the tail.
+	noClose := map[int]bool{}
 	i := 0
 	for i < len(line) {
 		if line[i] == '`' {
@@ -529,12 +534,25 @@ func formatInlineMarkdown(line, workspacePath string, inTableCell bool) string {
 			for i+run < len(line) && line[i+run] == '`' {
 				run++
 			}
-			closeIdx := findClosingBackticks(line, i+run, run)
+			closeIdx := -1
+			if !noClose[run] {
+				if idx := findClosingBackticks(line, i+run, run); idx >= 0 {
+					closeIdx = idx
+				} else {
+					noClose[run] = true
+				}
+			}
 			if closeIdx >= 0 {
 				out.WriteString(line[i : closeIdx+run])
 				i = closeIdx + run
 				continue
 			}
+			// Unpaired backtick run: keep it as literal text. Falling through
+			// to the next-backtick scan would spin forever because
+			// IndexByte finds the backtick at offset 0 and never advances.
+			out.WriteString(line[i : i+run])
+			i += run
+			continue
 		}
 
 		// Scan until next backtick

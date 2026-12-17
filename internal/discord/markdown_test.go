@@ -3,6 +3,7 @@ package discord
 import (
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -137,6 +138,65 @@ func TestFormatDiscordMarkdown_UnsupportedConstructsAndCodeProtection(t *testing
 	}
 	if strings.Contains(got, "~~~") {
 		t.Fatalf("expected ~~~ fence normalized to ``` in:\n%s", got)
+	}
+}
+
+// formatWithTimeout guards against the historical infinite loop in
+// formatInlineMarkdown: an unpaired backtick used to leave the cursor
+// unmoved forever, hanging the Discord send path and pinning the run slot.
+func formatWithTimeout(t *testing.T, input string) string {
+	t.Helper()
+	type result struct{ out string }
+	ch := make(chan result, 1)
+	go func() { ch <- result{FormatDiscordMarkdown(input)} }()
+	select {
+	case r := <-ch:
+		return r.out
+	case <-time.After(2 * time.Second):
+		t.Fatalf("FormatDiscordMarkdown did not return within 2s for input %q", input)
+		return ""
+	}
+}
+
+func TestFormatDiscordMarkdown_UnpairedBackticks(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string // substring that must survive verbatim
+	}{
+		{"single unclosed mid-text", "使用 `未闭合 的行内代码继续", "`未闭合"},
+		{"isolated backtick at line end", "结尾有孤立反引号`", "反引号`"},
+		{"unclosed at reply start", "`开头未闭合，后面是正文", "`开头未闭合"},
+		{"double backtick unclosed", "双反引号 ``未闭合 示例", "``未闭合"},
+		{"mixed run lengths", "a `x` b ``y`` c ```z d", "`x`"},
+		{"longer opener shorter closer", "``不匹配` 组合", "``不匹配`"},
+		{"many unclosed runs", "`a`b`c`d`e`f`g", "`a`b`c`d`e`f`g"},
+		{"agent reply scenario", "已完成修复，逻辑见 `internal/discord/markdown.go:523`。\n\n注意：上面的 ` 只是示例说明。", "只是示例说明"},
+		{"chinese text with stray tick", "中文正文带一个 ` 反引号", "` 反引号"},
+		{"backtick inside link label", "[链接 `未闭合](https://example.com)", "[链接"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatWithTimeout(t, tc.input)
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("expected %q preserved in output, got:\n%s", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestFormatDiscordMarkdown_PairedBackticksStillWork(t *testing.T) {
+	got := formatWithTimeout(t, "行内 `code` 与 ``double`` 保持不变")
+	if !strings.Contains(got, "`code`") || !strings.Contains(got, "``double``") {
+		t.Fatalf("paired inline code not preserved:\n%s", got)
+	}
+}
+
+func TestFormatDiscordMarkdown_UnpairedBacktickInTable(t *testing.T) {
+	input := "| A | B |\n|---|---|\n| `未闭合 | 值2 |\n| c | d |"
+	got := formatWithTimeout(t, input)
+	if got == "" {
+		t.Fatal("expected non-empty table output")
 	}
 }
 
