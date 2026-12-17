@@ -142,6 +142,15 @@ type Session struct {
 	RuntimeSessionID string `json:"runtime_session_id"`
 	PromptHash       string `json:"prompt_hash"`
 	LastSeenMsgID    int64  `json:"last_seen_msg_id"`
+	// MemHash is the version hash of the channel long-term memory last
+	// injected into this runtime session; a mismatch triggers a dynamic
+	// re-injection instead of a session rebuild.
+	MemHash string `json:"mem_hash"`
+	// BatchStable/BatchProg are version hashes of the active batch's stable
+	// fields (goal/scope/acceptance) and progress last injected into this
+	// runtime session.
+	BatchStable string `json:"batch_stable"`
+	BatchProg   string `json:"batch_prog"`
 }
 
 // RunMetrics holds per-stage wall-clock timings for a run, in milliseconds.
@@ -195,6 +204,18 @@ type RunMetrics struct {
 	MCPReuseHits    int   `json:"mcp_reuse_hits,omitempty"`
 	MCPFailures     int   `json:"mcp_failures,omitempty"`
 	MCPInitMs       int64 `json:"mcp_init_ms,omitempty"`
+	// Context* fields describe the prompt context delivered for this run:
+	// ContextChars is the rune count of the turn prompt actually sent to
+	// the runtime (identity prefix + dynamic injections + history); on
+	// rebuild turns it also includes the system prompt, which a fresh
+	// session receives for the first time. ContextPath is "rebuild" or
+	// "incremental"; RebuildReason is empty for incremental turns and
+	// otherwise explains why the session was rebuilt (new_session,
+	// prompt_changed, resume_failed, resume_unsupported).
+	ContextChars  int64  `json:"context_chars,omitempty"`
+	SystemChars   int64  `json:"system_chars,omitempty"`
+	ContextPath   string `json:"context_path,omitempty"`
+	RebuildReason string `json:"rebuild_reason,omitempty"`
 }
 
 type Run struct {

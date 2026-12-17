@@ -121,6 +121,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     runtime_session_id TEXT NOT NULL DEFAULT '',
     prompt_hash        TEXT NOT NULL DEFAULT '',
     last_seen_msg_id   INTEGER NOT NULL DEFAULT 0,
+    mem_hash           TEXT NOT NULL DEFAULT '',
+    batch_stable       TEXT NOT NULL DEFAULT '',
+    batch_prog         TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (agent_id, thread_id)
 );
 
@@ -1697,9 +1700,11 @@ func (s *Store) ListRecentSpeechSince(ctx context.Context, threadID string, rese
 func (s *Store) GetSession(ctx context.Context, agentID, threadID string) (Session, error) {
 	var sess Session
 	err := s.db.QueryRowContext(ctx, `
-		SELECT agent_id, thread_id, runtime_session_id, prompt_hash, last_seen_msg_id
+		SELECT agent_id, thread_id, runtime_session_id, prompt_hash, last_seen_msg_id,
+		       COALESCE(mem_hash, ''), COALESCE(batch_stable, ''), COALESCE(batch_prog, '')
 		FROM sessions WHERE agent_id = ? AND thread_id = ?
-	`, agentID, threadID).Scan(&sess.AgentID, &sess.ThreadID, &sess.RuntimeSessionID, &sess.PromptHash, &sess.LastSeenMsgID)
+	`, agentID, threadID).Scan(&sess.AgentID, &sess.ThreadID, &sess.RuntimeSessionID, &sess.PromptHash, &sess.LastSeenMsgID,
+		&sess.MemHash, &sess.BatchStable, &sess.BatchProg)
 	if errors.Is(err, sql.ErrNoRows) {
 		return sess, ErrNotFound
 	}
@@ -1708,13 +1713,18 @@ func (s *Store) GetSession(ctx context.Context, agentID, threadID string) (Sessi
 
 func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO sessions(agent_id, thread_id, runtime_session_id, prompt_hash, last_seen_msg_id)
-		VALUES(?, ?, ?, ?, ?)
+		INSERT INTO sessions(agent_id, thread_id, runtime_session_id, prompt_hash, last_seen_msg_id,
+		                     mem_hash, batch_stable, batch_prog)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(agent_id, thread_id) DO UPDATE SET
 			runtime_session_id = excluded.runtime_session_id,
 			prompt_hash = excluded.prompt_hash,
-			last_seen_msg_id = excluded.last_seen_msg_id
-	`, sess.AgentID, sess.ThreadID, sess.RuntimeSessionID, sess.PromptHash, sess.LastSeenMsgID)
+			last_seen_msg_id = excluded.last_seen_msg_id,
+			mem_hash = excluded.mem_hash,
+			batch_stable = excluded.batch_stable,
+			batch_prog = excluded.batch_prog
+	`, sess.AgentID, sess.ThreadID, sess.RuntimeSessionID, sess.PromptHash, sess.LastSeenMsgID,
+		sess.MemHash, sess.BatchStable, sess.BatchProg)
 	return err
 }
 
@@ -2168,6 +2178,9 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"runs", "metrics_json", "ALTER TABLE runs ADD COLUMN metrics_json TEXT NOT NULL DEFAULT ''"},
 		{"channels", "verify_tasks", "ALTER TABLE channels ADD COLUMN verify_tasks TEXT NOT NULL DEFAULT '[]'"},
 		{"channels", "verify_max_concurrent", "ALTER TABLE channels ADD COLUMN verify_max_concurrent INTEGER NOT NULL DEFAULT 0"},
+		{"sessions", "mem_hash", "ALTER TABLE sessions ADD COLUMN mem_hash TEXT NOT NULL DEFAULT ''"},
+		{"sessions", "batch_stable", "ALTER TABLE sessions ADD COLUMN batch_stable TEXT NOT NULL DEFAULT ''"},
+		{"sessions", "batch_prog", "ALTER TABLE sessions ADD COLUMN batch_prog TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))
