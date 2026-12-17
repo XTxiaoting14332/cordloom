@@ -103,6 +103,39 @@ CREATE TABLE IF NOT EXISTS thread_batches (
 );
 CREATE INDEX IF NOT EXISTS idx_thread_batches_thread ON thread_batches(thread_id, status, created_at DESC, id DESC);
 
+CREATE TABLE IF NOT EXISTS task_graphs (
+    id                   TEXT PRIMARY KEY,
+    thread_id            TEXT NOT NULL,
+    coordinator_agent_id TEXT NOT NULL DEFAULT '',
+    status               TEXT NOT NULL DEFAULT 'active',
+    summary              TEXT NOT NULL DEFAULT '',
+    created_at           INTEGER NOT NULL,
+    updated_at           INTEGER NOT NULL,
+    aggregated_at        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_task_graphs_thread ON task_graphs(thread_id, status, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS dag_tasks (
+    graph_id    TEXT NOT NULL,
+    id          TEXT NOT NULL,
+    thread_id   TEXT NOT NULL,
+    goal        TEXT NOT NULL DEFAULT '',
+    agent_id    TEXT NOT NULL DEFAULT '',
+    agent_name  TEXT NOT NULL DEFAULT '',
+    access      TEXT NOT NULL DEFAULT 'write',
+    deps        TEXT NOT NULL DEFAULT '[]',
+    status      TEXT NOT NULL DEFAULT 'pending',
+    result      TEXT NOT NULL DEFAULT '',
+    run_id      TEXT NOT NULL DEFAULT '',
+    error       TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL,
+    started_at  INTEGER NOT NULL DEFAULT 0,
+    finished_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (graph_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_dag_tasks_thread ON dag_tasks(thread_id, status);
+CREATE INDEX IF NOT EXISTS idx_dag_tasks_graph ON dag_tasks(graph_id, status);
+
 CREATE TABLE IF NOT EXISTS messages (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     thread_id      TEXT NOT NULL,
@@ -1314,6 +1347,8 @@ func (s *Store) DeleteThread(ctx context.Context, threadID string) error {
 		"DELETE FROM messages WHERE thread_id = ?",
 		"DELETE FROM thread_git_reports WHERE thread_id = ?",
 		"DELETE FROM thread_batches WHERE thread_id = ?",
+		"DELETE FROM dag_tasks WHERE thread_id = ?",
+		"DELETE FROM task_graphs WHERE thread_id = ?",
 	} {
 		if _, err := tx.ExecContext(ctx, q, threadID); err != nil {
 			return err

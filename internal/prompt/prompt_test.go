@@ -89,6 +89,42 @@ func TestParseActionBatch(t *testing.T) {
 	}
 }
 
+func TestParseActionDispatch(t *testing.T) {
+	raw := "已拆解为并行任务。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"三路并行\",\"dispatch\":{\"tasks\":[{\"id\":\"分析\",\"agent\":\" @规划者 \",\"goal\":\"分析影响面\",\"deps\":[]},{\"id\":\"实现\",\"agent\":\"执行者\",\"goal\":\"实现方案\",\"deps\":[\"分析\",\" 分析 \"]}]}}\n```"
+	_, act, badge, ok := ParseAction(raw)
+	if !ok || act == nil || act.Dispatch == nil {
+		t.Fatalf("expected dispatch parsed: %+v ok=%v", act, ok)
+	}
+	if len(act.Dispatch.Tasks) != 2 {
+		t.Fatalf("tasks = %d", len(act.Dispatch.Tasks))
+	}
+	t0 := act.Dispatch.Tasks[0]
+	if t0.ID != "分析" || t0.Agent != "规划者" || t0.Goal != "分析影响面" {
+		t.Fatalf("task0 not normalized: %+v", t0)
+	}
+	deps := act.Dispatch.Tasks[1].Deps
+	if len(deps) != 2 || deps[0] != "分析" || deps[1] != "分析" {
+		t.Fatalf("deps not trimmed: %v", deps)
+	}
+	if badge != "⑂ 派发 2 个任务" {
+		t.Fatalf("badge = %q", badge)
+	}
+
+	// dispatch without tasks collapses to nil -> invalid action.
+	if _, _, _, ok := ParseAction("```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[]}}\n```"); ok {
+		t.Fatalf("empty dispatch should be rejected")
+	}
+	// dispatch action without dispatch payload rejected.
+	if _, _, _, ok := ParseAction("```action\n{\"action\":\"dispatch\"}\n```"); ok {
+		t.Fatalf("missing dispatch payload should be rejected")
+	}
+	// Action-only dispatch turn still yields a semantic history line.
+	line, keep := agentActionSemantic(store.Message{AuthorType: "agent", AuthorID: "planner"}, map[string]string{"planner": "规划者"}, act)
+	if !keep || line != "[规划者] dispatch：2 个任务" {
+		t.Fatalf("semantic = %q keep=%v", line, keep)
+	}
+}
+
 func TestBuildBatchContext(t *testing.T) {
 	b := store.ThreadBatch{
 		ID:           "batch-1",

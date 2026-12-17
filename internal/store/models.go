@@ -4,6 +4,7 @@ import "errors"
 
 var (
 	ErrNotFound         = errors.New("record not found")
+	ErrConflict         = errors.New("record state conflict")
 	ErrAgentInUse       = errors.New("agent is referenced by one or more channels")
 	ErrAlreadyDecided   = errors.New("approval already decided")
 	ErrNoUnknownOutcome = errors.New("thread has no unknown execution outcome")
@@ -312,4 +313,38 @@ type BackfillResult struct {
 	TotalLegacy   int
 	AssignedLocal int
 	LeftUnknown   int
+}
+
+// TaskGraph is the persisted form of a dag.Graph: one dispatch per row,
+// with per-task rows in dag_tasks. Status values mirror dag.GraphStatus.
+type TaskGraph struct {
+	ID                 string `json:"id"`
+	ThreadID           string `json:"thread_id"`
+	CoordinatorAgentID string `json:"coordinator_agent_id"`
+	Status             string `json:"status"` // "active"|"done"|"failed"|"cancelled"
+	Summary            string `json:"summary"`
+	CreatedAt          int64  `json:"created_at"`
+	UpdatedAt          int64  `json:"updated_at"`
+	AggregatedAt       int64  `json:"aggregated_at"`
+}
+
+// DagTask is one node of a persisted task graph. Deps is a JSON array of
+// task ids within the same graph; Status/RunID/Error track execution.
+// Status values mirror dag.Status.
+type DagTask struct {
+	GraphID    string `json:"graph_id"`
+	ID         string `json:"id"`
+	ThreadID   string `json:"thread_id"`
+	Goal       string `json:"goal"`
+	AgentID    string `json:"agent_id"`
+	AgentName  string `json:"agent_name"`
+	Access     string `json:"access"` // "read"|"write"
+	Deps       string `json:"deps"`   // JSON array
+	Status     string `json:"status"`
+	Result     string `json:"result"`
+	RunID      string `json:"run_id"`
+	Error      string `json:"error"`
+	CreatedAt  int64  `json:"created_at"`
+	StartedAt  int64  `json:"started_at"`
+	FinishedAt int64  `json:"finished_at"`
 }

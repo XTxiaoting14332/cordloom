@@ -1,0 +1,416 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+// Task-graph persistence (P2-1). Status strings mirror internal/dag; the
+// store layer enforces them only through guarded UPDATEs so concurrent or
+// replayed transitions fail instead of corrupting state.
+
+const taskGraphCols = `id, thread_id, coordinator_agent_id, status, summary, created_at, updated_at, aggregated_at`
+
+func scanTaskGraph(row rowScanner) (TaskGraph, error) {
+	var g TaskGraph
+	err := row.Scan(&g.ID, &g.ThreadID, &g.CoordinatorAgentID, &g.Status,
+		&g.Summary, &g.CreatedAt, &g.UpdatedAt, &g.AggregatedAt)
+	return g, err
+}
+
+const dagTaskCols = `graph_id, id, thread_id, goal, agent_id, agent_name, access, deps,
+	status, result, run_id, error, created_at, started_at, finished_at`
+
+func scanDagTask(row rowScanner) (DagTask, error) {
+	var t DagTask
+	err := row.Scan(&t.GraphID, &t.ID, &t.ThreadID, &t.Goal, &t.AgentID,
+		&t.AgentName, &t.Access, &t.Deps, &t.Status, &t.Result, &t.RunID,
+		&t.Error, &t.CreatedAt, &t.StartedAt, &t.FinishedAt)
+	return t, err
+}
+
+// CreateTaskGraph inserts a graph and its tasks atomically. Like batches,
+// a new 'active' graph supersedes every other active graph of the thread:
+// the old rows are marked 'cancelled' so a thread never runs two graphs.
+func (s *Store) CreateTaskGraph(ctx context.Context, g TaskGraph, tasks []DagTask) error {
+	now := time.Now().Unix()
+	if g.CreatedAt == 0 {
+		g.CreatedAt = now
+	}
+	if g.UpdatedAt == 0 {
+		g.UpdatedAt = now
+	}
+	if g.Status == "" {
+		g.Status = "active"
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if g.Status == "active" {
+		// Cancel tasks of superseded active graphs so nothing keeps running
+		// under a dead graph id.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE dag_tasks SET status = 'cancelled', finished_at = ?, error = 'superseded'
+			WHERE thread_id = ? AND status IN ('pending','ready','running')
+			  AND graph_id IN (SELECT id FROM task_graphs WHERE thread_id = ? AND status = 'active')
+		`, now, g.ThreadID, g.ThreadID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE task_graphs SET status = 'cancelled', updated_at = ?, aggregated_at = ?
+			WHERE thread_id = ? AND status = 'active'
+		`, now, now, g.ThreadID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO task_graphs(id, thread_id, coordinator_agent_id, status, summary, created_at, updated_at, aggregated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+	`, g.ID, g.ThreadID, g.CoordinatorAgentID, g.Status, g.Summary, g.CreatedAt, g.UpdatedAt, g.AggregatedAt); err != nil {
+		return err
+	}
+	for _, t := range tasks {
+		if t.CreatedAt == 0 {
+			t.CreatedAt = now
+		}
+		if t.Status == "" {
+			t.Status = "pending"
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO dag_tasks(graph_id, id, thread_id, goal, agent_id, agent_name, access, deps,
+				status, result, run_id, error, created_at, started_at, finished_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, t.GraphID, t.ID, t.ThreadID, t.Goal, t.AgentID, t.AgentName, t.Access, t.Deps,
+			t.Status, t.Result, t.RunID, t.Error, t.CreatedAt, t.StartedAt, t.FinishedAt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// GetTaskGraph returns one graph row.
+func (s *Store) GetTaskGraph(ctx context.Context, id string) (TaskGraph, error) {
+	g, err := scanTaskGraph(s.db.QueryRowContext(ctx,
+		"SELECT "+taskGraphCols+" FROM task_graphs WHERE id = ?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return g, ErrNotFound
+	}
+	return g, err
+}
+
+// ActiveTaskGraph returns the most recently created 'active' graph of the
+// thread, or ErrNotFound.
+func (s *Store) ActiveTaskGraph(ctx context.Context, threadID string) (TaskGraph, error) {
+	g, err := scanTaskGraph(s.db.QueryRowContext(ctx, `
+		SELECT `+taskGraphCols+` FROM task_graphs
+		WHERE thread_id = ? AND status = 'active'
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1
+	`, threadID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return g, ErrNotFound
+	}
+	return g, err
+}
+
+// GetTaskGraphWithTasks loads a graph and all its tasks in declaration
+// order (insertion rowid order within the graph).
+func (s *Store) GetTaskGraphWithTasks(ctx context.Context, id string) (TaskGraph, []DagTask, error) {
+	g, err := s.GetTaskGraph(ctx, id)
+	if err != nil {
+		return g, nil, err
+	}
+	tasks, err := s.ListDagTasks(ctx, id)
+	return g, tasks, err
+}
+
+// ListTaskGraphs returns graphs of a thread, newest first.
+func (s *Store) ListTaskGraphs(ctx context.Context, threadID string, limit int) ([]TaskGraph, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+taskGraphCols+` FROM task_graphs
+		WHERE thread_id = ?
+		ORDER BY created_at DESC, id DESC
+		LIMIT ?
+	`, threadID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TaskGraph
+	for rows.Next() {
+		g, err := scanTaskGraph(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// ListDagTasks returns all tasks of a graph in insertion (declaration)
+// order.
+func (s *Store) ListDagTasks(ctx context.Context, graphID string) ([]DagTask, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+dagTaskCols+` FROM dag_tasks
+		WHERE graph_id = ?
+		ORDER BY rowid
+	`, graphID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DagTask
+	for rows.Next() {
+		t, err := scanDagTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// GetDagTask returns one task row.
+func (s *Store) GetDagTask(ctx context.Context, graphID, taskID string) (DagTask, error) {
+	t, err := scanDagTask(s.db.QueryRowContext(ctx,
+		"SELECT "+dagTaskCols+" FROM dag_tasks WHERE graph_id = ? AND id = ?", graphID, taskID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return t, ErrNotFound
+	}
+	return t, err
+}
+
+// guardedDagTaskUpdate runs an UPDATE restricted to rows whose status is in
+// `from`. `set` may contain '?' placeholders whose args are passed via
+// `args`; they bind before the graph/task/from parameters because the SET
+// clause precedes WHERE. It returns false when the guard rejected the
+// transition (already moved or terminal).
+func guardedDagTaskUpdate(ctx context.Context, tx *sql.Tx, graphID, taskID string, from []string, set string, args ...any) (bool, error) {
+	if len(from) == 0 {
+		return false, errors.New("dag: empty transition guard")
+	}
+	q := `UPDATE dag_tasks SET ` + set + ` WHERE graph_id = ? AND id = ? AND status IN (`
+	params := append([]any{}, args...)
+	params = append(params, graphID, taskID)
+	for i, f := range from {
+		if i > 0 {
+			q += ","
+		}
+		q += "?"
+		params = append(params, f)
+	}
+	q += `)`
+	res, err := tx.ExecContext(ctx, q, params...)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+func (s *Store) dagTaskTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkDagTaskReady transitions pending -> ready once dependencies are
+// satisfied. Returns ErrConflict when the task already moved on.
+func (s *Store) MarkDagTaskReady(ctx context.Context, graphID, taskID string) error {
+	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"pending"}, "status = 'ready'")
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// StartDagTask transitions ready -> running and records the owning run id
+// and start timestamp. Returns ErrConflict on double-start or wrong state.
+func (s *Store) StartDagTask(ctx context.Context, graphID, taskID, runID string) error {
+	now := time.Now().Unix()
+	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"ready"},
+			"status = 'running', run_id = ?, started_at = ?", runID, now)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// FinishDagTask transitions running -> succeeded|failed, persisting the
+// bounded result text, error, and finish timestamp. Returns ErrConflict if
+// the task is not running (double-finish or premature finish).
+func (s *Store) FinishDagTask(ctx context.Context, graphID, taskID, status, result, errMsg string) error {
+	now := time.Now().Unix()
+	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"running"},
+			"status = ?, result = ?, error = ?, finished_at = ?",
+			status, result, errMsg, now)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// SkipDagTasks marks pending tasks skipped (dependency branch blocked).
+// Tasks not in 'pending' are untouched; the count of skipped rows is
+// returned so callers can detect races.
+func (s *Store) SkipDagTasks(ctx context.Context, graphID string, taskIDs []string) (int, error) {
+	if len(taskIDs) == 0 {
+		return 0, nil
+	}
+	now := time.Now().Unix()
+	q := `UPDATE dag_tasks SET status = 'skipped', finished_at = ?, error = 'dependency failed'
+		WHERE graph_id = ? AND status = 'pending' AND id IN (`
+	params := []any{now, graphID}
+	for i, id := range taskIDs {
+		if i > 0 {
+			q += ","
+		}
+		q += "?"
+		params = append(params, id)
+	}
+	q += `)`
+	res, err := s.db.ExecContext(ctx, q, params...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// CancelDagTasksBulk moves every non-terminal task of the graph to
+// 'cancelled'. Returns the number of rows affected.
+func (s *Store) CancelDagTasksBulk(ctx context.Context, graphID string) (int, error) {
+	now := time.Now().Unix()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE dag_tasks SET status = 'cancelled', finished_at = ?, error = 'graph cancelled'
+		WHERE graph_id = ? AND status IN ('pending','ready','running')
+	`, now, graphID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// SetTaskGraphStatus performs a guarded graph-level transition: the UPDATE
+// only applies while the graph's status is in `from`. Terminal transitions
+// stamp aggregated_at. Returns ErrConflict when the guard rejected.
+func (s *Store) SetTaskGraphStatus(ctx context.Context, id string, from []string, to, summary string) error {
+	if len(from) == 0 {
+		return errors.New("dag: empty graph transition guard")
+	}
+	now := time.Now().Unix()
+	set := "status = ?, summary = ?, updated_at = ?"
+	params := []any{to, summary, now}
+	switch to {
+	case "done", "failed", "cancelled":
+		set += ", aggregated_at = ?"
+		params = append(params, now)
+	}
+	q := `UPDATE task_graphs SET ` + set + ` WHERE id = ? AND status IN (`
+	params = append(params, id)
+	for i, f := range from {
+		if i > 0 {
+			q += ","
+		}
+		q += "?"
+		params = append(params, f)
+	}
+	q += `)`
+	res, err := s.db.ExecContext(ctx, q, params...)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		// Distinguish missing row from rejected transition.
+		if _, gerr := s.GetTaskGraph(ctx, id); errors.Is(gerr, ErrNotFound) {
+			return ErrNotFound
+		}
+		return ErrConflict
+	}
+	return nil
+}
+
+// UpdateDagTaskResult fills result/error on a running task without changing
+// status — used for partial progress before the terminal transition.
+func (s *Store) UpdateDagTaskResult(ctx context.Context, graphID, taskID, result, errMsg string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE dag_tasks SET result = ?, error = ?
+		WHERE graph_id = ? AND id = ? AND status = 'running'
+	`, result, errMsg, graphID, taskID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// ListActiveDagTasks returns every non-terminal task across graphs of a
+// thread — used by shutdown/recovery paths to find in-flight work.
+func (s *Store) ListActiveDagTasks(ctx context.Context, threadID string) ([]DagTask, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+dagTaskCols+` FROM dag_tasks
+		WHERE thread_id = ? AND status IN ('pending','ready','running')
+		ORDER BY graph_id, rowid
+	`, threadID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DagTask
+	for rows.Next() {
+		t, err := scanDagTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// DagTaskDeps decodes the deps JSON column of a task row.
+func DagTaskDeps(t DagTask) ([]string, error) {
+	var deps []string
+	if t.Deps == "" {
+		return deps, nil
+	}
+	if err := json.Unmarshal([]byte(t.Deps), &deps); err != nil {
+		return nil, err
+	}
+	return deps, nil
+}
