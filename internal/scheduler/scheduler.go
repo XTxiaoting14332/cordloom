@@ -1644,6 +1644,23 @@ func (s *Scheduler) executeSingleTurn(
 		s.applyActionBatch(ctx, th, ch, act.Batch, "")
 		return s.routeSelfTurn(ctx, tc, th, ch, agent, routableAgents)
 
+	case "dispatch":
+		// Structured task graph: validate the WHOLE spec up front (unknown
+		// or disabled agents, dup/missing/self deps, cycles, oversized
+		// graphs all reject before anything runs), persist it, and hand
+		// execution to the DAG engine. The chain stops here; the engine
+		// posts one aggregation and resumes the coordinator on completion.
+		graphID, nTasks, derr := s.dispatchGraph(ctx, th, agent, routableAgents, act)
+		if derr != nil {
+			s.logger.Warn("dispatch rejected",
+				"component", "scheduler", "thread_id", th.ID, "agent_id", agent.ID,
+				"err", logging.Redact(derr.Error()))
+			s.postDAGNotice(ctx, th, fmt.Sprintf("任务图派发被拒绝：%v。请修正任务定义后重试，或改用 handoff 串行协作。", derr))
+			return turnOutcome{stop: true}
+		}
+		s.postDAGNotice(ctx, th, fmt.Sprintf("任务图 `%s` 已启动：%d 个任务将按依赖关系调度（只读任务并行、写任务互斥），全部结束后汇总给「%s」。", graphID, nTasks, agent.Name))
+		return turnOutcome{stop: true}
+
 	case "handoff":
 		target := findAgentByName(act.To, routableAgents)
 		if target.ID == "" {

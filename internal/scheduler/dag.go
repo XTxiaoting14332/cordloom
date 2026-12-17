@@ -463,8 +463,13 @@ func (e *dagEngine) cancelGraph(status, summary string) {
 // aggregate runs once when the graph reaches a terminal status: it posts
 // the bounded summary into the thread and hands the coordinator a turn so
 // the serial chain resumes with full results. The guarded graph
-// transition guarantees this happens at most once.
+// transition guarantees this happens at most once. Cancelled graphs
+// (user !stop or superseded by a newer dispatch) never resume the chain —
+// the human or the newer graph owns what happens next.
 func (e *dagEngine) aggregate(g store.TaskGraph, tasks []store.DagTask) {
+	if g.Status == "cancelled" {
+		return
+	}
 	summary := buildDagSummary(tasks)
 	if g.Summary != "" {
 		summary = g.Summary
@@ -655,6 +660,81 @@ func dagSpecFromDispatch(d *prompt.ActionDispatch) dag.Spec {
 		})
 	}
 	return spec
+}
+
+// dispatchGraph validates a dispatch action into a persisted graph and
+// launches its engine. The WHOLE graph is rejected on any validation
+// problem — nothing partially runs. routableAgents must already be
+// filtered to agents enabled on the thread's node, which doubles as the
+// node-availability check.
+func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatcher store.Agent, routableAgents []store.Agent, act *prompt.ActionBlock) (graphID string, taskCount int, err error) {
+	if act == nil || act.Dispatch == nil {
+		return "", 0, fmt.Errorf("dispatch action carries no task graph")
+	}
+	resolve := func(ref string) (string, string, bool, error) {
+		ref = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ref), "@"))
+		if a := findAgentByID(ref, routableAgents); a.ID != "" {
+			return a.ID, a.Name, a.Mode == "plan", nil
+		}
+		if a := findAgentByName(ref, routableAgents); a.ID != "" {
+			return a.ID, a.Name, a.Mode == "plan", nil
+		}
+		return "", "", false, fmt.Errorf("agent %q is not enabled on node %s", ref, node.NormalizeNodeID(th.NodeID))
+	}
+	g, err := dag.Validate(dagSpecFromDispatch(act.Dispatch), resolve, dag.Options{})
+	if err != nil {
+		return "", 0, err
+	}
+
+	// A newer dispatch supersedes the thread's current graph: stop its
+	// engine first so in-flight task turns abort before the store-level
+	// supersede marks remaining rows cancelled.
+	if e := s.dagEngineFor(th.ID); e != nil {
+		e.cancel()
+	}
+
+	graphID = fmt.Sprintf("dag-%d", time.Now().UnixNano())
+	row := store.TaskGraph{
+		ID:                 graphID,
+		ThreadID:           th.ID,
+		CoordinatorAgentID: dispatcher.ID,
+		Status:             "active",
+	}
+	tasks := make([]store.DagTask, 0, len(g.Tasks))
+	for _, t := range g.Tasks {
+		tasks = append(tasks, store.DagTask{
+			GraphID:   graphID,
+			ThreadID:  th.ID,
+			ID:        t.ID,
+			Goal:      t.Goal,
+			AgentID:   t.AgentID,
+			AgentName: t.AgentName,
+			Access:    t.Access,
+			Deps:      marshalDeps(t.Deps),
+			Status:    "pending",
+		})
+	}
+	if err := s.store.CreateTaskGraph(ctx, row, tasks); err != nil {
+		return "", 0, fmt.Errorf("persist graph: %w", err)
+	}
+	s.launchTaskGraph(ctx, th.ID, graphID)
+	return graphID, len(tasks), nil
+}
+
+// postDAGNotice persists a system note into the thread history AND mirrors
+// it to Discord — dispatch outcomes must survive in context, not just as
+// ephemeral notices.
+func (s *Scheduler) postDAGNotice(ctx context.Context, th store.Thread, text string) {
+	_, _, _ = s.store.InsertMessage(ctx, store.Message{
+		ThreadID:   th.ID,
+		AuthorType: "system",
+		AuthorID:   "dag",
+		Kind:       "speech",
+		Content:    "（系统提示）" + text,
+	})
+	if m := s.getMessenger(); m != nil {
+		_ = m.SendSystemMessage(ctx, th, text)
+	}
 }
 
 // marshalDeps encodes dependency ids for the deps JSON column.

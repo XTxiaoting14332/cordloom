@@ -443,3 +443,156 @@ func TestDagRecoveryCancelsActiveGraphs(t *testing.T) {
 		t.Fatalf("task = %+v", task)
 	}
 }
+
+// dispatchOnceHandler returns a dispatch action on the first serial turn
+// and a report action afterwards; task turns (prompt contains 子任务)
+// always report.
+func dispatchOnceHandler(dispatchJSON string) runtime.MockHandler {
+	var mu sync.Mutex
+	dispatched := false
+	return func(_ context.Context, agent store.Agent, _ store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		if strings.Contains(prompt, "子任务") {
+			return "task-" + agent.Name + " done\n```action\n{\"action\":\"report\"}\n```", nil
+		}
+		mu.Lock()
+		first := !dispatched
+		dispatched = true
+		mu.Unlock()
+		if first {
+			return "已拆解任务图。\n```action\n" + dispatchJSON + "\n```", nil
+		}
+		return "已汇总。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+	}
+}
+
+func TestDispatchActionEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	dispatchJSON := `{"action":"dispatch","summary":"两路并行","dispatch":{"tasks":[{"id":"a","agent":"规划者","goal":"分析任务","deps":[]},{"id":"b","agent":"审查者","goal":"审查方案","deps":["a"]}]}}`
+	rt := newRecRuntime(dispatchOnceHandler(dispatchJSON))
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 请拆解并派发任务", "m-dag-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	// The dispatch turn ended the chain; the engine then ran the graph and
+	// the coordinator (规划者) got the aggregation turn.
+	graphs, err := st.ListTaskGraphs(ctx, "th-1", 10)
+	if err != nil || len(graphs) != 1 {
+		t.Fatalf("graphs = %+v err=%v", graphs, err)
+	}
+	g := graphs[0]
+	if g.CoordinatorAgentID != "planner" {
+		t.Fatalf("coordinator = %q", g.CoordinatorAgentID)
+	}
+	waitDagTerminal(t, st, g.ID)
+	waitIdle(t, sched, "th-1")
+
+	gg, err := st.GetTaskGraph(ctx, g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gg.Status != "done" {
+		t.Fatalf("graph = %q summary=%q", gg.Status, gg.Summary)
+	}
+	tasks := graphTasks(t, st, g.ID)
+	if tasks["a"].Status != "succeeded" || tasks["b"].Status != "succeeded" {
+		t.Fatalf("tasks = %s/%s", tasks["a"].Status, tasks["b"].Status)
+	}
+	// Dependency ordering held end-to-end.
+	if !(tasks["b"].StartedAt >= tasks["a"].FinishedAt) {
+		t.Fatalf("b started %d before a finished %d", tasks["b"].StartedAt, tasks["a"].FinishedAt)
+	}
+	// Aggregation reached the thread and the coordinator resumed.
+	msgs, err := st.ListMessagesSince(ctx, "th-1", 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawAgg bool
+	for _, m := range msgs {
+		if m.AuthorType == "system" && strings.Contains(m.Content, "任务图") {
+			sawAgg = true
+		}
+	}
+	if !sawAgg {
+		t.Fatal("missing aggregation message")
+	}
+}
+
+func TestDispatchActionRejectedWholesale(t *testing.T) {
+	ctx := context.Background()
+	// Cycle a<->b plus an unknown agent: the whole graph must be rejected
+	// before anything persists or runs.
+	dispatchJSON := `{"action":"dispatch","dispatch":{"tasks":[{"id":"a","agent":"规划者","goal":"g","deps":["b"]},{"id":"b","agent":"不存在","goal":"g","deps":["a"]}]}}`
+	rt := newRecRuntime(dispatchOnceHandler(dispatchJSON))
+	st, sched, _ := setupContextLayerTest(t, rt)
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 派发任务", "m-dag-bad"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	graphs, err := st.ListTaskGraphs(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(graphs) != 0 {
+		t.Fatalf("invalid graph persisted: %+v", graphs)
+	}
+	// Rejection surfaced as a system message.
+	msgs, err := st.ListMessagesSince(ctx, "th-1", 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawReject bool
+	for _, m := range msgs {
+		if m.AuthorType == "system" && strings.Contains(m.Content, "派发被拒绝") {
+			sawReject = true
+		}
+	}
+	if !sawReject {
+		t.Fatal("missing rejection system message")
+	}
+}
+
+func TestDispatchActionWriteAgentClassifiedMutuallyExclusive(t *testing.T) {
+	ctx := context.Background()
+	// 执行者 is accept-edits -> write class even though the task looks
+	// read-only; it must not overlap the parallel readers.
+	dispatchJSON := `{"action":"dispatch","dispatch":{"tasks":[{"id":"w","agent":"执行者","goal":"改代码"},{"id":"r1","agent":"规划者","goal":"读A"},{"id":"r2","agent":"审查者","goal":"读B"}]}}`
+	handler := func(ctx context.Context, agent store.Agent, th store.Thread, _, prompt string, onEvent func(runtime.Event)) (string, error) {
+		if strings.Contains(prompt, "子任务") {
+			time.Sleep(30 * time.Millisecond)
+			return "task done\n```action\n{\"action\":\"report\"}\n```", nil
+		}
+		return dispatchOnceHandler(dispatchJSON)(ctx, agent, th, "", prompt, onEvent)
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 派发", "m-dag-rw"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	graphs, _ := st.ListTaskGraphs(ctx, "th-1", 10)
+	if len(graphs) != 1 {
+		t.Fatalf("graphs = %d", len(graphs))
+	}
+	waitDagTerminal(t, st, graphs[0].ID)
+	waitIdle(t, sched, "th-1")
+	tasks := graphTasks(t, st, graphs[0].ID)
+	if tasks["w"].Access != "write" || tasks["r1"].Access != "read" || tasks["r2"].Access != "read" {
+		t.Fatalf("access classes = %s/%s/%s", tasks["w"].Access, tasks["r1"].Access, tasks["r2"].Access)
+	}
+	for _, id := range []string{"w", "r1", "r2"} {
+		if tasks[id].Status != "succeeded" {
+			t.Fatalf("task %s = %s err=%s", id, tasks[id].Status, tasks[id].Error)
+		}
+	}
+}
