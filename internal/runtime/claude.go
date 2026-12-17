@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -14,6 +15,10 @@ import (
 
 	"cordloom/internal/store"
 )
+
+// errClaudeShutdown is returned when a turn tries to (re)spawn a process
+// after ClaudeRuntime.Shutdown.
+var errClaudeShutdown = errors.New("claude runtime is shut down")
 
 // ClaudeOptions configures the resident Claude Code runtime.
 type ClaudeOptions struct {
@@ -65,15 +70,19 @@ type claudeSess struct {
 
 // claudeProc is a resident claude process. Turns are serialized through
 // turnMu; the stdout reader dispatches parsed records to the registered
-// turn sink until a "result" record ends the turn.
+// turn sink until a "result" record ends the turn. done closes on real
+// process exit; readerDone closes when stdout finishes flushing — the two
+// are distinguished so a final result record is never mistaken for a
+// crash.
 type claudeProc struct {
-	cmd      *exec.Cmd
-	pgid     int
-	stdin    io.WriteCloser
-	done     chan struct{}
-	doneOnce sync.Once
-	writeMu  sync.Mutex
-	turnMu   sync.Mutex
+	cmd        *exec.Cmd
+	pgid       int
+	stdin      io.WriteCloser
+	done       chan struct{}
+	doneOnce   sync.Once
+	readerDone chan struct{}
+	writeMu    sync.Mutex
+	turnMu     sync.Mutex
 
 	// procKey fingerprints the spawn-defining session fields (effective
 	// mode/model/effort/workspace); initPrompt records the system prompt the
@@ -215,7 +224,7 @@ func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 
 	c.mu.Lock()
 	proc := sess.proc
-	needSpawn := proc == nil || proc.isDead() ||
+	needSpawn := proc == nil || proc.isDead() || proc.stdoutClosed() ||
 		proc.procKey != wantKey ||
 		(sess.claudeID == "" && proc.initPrompt != sess.initPrompt)
 	c.mu.Unlock()
@@ -233,6 +242,12 @@ func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 			return "", err
 		}
 		c.mu.Lock()
+		if c.shutdown {
+			// Shutdown raced the spawn; don't leak the fresh process.
+			c.mu.Unlock()
+			c.closeProc(proc)
+			return "", errClaudeShutdown
+		}
 		sess.proc = proc
 		if sess.idleStop != nil {
 			sess.idleStop.Stop()
@@ -256,6 +271,16 @@ func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 			proc.sink = nil
 		}
 		proc.mu.Unlock()
+		// Unified idle bookkeeping: every turn exit — success, model or
+		// auth error, broken stdin — leaves a live proc eligible for idle
+		// reclaim instead of leaking it attached to the session forever.
+		c.mu.Lock()
+		if sess.proc == proc && !proc.isDead() {
+			sess.idle = true
+			sess.lastUsed = time.Now()
+			c.scheduleIdleLocked(sess)
+		}
+		c.mu.Unlock()
 	}()
 
 	userMsg, _ := json.Marshal(map[string]any{
@@ -269,6 +294,13 @@ func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 	_, werr := proc.stdin.Write(append(userMsg, '\n'))
 	proc.writeMu.Unlock()
 	if werr != nil {
+		// stdin is broken; the proc cannot serve further turns.
+		c.closeProc(proc)
+		c.mu.Lock()
+		if sess.proc == proc {
+			sess.proc = nil
+		}
+		c.mu.Unlock()
 		return "", fmt.Errorf("claude stdin: %w", werr)
 	}
 
@@ -277,59 +309,101 @@ func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 	var turnErrMsg string
 	var authErrMsg string
 	sidEmitted := sess.claudeID != ""
+	handle := func(out claudeOutbound) bool {
+		if out.sessionID != "" {
+			c.mu.Lock()
+			if sess.claudeID == "" {
+				sess.claudeID = out.sessionID
+				c.sessions[out.sessionID] = sess
+			}
+			c.mu.Unlock()
+			if !sidEmitted {
+				sidEmitted = true
+				if onEvent != nil {
+					onEvent(Event{Kind: "session_id", Text: out.sessionID})
+				}
+			}
+		}
+		if out.errText != "" {
+			turnErrMsg = out.errText
+			if out.isAuth {
+				authErrMsg = out.errText
+			}
+		}
+		for _, ev := range out.events {
+			if ev.Kind == "text" && ev.Text != "" {
+				finalText = ev.Text
+			}
+			if onEvent != nil {
+				onEvent(ev)
+			}
+		}
+		if out.usageJSON != "" {
+			usageJSON = out.usageJSON
+		}
+		return out.isResult
+	}
+	// drainSink flushes records already delivered before output ended; the
+	// reader sends every parsed line before closing readerDone, so a final
+	// result sitting in the buffer is always harvested.
+	drainSink := func() bool {
+		for {
+			select {
+			case out := <-sink:
+				if handle(out) {
+					return true
+				}
+			default:
+				return false
+			}
+		}
+	}
+	dropProc := func() {
+		c.mu.Lock()
+		if sess.proc == proc {
+			sess.proc = nil
+		}
+		c.mu.Unlock()
+	}
 
 	for {
 		select {
-		case out, ok := <-sink:
-			if !ok {
-				sink = nil
-				continue
-			}
-			if out.sessionID != "" {
-				c.mu.Lock()
-				if sess.claudeID == "" {
-					sess.claudeID = out.sessionID
-					c.sessions[out.sessionID] = sess
-				}
-				c.mu.Unlock()
-				if !sidEmitted {
-					sidEmitted = true
-					if onEvent != nil {
-						onEvent(Event{Kind: "session_id", Text: out.sessionID})
-					}
-				}
-			}
-			if out.errText != "" {
-				turnErrMsg = out.errText
-				if out.isAuth {
-					authErrMsg = out.errText
-				}
-			}
-			for _, ev := range out.events {
-				if ev.Kind == "text" && ev.Text != "" {
-					finalText = ev.Text
-				}
-				if onEvent != nil {
-					onEvent(ev)
-				}
-			}
-			if out.usageJSON != "" {
-				usageJSON = out.usageJSON
-			}
-			if out.isResult {
+		case out := <-sink:
+			if handle(out) {
 				goto turnDone
 			}
+		case <-proc.readerDone:
+			// stdout ended. Flush buffered records — a final result may
+			// already sit in the sink — then retire the proc: with stdout
+			// gone it cannot serve further turns even if this one completed.
+			gotResult := drainSink()
+			c.closeProc(proc)
+			dropProc()
+			if gotResult {
+				goto turnDone
+			}
+			return "", fmt.Errorf("claude stdout closed: %s", proc.stderrTail())
 		case <-proc.done:
+			// Real process exit can race the reader's final flush; wait
+			// for stdout to finish, then harvest any buffered result.
+			select {
+			case <-proc.readerDone:
+			case <-ctx.Done():
+				c.closeProc(proc)
+				dropProc()
+				return "", ctx.Err()
+			}
+			gotResult := drainSink()
+			dropProc()
+			if gotResult {
+				goto turnDone
+			}
 			return "", fmt.Errorf("claude process exited: %s", proc.stderrTail())
 		case <-ctx.Done():
 			// Match previous semantics: cancellation kills the process. The
 			// conversation survives via --resume on the next turn.
 			c.closeProc(proc)
-			c.mu.Lock()
-			if sess.proc == proc {
-				sess.proc = nil
-			}
-			c.mu.Unlock()
+			dropProc()
 			return "", ctx.Err()
 		}
 	}
@@ -344,14 +418,6 @@ turnDone:
 	if turnErrMsg != "" {
 		return "", fmt.Errorf("claude error: %s", turnErrMsg)
 	}
-
-	c.mu.Lock()
-	if sess.proc == proc && !proc.isDead() {
-		sess.idle = true
-		sess.lastUsed = time.Now()
-		c.scheduleIdleLocked(sess)
-	}
-	c.mu.Unlock()
 	return strings.TrimSpace(finalText), nil
 }
 
@@ -364,6 +430,10 @@ func claudeProcKey(agent store.Agent, wsPath string) string {
 // spawnProc execs a resident claude process.
 func (c *ClaudeRuntime) spawnProc(sess *claudeSess, args []string, procKey, initPrompt string) (*claudeProc, error) {
 	c.mu.Lock()
+	if c.shutdown {
+		c.mu.Unlock()
+		return nil, errClaudeShutdown
+	}
 	evict := c.evictIdleIfNeededLocked()
 	c.mu.Unlock()
 	for _, p := range evict {
@@ -397,6 +467,7 @@ func (c *ClaudeRuntime) spawnProc(sess *claudeSess, args []string, procKey, init
 		pgid:       pgid,
 		stdin:      stdin,
 		done:       make(chan struct{}),
+		readerDone: make(chan struct{}),
 		procKey:    procKey,
 		initPrompt: initPrompt,
 	}
@@ -408,16 +479,19 @@ func (c *ClaudeRuntime) spawnProc(sess *claudeSess, args []string, procKey, init
 	return proc, nil
 }
 
-// finish closes done exactly once; both stdout EOF and process exit race to
-// signal turn termination.
+// finish closes done on real process exit (cmd.Wait). stdout completion is
+// tracked separately via readerDone so a final result record flushed just
+// before exit is never mistaken for a crash.
 func (p *claudeProc) finish() {
 	p.doneOnce.Do(func() { close(p.done) })
 }
 
 // readLoop parses claude's stream-json stdout and forwards each record to
 // the active turn's sink. Records arriving between turns (late init noise)
-// are dropped except for session-id capture on the proc.
+// are dropped except for session-id capture on the proc. readerDone closes
+// only after every buffered line has been dispatched.
 func (c *ClaudeRuntime) readLoop(p *claudeProc, rd io.Reader) {
+	defer close(p.readerDone)
 	sc := bufio.NewScanner(rd)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for sc.Scan() {
@@ -448,12 +522,23 @@ func (c *ClaudeRuntime) readLoop(p *claudeProc, rd io.Reader) {
 			}
 		}
 	}
-	p.finish()
 }
 
 func (p *claudeProc) isDead() bool {
 	select {
 	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// stdoutClosed reports whether the reader finished (stdout EOF). A proc
+// whose stdout ended cannot serve another turn even if the process itself
+// has not exited yet.
+func (p *claudeProc) stdoutClosed() bool {
+	select {
+	case <-p.readerDone:
 		return true
 	default:
 		return false
@@ -523,7 +608,14 @@ func (c *ClaudeRuntime) scheduleIdleLocked(sess *claudeSess) {
 func (c *ClaudeRuntime) evictIdleIfNeededLocked() []*claudeProc {
 	maxIdle := c.maxIdle()
 	var idleList []*claudeSess
+	// sessions is double-keyed (localID + claudeID) once the real session
+	// id resolves; dedupe so one proc is never counted twice.
+	seen := make(map[*claudeSess]struct{}, len(c.sessions))
 	for _, s := range c.sessions {
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
 		if s.idle && s.proc != nil && !s.proc.isDead() {
 			idleList = append(idleList, s)
 		}

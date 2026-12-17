@@ -85,6 +85,15 @@ for line in sys.stdin:
         if isinstance(blk, dict) and blk.get("type") == "text":
             text = blk.get("text", "")
             break
+    if "HANG" in text:
+        continue
+    if "DIE_NOW" in text:
+        os._exit(1)
+    if "DIE_AFTER" in text:
+        emit({"type": "result", "session_id": sid, "is_error": False,
+              "result": "echo:" + text, "usage": {"output_tokens": 3}})
+        sys.stdout.flush()
+        os._exit(0)
     if "FORCE_AUTH" in text:
         emit({"type": "result", "session_id": sid, "is_error": True,
               "result": "authentication required: login"})
@@ -218,5 +227,189 @@ func TestClaudeRuntimeRespawnsOnModeChange(t *testing.T) {
 	}
 	if got := claudeSpawnCount(t, spawnFile); got != 2 {
 		t.Fatalf("expected respawn on mode change (2 spawns), got %d", got)
+	}
+}
+
+func TestClaudeRuntimeErrorTurnRegistersIdle(t *testing.T) {
+	dir := t.TempDir()
+	script := writeFakeClaude(t)
+
+	cr := NewClaudeRuntime(ClaudeOptions{
+		Command:      script,
+		MaxIdleProcs: func() int { return 4 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+	t.Cleanup(cr.Shutdown)
+
+	ag := store.Agent{ID: "cl", Name: "Claude", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: dir}
+	sid, err := cr.EnsureSession(context.Background(), ag, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cr.RunTurn(context.Background(), sid, "hi", nil); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	if _, err := cr.RunTurn(context.Background(), sid, "FORCE_AUTH", nil); !errors.Is(err, ErrAuthRequired) {
+		t.Fatalf("expected ErrAuthRequired, got %v", err)
+	}
+	// The failed turn must still leave the live proc eligible for idle
+	// reclaim — otherwise it would stay attached forever.
+	cr.mu.Lock()
+	sess := cr.sessions[sid]
+	idle, hasTimer, procAlive := sess.idle, sess.idleStop != nil, sess.proc != nil && !sess.proc.isDead()
+	cr.mu.Unlock()
+	if !idle || !hasTimer || !procAlive {
+		t.Fatalf("error turn did not register bounded idle reclaim: idle=%v timer=%v procAlive=%v", idle, hasTimer, procAlive)
+	}
+}
+
+func TestClaudeRuntimeResultSurvivesImmediateExit(t *testing.T) {
+	dir := t.TempDir()
+	script := writeFakeClaude(t)
+	spawnFile := filepath.Join(t.TempDir(), "spawns.txt")
+	t.Setenv("FAKE_CLAUDE_SPAWN_COUNT", spawnFile)
+
+	cr := NewClaudeRuntime(ClaudeOptions{
+		Command:      script,
+		MaxIdleProcs: func() int { return 4 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+	t.Cleanup(cr.Shutdown)
+
+	ag := store.Agent{ID: "cl", Name: "Claude", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: dir}
+	sid, err := cr.EnsureSession(context.Background(), ag, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The fake emits its result record then exits instantly; process exit
+	// races the reader's final flush and must not swallow the result.
+	out, err := cr.RunTurn(context.Background(), sid, "DIE_AFTER please", nil)
+	if err != nil {
+		t.Fatalf("turn with trailing result failed: %v", err)
+	}
+	if out != "echo:DIE_AFTER please" {
+		t.Fatalf("unexpected output %q", out)
+	}
+
+	// Wait for the exited proc to be observably dead before the next turn;
+	// otherwise needSpawn could still see it as alive in the exit window.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cr.mu.Lock()
+		p := cr.sessions[sid].proc
+		dead := p == nil || p.isDead() || p.stdoutClosed()
+		cr.mu.Unlock()
+		if dead {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// The dead proc is detached; the next turn respawns via --resume.
+	out2, err := cr.RunTurn(context.Background(), sid, "again", nil)
+	if err != nil {
+		t.Fatalf("turn after exit failed: %v", err)
+	}
+	if out2 != "echo:again" {
+		t.Fatalf("unexpected output %q", out2)
+	}
+	if got := claudeSpawnCount(t, spawnFile); got != 2 {
+		t.Fatalf("expected respawn after exit (2 spawns), got %d", got)
+	}
+}
+
+func TestClaudeRuntimeExitWithoutResultAndCancel(t *testing.T) {
+	dir := t.TempDir()
+	script := writeFakeClaude(t)
+	spawnFile := filepath.Join(t.TempDir(), "spawns.txt")
+	t.Setenv("FAKE_CLAUDE_SPAWN_COUNT", spawnFile)
+
+	cr := NewClaudeRuntime(ClaudeOptions{
+		Command:      script,
+		MaxIdleProcs: func() int { return 4 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+	t.Cleanup(cr.Shutdown)
+
+	ag := store.Agent{ID: "cl", Name: "Claude", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: dir}
+	sid, err := cr.EnsureSession(context.Background(), ag, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Process dies mid-turn with no result -> bounded error, proc detached.
+	// Either the exit or the stdout-close signal may win the race.
+	if _, err := cr.RunTurn(context.Background(), sid, "DIE_NOW", nil); err == nil ||
+		(!strings.Contains(err.Error(), "exited") && !strings.Contains(err.Error(), "stdout closed")) {
+		t.Fatalf("expected process-death error, got %v", err)
+	}
+	cr.mu.Lock()
+	procDetached := cr.sessions[sid].proc == nil
+	cr.mu.Unlock()
+	if !procDetached {
+		t.Fatal("dead proc was not detached from session")
+	}
+
+	// Cancellation kills the resident proc; the next turn resumes.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := cr.RunTurn(ctx, sid, "HANG forever", nil)
+		done <- err
+	}()
+	time.Sleep(300 * time.Millisecond)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	cr.mu.Lock()
+	procNilAfterCancel := cr.sessions[sid].proc == nil
+	cr.mu.Unlock()
+	if !procNilAfterCancel {
+		t.Fatal("cancelled turn left proc attached")
+	}
+
+	out, err := cr.RunTurn(context.Background(), sid, "back", nil)
+	if err != nil {
+		t.Fatalf("turn after cancel failed: %v", err)
+	}
+	if out != "echo:back" {
+		t.Fatalf("unexpected output %q", out)
+	}
+	if got := claudeSpawnCount(t, spawnFile); got != 3 {
+		t.Fatalf("expected 3 spawns (initial + post-exit + post-cancel), got %d", got)
+	}
+}
+
+func TestClaudeRuntimeShutdownBlocksNewSpawns(t *testing.T) {
+	dir := t.TempDir()
+	script := writeFakeClaude(t)
+
+	cr := NewClaudeRuntime(ClaudeOptions{
+		Command:      script,
+		MaxIdleProcs: func() int { return 4 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+
+	ag := store.Agent{ID: "cl", Name: "Claude", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: dir}
+	sid, err := cr.EnsureSession(context.Background(), ag, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr.Shutdown()
+
+	if _, err := cr.RunTurn(context.Background(), sid, "hi", nil); !errors.Is(err, errClaudeShutdown) {
+		t.Fatalf("expected errClaudeShutdown, got %v", err)
+	}
+	cr.mu.Lock()
+	procNil := cr.sessions[sid].proc == nil
+	cr.mu.Unlock()
+	if !procNil {
+		t.Fatal("shutdown turn leaked a proc")
 	}
 }
