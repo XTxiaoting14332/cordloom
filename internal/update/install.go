@@ -367,6 +367,94 @@ func (i *Installer) Install(ctx context.Context, p PendingInfo, currentVersion s
 	return bin, nil
 }
 
+// LaunchEntryIsBinary reports whether the stable launch entry is itself a
+// regular file (plain copy or hardlink) rather than a link into
+// versions/. That is the first-upgrade shape produced by install.sh:
+// BinPath() then resolves to the entry itself, so rollback needs those
+// bytes preserved under versions/ before the swap — otherwise re-pointing
+// the entry would create a self-referential link and destroy the only
+// working binary.
+func (i *Installer) LaunchEntryIsBinary() bool {
+	fi, err := os.Lstat(i.binLink())
+	return err == nil && fi.Mode()&os.ModeSymlink == 0
+}
+
+// PreserveCurrentBinary snapshots a self-contained launch entry into
+// versions/<prevVer>/ so a later rollback has a real file to point at.
+// It is a no-op ("") when the entry is already a link or missing, and
+// idempotent when an identical copy was preserved before. Version dirs
+// are immutable: a name collision with DIFFERENT bytes is disambiguated
+// by content hash rather than overwritten.
+func (i *Installer) PreserveCurrentBinary(prevVer string) (string, error) {
+	link := i.binLink()
+	fi, err := os.Lstat(link)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return "", nil
+	}
+	sum, err := hashFile(link)
+	if err != nil {
+		return "", err
+	}
+	name := SanitizeVersion(prevVer)
+	if name == "" || name == "." || name == ".." {
+		name = "pre-upgrade"
+	}
+	bin := i.versionBinary(name)
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := os.Stat(bin); err == nil {
+			if got, herr := hashFile(bin); herr == nil && strings.EqualFold(got, sum) {
+				abs, _ := filepath.Abs(bin)
+				return abs, nil
+			}
+			// Different bytes already own this version name — never
+			// overwrite; fall through to the hash-suffixed candidate.
+			name = fmt.Sprintf("%s-%s", name, sum[:8])
+			bin = i.versionBinary(name)
+			continue
+		}
+		break
+	}
+	if _, err := os.Stat(bin); err == nil {
+		return "", fmt.Errorf("preserved binary collision at %s", bin)
+	}
+	if err := os.MkdirAll(i.versionDir(name), 0o755); err != nil {
+		return "", err
+	}
+	tmp := bin + ".tmp"
+	if err := copyFile(link, tmp); err != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("preserve current binary: %w", err)
+	}
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if got, err := hashFile(tmp); err != nil || !strings.EqualFold(got, sum) {
+		_ = os.Remove(tmp)
+		return "", errors.New("preserved binary hash mismatch")
+	}
+	if err := os.Rename(tmp, bin); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	abs, _ := filepath.Abs(bin)
+	return abs, nil
+}
+
+// canonicalPath normalizes a path for equality checks.
+func canonicalPath(p string) string {
+	if a, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(a)
+	}
+	return filepath.Clean(p)
+}
+
 // PreviousVersion returns the version recorded before the current one, used
 // by rollback. It reads current.json only — the caller pairs it with the
 // upgrade journal for the authoritative previous pointer.
@@ -399,6 +487,12 @@ func DetectInstallRoot(exePath string) string {
 func (i *Installer) RollbackTo(prevBin, prevVer, prevSum string) error {
 	if prevBin == "" || prevVer == "" {
 		return errors.New("rollback requires previous binary path and version")
+	}
+	// Defensive: pointing the launch entry at itself would create a
+	// self-referential link (ELOOP) and destroy the only working binary.
+	// Callers must PreserveCurrentBinary first so prevBin is a real file.
+	if canonicalPath(prevBin) == canonicalPath(i.binLink()) {
+		return errors.New("rollback target is the launch entry itself")
 	}
 	if _, err := os.Stat(prevBin); err != nil {
 		return fmt.Errorf("previous binary missing: %w", err)

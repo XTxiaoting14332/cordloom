@@ -148,6 +148,19 @@ func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) err
 
 	prevBin, _ := d.inst.BinPath()
 	prevVer := d.currentVersion
+	// First upgrade from a plain-binary install (install.sh layout): the
+	// launch entry IS the running binary. Preserve it under versions/
+	// BEFORE the swap — afterwards BinPath would resolve the entry to the
+	// NEW version, and RollbackTo(entry) would self-destruct the link.
+	if prevBin != "" && d.inst.LaunchEntryIsBinary() {
+		preserved, perr := d.inst.PreserveCurrentBinary(prevVer)
+		if perr != nil {
+			return fmt.Errorf("preserve running binary for rollback: %w", perr)
+		}
+		if preserved != "" {
+			prevBin = preserved
+		}
+	}
 	rec, err := d.journal.Begin(upID, prevVer, p.Version, backupPath, backupSHA, prevBin, prevVer)
 	if err != nil {
 		return fmt.Errorf("persist upgrade transaction: %w", err)

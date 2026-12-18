@@ -91,6 +91,32 @@ func parseServiceKind(s string) ServiceKind {
 	}
 }
 
+// parseCgroupUnit extracts the supervising systemd unit and scope from
+// /proc/self/cgroup content. Each line is "hierarchy:controllers:path"
+// (v1) or "0::path" (v2) — there is NO whitespace, so strings.Fields
+// never yields the path; it is everything after the second colon. The
+// unit is the LAST *.service component, excluding the user manager's own
+// user@<uid>.service (a plain user-session process must not be claimed
+// as supervised by it — restarting that "unit" would kill the session).
+func parseCgroupUnit(content string) (unit string, userScope bool) {
+	for _, line := range strings.Split(content, "\n") {
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) < 3 {
+			continue
+		}
+		path := parts[2]
+		if strings.Contains(path, "user@") {
+			userScope = true
+		}
+		for _, comp := range strings.Split(path, "/") {
+			if strings.HasSuffix(comp, ".service") && !strings.HasPrefix(comp, "user@") {
+				unit = comp
+			}
+		}
+	}
+	return unit, userScope
+}
+
 // detectSystemd reads /proc/self/cgroup for the supervising .service unit
 // and decides user vs system scope from the cgroup path.
 func detectSystemd(ctx context.Context) Service {
@@ -98,51 +124,37 @@ func detectSystemd(ctx context.Context) Service {
 	if err != nil {
 		return Service{Kind: ServiceNone}
 	}
-	var unit string
-	userScope := false
-	for _, line := range strings.Split(string(b), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 3 {
-			continue
-		}
-		path := fields[2]
-		if strings.Contains(path, "user@") {
-			userScope = true
-		}
-		// The unit is the LAST *.service component in the path.
-		for _, comp := range strings.Split(path, "/") {
-			if strings.HasSuffix(comp, ".service") {
-				unit = comp
-			}
-		}
-	}
+	unit, userScope := parseCgroupUnit(string(b))
 	if unit == "" {
 		return Service{Kind: ServiceNone}
 	}
-	// Confirm the manager actually answers before claiming supervision.
-	if !commandOK(ctx, 3*time.Second, "systemctl", append([]string{"--user"}, systemctlProbeArgs()...)...) {
-		if userScope {
-			return Service{Kind: ServiceNone}
-		}
+	// Confirm the manager actually has this unit loaded before claiming
+	// supervision — LoadState is exact where is-system-running is not
+	// (a degraded-but-running manager must still count).
+	if !unitLoaded(ctx, userScope, unit) {
+		return Service{Kind: ServiceNone}
 	}
 	if userScope {
 		return Service{Kind: ServiceSystemdUser, Unit: unit}
 	}
-	if commandOK(ctx, 3*time.Second, "systemctl", systemctlProbeArgs()...) {
-		return Service{Kind: ServiceSystemdSystem, Unit: unit}
+	return Service{Kind: ServiceSystemdSystem, Unit: unit}
+}
+
+func unitLoaded(ctx context.Context, userScope bool, unit string) bool {
+	args := []string{"show", unit, "--property=LoadState", "--value"}
+	if userScope {
+		args = append([]string{"--user"}, args...)
 	}
-	return Service{Kind: ServiceNone}
+	out, err := commandOutput(ctx, 3*time.Second, "systemctl", args...)
+	return err == nil && out == "loaded"
 }
 
-func systemctlProbeArgs() []string {
-	return []string{"is-system-running", "--quiet"}
-}
-
-func commandOK(ctx context.Context, timeout time.Duration, name string, args ...string) bool {
+func commandOutput(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, name, args...)
-	return cmd.Run() == nil
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
 }
 
 // detectLaunchd uses XPC_SERVICE_NAME, which launchd sets to the job label.

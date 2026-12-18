@@ -205,3 +205,101 @@ func TestBinPathMissingEntry(t *testing.T) {
 		t.Fatal("BinPath should fail before any install")
 	}
 }
+
+// First upgrade from an install.sh-style plain binary: the launch entry
+// IS the running binary. PreserveCurrentBinary must snapshot it into
+// versions/ so rollback has a real file — and RollbackTo must refuse to
+// point the entry at itself.
+func TestPreserveCurrentBinaryPlainEntry(t *testing.T) {
+	inst, _ := testInstaller(t)
+	// Plain binary at the launch entry (no versions/ layout yet).
+	entry := filepath.Join(inst.Root, "cordloom")
+	content := []byte("old-binary-bytes")
+	if err := os.WriteFile(entry, content, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !inst.LaunchEntryIsBinary() {
+		t.Fatal("plain entry not detected as self-contained binary")
+	}
+	preserved, err := inst.PreserveCurrentBinary("v1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(inst.Root, "versions", "v1.0.0", "cordloom")
+	got, _ := filepath.Abs(want)
+	if preserved != got {
+		t.Fatalf("preserved=%q want %q", preserved, got)
+	}
+	b, err := os.ReadFile(preserved)
+	if err != nil || string(b) != string(content) {
+		t.Fatalf("preserved bytes mismatch: %q err=%v", b, err)
+	}
+	// Entry untouched; idempotent second call returns same path.
+	if b, _ := os.ReadFile(entry); string(b) != string(content) {
+		t.Fatal("preserve modified the launch entry")
+	}
+	again, err := inst.PreserveCurrentBinary("v1.0.0")
+	if err != nil || again != preserved {
+		t.Fatalf("second preserve = %q, %v; want %q", again, err, preserved)
+	}
+}
+
+func TestPreserveCurrentBinarySkipsLinkedEntry(t *testing.T) {
+	inst, trusted := testInstaller(t)
+	p, s := writePayload(t, trusted, "v1")
+	if _, err := inst.Install(context.Background(), PendingInfo{Version: "v1.0.0", Path: p, SHA256: s}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if inst.LaunchEntryIsBinary() {
+		t.Fatal("linked entry misdetected as plain binary")
+	}
+	if got, err := inst.PreserveCurrentBinary("v1.0.0"); err != nil || got != "" {
+		t.Fatalf("preserve on linked entry = %q, %v; want empty", got, err)
+	}
+}
+
+func TestPreserveCurrentBinaryHashCollisionDisambiguates(t *testing.T) {
+	inst, _ := testInstaller(t)
+	entry := filepath.Join(inst.Root, "cordloom")
+	if err := os.WriteFile(entry, []byte("running-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A DIFFERENT binary already owns versions/v1.0.0 — immutability means
+	// the preserved copy must not overwrite it.
+	other := filepath.Join(inst.Root, "versions", "v1.0.0")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "cordloom"), []byte("staged-other"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	preserved, err := inst.PreserveCurrentBinary("v1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preserved == filepath.Join(other, "cordloom") {
+		t.Fatal("preserve overwrote an existing different version dir")
+	}
+	b, _ := os.ReadFile(filepath.Join(other, "cordloom"))
+	if string(b) != "staged-other" {
+		t.Fatal("existing version dir was overwritten")
+	}
+}
+
+func TestRollbackToRefusesLaunchEntryItself(t *testing.T) {
+	inst, _ := testInstaller(t)
+	entry := filepath.Join(inst.Root, "cordloom")
+	if err := os.WriteFile(entry, []byte("only-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pointing the entry at itself must be refused — this is the
+	// self-referential symlink that destroyed first-upgrade rollbacks.
+	if err := inst.RollbackTo(entry, "v1.0.0", ""); err == nil {
+		t.Fatal("RollbackTo accepted the launch entry as its own target")
+	}
+	// The entry must still be the plain file it was.
+	fi, err := os.Lstat(entry)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("refused rollback still mutated the launch entry")
+	}
+}

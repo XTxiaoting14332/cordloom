@@ -226,3 +226,75 @@ func TestSwitchDrillCorruptPayloadRefused(t *testing.T) {
 		t.Fatal("corrupt payload left staged files")
 	}
 }
+
+// First upgrade from an install.sh-style plain binary: the launch entry
+// is a regular file, not a link into versions/. The switch must preserve
+// it BEFORE swapping so abort/rollback paths have a real binary to
+// re-point at — the pre-fix behavior re-linked the entry to itself (ELOOP).
+func TestSwitchDrillPlainEntryFirstUpgrade(t *testing.T) {
+	f := newUpgradeDrill(t)
+	// Plain binary at the launch entry — NO versions/ layout, NO prior
+	// Install. This is exactly what install.sh deploys.
+	entry := filepath.Join(f.root, "cordloom")
+	oldBin := []byte("v1-plain-binary")
+	if err := os.WriteFile(entry, oldBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pend := f.writePayload(t, "v2.0.0", "v2-binary")
+
+	if err := switchVersion(context.Background(), pend, f.deps); err != nil {
+		t.Fatalf("switchVersion: %v", err)
+	}
+	// The old binary was preserved under versions/v1.0.0 before the swap.
+	preserved := filepath.Join(f.root, "versions", "v1.0.0", "cordloom")
+	if b, err := os.ReadFile(preserved); err != nil || string(b) != string(oldBin) {
+		t.Fatalf("previous binary not preserved: %q err=%v", b, err)
+	}
+	// Journal rollback pointer must be the PRESERVED file, never the entry.
+	rec, err := f.journal.Load()
+	if err != nil || rec == nil {
+		t.Fatalf("journal missing: %v", err)
+	}
+	if rec.PrevBin == "" || filepath.Base(filepath.Dir(rec.PrevBin)) != "v1.0.0" {
+		t.Fatalf("PrevBin not preserved version path: %q", rec.PrevBin)
+	}
+	// Entry resolves to v2.
+	bin, err := f.inst.BinPath()
+	if err != nil || bin != f.inst.VersionBinaryForTest("v2.0.0") {
+		t.Fatalf("entry not on v2: %q err=%v", bin, err)
+	}
+}
+
+func TestSwitchDrillPlainEntryAbortRestoresRealBinary(t *testing.T) {
+	f := newUpgradeDrill(t)
+	entry := filepath.Join(f.root, "cordloom")
+	oldBin := []byte("v1-plain-binary")
+	if err := os.WriteFile(entry, oldBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pend := f.writePayload(t, "v2.0.0", "v2-binary")
+	f.probeBusy = true // force the post-install abort path
+
+	if err := switchVersion(context.Background(), pend, f.deps); err == nil {
+		t.Fatal("busy probe did not abort")
+	}
+	// Entry must resolve to the PRESERVED v1 binary — a real file, not a
+	// self-referential link, and not the new v2.
+	bin, err := f.inst.BinPath()
+	if err != nil {
+		t.Fatalf("BinPath after abort: %v", err)
+	}
+	preserved := filepath.Join(f.root, "versions", "v1.0.0", "cordloom")
+	pabs, _ := filepath.Abs(preserved)
+	if bin != pabs {
+		t.Fatalf("abort left entry at %q, want preserved %q", bin, pabs)
+	}
+	if b, err := os.ReadFile(bin); err != nil || string(b) != string(oldBin) {
+		t.Fatalf("rolled-back binary content wrong: %q err=%v", b, err)
+	}
+	// No self-link: resolving the entry must yield a regular file.
+	fi, err := os.Stat(bin)
+	if err != nil || fi.IsDir() {
+		t.Fatalf("rolled-back target unreadable: %v", err)
+	}
+}
