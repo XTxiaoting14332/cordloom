@@ -857,3 +857,72 @@ func TestWorkerFleetReleaseDuringStagingAbortsInstall(t *testing.T) {
 		t.Fatalf("journal not aborted: %s", jb)
 	}
 }
+
+func TestWorkerFleetOnCoordRefreshesStalePending(t *testing.T) {
+	d := newWorkerFleetDrill(t, "v2.0.0", "v2-payload")
+	// Pre-stage an older pending update (v1.5.0) before Hub coordinates v2.0.0.
+	stale := fleetPayload(t, filepath.Join(d.dlDir, "v1.5.0"), "v1.5.0", "v15-binary")
+	d.mgr.SetPendingForTest(stale)
+
+	var mu sync.Mutex
+	var phases []string
+	d.fleet.OnCoord(d.ctx, node.UpdateCoordPayload{
+		AttemptID: "att-refresh", Action: node.UpdateCoordCheck, Version: "v2.0.0",
+		DeadlineUnix: time.Now().Add(10 * time.Minute).Unix(),
+	}, coordReport(&phases, &mu))
+
+	mu.Lock()
+	got := append([]string(nil), phases...)
+	mu.Unlock()
+	if len(got) == 0 || !strings.HasPrefix(got[len(got)-1], node.UpdatePhaseReady+":") {
+		t.Fatalf("expected OnCoord to refresh stale v1.5.0 to v2.0.0 ready, got %v", got)
+	}
+	if p := d.mgr.PendingSnapshot(); p == nil || p.Version != "v2.0.0" {
+		t.Fatalf("expected pending v2.0.0 after OnCoord, got %+v", p)
+	}
+}
+
+func TestWorkerFleetOnCoordFailsFastOnCheckError(t *testing.T) {
+	d := newWorkerFleetDrill(t, "v2.0.0", "v2-payload")
+	// Replace the release server with one returning HTTP 500.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer errSrv.Close()
+
+	mgr, err := update.NewManager(update.Options{
+		Store: d.st, Dir: d.dlDir, DefaultEnabled: true,
+		Client:    &update.ReleaseClient{BaseURL: errSrv.URL, Repo: "test/repo"},
+		VerifyKey: drillSignPub,
+		Logger:    slog.Default(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.fleet.mgr = mgr
+	d.fleet.deps.mgr = mgr
+
+	var mu sync.Mutex
+	var phases []string
+	done := make(chan struct{})
+	go func() {
+		d.fleet.OnCoord(d.ctx, node.UpdateCoordPayload{
+			AttemptID: "att-failfast", Action: node.UpdateCoordCheck, Version: "v2.0.0",
+			DeadlineUnix: time.Now().Add(10 * time.Minute).Unix(),
+		}, coordReport(&phases, &mu))
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnCoord did not fail fast on release check error")
+	}
+
+	mu.Lock()
+	got := append([]string(nil), phases...)
+	mu.Unlock()
+	if len(got) == 0 || !strings.HasPrefix(got[len(got)-1], node.UpdatePhaseDeferred+":") {
+		t.Fatalf("expected deferred on check error, got %v", got)
+	}
+}

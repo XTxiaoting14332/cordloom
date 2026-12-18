@@ -135,6 +135,7 @@ type Manager struct {
 	state       persisted
 	mu          sync.Mutex
 	checking    bool
+	checkDone   chan struct{}
 	downloading bool
 	cancelDl    context.CancelFunc
 	dlCancelReq bool // user asked to cancel while a download is in flight
@@ -419,12 +420,48 @@ func (m *Manager) onTimer(ctx context.Context) {
 // it re-plans the automatic schedule so a manual failure backoff or a fresh
 // NextCheckAt is honored by the timer too.
 func (m *Manager) CheckNow() {
+	m.startManualCheck()
+}
+
+func (m *Manager) startManualCheck() (<-chan struct{}, bool) {
+	m.mu.Lock()
+	if m.checking {
+		ch := m.checkDone
+		m.mu.Unlock()
+		return ch, false
+	}
+	ch := make(chan struct{})
+	m.checking = true
+	m.checkDone = ch
+	m.mu.Unlock()
+
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
-		m.check(ctx, true)
+		m.runCheckBody(ctx, true, ch)
 		m.NotifyChanged()
 	}()
+	return ch, true
+}
+
+// CheckSync waits for any in-flight check to finish, runs a fresh check cycle
+// and waits for it to complete (or for ctx to be cancelled), returning Status.
+// The underlying check runs detached like CheckNow so cancelling a coordination
+// wait never pollutes FailCount with spurious context-canceled errors.
+func (m *Manager) CheckSync(ctx context.Context) Status {
+	for {
+		ch, started := m.startManualCheck()
+		if ch != nil {
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return m.Status()
+			}
+		}
+		if started {
+			return m.Status()
+		}
+	}
 }
 
 // SuppressVersion records a failed upgrade target so the manager never
@@ -539,11 +576,19 @@ func (m *Manager) check(ctx context.Context, manual bool) {
 		m.mu.Unlock()
 		return
 	}
+	ch := make(chan struct{})
 	m.checking = true
+	m.checkDone = ch
 	m.mu.Unlock()
+	m.runCheckBody(ctx, manual, ch)
+}
+
+func (m *Manager) runCheckBody(ctx context.Context, manual bool, ch chan struct{}) {
 	defer func() {
 		m.mu.Lock()
 		m.checking = false
+		m.checkDone = nil
+		close(ch)
 		m.mu.Unlock()
 	}()
 

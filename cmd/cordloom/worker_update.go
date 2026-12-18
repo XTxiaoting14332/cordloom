@@ -239,61 +239,89 @@ func (f *workerFleet) OnCoord(ctx context.Context, coord node.UpdateCoordPayload
 	}
 	f.setCoord(node.UpdatePhaseChecking, "", target)
 
-	// Ask the local manager for its normal check cycle, then wait for a
-	// VERIFIED pending payload matching the Hub's target. The manager
-	// downloads from its own configured release source and verifies the
-	// signed manifest + asset hash — the Hub never ships bytes.
-	f.mgr.CheckNow()
-	deadline := time.Now().Add(12 * time.Minute)
+	// Ask the local manager for a fresh check+verify cycle and wait for it
+	// to complete before inspecting PendingSnapshot — a stale pre-existing
+	// pending payload must be refreshed, and check errors must fail fast.
+	checkCtx, cancelCheck := context.WithTimeout(ctx, 12*time.Minute)
+	if coord.DeadlineUnix > 0 {
+		var cancelDL context.CancelFunc
+		checkCtx, cancelDL = context.WithDeadline(checkCtx, time.Unix(coord.DeadlineUnix, 0))
+		defer cancelDL()
+	}
+	defer cancelCheck()
+
+	checkCh := make(chan update.Status, 1)
+	go func() {
+		checkCh <- f.mgr.CheckSync(checkCtx)
+	}()
+
+	var st update.Status
+	poll := time.NewTicker(f.coordPollDur())
+	defer poll.Stop()
+waitCheck:
 	for {
-		// A release that landed while we were checking/downloading must
-		// win over a late grant — the tombstone is the only record left
-		// once clearAuth found no live authorization to drop.
 		if f.attemptReleased(coord.AttemptID) {
+			cancelCheck()
 			f.setCoord("", "", "")
 			report(node.UpdatePhaseDeferred, "coordination released before install authorization")
 			return
 		}
-		// The Hub's deadline is a hard bound across the WHOLE wait —
-		// staging that finishes after it authorizes nothing.
 		if coord.DeadlineUnix > 0 && time.Now().Unix() >= coord.DeadlineUnix {
+			cancelCheck()
 			f.setCoord(node.UpdatePhaseDeferred, "authorization deadline passed while staging", target)
 			report(node.UpdatePhaseDeferred, "authorization deadline passed while staging")
 			return
 		}
-		p := f.mgr.PendingSnapshot()
-		if p != nil {
-			pv := strings.TrimPrefix(p.Version, "v")
-			if pv == target {
-				if !f.grantAuth(ctx, coord, target, *p) {
-					// Released (or deadline-expired) between the poll
-					// check and the grant — never resurrect it.
-					f.setCoord("", "", "")
-					report(node.UpdatePhaseDeferred, "install authorization refused: attempt already released")
-					return
-				}
-				f.setCoord("", "", "")
-				report(node.UpdatePhaseReady, "verified payload staged; awaiting coordinated install")
-				return
-			}
-			f.setCoord(node.UpdatePhaseDeferred,
-				fmt.Sprintf("verified release is %s, hub targets %s", p.Version, coord.Version), target)
-			report(node.UpdatePhaseDeferred,
-				fmt.Sprintf("release mismatch: pending %s, target %s", p.Version, coord.Version))
-			return
-		}
-		if time.Now().After(deadline) {
-			f.setCoord(node.UpdatePhaseDeferred, "release check timed out", target)
-			report(node.UpdatePhaseDeferred, "release check/download timed out")
-			return
-		}
 		select {
+		case st = <-checkCh:
+			break waitCheck
 		case <-ctx.Done():
+			cancelCheck()
 			f.setCoord("", "", "")
 			return
-		case <-time.After(f.coordPollDur()):
+		case <-poll.C:
 		}
 	}
+
+	if f.attemptReleased(coord.AttemptID) {
+		f.setCoord("", "", "")
+		report(node.UpdatePhaseDeferred, "coordination released before install authorization")
+		return
+	}
+	if coord.DeadlineUnix > 0 && time.Now().Unix() >= coord.DeadlineUnix {
+		f.setCoord(node.UpdatePhaseDeferred, "authorization deadline passed while staging", target)
+		report(node.UpdatePhaseDeferred, "authorization deadline passed while staging")
+		return
+	}
+
+	p := f.mgr.PendingSnapshot()
+	if p != nil {
+		pv := strings.TrimPrefix(p.Version, "v")
+		if pv == target {
+			if !f.grantAuth(ctx, coord, target, *p) {
+				// Released (or deadline-expired) between the check
+				// completion and the grant — never resurrect it.
+				f.setCoord("", "", "")
+				report(node.UpdatePhaseDeferred, "install authorization refused: attempt already released")
+				return
+			}
+			f.setCoord("", "", "")
+			report(node.UpdatePhaseReady, "verified payload staged; awaiting coordinated install")
+			return
+		}
+		f.setCoord(node.UpdatePhaseDeferred,
+			fmt.Sprintf("verified release is %s, hub targets %s", p.Version, coord.Version), target)
+		report(node.UpdatePhaseDeferred,
+			fmt.Sprintf("release mismatch: pending %s, target %s", p.Version, coord.Version))
+		return
+	}
+
+	detail := strings.TrimSpace(st.LastError)
+	if detail == "" {
+		detail = fmt.Sprintf("release check did not stage %s (%s)", coord.Version, st.LastResult)
+	}
+	f.setCoord(node.UpdatePhaseDeferred, detail, target)
+	report(node.UpdatePhaseDeferred, detail)
 }
 
 func (f *workerFleet) coordPollDur() time.Duration {
