@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"cordloom/internal/store"
 )
 
 func gitCmd(t *testing.T, dir string, args ...string) string {
@@ -269,5 +271,155 @@ func TestIntegrateTaskGraphAndParentUpdate(t *testing.T) {
 	}
 	if err := mgr.ReleaseIntegrationWorktree(ctx, res); err != nil {
 		t.Fatalf("release integration: %v", err)
+	}
+}
+
+func TestPrepareTaskWorktreeLinksSharedDeps(t *testing.T) {
+	ctx := context.Background()
+	repo := initGitRepo(t)
+	if err := os.MkdirAll(filepath.Join(repo, "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("node_modules/\nweb/node_modules/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "web", "package.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repo, "add", ".gitignore", "web/package.json")
+	gitCmd(t, repo, "commit", "-m", "add gitignore and web")
+
+	depFile := filepath.Join(repo, "web", "node_modules", "pkg", "index.js")
+	if err := os.MkdirAll(filepath.Dir(depFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(depFile, []byte("module.exports = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// venv is deliberately NOT in .gitignore so it must not be linked.
+	venvBin := filepath.Join(repo, "venv", "bin", "python")
+	if err := os.MkdirAll(filepath.Dir(venvBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(venvBin, []byte("py"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(t.TempDir())
+	tw, err := mgr.PrepareTaskWorktree(ctx, TaskWorktreeRequest{
+		ParentWS: repo, GraphID: "g-deps", TaskID: "t1",
+	})
+	if err != nil {
+		t.Fatalf("PrepareTaskWorktree: %v", err)
+	}
+
+	linkedNM := filepath.Join(tw.Path, "web", "node_modules")
+	linfo, err := os.Lstat(linkedNM)
+	if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected web/node_modules symlink, lstat err=%v mode=%v", err, linfo)
+	}
+	data, err := os.ReadFile(filepath.Join(linkedNM, "pkg", "index.js"))
+	if err != nil || string(data) != "module.exports = 1;\n" {
+		t.Fatalf("read via symlink = %q err=%v", data, err)
+	}
+	if _, err := os.Lstat(filepath.Join(tw.Path, "venv")); !os.IsNotExist(err) {
+		t.Fatalf("non-ignored venv should not be linked, err=%v", err)
+	}
+	if dirty, detail, err := CheckDirty(ctx, tw.Path); err != nil || dirty {
+		t.Fatalf("worktree dirty=%v detail=%q err=%v", dirty, detail, err)
+	}
+
+	rel, err := mgr.ReleaseTaskWorktree(ctx, *tw)
+	if err != nil || !rel.Removed {
+		t.Fatalf("ReleaseTaskWorktree = %+v err=%v", rel, err)
+	}
+	if _, err := os.Stat(depFile); err != nil {
+		t.Fatalf("source dep file must remain untouched after worktree release: %v", err)
+	}
+}
+
+func TestPrepareWorktreeAndIntegrationLinkSharedDeps(t *testing.T) {
+	ctx := context.Background()
+	repo := initGitRepo(t)
+	if err := os.MkdirAll(filepath.Join(repo, "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("web/node_modules/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "web", "package.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repo, "add", ".gitignore", "web/package.json")
+	gitCmd(t, repo, "commit", "-m", "add web")
+
+	depFile := filepath.Join(repo, "web", "node_modules", "vitest", "index.js")
+	if err := os.MkdirAll(filepath.Dir(depFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(depFile, []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(t.TempDir())
+	prep, err := mgr.Prepare(ctx, "th-deps", store.Channel{RepoPath: repo})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	baseSHA := gitCmd(t, prep.WorkspacePath, "rev-parse", "HEAD")
+
+	threadNM := filepath.Join(prep.WorkspacePath, "web", "node_modules")
+	if info, err := os.Lstat(threadNM); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected thread worktree symlink, err=%v", err)
+	}
+
+	tw, err := mgr.PrepareTaskWorktree(ctx, TaskWorktreeRequest{
+		ParentWS: prep.WorkspacePath, GraphID: "gi-deps", TaskID: "t1", BaseSHA: baseSHA,
+	})
+	if err != nil {
+		t.Fatalf("PrepareTaskWorktree: %v", err)
+	}
+	defer func() { _, _ = mgr.ReleaseTaskWorktree(ctx, *tw) }()
+
+	// Symlink target on task worktree must resolve directly to the real repo dir (not chained).
+	taskNM := filepath.Join(tw.Path, "web", "node_modules")
+	target, err := os.Readlink(taskNM)
+	if err != nil {
+		t.Fatalf("Readlink task web/node_modules: %v", err)
+	}
+	wantReal, _ := filepath.EvalSymlinks(filepath.Join(repo, "web", "node_modules"))
+	if target != wantReal {
+		t.Fatalf("task symlink target = %q, want direct real target %q", target, wantReal)
+	}
+
+	if err := os.WriteFile(filepath.Join(tw.Path, "out.txt"), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CommitTaskWorktree(ctx, *tw, "feat: add out"); err != nil {
+		t.Fatalf("CommitTaskWorktree: %v", err)
+	}
+
+	res, err := mgr.IntegrateTaskGraph(ctx, IntegrationRequest{
+		ParentWS: prep.WorkspacePath, GraphID: "gi-deps", BaseSHA: baseSHA,
+		Branches: []string{tw.Branch},
+	})
+	if err != nil {
+		t.Fatalf("IntegrateTaskGraph: %v", err)
+	}
+	if res.Status != "integrated" {
+		t.Fatalf("integration status = %q reason=%q", res.Status, res.Reason)
+	}
+	intNM := filepath.Join(res.Path, "web", "node_modules")
+	if info, err := os.Lstat(intNM); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected integration worktree symlink, err=%v", err)
+	}
+	if dirty, detail, err := CheckDirty(ctx, res.Path); err != nil || dirty {
+		t.Fatalf("integration worktree dirty=%v detail=%q err=%v", dirty, detail, err)
+	}
+	if err := mgr.ReleaseIntegrationWorktree(ctx, res); err != nil {
+		t.Fatalf("ReleaseIntegrationWorktree: %v", err)
+	}
+	if _, err := os.Stat(depFile); err != nil {
+		t.Fatalf("source dep file must remain untouched after integration release: %v", err)
 	}
 }

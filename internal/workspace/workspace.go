@@ -385,11 +385,14 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 		rollbackWorktree()
 		return PrepareResult{}, fmt.Errorf("exclude inbox in git: %w", err)
 	}
-	if strings.TrimSpace(ch.RepoPath) != "" && strings.TrimSpace(ch.CopyFiles) != "" {
-		if err := syncCopyFiles(ch.RepoPath, wsPath, ch.CopyFiles); err != nil {
-			rollbackWorktree()
-			return PrepareResult{}, fmt.Errorf("sync copy_files: %w", err)
+	if strings.TrimSpace(ch.RepoPath) != "" {
+		if strings.TrimSpace(ch.CopyFiles) != "" {
+			if err := syncCopyFiles(ch.RepoPath, wsPath, ch.CopyFiles); err != nil {
+				rollbackWorktree()
+				return PrepareResult{}, fmt.Errorf("sync copy_files: %w", err)
+			}
 		}
+		linkSharedDeps(ctx, ch.RepoPath, wsPath)
 	}
 	if err := runSetupCmd(ctx, wsPath, ch.SetupCmd); err != nil {
 		rollbackWorktree()
@@ -755,35 +758,7 @@ func (m *Manager) AppendChannelMemory(channelID, note string, maxBytes int) erro
 
 // EnsureInboxExcluded writes .agent-channel-inbox/ into the repository's info/exclude file.
 func EnsureInboxExcluded(ctx context.Context, wsPath string) error {
-	commonDir, err := runGit(ctx, wsPath, "rev-parse", "--git-common-dir")
-	if err != nil {
-		return err
-	}
-	commonDir = strings.TrimSpace(commonDir)
-	if !filepath.IsAbs(commonDir) {
-		commonDir = filepath.Join(wsPath, commonDir)
-	}
-	excludePath := filepath.Join(commonDir, "info", "exclude")
-	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
-		return err
-	}
-	existing, _ := os.ReadFile(excludePath)
-	entry := InboxDirName + "/"
-	for _, line := range strings.Split(string(existing), "\n") {
-		if strings.TrimSpace(line) == entry {
-			return nil
-		}
-	}
-	f, err := os.OpenFile(excludePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
-		_, _ = f.WriteString("\n")
-	}
-	_, err = f.WriteString(entry + "\n")
-	return err
+	return ensureGitExcludeEntry(ctx, wsPath, InboxDirName+"/")
 }
 
 // InboxPath prepares a sanitized attachment path inside .agent-channel-inbox/ with message ID prefix.

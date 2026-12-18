@@ -225,6 +225,7 @@ func (m *Manager) PrepareTaskWorktree(ctx context.Context, req TaskWorktreeReque
 			return nil, fmt.Errorf("%w: merge %s: %v", ErrTaskMergeConflict, dep, err)
 		}
 	}
+	linkSharedDeps(ctx, parentWS, wsPath)
 	return &TaskWorktree{Path: wsPath, Branch: branch, BaseSHA: baseSHA, RepoDir: repoDir}, nil
 }
 
@@ -250,6 +251,7 @@ func validTaskBranchName(b string) bool {
 func (m *Manager) rollbackTaskWorktree(ctx context.Context, repoDir, wsPath, branch string) {
 	m.worktreeMu.Lock()
 	defer m.worktreeMu.Unlock()
+	unlinkSharedDeps(wsPath)
 	_, _ = runGit(ctx, repoDir, "worktree", "remove", "--force", wsPath)
 	_ = os.RemoveAll(wsPath)
 	_, _ = runGit(ctx, repoDir, "worktree", "prune")
@@ -387,6 +389,7 @@ func (m *Manager) ReleaseTaskWorktree(ctx context.Context, tw TaskWorktree) (Tas
 	}
 	m.worktreeMu.Lock()
 	defer m.worktreeMu.Unlock()
+	unlinkSharedDeps(tw.Path)
 	// Plain `worktree remove` refuses dirty trees; we already verified
 	// clean, and never pass --force here.
 	if _, err := runGit(ctx, tw.RepoDir, "worktree", "remove", tw.Path); err != nil {
@@ -486,6 +489,7 @@ func (m *Manager) sweepOne(ctx context.Context, dir string) (bool, error) {
 	}
 	m.worktreeMu.Lock()
 	defer m.worktreeMu.Unlock()
+	unlinkSharedDeps(dir)
 	if _, err := runGit(ctx, repoDir, "worktree", "remove", dir); err != nil {
 		return false, err
 	}

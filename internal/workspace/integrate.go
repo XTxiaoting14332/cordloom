@@ -160,6 +160,7 @@ func (m *Manager) IntegrateTaskGraph(ctx context.Context, req IntegrationRequest
 		res.Status = "no_changes"
 	} else {
 		res.Status = "integrated"
+		linkSharedDeps(ctx, req.ParentWS, wsPath)
 	}
 	return res, nil
 }
@@ -205,6 +206,7 @@ func (m *Manager) ReleaseIntegrationWorktree(ctx context.Context, res *Integrati
 	}
 	m.worktreeMu.Lock()
 	defer m.worktreeMu.Unlock()
+	unlinkSharedDeps(res.Path)
 	if _, err := runGit(ctx, res.RepoDir, "worktree", "remove", res.Path); err != nil {
 		return err
 	}
