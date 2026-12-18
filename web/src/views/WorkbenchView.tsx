@@ -22,6 +22,7 @@ import {
 import { api } from '../api'
 import { DiffViewer } from '../components/DiffViewer'
 import { ExecutionViz } from '../components/ExecutionViz'
+import { TaskBoard } from '../components/TaskBoard'
 import { Badge, ConfirmDialog, type BadgeTone } from '../components/ui'
 import { loadDraft, saveDraft } from '../updateView'
 import { emptyPage, mergeById, mergeFirstPage, mergeNextPage, type PageState } from './pageState'
@@ -218,150 +219,6 @@ function BatchStatsCard({ batch, agentMap }: { batch: ThreadBatchWithStats; agen
         )}
       </div>
       {statusSummary && <div className="text-[10px] text-[#8792A2] dark:text-slate-500">{statusSummary}</div>}
-    </div>
-  )
-}
-
-const dagTaskStatusMeta: Record<string, { label: string; tone: BadgeTone }> = {
-  pending: { label: '等待', tone: 'neutral' },
-  ready: { label: '就绪', tone: 'sky' },
-  assigned: { label: '已分配', tone: 'sky' },
-  running: { label: '执行中', tone: 'indigo' },
-  succeeded: { label: '成功', tone: 'emerald' },
-  failed: { label: '失败', tone: 'red' },
-  skipped: { label: '已跳过', tone: 'amber' },
-  cancelled: { label: '已取消', tone: 'neutral' },
-  outcome_unknown: { label: '结果未知', tone: 'amber' },
-  awaiting_human: { label: '待人工', tone: 'amber' },
-  interrupted: { label: '已中断', tone: 'neutral' },
-}
-
-const dagGraphStatusMeta: Record<string, { label: string; tone: BadgeTone }> = {
-  active: { label: '执行中', tone: 'indigo' },
-  done: { label: '已完成', tone: 'emerald' },
-  failed: { label: '已失败', tone: 'red' },
-  cancelled: { label: '已取消', tone: 'neutral' },
-}
-
-const dagIntegrationMeta: Record<string, { label: string; tone: BadgeTone }> = {
-  pending: { label: '待集成', tone: 'sky' },
-  integrated: { label: '已集成', tone: 'emerald' },
-  conflict: { label: '冲突', tone: 'red' },
-  verify_failed: { label: '验证失败', tone: 'red' },
-  blocked_parent: { label: '父工作区阻塞', tone: 'amber' },
-  commit_failed: { label: '提交失败', tone: 'red' },
-  preserved: { label: '已保留', tone: 'amber' },
-  not_integrated: { label: '未集成', tone: 'amber' },
-  manual_required: { label: '需人工', tone: 'amber' },
-  unsupported: { label: '不支持', tone: 'neutral' },
-  failed: { label: '集成失败', tone: 'red' },
-  none: { label: '', tone: 'neutral' },
-}
-
-function shortSha(sha: string) {
-  return sha ? sha.slice(0, 10) : ''
-}
-
-function dagTaskStatus(task: { status: string }) {
-  return dagTaskStatusMeta[task.status] || { label: task.status, tone: 'neutral' as BadgeTone }
-}
-
-function TaskGraphCard({ graph, agentMap, nodeLabel }: { graph: TaskGraph; agentMap: Map<string, Agent>; nodeLabel: (id: string) => string }) {
-  const gm = dagGraphStatusMeta[graph.status] || { label: graph.status, tone: 'neutral' as BadgeTone }
-  const coord = agentMap.get(graph.coordinator_agent_id)
-  const done = graph.tasks.filter((t) => ['succeeded', 'failed', 'skipped', 'cancelled', 'outcome_unknown', 'awaiting_human', 'interrupted'].includes(t.status)).length
-  return (
-    <div className="stripe-card px-4 py-3 space-y-2">
-      <div className="flex items-center gap-2 min-w-0">
-        <Badge tone={gm.tone} dot={graph.status === 'active'}>
-          {gm.label}
-        </Badge>
-        <span className="text-[13px] font-semibold text-[#0A2540] dark:text-slate-100 font-mono truncate" title={graph.id}>
-          {graph.id}
-        </span>
-        {coord && <span className="text-[11px] text-[#697386] dark:text-slate-400 shrink-0">协调 @{coord.name}</span>}
-        <span className="ml-auto font-mono text-[11px] text-[#8792A2] dark:text-slate-500 shrink-0">
-          {done}/{graph.tasks.length} · {fmtTime(graph.created_at)}
-        </span>
-      </div>
-      {graph.summary && (
-        <div className="text-[11px] leading-relaxed text-[#697386] dark:text-slate-400 whitespace-pre-wrap">{graph.summary}</div>
-      )}
-      <div className="space-y-1">
-        {graph.tasks.map((t) => {
-          const tm = dagTaskStatus(t)
-          const ag = agentMap.get(t.agent_id)
-          return (
-            <div key={t.id} className="rounded-lg border border-[#E3E8EE] dark:border-slate-800 px-2.5 py-1.5 text-[11px]">
-              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                <Badge tone={tm.tone} dot={t.status === 'running'}>
-                  {tm.label}
-                </Badge>
-                <span className="font-mono font-semibold text-[#0A2540] dark:text-slate-200">{t.id}</span>
-                <span className="text-[#697386] dark:text-slate-400">@{ag?.name || t.agent_name || t.agent_id}</span>
-                <Badge tone={t.access === 'read' ? 'sky' : 'amber'}>{t.access === 'read' ? '只读' : '写'}</Badge>
-                {t.dep_ids.length > 0 && (
-                  <span className="text-[#8792A2] dark:text-slate-500">← {t.dep_ids.join(', ')}</span>
-                )}
-                {t.assigned_node && (
-                  <span
-                    className="text-[#697386] dark:text-slate-400 font-mono"
-                    title={[
-                      t.assign_reason ? `分配原因: ${t.assign_reason}` : '',
-                      t.lease_owner ? `租约: ${t.lease_owner}${t.lease_expires_at ? ` 至 ${fmtTime(t.lease_expires_at)}` : ''}` : '',
-                      t.node_snapshot ? `能力快照: ${t.node_snapshot}` : '',
-                    ].filter(Boolean).join('\n') || undefined}
-                  >
-                    @{nodeLabel(t.assigned_node)}
-                  </span>
-                )}
-                {t.migrate_attempts > 0 && (
-                  <span className="text-amber-600 dark:text-amber-400" title="节点断线重排队次数">
-                    迁移×{t.migrate_attempts}
-                  </span>
-                )}
-                {t.duration_s > 0 && (
-                  <span className="ml-auto font-mono tabular-nums text-[#8792A2] dark:text-slate-500">{fmtDuration(t.duration_s * 1000)}</span>
-                )}
-              </div>
-              <div className="mt-0.5 text-[#425466] dark:text-slate-400 truncate" title={t.goal}>
-                {t.goal}
-              </div>
-              {(t.task_branch || t.result_sha || t.integration_status) && (
-                <div className="mt-0.5 flex items-center gap-1.5 min-w-0 flex-wrap font-mono text-[10px]">
-                  {t.task_branch && (
-                    <span className="text-[#697386] dark:text-slate-400 truncate" title={t.task_branch}>
-                      ⎇ {t.task_branch}
-                    </span>
-                  )}
-                  {t.base_sha && <span className="text-[#8792A2] dark:text-slate-500">base {shortSha(t.base_sha)}</span>}
-                  {t.result_sha && <span className="text-[#8792A2] dark:text-slate-500">→ {shortSha(t.result_sha)}</span>}
-                  {t.integration_status && dagIntegrationMeta[t.integration_status] && dagIntegrationMeta[t.integration_status].label && (
-                    <Badge tone={dagIntegrationMeta[t.integration_status].tone}>
-                      {dagIntegrationMeta[t.integration_status].label}
-                    </Badge>
-                  )}
-                </div>
-              )}
-              {t.change_summary && (
-                <div className="mt-0.5 text-[#8792A2] dark:text-slate-500 truncate" title={t.change_summary}>
-                  {t.change_summary.split('\n')[0]}
-                </div>
-              )}
-              {(t.status === 'failed' || t.status === 'outcome_unknown' || t.status === 'awaiting_human' || t.status === 'interrupted') && t.error && (
-                <div className="mt-0.5 text-rose-600 dark:text-rose-400 font-mono truncate" title={t.error}>
-                  {t.error}
-                </div>
-              )}
-              {t.status === 'succeeded' && t.result && (
-                <div className="mt-0.5 text-[#697386] dark:text-slate-400 truncate" title={t.result}>
-                  {t.result}
-                </div>
-              )}
-            </div>
-          )
-        })}
-      </div>
     </div>
   )
 }
@@ -1691,15 +1548,20 @@ export function WorkbenchView({
                     ))}
                   </div>
                 )}
-                {taskGraphs.length > 0 && (
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8792A2] dark:text-slate-500">
-                      任务图
-                    </div>
-                    {taskGraphs.map((g) => (
-                      <TaskGraphCard key={g.id} graph={g} agentMap={agentMap} nodeLabel={nodeLabel} />
-                    ))}
-                  </div>
+                {selectedThread && (
+                  <TaskBoard
+                    threadId={selectedThread.id}
+                    graphs={taskGraphs}
+                    agents={agents}
+                    agentMap={agentMap}
+                    nodeLabel={nodeLabel}
+                    disabled={selectedThread.status === 'outcome_unknown'}
+                    onToast={toast}
+                    onSubmitted={() => {
+                      void loadThreadTaskGraphs(selectedThread.id)
+                      void loadThreadRuns(selectedThread.id)
+                    }}
+                  />
                 )}
                 {runsLoading ? (
                   <div className="py-12 text-center text-xs text-[#697386]">正在加载执行记录...</div>

@@ -16,6 +16,8 @@ import type {
   Run,
   RuntimeInfo,
   SettingsMap,
+  SubmitTaskBoardRequest,
+  SubmitTaskBoardResponse,
   Thread,
   ThreadBatchWithStats,
   ThreadDiffResponse,
@@ -231,6 +233,11 @@ export const api = {
     request<ThreadBatchWithStats[]>(`/api/threads/${encodeURIComponent(id)}/batches`, { signal: opts?.signal }),
   threadTaskGraphs: (id: string, opts?: { signal?: AbortSignal }) =>
     request<TaskGraph[]>(`/api/threads/${encodeURIComponent(id)}/task-graphs`, { signal: opts?.signal }),
+  submitTaskBoard: (id: string, payload: SubmitTaskBoardRequest) =>
+    request<SubmitTaskBoardResponse>(`/api/threads/${encodeURIComponent(id)}/task-board`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   threadWorkflowRuns: (id: string, opts?: { signal?: AbortSignal }) =>
     request<WorkflowRun[]>(`/api/threads/${encodeURIComponent(id)}/workflow-runs`, { signal: opts?.signal }),
   stopThread: (id: string) => request<{ stopped: boolean }>(`/api/threads/${encodeURIComponent(id)}/stop`, { method: 'POST' }),

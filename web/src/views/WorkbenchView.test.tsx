@@ -11,6 +11,7 @@ vi.mock('../api', () => ({
     runs: vi.fn(),
     threadBatches: vi.fn(),
     threadTaskGraphs: vi.fn(),
+    submitTaskBoard: vi.fn(),
     threadWorkflowRuns: vi.fn(),
     approvals: vi.fn(),
     threadDiff: vi.fn(),

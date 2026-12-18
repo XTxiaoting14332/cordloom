@@ -20,6 +20,7 @@ import (
 	"cordloom/internal/approval"
 	"cordloom/internal/config"
 	"cordloom/internal/runtime"
+	"cordloom/internal/scheduler"
 	"cordloom/internal/store"
 	"cordloom/internal/workspace"
 )
@@ -1106,5 +1107,120 @@ func TestWebUINodesLoadEndpoint(t *testing.T) {
 	}
 	if len(loads) != 0 {
 		t.Fatalf("loads = %v", loads)
+	}
+}
+
+func TestSubmitThreadTaskBoardAPI(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, "logs")
+	_ = os.MkdirAll(logDir, 0o755)
+	st, err := store.Open(filepath.Join(dir, "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	cfg := &config.Config{
+		Defaults:     config.Defaults{MaxConcurrentRuns: 4, MaxIdleACPProcs: 1, TurnBudget: 20, TurnTimeoutMin: 15, ApprovalTimeoutMin: 5, ACPIdleTimeoutMin: 10},
+		SeedChannels: []config.SeedChannel{{DiscordChannelID: "dc-1", Name: "dev"}},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: "th-board", ChannelID: "ch-1", DiscordThreadID: "dth-board",
+		Title: "board", WorkspacePath: t.TempDir(), WorkspaceType: "empty", Status: "open", TurnBudget: 20,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	rt := runtime.NewMockRuntime(func(_ context.Context, _ store.Agent, _ store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+		if strings.Contains(p, "第一张卡") {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+		}
+		return "done", nil
+	})
+	coord := approval.NewCoordinator(st, nil)
+	sched := scheduler.New(st, map[string]runtime.Runtime{"mock": rt}, coord, nil, logDir)
+	sched.SetWorkspaceManager(workspace.NewManager(filepath.Join(dir, "ws")))
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sched.Shutdown(c)
+	})
+	srv := NewServer("127.0.0.1:0", "secret-tok", logDir, st, sched, coord, nil)
+	h := srv.Handler()
+
+	post := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer secret-tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := post("/api/threads/th-missing/task-board", `{"tasks":[{"goal":"x"}]}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing thread code=%d, want 404", rec.Code)
+	}
+	if rec := post("/api/threads/th-board/task-board", `{"tasks":[]}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty tasks code=%d, want 400", rec.Code)
+	}
+
+	rec1 := post("/api/threads/th-board/task-board", `{"auto_report":true,"tasks":[{"id":"c1","agent":"auto","goal":"第一张卡"}]}`)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("create board code=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	var res1 scheduler.SubmitBoardResult
+	if err := json.Unmarshal(rec1.Body.Bytes(), &res1); err != nil || res1.GraphID == "" || res1.Appended {
+		t.Fatalf("unexpected res1=%+v err=%v", res1, err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first board task to start")
+	}
+	rec2 := post("/api/threads/th-board/task-board", `{"append":true,"tasks":[{"id":"c2","agent":"auto","goal":"第二张卡","deps":["c1"]}]}`)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("append board code=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	var res2 scheduler.SubmitBoardResult
+	if err := json.Unmarshal(rec2.Body.Bytes(), &res2); err != nil || !res2.Appended || res2.GraphID != res1.GraphID {
+		t.Fatalf("unexpected res2=%+v err=%v", res2, err)
+	}
+	close(release)
+
+	// Verify agent_pool_ids exposed via GET /api/threads/{id}/task-graphs.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/threads/th-board/task-graphs", nil)
+	getReq.Header.Set("Authorization", "Bearer secret-tok")
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("get task-graphs=%d", getRec.Code)
+	}
+	var graphs []map[string]any
+	if err := json.Unmarshal(getRec.Body.Bytes(), &graphs); err != nil || len(graphs) != 1 {
+		t.Fatalf("graphs=%v err=%v", graphs, err)
+	}
+	tasks, _ := graphs[0]["tasks"].([]any)
+	if len(tasks) != 2 {
+		t.Fatalf("expected 2 tasks after append, got %d", len(tasks))
+	}
+	t0 := tasks[0].(map[string]any)
+	if pool, ok := t0["agent_pool_ids"].([]any); !ok || len(pool) == 0 {
+		t.Fatalf("expected non-empty agent_pool_ids on auto task, got %v", t0["agent_pool_ids"])
 	}
 }

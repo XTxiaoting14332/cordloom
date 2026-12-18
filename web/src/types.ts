@@ -289,6 +289,7 @@ export interface DagTask {
     | 'ready'
     | 'assigned'
     | 'running'
+    | 'in_review'
     | 'succeeded'
     | 'failed'
     | 'skipped'
@@ -297,6 +298,12 @@ export interface DagTask {
     | 'awaiting_human'
     | 'interrupted'
     | string
+  agent_pool?: string
+  agent_pool_ids?: string[]
+  reviewer_agent_id?: string
+  max_retries?: number
+  retry_count?: number
+  review_feedback?: string
   result: string
   run_id: string
   error: string
@@ -326,10 +333,35 @@ export interface TaskGraph {
   coordinator_agent_id: string
   status: 'active' | 'done' | 'failed' | 'cancelled' | string
   summary: string
+  auto_report?: boolean
   created_at: number
   updated_at: number
   aggregated_at: number
   tasks: DagTask[]
+}
+
+export interface BoardTaskInput {
+  id?: string
+  agent?: string
+  pool?: string[]
+  goal: string
+  deps?: string[]
+  node?: string
+  review?: boolean
+  reviewer?: string
+  max_retries?: number
+}
+
+export interface SubmitTaskBoardRequest {
+  tasks: BoardTaskInput[]
+  auto_report?: boolean
+  append?: boolean
+}
+
+export interface SubmitTaskBoardResponse {
+  graph_id: string
+  task_count: number
+  appended: boolean
 }
 
 export interface Approval {

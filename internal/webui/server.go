@@ -246,6 +246,7 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /api/threads/{id}/diff", s.requireAuth(http.HandlerFunc(s.handleThreadDiff)))
 	mux.Handle("GET /api/threads/{id}/batches", s.requireAuth(http.HandlerFunc(s.handleListThreadBatches)))
 	mux.Handle("GET /api/threads/{id}/task-graphs", s.requireAuth(http.HandlerFunc(s.handleListThreadTaskGraphs)))
+	mux.Handle("POST /api/threads/{id}/task-board", s.requireAuth(s.drainGuard(http.HandlerFunc(s.handleSubmitThreadTaskBoard))))
 	mux.Handle("GET /api/threads/{id}/workflow-runs", s.requireAuth(http.HandlerFunc(s.handleListThreadWorkflowRuns)))
 	mux.Handle("PUT /api/threads/{id}/node", s.requireAuth(s.drainGuard(http.HandlerFunc(s.handleUpdateThreadNode))))
 	mux.Handle("POST /api/threads/{id}/retry-unknown", s.requireAuth(http.HandlerFunc(s.handleRetryUnknownThread)))
@@ -1298,8 +1299,9 @@ func (s *Server) handleListThreadBatches(w http.ResponseWriter, r *http.Request)
 // duration derived from start/finish timestamps.
 type dagTaskView struct {
 	store.DagTask
-	DepIDs    []string `json:"dep_ids"`
-	DurationS int64    `json:"duration_s"`
+	DepIDs       []string `json:"dep_ids"`
+	AgentPoolIDs []string `json:"agent_pool_ids"`
+	DurationS    int64    `json:"duration_s"`
 }
 
 // taskGraphView pairs a persisted graph with its tasks for the WebUI DAG
@@ -1337,19 +1339,62 @@ func (s *Server) handleListThreadTaskGraphs(w http.ResponseWriter, r *http.Reque
 		view := taskGraphView{TaskGraph: g, Tasks: make([]dagTaskView, 0, len(tasks))}
 		for _, t := range tasks {
 			deps, _ := store.DagTaskDeps(t)
+			if deps == nil {
+				deps = []string{}
+			}
+			poolIDs, _ := store.DagTaskAgentPool(t)
+			if poolIDs == nil {
+				poolIDs = []string{}
+			}
 			dur := int64(0)
 			if t.StartedAt > 0 && t.FinishedAt > t.StartedAt {
 				dur = t.FinishedAt - t.StartedAt
 			}
 			view.Tasks = append(view.Tasks, dagTaskView{
-				DagTask:   t,
-				DepIDs:    deps,
-				DurationS: dur,
+				DagTask:      t,
+				DepIDs:       deps,
+				AgentPoolIDs: poolIDs,
+				DurationS:    dur,
 			})
 		}
 		out = append(out, view)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleSubmitThreadTaskBoard(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetThread(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.sched == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scheduler unavailable"})
+		return
+	}
+	var req scheduler.SubmitBoardRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := s.sched.SubmitBoardTasks(r.Context(), id, req)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		if strings.Contains(err.Error(), "draining or shutting down") {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // handleListThreadWorkflowRuns returns automated verification run records for
