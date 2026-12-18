@@ -155,6 +155,15 @@ func TestParseActionDispatch(t *testing.T) {
 	if !keep || line != "[规划者] dispatch：2 个任务" {
 		t.Fatalf("semantic = %q keep=%v", line, keep)
 	}
+	if act.Dispatch.AutoReport {
+		t.Fatal("auto_report should default to false")
+	}
+
+	autoRaw := "```action\n{\"action\":\"dispatch\",\"summary\":\"并行直出\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"t1\",\"agent\":\"执行者\",\"goal\":\"实现并测试\",\"deps\":[]}]}}\n```"
+	_, autoAct, _, autoOK := ParseAction(autoRaw)
+	if !autoOK || autoAct == nil || autoAct.Dispatch == nil || !autoAct.Dispatch.AutoReport {
+		t.Fatalf("expected dispatch auto_report=true, got %+v ok=%v", autoAct, autoOK)
+	}
 }
 
 func TestBuildBatchContext(t *testing.T) {

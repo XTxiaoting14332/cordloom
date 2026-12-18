@@ -2254,3 +2254,225 @@ func TestDagEngineVerifyPersistenceFailsClosed(t *testing.T) {
 	}
 	waitIdle(t, sched, "th-git2")
 }
+
+func waitDagSettled(t *testing.T, sched *Scheduler, st *store.Store, threadID, graphID string) store.TaskGraph {
+	t.Helper()
+	g := waitDagTerminal(t, st, graphID)
+	waitDagAggregateMsg(t, st, threadID)
+	deadline := time.Now().Add(5 * time.Second)
+	for sched.dagEngineFor(threadID) != nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sched.dagEngineFor(threadID) != nil {
+		t.Fatalf("dag engine still registered for %s", threadID)
+	}
+	waitIdle(t, sched, threadID)
+	return g
+}
+
+func TestDagAutoReportSkipsCoordinatorOnSuccess(t *testing.T) {
+	ctx := context.Background()
+	var plannerTurns atomic.Int32
+	var execTurns atomic.Int32
+	handler := func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			n := plannerTurns.Add(1)
+			if n == 1 {
+				return "拆分为并行实现与审查。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"并行直出\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"impl\",\"agent\":\"执行者\",\"goal\":\"实现改动\",\"deps\":[]},{\"id\":\"rev\",\"agent\":\"审查者\",\"goal\":\"审查验证\",\"deps\":[\"impl\"]}]}}\n```", nil
+			}
+			return "不应该再唤醒规划者。\n\n```action\n{\"action\":\"report\",\"summary\":\"unexpected\"}\n```", nil
+		}
+		execTurns.Add(1)
+		return "已完成并验证通过。", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 做一个需求", "ar-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	graphs, err := st.ListTaskGraphs(ctx, "th-1", 5)
+	if err != nil || len(graphs) != 1 {
+		t.Fatalf("graphs=%+v err=%v", graphs, err)
+	}
+	g := waitDagSettled(t, sched, st, "th-1", graphs[0].ID)
+
+	if g.Status != "done" || !g.AutoReport {
+		t.Fatalf("unexpected graph state: %+v", g)
+	}
+	if execTurns.Load() != 2 {
+		t.Fatalf("expected 2 task turns, got %d", execTurns.Load())
+	}
+	if plannerTurns.Load() != 1 {
+		t.Fatalf("expected coordinator NOT woken after auto_report DAG (turns=%d)", plannerTurns.Load())
+	}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "done" {
+		t.Fatalf("expected thread status=done, got %q", th.Status)
+	}
+}
+
+func TestDagAutoReportWakesCoordinatorOnTaskFailedMarker(t *testing.T) {
+	ctx := context.Background()
+	var plannerTurns atomic.Int32
+	handler := func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			n := plannerTurns.Add(1)
+			if n == 1 {
+				return "派发任务图。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"带审查\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"impl\",\"agent\":\"执行者\",\"goal\":\"实现改动\",\"deps\":[]},{\"id\":\"rev\",\"agent\":\"审查者\",\"goal\":\"审查\",\"deps\":[\"impl\"]}]}}\n```", nil
+			}
+			return "收到审查打回，已终止本轮。\n\n```action\n{\"action\":\"report\",\"summary\":\"failed handled\"}\n```", nil
+		}
+		if agent.ID == "reviewer" {
+			return "TASK_FAILED: 缺少错误处理边界\n请补充空值判断。", nil
+		}
+		return "实现已完成。", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 做一个需求", "ar-fail-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	graphs, err := st.ListTaskGraphs(ctx, "th-1", 5)
+	if err != nil || len(graphs) != 1 {
+		t.Fatalf("graphs=%+v err=%v", graphs, err)
+	}
+	g := waitDagSettled(t, sched, st, "th-1", graphs[0].ID)
+
+	if g.Status != "failed" {
+		t.Fatalf("expected graph failed on TASK_FAILED marker, got %q", g.Status)
+	}
+	tasks := graphTasks(t, st, g.ID)
+	if tasks["rev"].Status != "failed" || !strings.Contains(tasks["rev"].Error, "缺少错误处理边界") {
+		t.Fatalf("unexpected rev task: %+v", tasks["rev"])
+	}
+	if plannerTurns.Load() != 2 {
+		t.Fatalf("expected coordinator woken after TASK_FAILED (turns=%d)", plannerTurns.Load())
+	}
+}
+
+func TestDagAutoReportWakesCoordinatorOnPendingHumanMessage(t *testing.T) {
+	ctx := context.Background()
+	taskStarted := make(chan struct{})
+	releaseTask := make(chan struct{})
+	var plannerTurns atomic.Int32
+	handler := func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			n := plannerTurns.Add(1)
+			if n == 1 {
+				return "派发。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"并行\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"impl\",\"agent\":\"执行者\",\"goal\":\"实现\",\"deps\":[]}]}}\n```", nil
+			}
+			return "已处理人类补充指令。\n\n```action\n{\"action\":\"report\",\"summary\":\"handled human\"}\n```", nil
+		}
+		close(taskStarted)
+		<-releaseTask
+		return "实现完成。", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 开始吧", "ar-hum-1"); err != nil {
+		t.Fatal(err)
+	}
+	<-taskStarted
+	if err := sched.HandleHumanMessage(ctx, "th-1", "顺便把超时也改一下", "ar-hum-2"); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseTask)
+
+	graphs, err := st.ListTaskGraphs(ctx, "th-1", 5)
+	if err != nil || len(graphs) != 1 {
+		t.Fatalf("graphs=%+v err=%v", graphs, err)
+	}
+	waitDagSettled(t, sched, st, "th-1", graphs[0].ID)
+
+	if plannerTurns.Load() < 2 {
+		t.Fatalf("expected coordinator woken when human messaged mid-DAG, turns=%d", plannerTurns.Load())
+	}
+}
+
+func TestDagAutoReportRespectsRequiredGate(t *testing.T) {
+	ctx := context.Background()
+	repo, git := gitRepoForDagTest(t)
+	if err := os.WriteFile(filepath.Join(repo, "change.txt"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-A")
+	git("commit", "-m", "feat: unverified work")
+
+	var plannerTurns atomic.Int32
+	handler := func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			n := plannerTurns.Add(1)
+			if n == 1 {
+				return "派发。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"直出\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"chk\",\"agent\":\"审查者\",\"goal\":\"只读检查\",\"deps\":[]}]}}\n```", nil
+			}
+			return "已接手处理未通过的验证。\n\n```action\n{\"action\":\"report\",\"summary\":\"gate fallback\"}\n```", nil
+		}
+		return "只读检查完成。", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	ch, err := st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.VerifyTasks = []store.VerifyTask{
+		{Name: "req-check", Command: "true", Enabled: true, Required: true},
+	}
+	if err := st.UpdateChannel(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, store.Thread{
+		ID:              "th-gate",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-gate",
+		Title:           "gate",
+		WorkspacePath:   repo,
+		WorkspaceType:   "worktree",
+		BranchName:      "main",
+		BaseRef:         "HEAD~1",
+		NodeID:          "local",
+		Status:          "open",
+		TurnBudget:      12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-gate", "@规划者 检查一下", "ar-gate-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-gate")
+
+	graphs, err := st.ListTaskGraphs(ctx, "th-gate", 5)
+	if err != nil || len(graphs) != 1 {
+		t.Fatalf("graphs=%+v err=%v", graphs, err)
+	}
+	waitDagSettled(t, sched, st, "th-gate", graphs[0].ID)
+
+	if plannerTurns.Load() != 2 {
+		t.Fatalf("expected coordinator woken when required verify gate is unsatisfied, turns=%d", plannerTurns.Load())
+	}
+	th, err := st.GetThread(ctx, "th-gate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Second planner turn issued report, which also gets blocked by RequiredGate and leaves status "open" (not "done").
+	if th.Status == "done" {
+		t.Fatalf("thread must not become done while required verify gate fails, status=%q", th.Status)
+	}
+}

@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS task_graphs (
     status               TEXT NOT NULL DEFAULT 'active',
     summary              TEXT NOT NULL DEFAULT '',
     base_sha             TEXT NOT NULL DEFAULT '',
+    auto_report          INTEGER NOT NULL DEFAULT 0,
     created_at           INTEGER NOT NULL,
     updated_at           INTEGER NOT NULL,
     aggregated_at        INTEGER NOT NULL DEFAULT 0
@@ -2627,6 +2628,7 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"dag_tasks", "change_summary", "ALTER TABLE dag_tasks ADD COLUMN change_summary TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "integration_status", "ALTER TABLE dag_tasks ADD COLUMN integration_status TEXT NOT NULL DEFAULT ''"},
 		{"task_graphs", "base_sha", "ALTER TABLE task_graphs ADD COLUMN base_sha TEXT NOT NULL DEFAULT ''"},
+		{"task_graphs", "auto_report", "ALTER TABLE task_graphs ADD COLUMN auto_report INTEGER NOT NULL DEFAULT 0"},
 		{"dag_tasks", "node_hint", "ALTER TABLE dag_tasks ADD COLUMN node_hint TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "assigned_node", "ALTER TABLE dag_tasks ADD COLUMN assigned_node TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "assign_reason", "ALTER TABLE dag_tasks ADD COLUMN assign_reason TEXT NOT NULL DEFAULT ''"},

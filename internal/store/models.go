@@ -334,6 +334,7 @@ type TaskGraph struct {
 	// graph was cut from, resolved once on the execution node. Empty
 	// means the workspace is not git-backed (tasks degrade to shared).
 	BaseSHA      string `json:"base_sha"`
+	AutoReport   bool   `json:"auto_report,omitempty"`
 	CreatedAt    int64  `json:"created_at"`
 	UpdatedAt    int64  `json:"updated_at"`
 	AggregatedAt int64  `json:"aggregated_at"`

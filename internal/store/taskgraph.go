@@ -13,12 +13,14 @@ import (
 // store layer enforces them only through guarded UPDATEs so concurrent or
 // replayed transitions fail instead of corrupting state.
 
-const taskGraphCols = `id, thread_id, coordinator_agent_id, status, summary, base_sha, created_at, updated_at, aggregated_at`
+const taskGraphCols = `id, thread_id, coordinator_agent_id, status, summary, base_sha, auto_report, created_at, updated_at, aggregated_at`
 
 func scanTaskGraph(row rowScanner) (TaskGraph, error) {
 	var g TaskGraph
+	var autoReport int
 	err := row.Scan(&g.ID, &g.ThreadID, &g.CoordinatorAgentID, &g.Status,
-		&g.Summary, &g.BaseSHA, &g.CreatedAt, &g.UpdatedAt, &g.AggregatedAt)
+		&g.Summary, &g.BaseSHA, &autoReport, &g.CreatedAt, &g.UpdatedAt, &g.AggregatedAt)
+	g.AutoReport = autoReport != 0
 	return g, err
 }
 
@@ -78,9 +80,9 @@ func (s *Store) CreateTaskGraph(ctx context.Context, g TaskGraph, tasks []DagTas
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO task_graphs(id, thread_id, coordinator_agent_id, status, summary, created_at, updated_at, aggregated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-	`, g.ID, g.ThreadID, g.CoordinatorAgentID, g.Status, g.Summary, g.CreatedAt, g.UpdatedAt, g.AggregatedAt); err != nil {
+		INSERT INTO task_graphs(id, thread_id, coordinator_agent_id, status, summary, auto_report, created_at, updated_at, aggregated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, g.ID, g.ThreadID, g.CoordinatorAgentID, g.Status, g.Summary, boolToInt(g.AutoReport), g.CreatedAt, g.UpdatedAt, g.AggregatedAt); err != nil {
 		return err
 	}
 	for _, t := range tasks {

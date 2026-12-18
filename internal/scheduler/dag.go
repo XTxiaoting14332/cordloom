@@ -1072,6 +1072,16 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		_ = s.store.CompleteRun(sctx, runID, runStatus, "dag_task", runErr.Error(), "", endedAt.Unix(), durationMs)
 		return "", fmt.Errorf("runtime turn: %w", runErr)
 	}
+	// Action blocks are protocol for the serial chain; inside a task they
+	// carry no scheduling meaning — strip them and keep the result text.
+	clean, _, _, _ := prompt.ParseAction(reply)
+	if strings.TrimSpace(clean) == "" {
+		clean = reply
+	}
+	if reason, failed := parseTaskFailureMarker(clean); failed {
+		_ = s.store.CompleteRun(sctx, runID, "failed", "dag_task", "TASK_FAILED: "+reason, "", endedAt.Unix(), durationMs)
+		return clean, fmt.Errorf("task reported failure: %s", reason)
+	}
 	_ = s.store.CompleteRun(sctx, runID, "done", "dag_task", "", "", endedAt.Unix(), durationMs)
 
 	// Persist the task-scoped session for forensics; tasks are one-shot so
@@ -1084,13 +1094,45 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		LastSeenMsgID:    0,
 	})
 
-	// Action blocks are protocol for the serial chain; inside a task they
-	// carry no scheduling meaning — strip them and keep the result text.
-	clean, _, _, _ := prompt.ParseAction(reply)
-	if strings.TrimSpace(clean) == "" {
-		clean = reply
-	}
 	return clean, nil
+}
+
+func parseTaskFailureMarker(clean string) (string, bool) {
+	lines := strings.Split(strings.TrimSpace(clean), "\n")
+	if len(lines) == 0 {
+		return "", false
+	}
+	check := func(line string) (string, bool) {
+		trimmed := strings.TrimSpace(line)
+		const prefix = "TASK_FAILED:"
+		if len(trimmed) < len(prefix) || !strings.EqualFold(trimmed[:len(prefix)], prefix) {
+			return "", false
+		}
+		reason := strings.TrimSpace(trimmed[len(prefix):])
+		if reason == "" {
+			reason = "task reported failure"
+		}
+		return reason, true
+	}
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if reason, ok := check(line); ok {
+			return reason, true
+		}
+		break
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) == "" {
+			continue
+		}
+		if reason, ok := check(lines[i]); ok {
+			return reason, true
+		}
+		break
+	}
+	return "", false
 }
 
 // dependencyResults collects the persisted results of a task's
@@ -1191,7 +1233,78 @@ func (e *dagEngine) aggregate(g store.TaskGraph, tasks []store.DagTask) {
 	if cur, err := e.sched.store.GetThread(ctx, e.threadID); err == nil && cur.Status == "outcome_unknown" {
 		return
 	}
+	if g.AutoReport && g.Status == "done" && e.tryAutoReport(ctx, g, tasks, summary, coordID) {
+		return
+	}
 	e.sched.triggerChainForMessage(e.threadID, agent.ID, msg.ID)
+}
+
+func (e *dagEngine) tryAutoReport(ctx context.Context, g store.TaskGraph, tasks []store.DagTask, summary, coordID string) bool {
+	th, err := e.sched.store.GetThread(ctx, e.threadID)
+	if err != nil {
+		return false
+	}
+	ch, err := e.sched.store.GetChannel(ctx, th.ChannelID)
+	if err != nil {
+		return false
+	}
+
+	// Never skip the coordinator when a human sent new instructions while the
+	// graph was running.
+	if humans, err := e.sched.store.ListMessagesSince(ctx, e.threadID, 0, "human"); err == nil && len(humans) > 0 {
+		if coordSess, serr := e.sched.store.GetSession(ctx, coordID, e.threadID); serr == nil && coordSess.LastSeenMsgID > 0 {
+			for _, hm := range humans {
+				if hm.ID > coordSess.LastSeenMsgID {
+					return false
+				}
+			}
+		} else {
+			for _, hm := range humans {
+				if hm.CreatedAt > g.CreatedAt {
+					return false
+				}
+			}
+		}
+	}
+
+	if e.sched.workflow != nil {
+		if passed, detail := e.sched.workflow.RequiredGate(ctx, th, ch); !passed {
+			if m := e.sched.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("任务图「%s」已完成，但因必需验证未通过暂不自动结单：%s。已交回规划者处理。", g.ID, detail))
+			}
+			return false
+		}
+	}
+
+	_ = e.sched.store.UpdateThreadStatus(ctx, e.threadID, "done")
+	e.sched.applyActionBatch(ctx, th, ch, &prompt.ActionBatch{
+		Status:   "done",
+		Progress: "任务图自动验收完成",
+	}, "")
+	if m := e.sched.getMessenger(); m != nil {
+		_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("任务图「%s」已全部完成并集成通过，已自动结单：\n\n%s", g.ID, summary))
+	}
+
+	pushRunID := g.ID
+	for i := len(tasks) - 1; i >= 0; i-- {
+		if strings.TrimSpace(tasks[i].RunID) != "" {
+			pushRunID = tasks[i].RunID
+			break
+		}
+	}
+	e.sched.mu.Lock()
+	canPush := !e.sched.shuttingDown
+	if canPush {
+		e.sched.wg.Add(1)
+	}
+	e.sched.mu.Unlock()
+	if canPush {
+		go func() {
+			defer e.sched.wg.Done()
+			e.sched.handleGitReportPush(context.Background(), th, ch, pushRunID, summary)
+		}()
+	}
+	return true
 }
 
 // triggerChainForMessage starts a serial chain turn for an agent on an
@@ -1341,7 +1454,7 @@ func (e *dagEngine) buildTaskPrompt(sctx context.Context, th store.Thread, ch st
 	if budget > 0 {
 		fmt.Fprintf(&b, "[系统: 本线程已用 %d/%d 步]\n", turnsUsed, budget)
 	}
-	b.WriteString("完成后直接输出任务结果文本。本任务不支持交棒或批次操作，结尾的 action 块会被忽略。")
+	b.WriteString("完成后直接输出任务结果文本。本任务不支持交棒或批次操作，结尾的 action 块会被忽略。\n若发现阻塞问题、审查不通过或验证失败，请在回复首行写 TASK_FAILED: <原因>（将使本子任务标记失败并交回规划者处理）。")
 	return b.String(), nil
 }
 
@@ -1749,6 +1862,7 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 		ThreadID:           th.ID,
 		CoordinatorAgentID: dispatcher.ID,
 		Status:             "active",
+		AutoReport:         act.Dispatch.AutoReport,
 	}
 	tasks := make([]store.DagTask, 0, len(g.Tasks))
 	for _, t := range g.Tasks {

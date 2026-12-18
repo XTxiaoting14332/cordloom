@@ -231,3 +231,24 @@ func TestDagTaskDepsJSONRoundTrip(t *testing.T) {
 		t.Fatalf("expected decode error")
 	}
 }
+
+func TestTaskGraphAutoReportRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-auto")
+
+	g, tasks := dagTestGraph("g-auto", "th-auto",
+		DagTask{ID: "a", Goal: "g", AgentID: "executor", Status: "pending"},
+	)
+	g.AutoReport = true
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	got, err := st.GetTaskGraph(ctx, "g-auto")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if !got.AutoReport {
+		t.Fatal("expected AutoReport=true after round trip")
+	}
+}
