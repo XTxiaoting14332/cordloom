@@ -88,9 +88,11 @@ type workerConn struct {
 	execs    map[string]context.CancelFunc // execID -> cancel (workspace.exec)
 	execDead map[string]struct{}           // cancel seen before exec registered
 	// bypass tracks the hub-side !bypass state per thread for this
-	// connection. runtime.run_turn seeds it (in read-loop order) and
-	// bypass_sync frames update it mid-turn, so TurnMeta.IsBypass reads
-	// the live value instead of a stale per-turn snapshot.
+	// connection. bypass_sync frames always overwrite it; runtime.run_turn
+	// only seeds it on first sight of a thread, because a snapshot sampled
+	// before a !bypass toggle can arrive on the wire AFTER the newer sync
+	// frame and must never roll it back. Presence (even a false value)
+	// records that state was seen.
 	bypassMu sync.RWMutex
 	bypass   map[string]bool // threadID -> bypass approval enabled
 }
@@ -423,17 +425,20 @@ func (w *Worker) connectAndServe(ctx context.Context) error {
 				wc.setThreadBypass(p.ThreadID, p.Bypass)
 			}
 		case msgTypeReq:
-			// Seed the thread's bypass state in read-loop order so a
-			// bypass_sync frame delivered after this request always wins
-			// over the run_turn snapshot — the snapshot can predate a
-			// !bypass toggle that the sync frame already reflects.
+			// Seed the thread's bypass state in read-loop order — but only
+			// on first sight of the thread. The hub samples IsBypass before
+			// the frame is marshalled and written, so a !bypass toggle can
+			// overtake this request with a newer bypass_sync; an
+			// unconditional seed would then resurrect the stale snapshot
+			// for the whole turn (including wrongly re-enabling bypass
+			// after the user turned it off).
 			if env.Method == methodRuntimeRunTurn {
 				var probe struct {
 					ThreadID string `json:"thread_id"`
 					Bypass   bool   `json:"bypass"`
 				}
 				if err := json.Unmarshal(env.Payload, &probe); err == nil {
-					wc.setThreadBypass(probe.ThreadID, probe.Bypass)
+					wc.seedThreadBypass(probe.ThreadID, probe.Bypass)
 				}
 			}
 			go wc.handleReq(env)
@@ -441,8 +446,9 @@ func (w *Worker) connectAndServe(ctx context.Context) error {
 	}
 }
 
-// setThreadBypass records the hub-side bypass state for a thread. A false
-// value deletes the entry so the map only holds threads with bypass on.
+// setThreadBypass records the hub-side bypass state for a thread. Used for
+// bypass_sync frames, which are always the newest known value — false is
+// stored explicitly so the entry still marks the thread as seen.
 func (wc *workerConn) setThreadBypass(threadID string, on bool) {
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" {
@@ -453,10 +459,25 @@ func (wc *workerConn) setThreadBypass(threadID string, on bool) {
 	if wc.bypass == nil {
 		wc.bypass = make(map[string]bool)
 	}
-	if on {
-		wc.bypass[threadID] = true
-	} else {
-		delete(wc.bypass, threadID)
+	wc.bypass[threadID] = on
+}
+
+// seedThreadBypass applies a run_turn snapshot only when this connection
+// has not seen the thread yet. Once any state exists — from an earlier
+// run_turn seed or a bypass_sync frame — later snapshots are stale by
+// definition and must not overwrite it.
+func (wc *workerConn) seedThreadBypass(threadID string, on bool) {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return
+	}
+	wc.bypassMu.Lock()
+	defer wc.bypassMu.Unlock()
+	if wc.bypass == nil {
+		wc.bypass = make(map[string]bool)
+	}
+	if _, seen := wc.bypass[threadID]; !seen {
+		wc.bypass[threadID] = on
 	}
 }
 

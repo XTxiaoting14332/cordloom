@@ -570,6 +570,22 @@ func TestHubWorkerBypassSyncMidTurn(t *testing.T) {
 	if got := probe.got(); len(got) != 6 || !got[4] || got[5] {
 		t.Fatalf("expected [true,false] for mid-turn bypass off, got %v", got)
 	}
+
+	// Turn 4: a bypass_sync delivered BEFORE the run_turn must not be
+	// rolled back by the turn's older snapshot. The hub samples IsBypass
+	// before the frame is written, so a toggle can overtake the request
+	// on the wire — an unconditional seed would resurrect the stale
+	// value (here: wrongly re-enable bypass after it was turned off).
+	mgr.SyncThreadBypass("th-bp", true)
+	flush()
+	atomic.StoreInt32(&hubBypass, 0) // this turn's snapshot says false
+	t4 := startTurn("run-bp-4")
+	mgr.SyncThreadBypass("th-bp", false)
+	flush()
+	finish(t4)
+	if got := probe.got(); len(got) != 8 || !got[6] || got[7] {
+		t.Fatalf("expected sync-before-run_turn to win over stale snapshot [true,false], got %v", got)
+	}
 }
 
 func TestResolveMaxWarmProcs(t *testing.T) {
