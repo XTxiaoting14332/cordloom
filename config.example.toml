@@ -124,6 +124,8 @@ turn_budget = 0                         # 0 uses global default
 # Auto-update: check GitHub Stable Releases and install verified builds.
 # Managed primarily from WebUI → 系统设置 → 版本与更新; these are cold-start
 # defaults. enabled defaults to true; interval is clamped to 5–1440 minutes.
+# A verified payload installs only after the system stays fully idle for a
+# continuous 60-second window; disabling also aborts any in-flight roll.
 #
 # [update]
 # enabled = true

@@ -257,13 +257,27 @@ Semantics:
 
 ## Auto-update
 
-Cordloom can watch the official GitHub **Stable Releases** for newer builds. Configure it under **WebUI → Settings → Version & Update** (左侧边栏也常驻显示当前版本):
+Cordloom watches the official GitHub **Stable Releases** and upgrades itself — Hub first rolling its Workers, then swapping its own binary — with no manual steps once a v0.4.0+ build is installed. Configure it under **WebUI → Settings → Version & Update** (the sidebar also shows the live version and an "updating" badge).
 
-- **Enabled**: on by default; disabling stops automatic checks *and* any automatic install of already-downloaded builds. Manual "Check now" still works.
-- **Check interval**: default 30 minutes, configurable 5–1440 minutes, persisted in the database and applied without restart.
-- **Verification**: every candidate must match this platform's asset name, carry a valid `SHA256SUMS.txt` entry, and have a manifest signed by the project's ed25519 release key. Releases without a trusted signature are reported but never installed; downgrades and pre-releases are refused.
-- **Downloads** happen in the background with timeout, size cap, and failure backoff; the verified payload is staged under `<db_dir>/updates/` until the idle-window installer picks it up.
-- `cordloom --version` prints the injected release version, commit, platform, and build date; plain `go build` binaries identify as `dev` and never auto-update.
+### How an upgrade runs
+
+1. **Check** — every `check_interval_min` (default 30 minutes, WebUI-adjustable 5–1440, persisted in SQLite) the daemon queries the latest stable release. `cordloom --version` prints the injected version, commit, platform, and build date.
+2. **Verify & stage** — a candidate must match this platform's asset name, carry a valid `SHA256SUMS.txt` entry, and have a manifest signed by the project's embedded ed25519 release key. Unsigned, tampered, pre-release, or downgrade candidates are refused; failures back off exponentially (up to 24 h). Verified payloads are staged under `<db_dir>/updates/` (Hub) or the worker `state_dir`.
+3. **Idle gate** — the Hub installs only after the activity probe reports zero in-flight work (turns, execs, approvals, remote RPCs, unconsumed human messages) continuously for the idle window (**60 s** default). Any activity resets the window; work arriving mid-drain aborts the switch and resumes normally.
+4. **Worker roll first** — capable Workers upgrade BEFORE the Hub so the fleet never splits across a half-applied roll: each node is paused, drained, authorized over `update_coord`, downloads/verifies/installs through its own pipeline, restarts, reconnects, and proves readiness (version match + idle status + no hold). Offline, old, disabled, or busy workers are deferred — never forced — and a worker failure aborts the Hub's own switch. Workers re-prove authorization (enabled flag, pending identity, deadline, live coordination connection, no release tombstone) inside the installer's final pre-swap guard, so a release during backup/staging still aborts before any binary mutation.
+5. **Hub switch** — inside the install lock the payload is re-hashed and the signed manifest re-verified; the SQLite DB is backed up for conditional restore, the stable launch entry (`<root>/cordloom`) is swapped atomically, and the process hands off to the respawn supervisor — `cordloom __supervise` under systemd, or the standalone supervisor for plain binaries.
+6. **Health window & commit** — the new version must boot, bind, and stay healthy for the health window (**45 s**, max 3 observed boots). Commit clears the upgrade journal and lifts the write freeze; Discord inbound messages staged during the freeze are replayed and queued work resumes automatically.
+7. **Rollback** — a target that crashes before readiness, hangs past the startup timeout, or fails the health window is rolled back automatically: the failed version is suppressed (never retried until a newer release appears), the previous binary is re-linked, and a `rolled_back` entry lands in the update audit log shown in Settings.
+
+### WebUI
+
+**Settings → Version & Update** shows the on/off switch, check interval, last/next check times, the pending target, the live idle countdown, per-node update state (Hub + every Worker: version, target, capability, coordination phase, block reason), and the audit history — checks, downloads, switches, failures, and rollbacks.
+
+During an upgrade a lightweight banner tracks the pipeline (check → verified download → idle window → per-node roll → Hub restart → reconnect). If the backend restarts, the page reconnects by itself and reloads **once** when the backend version or frontend bundle changed — restoring the tab, channel, thread, sub-tab, and unsent composer drafts from `sessionStorage` (no credentials are persisted). A fast restart that finishes entirely between two polls is still caught by the version comparison.
+
+### Configuration
+
+`config.toml` `[update]` holds cold-start defaults; WebUI settings override them at runtime:
 
 ```toml
 [update]
@@ -271,6 +285,44 @@ enabled = true              # default; WebUI can override at runtime
 check_interval_min = 30     # clamped to 5–1440
 channel = "stable"          # only "stable" is supported
 ```
+
+- **Enabled**: on by default; disabling stops automatic checks *and* auto-install of already-downloaded builds — including mid-roll (the Hub aborts remaining nodes and workers drop their authorization). Manual "Check now" still works.
+- **Cancel**: cancelling a pending update discards the staged payload; a release arriving while an install is in flight kills the authorization before the binary swap.
+
+Worker entries (`[[workers]]` in `worker.toml`) accept two update keys:
+
+- `auto_update` (default true): the worker's *local* authorization for coordinated upgrades. `false` keeps it detect-only — Hubs defer it instead of forcing an upgrade.
+- `state_dir`: where the worker keeps update state (verified payloads, suppression). Defaults to a per-user cordloom directory, never inside `workspace_root`.
+
+### Deployment modes
+
+- **systemd system service** — `deploy/cordloom.service` runs `cordloom __supervise --root=/opt/cordloom -- -config /opt/cordloom/config.toml`: systemd owns supervisor liveness (`Restart=always`) while the supervisor owns the daemon child across version swaps, startup-crash rollbacks, hang kills, and health commits — all inside the service account with no `systemctl` privileges. `deploy/install.sh` generates this unit.
+- **systemd user service** — `install.sh --user` installs under `~/.local/share/cordloom` with the same supervised entry.
+- **Plain binary** — `cordloom -config config.toml` run directly auto-spawns the standalone respawn supervisor when an upgrade needs it.
+- **Worker** — `cordloom worker` / `cordloom -config worker.toml` upgrades itself through the same verified pipeline when a Hub coordinates the roll; with no Hub it stays detect-only.
+
+### First migration (v0.3.x → v0.4.0)
+
+Auto-update cannot upgrade a build that lacks it — the **first** hop to v0.4.0+ is manual, once:
+
+- Hub: re-run `deploy/install.sh` (it downloads the release, verifies the checksum, and rewrites the unit), or replace the binary and restart the service.
+- Workers on v0.3.x have no update capability: Hubs report them as deferred and keep serving on the old version — the node protocol is additive, so mixed fleets keep working. Upgrade each worker manually (`install.sh --worker`) at your convenience.
+
+From v0.4.0 onward every node self-updates.
+
+### Data safety and recovery
+
+- Before the swap the daemon takes a consistent SQLite backup; on boot the new version restores conditionally if it cannot open the upgraded DB.
+- Inbound Discord messages arriving during the write freeze are staged durably and replayed after restart — nothing is lost and nothing is processed twice.
+- The upgrade journal (`<root>/upgrades/`) is the source of truth across restarts: whichever version boots next commits a healthy target, rolls back a failed one, or aborts a half-finished install. A suppressed (crash-looping) version stays blocked until a newer release appears.
+- Manual recovery: check **Settings → Version & Update → 最近事件** for the audit trail; `<root>/suppressed.json` lists versions blocked after failed upgrades (delete an entry to re-allow one); `<root>/upgrade.json` shows an in-flight transaction.
+
+### Boundaries
+
+- Only `stable` GitHub releases; pre-releases and downgrades are refused.
+- Releases must be signed by the project release key (the public half is embedded in the binary — there is no user-facing "trust this key" option); unsigned artifacts are dev builds and never auto-update. Maintainers sign `SHA256SUMS.txt` with `deploy/signmanifest`.
+- Auto-update replaces the binary only — it does not migrate `config.toml`, rewrite user data, or touch `workspace_root`.
+- `cordloom --version` on a plain `go build` reports `dev` and never auto-updates; only release binaries participate.
 
 ## Operations
 
