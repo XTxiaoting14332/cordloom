@@ -381,3 +381,95 @@ func TestResumeUnconsumedDedupAcrossRepeatScans(t *testing.T) {
 		t.Fatalf("repeat resume re-drove consumed work: %d -> %d runs", len(runs1), len(runs2))
 	}
 }
+
+// Messages queued when !stop lands are cancelled work: restart recovery
+// and ResumeUnconsumedHumanWork must never resurrect them, while a message
+// arriving after the stop stays resumable and becomes the run trigger.
+func TestStopBoundaryPreventsResumeResurrection(t *testing.T) {
+	ctx := context.Background()
+	gate := make(chan struct{})
+	handler := func(ctx context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-gate:
+		}
+		return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+	}
+	st, sched, _, _ := setupSchedulerTest(t, handler)
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "第一件", "m-s1"); err != nil {
+		t.Fatal(err)
+	}
+	// Wait for the turn to be running (blocked inside the handler).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		runs, _ := st.ListRuns(ctx, "th-1", 10)
+		if len(runs) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("turn never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Persist two queued human messages, then stop: both are cancelled.
+	for _, c := range []string{"排队消息二", "排队消息三"} {
+		if _, _, err := st.InsertMessage(ctx, store.Message{
+			ThreadID: "th-1", AuthorType: "human", AuthorID: "u",
+			Kind: "speech", Content: c,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !sched.StopThread(ctx, "th-1") {
+		t.Fatal("StopThread reported nothing to stop")
+	}
+	close(gate) // let any subsequently admitted turn complete
+	waitIdle(t, sched, "th-1")
+
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.CancelSeq == 0 {
+		t.Fatal("stop did not persist a cancellation boundary")
+	}
+	runsBefore, _ := st.ListRuns(ctx, "th-1", 20)
+
+	// Resume scans (restart recovery / worker-online / drain-resume all share
+	// the same query) must not resurrect the cancelled messages.
+	sched.ResumeUnconsumedHumanWork(ctx)
+	time.Sleep(150 * time.Millisecond)
+	sched.mu.Lock()
+	running := sched.threads["th-1"] != nil && sched.threads["th-1"].running
+	sched.mu.Unlock()
+	if running {
+		t.Fatal("cancelled pre-stop messages were resurrected by resume scan")
+	}
+	runsAfter, _ := st.ListRuns(ctx, "th-1", 20)
+	if len(runsAfter) != len(runsBefore) {
+		t.Fatalf("resume created runs from cancelled messages: %d -> %d", len(runsBefore), len(runsAfter))
+	}
+
+	// A message arriving AFTER the stop is new work: it resumes normally
+	// and — because the consumption boundary sits at cancel_seq — becomes
+	// the trigger instead of the cancelled mentions ahead of it.
+	postMsg, _, err := st.InsertMessage(ctx, store.Message{
+		ThreadID: "th-1", AuthorType: "human", AuthorID: "u",
+		Kind: "speech", Content: "停止后到达的指令",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched.ResumeUnconsumedHumanWork(ctx)
+	waitIdle(t, sched, "th-1")
+	runs, _ := st.ListRuns(ctx, "th-1", 20)
+	if len(runs) != len(runsBefore)+1 {
+		t.Fatalf("post-stop message did not resume exactly once: runs=%d want %d", len(runs), len(runsBefore)+1)
+	}
+	if runs[0].TriggerMsgID != postMsg.ID {
+		t.Fatalf("resumed run trigger=%d want post-stop msg %d (cancelled msgs must not steer selection)", runs[0].TriggerMsgID, postMsg.ID)
+	}
+}

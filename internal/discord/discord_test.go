@@ -551,3 +551,112 @@ func TestOnMessageCreateCountsInboundDuringAttachmentDownload(t *testing.T) {
 		t.Fatal("attachment file not written to workspace inbox")
 	}
 }
+
+// While the final switch freeze is engaged, inbound messages on an existing
+// thread must be persisted immediately (deduplicated, with an explicit
+// attachment note) WITHOUT downloading attachments or admitting work — the
+// post-restart resume scan re-drives them.
+func TestFrozenInboundPersistsWithoutDownloads(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	cfg := &config.Config{
+		Discord:  config.DiscordConfig{HumanUserID: "human-1"},
+		Server:   config.ServerConfig{MaxAttachmentMB: 20},
+		Defaults: config.Defaults{MaxConcurrentRuns: 1, TurnBudget: 12},
+		SeedChannels: []config.SeedChannel{
+			{DiscordChannelID: "dc-1", Name: "dev"},
+		},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	wsPath := t.TempDir()
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: "th-1", ChannelID: "ch-1", DiscordThreadID: "dc-1", Title: "task",
+		WorkspacePath: wsPath, WorkspaceType: "empty", NodeID: "local",
+		Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Any attachment fetch during the freeze is a bug: fail loudly.
+	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("attachment downloaded while writes were frozen")
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer fileSrv.Close()
+
+	mockRT := runtime.NewMockRuntime(func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return "done\n```action\n{\"action\":\"report\",\"summary\":\"ok\"}\n```", nil
+	})
+	coord := approval.NewCoordinator(st, nil)
+	sched := scheduler.New(st, map[string]runtime.Runtime{"mock": mockRT}, coord, noopSchedulerMessenger{}, t.TempDir())
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sched.Shutdown(c)
+	})
+	sched.FreezeWrites()
+
+	c := &Client{
+		cfg:        cfg,
+		store:      st,
+		sched:      sched,
+		wsMgr:      workspace.NewManager(t.TempDir()),
+		httpClient: fileSrv.Client(),
+		logger:     slog.Default(),
+	}
+
+	msg := &discordgo.MessageCreate{Message: &discordgo.Message{
+		ID:        "m-frz-1",
+		ChannelID: "dc-1",
+		Content:   "冻结期间到达的消息",
+		Author:    &discordgo.User{ID: "human-1"},
+		Attachments: []*discordgo.MessageAttachment{
+			{ID: "att-1", Filename: "a.txt", URL: fileSrv.URL + "/a.txt", Size: 10},
+		},
+	}}
+	c.onMessageCreate(nil, msg)
+
+	msgs, err := st.ListThreadMessages(ctx, "th-1", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var human *store.Message
+	for i := range msgs {
+		if msgs[i].AuthorType == "human" {
+			human = &msgs[i]
+		}
+	}
+	if human == nil {
+		t.Fatal("frozen inbound message was not persisted")
+	}
+	if !strings.Contains(human.Content, "附件未下载") {
+		t.Fatalf("persisted content missing attachment note: %q", human.Content)
+	}
+	if human.DiscordMsgID != "m-frz-1" {
+		t.Fatalf("discord_msg_id=%q want m-frz-1 (dedup boundary)", human.DiscordMsgID)
+	}
+	// No turn may be admitted while frozen.
+	runs, _ := st.ListRuns(ctx, "th-1", 10)
+	if len(runs) != 0 {
+		t.Fatalf("runs created while frozen: %d", len(runs))
+	}
+	// Duplicate delivery dedups even on the frozen path.
+	c.onMessageCreate(nil, msg)
+	msgs, _ = st.ListThreadMessages(ctx, "th-1", 20)
+	humanCount := 0
+	for _, m := range msgs {
+		if m.AuthorType == "human" {
+			humanCount++
+		}
+	}
+	if humanCount != 1 {
+		t.Fatalf("duplicate frozen delivery inserted again: human=%d", humanCount)
+	}
+}

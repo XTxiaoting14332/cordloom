@@ -140,6 +140,7 @@ type Manager struct {
 	switching     bool
 	draining      bool
 	readyNotified bool
+	probeGap      bool // last probe tick errored/busy: next idle tick re-anchors fresh
 }
 
 // NewManager builds a Manager and loads persisted state.
@@ -374,6 +375,7 @@ func (m *Manager) CancelPending() {
 		m.idleSince = time.Time{}
 		m.idleFor = 0
 		m.readyNotified = false
+		m.probeGap = false
 		m.saveState()
 		m.record("cancelled", "", "pending update discarded")
 	}
@@ -638,6 +640,7 @@ func (m *Manager) downloadAndVerify(ctx context.Context, rel *ReleaseInfo, ra *R
 	m.idleSince = time.Time{}
 	m.idleFor = 0
 	m.readyNotified = false
+	m.probeGap = false
 	m.state.Latest = &LatestInfo{
 		Version: rel.TagName, Name: rel.Name, Notes: truncate(rel.Body, 4000),
 		PublishedAt: rel.PublishedAt, AssetName: ra.Name,
@@ -681,6 +684,7 @@ func (m *Manager) rejectSigned(rel *ReleaseInfo, why string) error {
 		m.idleSince = time.Time{}
 		m.idleFor = 0
 		m.readyNotified = false
+		m.probeGap = false
 	}
 	m.state.LastError = why
 	m.state.LastResult = "verify_failed"

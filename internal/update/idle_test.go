@@ -477,3 +477,60 @@ func TestCombineProbesMergesAndFailsClosed(t *testing.T) {
 		t.Fatal("probe error must propagate")
 	}
 }
+
+// With no recorded activity at all, the window must still accumulate:
+// the first-observation anchor is taken once, not re-anchored every tick.
+func TestIdleWindowAccumulatesWithoutAnyActivity(t *testing.T) {
+	m, now := newIdleTestManager(t, func(context.Context) (map[string]int, error) {
+		return map[string]int{}, nil
+	}, nil)
+	activity.ResetForTest()
+
+	m.idleTick(context.Background())
+	*now = now.Add(30 * time.Second)
+	m.idleTick(context.Background())
+	if got := m.Status().IdleForSec; got != 30 {
+		t.Fatalf("idleFor=%d want 30 (window must accumulate from first observation)", got)
+	}
+	*now = now.Add(31 * time.Second)
+	m.idleTick(context.Background())
+	if !m.Status().ReadyToSwitch {
+		t.Fatal("ready not reported after full window with zero recorded activity")
+	}
+}
+
+// After probe errors the daemon cannot confirm idle; recovery must
+// re-confirm a FULL continuous window rather than inheriting idle time
+// accumulated before the gap.
+func TestIdleProbeErrorRecoveryRequiresFullWindow(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	m, now := newIdleTestManager(t, func(context.Context) (map[string]int, error) {
+		if fail.Load() {
+			return nil, errors.New("probe down")
+		}
+		return map[string]int{}, nil
+	}, nil)
+
+	m.idleTick(context.Background())
+	*now = now.Add(30 * time.Second)
+	m.idleTick(context.Background())
+	if m.Status().ReadyToSwitch {
+		t.Fatal("ready reported while probe was failing")
+	}
+
+	fail.Store(false)
+	*now = now.Add(30 * time.Second)
+	m.idleTick(context.Background())
+	if m.Status().ReadyToSwitch {
+		t.Fatal("ready reported immediately after probe recovery — full window required")
+	}
+	if got := m.Status().IdleForSec; got != 0 {
+		t.Fatalf("idleFor=%d want 0 right after probe recovery", got)
+	}
+	*now = now.Add(61 * time.Second)
+	m.idleTick(context.Background())
+	if !m.Status().ReadyToSwitch {
+		t.Fatal("ready not reported after full post-recovery window")
+	}
+}

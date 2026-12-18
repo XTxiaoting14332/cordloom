@@ -98,6 +98,7 @@ type Scheduler struct {
 	threads        map[string]*threadCtrl
 	shuttingDown   bool
 	updateDraining bool
+	writesFrozen   bool // final switch freeze: stronger than draining, routes Discord inbound to persist-only
 	authErrors     map[string]string
 
 	semMu             sync.Mutex
@@ -293,6 +294,34 @@ func (s *Scheduler) UpdateDraining() bool {
 	return s.updateDraining
 }
 
+// FreezeWrites engages the FINAL switch freeze: update draining stays on
+// and every admission gate treats the scheduler as draining, while Discord
+// inbound takes a persist-only fast path (no downloads, no thread/workspace
+// prep) so messages received in the last moments before exec are still
+// stored, deduplicated and recoverable. Call UnfreezeWrites only when the
+// switch aborts before exec; a successful switch replaces the process.
+func (s *Scheduler) FreezeWrites() {
+	s.mu.Lock()
+	s.updateDraining = true
+	s.writesFrozen = true
+	s.mu.Unlock()
+}
+
+// UnfreezeWrites releases the final switch freeze. Update draining is
+// managed separately by the update manager's BeginDrain/EndDrain.
+func (s *Scheduler) UnfreezeWrites() {
+	s.mu.Lock()
+	s.writesFrozen = false
+	s.mu.Unlock()
+}
+
+// WritesFrozen reports whether the final switch freeze is engaged.
+func (s *Scheduler) WritesFrozen() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writesFrozen
+}
+
 // InFlightCounts reports live in-memory scheduler work for the update idle
 // probe: running turns (including slot and approval waits), queued human
 // follow-ups, pending chain triggers, in-flight resets and live DAG
@@ -444,7 +473,7 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 	// Update drain: the message is already persisted (and deduplicated on
 	// discord_msg_id), so admitting nothing new loses nothing — the post-
 	// restart recovery scan re-drives it. Control commands still work.
-	if s.UpdateDraining() {
+	if s.UpdateDraining() || s.WritesFrozen() {
 		if m := s.getMessenger(); m != nil {
 			_ = m.SendSystemMessage(ctx, th, "系统正在升级，您的消息已记录，将在升级完成后自动处理。")
 		}
@@ -514,7 +543,7 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 	// routing/preemption prep ran above. The message is already persisted
 	// and deduplicated, so deferring admission loses nothing — the
 	// post-restart recovery scan re-drives it.
-	if s.updateDraining {
+	if s.updateDraining || s.writesFrozen {
 		s.mu.Unlock()
 		if m := s.getMessenger(); m != nil {
 			_ = m.SendSystemMessage(ctx, th, "系统正在升级，您的消息已记录，将在升级完成后自动处理。")
@@ -814,7 +843,7 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 		s.mu.Unlock()
 		return errors.New("scheduler is shutting down")
 	}
-	if s.updateDraining {
+	if s.updateDraining || s.writesFrozen {
 		s.mu.Unlock()
 		return errors.New("system is updating; retry after the update completes")
 	}
@@ -942,6 +971,13 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 	if !running && !verifyActive && !dagActive {
 		return false
 	}
+	// Persist the cancellation boundary before releasing the turn: every
+	// message already stored when the stop lands is cancelled work and
+	// must never be resurrected by restart recovery, worker-online resume
+	// or update drain-resume. Messages inserted after this point get ids
+	// above cancel_seq and remain resumable. Setting it before cancel()
+	// keeps the boundary ahead of any message racing the stop.
+	_ = s.store.MarkThreadStopBoundary(context.Background(), threadID)
 	if running {
 		if cancel != nil {
 			cancel()
@@ -1213,7 +1249,7 @@ func (s *Scheduler) startPendingHumanFollowup(threadID string, seenID int64) {
 		s.mu.Unlock()
 		return
 	}
-	if s.updateDraining {
+	if s.updateDraining || s.writesFrozen {
 		s.mu.Unlock()
 		return
 	}
@@ -2232,6 +2268,11 @@ func (s *Scheduler) checkHumanPreemption(ctx context.Context, th store.Thread, c
 	afterID := triggerMsgID
 	if th.ResetSeq > afterID {
 		afterID = th.ResetSeq
+	}
+	if th.CancelSeq > afterID {
+		// Messages at/below cancel_seq were cancelled by an explicit stop:
+		// their mentions must never steer agent selection or replay work.
+		afterID = th.CancelSeq
 	}
 	msgs, err := s.store.ListMessagesSince(ctx, th.ID, afterID, "human")
 	if err != nil || len(msgs) == 0 {

@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS threads (
     turn_budget       INTEGER NOT NULL,
     turns_used        INTEGER NOT NULL DEFAULT 0,
     reset_seq         INTEGER NOT NULL DEFAULT 0,
+    cancel_seq        INTEGER NOT NULL DEFAULT 0,
     created_at        INTEGER NOT NULL,
     updated_at        INTEGER NOT NULL
 );
@@ -595,6 +596,8 @@ const consumptionBoundarySQL = `COALESCE((
 		SELECT MAX(r.trigger_msg_id) AS b FROM runs r WHERE r.thread_id = t.id
 		UNION ALL
 		SELECT MAX(s.last_seen_msg_id) AS b FROM sessions s WHERE s.thread_id = t.id
+		UNION ALL
+		SELECT t.cancel_seq AS b
 	)
 ), 0)`
 
@@ -607,7 +610,7 @@ const consumptionBoundarySQL = `COALESCE((
 // recovery and the update drain-resume path.
 const unconsumedHumanThreadsQuery = `
 	SELECT t.id, t.channel_id, t.discord_thread_id, t.title, t.workspace_path, t.workspace_type,
-	       t.branch_name, t.base_ref, t.node_id, t.status, t.turn_budget, t.turns_used, t.reset_seq, t.created_at, t.updated_at
+	       t.branch_name, t.base_ref, t.node_id, t.status, t.turn_budget, t.turns_used, t.reset_seq, t.cancel_seq, t.created_at, t.updated_at
 	FROM threads t
 	WHERE t.status != 'outcome_unknown'
 	  AND EXISTS (
@@ -615,6 +618,7 @@ const unconsumedHumanThreadsQuery = `
 		WHERE m.thread_id = t.id
 		  AND m.author_type = 'human'
 		  AND m.id > t.reset_seq
+		  AND m.id > t.cancel_seq
 		  AND m.id > ` + consumptionBoundarySQL + `
 	  )
 `
@@ -696,6 +700,7 @@ func (s *Store) ActivityCounts(ctx context.Context) (ActivityCounts, error) {
 		       WHERE m.thread_id = t.id
 		         AND m.author_type = 'human'
 		         AND m.id > t.reset_seq
+		         AND m.id > t.cancel_seq
 		         AND m.id > `+consumptionBoundarySQL+`
 		     ))
 	`).Scan(&c.Runs, &c.TaskGraphs, &c.DagTasks, &c.WorkflowRuns, &c.PendingApprovals, &c.UnconsumedThreads)
@@ -1196,7 +1201,7 @@ func (s *Store) CreateThread(ctx context.Context, t Thread) error {
 func (s *Store) GetThread(ctx context.Context, id string) (Thread, error) {
 	var t Thread
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, channel_id, discord_thread_id, title, workspace_path, workspace_type, branch_name, base_ref, node_id, status, turn_budget, turns_used, reset_seq, created_at, updated_at
+		SELECT id, channel_id, discord_thread_id, title, workspace_path, workspace_type, branch_name, base_ref, node_id, status, turn_budget, turns_used, reset_seq, cancel_seq, created_at, updated_at
 		FROM threads WHERE id = ?
 	`, id)
 	err := scanThread(row, &t)
@@ -1209,7 +1214,7 @@ func (s *Store) GetThread(ctx context.Context, id string) (Thread, error) {
 func (s *Store) GetThreadByDiscordID(ctx context.Context, discordThreadID string) (Thread, error) {
 	var t Thread
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, channel_id, discord_thread_id, title, workspace_path, workspace_type, branch_name, base_ref, node_id, status, turn_budget, turns_used, reset_seq, created_at, updated_at
+		SELECT id, channel_id, discord_thread_id, title, workspace_path, workspace_type, branch_name, base_ref, node_id, status, turn_budget, turns_used, reset_seq, cancel_seq, created_at, updated_at
 		FROM threads WHERE discord_thread_id = ?
 	`, discordThreadID)
 	err := scanThread(row, &t)
@@ -1241,7 +1246,7 @@ func (s *Store) ListThreadsPage(ctx context.Context, before *ThreadCursor, limit
 		limit = 100
 	}
 	query := `
-		SELECT id, channel_id, discord_thread_id, title, workspace_path, workspace_type, branch_name, base_ref, node_id, status, turn_budget, turns_used, reset_seq, created_at, updated_at
+		SELECT id, channel_id, discord_thread_id, title, workspace_path, workspace_type, branch_name, base_ref, node_id, status, turn_budget, turns_used, reset_seq, cancel_seq, created_at, updated_at
 		FROM threads
 	`
 	var args []any
@@ -1622,6 +1627,22 @@ func (s *Store) ResetThreadSeq(ctx context.Context, threadID string) (int64, err
 		return 0, err
 	}
 	return maxID, nil
+}
+
+// MarkThreadStopBoundary records that every message up to the current head
+// was cancelled by an explicit stop (!stop / WebUI stop): those messages
+// must never be resurrected by restart recovery, worker-online resume or
+// update drain-resume, while messages arriving after the stop (id >
+// cancel_seq) remain resumable. Monotonic — repeated stops only advance it.
+func (s *Store) MarkThreadStopBoundary(ctx context.Context, threadID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE threads
+		SET cancel_seq = MAX(cancel_seq, COALESCE((
+			SELECT MAX(id) FROM messages WHERE thread_id = ?
+		), 0))
+		WHERE id = ?
+	`, threadID, threadID)
+	return err
 }
 
 func (s *Store) DeleteThread(ctx context.Context, threadID string) error {
@@ -2479,7 +2500,7 @@ func scanThread(row rowScanner, t *Thread) error {
 	return row.Scan(
 		&t.ID, &t.ChannelID, &t.DiscordThreadID, &t.Title, &t.WorkspacePath,
 		&t.WorkspaceType, &t.BranchName, &t.BaseRef, &t.NodeID, &t.Status, &t.TurnBudget, &t.TurnsUsed,
-		&t.ResetSeq, &t.CreatedAt, &t.UpdatedAt,
+		&t.ResetSeq, &t.CancelSeq, &t.CreatedAt, &t.UpdatedAt,
 	)
 }
 
@@ -2522,6 +2543,7 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"dag_tasks", "lease_owner", "ALTER TABLE dag_tasks ADD COLUMN lease_owner TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "lease_expires_at", "ALTER TABLE dag_tasks ADD COLUMN lease_expires_at INTEGER NOT NULL DEFAULT 0"},
 		{"dag_tasks", "migrate_attempts", "ALTER TABLE dag_tasks ADD COLUMN migrate_attempts INTEGER NOT NULL DEFAULT 0"},
+		{"threads", "cancel_seq", "ALTER TABLE threads ADD COLUMN cancel_seq INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))

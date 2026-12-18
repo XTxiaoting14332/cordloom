@@ -122,6 +122,7 @@ type Thread struct {
 	TurnBudget      int    `json:"turn_budget"`
 	TurnsUsed       int    `json:"turns_used"`
 	ResetSeq        int64  `json:"reset_seq"`
+	CancelSeq       int64  `json:"cancel_seq"` // messages at/below this id were cancelled by !stop and never auto-resume
 	CreatedAt       int64  `json:"created_at"`
 	UpdatedAt       int64  `json:"updated_at"`
 }

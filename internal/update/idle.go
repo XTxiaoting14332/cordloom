@@ -110,11 +110,13 @@ func activityBusy(counts map[string]int) bool {
 	return false
 }
 
-// resetIdle clears the accumulated idle window (busy probe, aborted
-// attempt, pending cleared or auto-update disabled).
+// resetIdle restarts the idle window from now: aborted attempts, disabled
+// periods and pending changes must each re-confirm a FULL continuous idle
+// window before the next switch attempt — anchoring at an old activity
+// timestamp would retry immediately and hot-loop on persistent failures.
 func (m *Manager) resetIdle() {
 	m.mu.Lock()
-	m.idleSince = time.Time{}
+	m.idleSince = m.opts.Now()
 	m.idleFor = 0
 	m.mu.Unlock()
 }
@@ -165,8 +167,14 @@ func (m *Manager) idleTick(ctx context.Context) {
 		m.lastActivity = counts
 	}
 	if err != nil || activityBusy(counts) {
-		m.idleSince = time.Time{}
+		// Restart the window at this observation: after probe errors or
+		// busy periods the daemon must re-confirm a FULL continuous idle
+		// window — idle time accumulated before the gap cannot be reused.
+		// probeGap forces the NEXT successful probe to re-anchor at its
+		// own observation time rather than the last failed tick.
+		m.idleSince = now
 		m.idleFor = 0
+		m.probeGap = true
 		m.mu.Unlock()
 		return
 	}
@@ -177,12 +185,20 @@ func (m *Manager) idleTick(ctx context.Context) {
 	// also covers probe-busy work whose end-of-work touch lands between
 	// samples.
 	lastAct := activity.Last()
-	if lastAct.IsZero() {
-		// No activity recorded yet (fresh process): anchor the window at
-		// this first idle observation rather than the zero Time.
-		lastAct = now
-	}
-	if m.idleSince.IsZero() || lastAct.After(m.idleSince) {
+	if m.probeGap {
+		// First confirmed-idle observation after a probe gap: the window
+		// starts here, not at the last (unverifiable) tick.
+		m.probeGap = false
+		m.idleSince = now
+	} else if m.idleSince.IsZero() {
+		// First idle observation (startup or after reset): anchor at the
+		// last recorded activity, or now when nothing was ever recorded —
+		// anchoring at `now` on every tick would pin the window at zero.
+		if lastAct.IsZero() {
+			lastAct = now
+		}
+		m.idleSince = lastAct
+	} else if !lastAct.IsZero() && lastAct.After(m.idleSince) {
 		m.idleSince = lastAct
 	}
 	m.idleFor = now.Sub(m.idleSince)

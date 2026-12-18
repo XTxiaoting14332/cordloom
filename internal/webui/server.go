@@ -318,7 +318,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 // remains allowed because it helps the drain converge.
 func (s *Server) drainGuard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.sched != nil && s.sched.UpdateDraining() {
+		if s.sched != nil && (s.sched.UpdateDraining() || s.sched.WritesFrozen()) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "system is updating; retry after the update completes"})
 			return
 		}

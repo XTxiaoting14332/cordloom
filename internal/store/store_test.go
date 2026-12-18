@@ -1038,3 +1038,111 @@ func TestUnconsumedHumanBoundaryAndStatuses(t *testing.T) {
 		t.Fatalf("th-ctx boundary=%d want %d (session cursor)", b2, p)
 	}
 }
+
+// An explicit stop must fence off every message stored before it: they are
+// cancelled work and must never be resurrected by restart/drain resume,
+// while messages arriving after the stop stay resumable. The boundary is
+// monotonic across repeated stops.
+func TestStopBoundaryExcludesCancelledMessages(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	cfg := &config.Config{
+		Defaults:     config.Defaults{MaxConcurrentRuns: 1, TurnBudget: 12},
+		SeedChannels: []config.SeedChannel{{DiscordChannelID: "dc-1", Name: "dev"}},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, Thread{
+		ID: "th-stop", ChannelID: "ch-1", DiscordThreadID: "dth-stop",
+		Title: "stop", WorkspacePath: t.TempDir(), WorkspaceType: "empty",
+		Status: "stopped", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	insertHuman := func(content string) int64 {
+		t.Helper()
+		m, _, err := st.InsertMessage(ctx, Message{
+			ThreadID: "th-stop", AuthorType: "human", AuthorID: "u",
+			Kind: "speech", Content: content,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.ID
+	}
+
+	trigger := insertHuman("已消费的触发消息")
+	cancelled1 := insertHuman("停止前排队的一")
+	cancelled2 := insertHuman("停止前排队的二")
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-stop", ThreadID: "th-stop", AgentID: "planner",
+		TriggerMsgID: trigger, Status: "done", StartedAt: 1, EndedAt: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First stop fences everything stored so far.
+	if err := st.MarkThreadStopBoundary(ctx, "th-stop"); err != nil {
+		t.Fatal(err)
+	}
+	th, err := st.GetThread(ctx, "th-stop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.CancelSeq != cancelled2 {
+		t.Fatalf("cancel_seq=%d want %d (head at stop time)", th.CancelSeq, cancelled2)
+	}
+
+	// Only the post-stop message may look unconsumed.
+	postStop := insertHuman("停止后到达的新消息")
+	threads, err := st.ListThreadsWithUnconsumedHuman(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, x := range threads {
+		if x.ID == "th-stop" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("post-stop message must keep the thread resumable")
+	}
+	boundary, err := st.HumanConsumptionBoundary(ctx, "th-stop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if boundary != cancelled2 {
+		t.Fatalf("consumption boundary=%d want cancel_seq=%d", boundary, cancelled2)
+	}
+	_ = cancelled1
+
+	// Consume the post-stop message; cancelled ones must stay fenced even
+	// though they sit above reset_seq forever.
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-post", ThreadID: "th-stop", AgentID: "planner",
+		TriggerMsgID: postStop, Status: "done", StartedAt: 3, EndedAt: 4,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	threads, err = st.ListThreadsWithUnconsumedHuman(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range threads {
+		if x.ID == "th-stop" {
+			t.Fatal("cancelled pre-stop messages resurrected the thread")
+		}
+	}
+
+	// A second stop only advances the boundary; it never rewinds it.
+	if err := st.MarkThreadStopBoundary(ctx, "th-stop"); err != nil {
+		t.Fatal(err)
+	}
+	th, _ = st.GetThread(ctx, "th-stop")
+	if th.CancelSeq != postStop {
+		t.Fatalf("second stop cancel_seq=%d want %d", th.CancelSeq, postStop)
+	}
+}
