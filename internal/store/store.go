@@ -320,6 +320,21 @@ func (s *Store) CheckpointAndClose() error {
 	return s.db.Close()
 }
 
+// BackupTo writes a consistent point-in-time snapshot of the database to
+// destPath using SQLite's online backup (VACUUM INTO). It is safe while the
+// store is serving reads and writes — the backup sees a single committed
+// snapshot — which is what the upgrade path needs before touching binaries.
+func (s *Store) BackupTo(ctx context.Context, destPath string) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("store is closed")
+	}
+	// VACUUM INTO takes a string literal; single quotes are escaped by
+	// doubling per SQL rules.
+	lit := "'" + strings.ReplaceAll(destPath, "'", "''") + "'"
+	_, err := s.db.ExecContext(ctx, "VACUUM INTO "+lit)
+	return err
+}
+
 // SeedIfEmpty populates initial settings, default agents, and seed channels on cold start.
 func (s *Store) SeedIfEmpty(ctx context.Context, cfg *config.Config, defaultRuntime string) error {
 	if defaultRuntime == "" {

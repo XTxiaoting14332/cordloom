@@ -1,0 +1,228 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"cordloom/internal/approval"
+	"cordloom/internal/runtime"
+	"cordloom/internal/scheduler"
+	"cordloom/internal/store"
+	"cordloom/internal/update"
+	"cordloom/internal/version"
+)
+
+// upgradeDrillFixture wires switchVersion against temp dirs: a temp install
+// root, temp download dir, temp SQLite DB and a mock-free scheduler. The
+// service restart and self-stop are captured, never executed.
+type upgradeDrillFixture struct {
+	root    string
+	dlDir   string
+	st      *store.Store
+	sched   *scheduler.Scheduler
+	mgr     *update.Manager
+	inst    *update.Installer
+	journal *update.Journal
+	svc     update.Service
+	spec    update.StandaloneSpec
+	deps    upgradeDeps
+
+	restarted bool
+	exited    bool
+	probeBusy bool
+}
+
+func newUpgradeDrill(t *testing.T) *upgradeDrillFixture {
+	t.Helper()
+	ctx := context.Background()
+	root := t.TempDir()
+	dlDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "cordloom.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+	coord := approval.NewCoordinator(st, nil)
+	sched := scheduler.New(st, map[string]runtime.Runtime{}, coord, nil, t.TempDir())
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sched.Shutdown(c)
+	})
+	mgr, err := update.NewManager(update.Options{Store: st, Dir: dlDir, DefaultEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := &update.Installer{Root: root, TrustedDir: dlDir}
+	journal := &update.Journal{Root: root}
+	supp, err := update.LoadSuppression(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &upgradeDrillFixture{
+		root: root, dlDir: dlDir, st: st, sched: sched, mgr: mgr,
+		inst: inst, journal: journal,
+		svc:  update.Service{Kind: update.ServiceNone},
+		spec: update.StandaloneSpec{InstallRoot: root, Args: []string{"-config", "x.toml"}, Dir: t.TempDir()},
+	}
+	f.deps = upgradeDeps{
+		mgr: mgr, inst: inst, journal: journal, svc: f.svc, spec: f.spec,
+		sched: sched, st: st, currentVersion: "v1.0.0",
+		probe: func(context.Context) (map[string]int, error) {
+			if f.probeBusy {
+				return map[string]int{"late_work": 1}, nil
+			}
+			return map[string]int{}, nil
+		},
+		restartFn: func(context.Context) error {
+			f.restarted = true
+			return nil
+		},
+		exitFn: func() { f.exited = true },
+	}
+	_ = supp
+	_ = ctx
+	return f
+}
+
+func (f *upgradeDrillFixture) writePayload(t *testing.T, ver, content string) update.PendingInfo {
+	t.Helper()
+	dir := filepath.Join(f.dlDir, "dl-"+ver)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, version.AssetName())
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(content))
+	return update.PendingInfo{Version: ver, Path: p, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(content))}
+}
+
+// seedV1 installs v1.0.0 through the real installer so the drill has a
+// legitimate "previous version" to roll back to.
+func (f *upgradeDrillFixture) seedV1(t *testing.T) {
+	t.Helper()
+	p := f.writePayload(t, "v1.0.0", "v1-binary")
+	if _, err := f.inst.Install(context.Background(), p, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSwitchDrillSuccess(t *testing.T) {
+	f := newUpgradeDrill(t)
+	f.seedV1(t)
+	pend := f.writePayload(t, "v2.0.0", "v2-binary")
+
+	if err := switchVersion(context.Background(), pend, f.deps); err != nil {
+		t.Fatalf("switchVersion: %v", err)
+	}
+	if !f.restarted || !f.exited {
+		t.Fatal("restart/exit handoff not reached")
+	}
+	// Launch entry now resolves to v2.
+	bin, err := f.inst.BinPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bin != f.inst.Current().Payload || f.inst.Current().Version != "v2.0.0" {
+		t.Fatalf("launch entry not on v2: bin=%q rec=%+v", bin, f.inst.Current())
+	}
+	// Consistent DB backup exists and opens.
+	if _, err := os.Stat(f.journal.BackupDatabasePath("v2.0.0")); err != nil {
+		t.Fatalf("backup missing: %v", err)
+	}
+	bst, err := store.Open(f.journal.BackupDatabasePath("v2.0.0"))
+	if err != nil {
+		t.Fatalf("backup does not open: %v", err)
+	}
+	_ = bst.CheckpointAndClose()
+	// Journal records the in-flight transaction for next-boot recovery.
+	rec, err := f.journal.Load()
+	if err != nil || rec == nil {
+		t.Fatalf("journal not persisted: rec=%v err=%v", rec, err)
+	}
+	if rec.State != update.UpgradeInstalled || rec.From != "v1.0.0" || rec.To != "v2.0.0" {
+		t.Fatalf("journal record wrong: %+v", rec)
+	}
+	if rec.PrevBin == "" || rec.PrevVer != "v1.0.0" {
+		t.Fatalf("rollback pointers missing: %+v", rec)
+	}
+	// Writes stayed frozen through the handoff.
+	if !f.sched.WritesFrozen() {
+		t.Fatal("writesFrozen released on the success path")
+	}
+}
+
+func TestSwitchDrillDisabledRefusesBeforeDiskWrites(t *testing.T) {
+	f := newUpgradeDrill(t)
+	f.seedV1(t)
+	pend := f.writePayload(t, "v2.0.0", "v2")
+	if err := f.st.SetSetting(context.Background(), "update_enabled", "false"); err != nil {
+		t.Fatal(err)
+	}
+	if f.mgr.Enabled() {
+		t.Fatal("manager still enabled after setting false")
+	}
+	if err := switchVersion(context.Background(), pend, f.deps); err == nil {
+		t.Fatal("switch proceeded while auto-update disabled")
+	}
+	// Nothing touched: no versions dir for v2, no journal, no backup.
+	if _, err := os.Stat(f.inst.VersionDirForTest("v2.0.0")); !os.IsNotExist(err) {
+		t.Fatal("disabled switch staged files")
+	}
+	if rec, _ := f.journal.Load(); rec != nil {
+		t.Fatal("disabled switch wrote a journal record")
+	}
+	if f.restarted || f.exited {
+		t.Fatal("disabled switch reached restart")
+	}
+}
+
+func TestSwitchDrillHandoffProbeBusyRollsBack(t *testing.T) {
+	f := newUpgradeDrill(t)
+	f.seedV1(t)
+	pend := f.writePayload(t, "v2.0.0", "v2")
+	f.probeBusy = true
+
+	err := switchVersion(context.Background(), pend, f.deps)
+	if err == nil {
+		t.Fatal("busy handoff probe did not abort")
+	}
+	if f.restarted {
+		t.Fatal("restart attempted despite busy probe")
+	}
+	// Launch entry restored to v1 and journal aborted.
+	bin, _ := f.inst.BinPath()
+	if bin != f.inst.VersionBinaryForTest("v1.0.0") {
+		t.Fatalf("rollback did not restore v1 entry: %q", bin)
+	}
+	if rec, _ := f.journal.Load(); rec != nil {
+		t.Fatalf("journal left active after abort: %+v", rec)
+	}
+	if f.sched.WritesFrozen() {
+		t.Fatal("writesFrozen not released on abort")
+	}
+}
+
+func TestSwitchDrillCorruptPayloadRefused(t *testing.T) {
+	f := newUpgradeDrill(t)
+	f.seedV1(t)
+	pend := f.writePayload(t, "v2.0.0", "v2")
+	// Tamper: rewrite the payload after recording its hash.
+	if err := os.WriteFile(pend.Path, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := switchVersion(context.Background(), pend, f.deps); err == nil {
+		t.Fatal("corrupt payload was installed")
+	}
+	if _, err := os.Stat(f.inst.VersionDirForTest("v2.0.0")); !os.IsNotExist(err) {
+		t.Fatal("corrupt payload left staged files")
+	}
+}

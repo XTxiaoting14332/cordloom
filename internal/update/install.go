@@ -223,22 +223,21 @@ func (i *Installer) validatePayload(p PendingInfo, currentVersion string) (paylo
 }
 
 // stage copies the verified payload into versions/<ver>/ and re-hashes the
-// installed copy. Existing version dirs are immutable: a repeated install
-// of the same version is refused unless Force.
-func (i *Installer) stage(payloadPath, v, sum string, force bool) (string, error) {
-	dir := i.versionDir(v)
+// installed copy. An existing copy is accepted only when it still verifies
+// against the payload hash — version dirs are otherwise immutable.
+func (i *Installer) stage(payloadPath, v, sum string) (string, error) {
 	bin := i.versionBinary(v)
 	if _, err := os.Stat(bin); err == nil {
-		if !force {
-			return "", fmt.Errorf("version %s already installed", v)
-		}
-		// Re-verify the existing copy instead of overwriting blindly.
+		// Idempotent reinstall: an existing copy that still verifies against
+		// the recorded payload hash is a successful stage — this is what
+		// lets a retried Switch proceed after a partial earlier attempt.
+		// A corrupted staged copy is always refused.
 		if got, herr := hashFile(bin); herr != nil || !strings.EqualFold(got, sum) {
 			return "", fmt.Errorf("installed %s copy failed re-verification", v)
 		}
 		return bin, nil
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(i.versionDir(v), 0o755); err != nil {
 		return "", err
 	}
 	tmp := bin + ".tmp"
@@ -343,15 +342,16 @@ func (i *Installer) writeCurrentRecord(v, sum, payload string) error {
 
 // Install validates, stages and atomically switches the launch entry to
 // pending's version. currentVersion is the running binary's version (""
-// skips the downgrade check — used by first-time bootstrap). On success the
+// skips the downgrade check — used by first-time bootstrap); the install is
+// idempotent for an already-verified same-version payload. On success the
 // caller is expected to restart through the service manager or supervisor;
 // the on-disk state is already consistent for the next boot either way.
-func (i *Installer) Install(ctx context.Context, p PendingInfo, currentVersion string, force bool) (binPath string, err error) {
+func (i *Installer) Install(ctx context.Context, p PendingInfo, currentVersion string) (binPath string, err error) {
 	payloadPath, sum, err := i.validatePayload(p, currentVersion)
 	if err != nil {
 		return "", err
 	}
-	bin, err := i.stage(payloadPath, p.Version, sum, force)
+	bin, err := i.stage(payloadPath, p.Version, sum)
 	if err != nil {
 		return "", err
 	}
@@ -408,3 +408,9 @@ func (i *Installer) RollbackTo(prevBin, prevVer, prevSum string) error {
 	}
 	return i.writeCurrentRecord(prevVer, prevSum, prevBin)
 }
+
+// VersionDirForTest exposes the version directory for tests.
+func (i *Installer) VersionDirForTest(v string) string { return i.versionDir(v) }
+
+// VersionBinaryForTest exposes the versioned binary path for tests.
+func (i *Installer) VersionBinaryForTest(v string) string { return i.versionBinary(v) }

@@ -51,7 +51,7 @@ func TestInstallSwapsLaunchEntryAtomically(t *testing.T) {
 
 	bin, err := inst.Install(context.Background(), PendingInfo{
 		Version: "v2.0.0", Path: payload, SHA256: sum,
-	}, "v1.0.0", false)
+	}, "v1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestInstallRefusesUntrustedAndUnverified(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := inst.Install(context.Background(), tc.pend, tc.cur, false); err == nil {
+			if _, err := inst.Install(context.Background(), tc.pend, tc.cur); err == nil {
 				t.Fatal("install should have been refused")
 			}
 		})
@@ -112,7 +112,7 @@ func TestInstallRefusesTamperedPayload(t *testing.T) {
 	other := sha256.Sum256([]byte("tampered"))
 	_, err := inst.Install(context.Background(), PendingInfo{
 		Version: "v2.0.0", Path: payload, SHA256: hex.EncodeToString(other[:]),
-	}, "v1.0.0", false)
+	}, "v1.0.0")
 	if err == nil || !strings.Contains(err.Error(), "hash mismatch") {
 		t.Fatalf("tampered payload not refused: %v", err)
 	}
@@ -128,33 +128,30 @@ func TestInstallRejectsWrongPlatformAsset(t *testing.T) {
 	sum := fileSHA256(t, p)
 	_, err := inst.Install(context.Background(), PendingInfo{
 		Version: "v2.0.0", Path: p, SHA256: sum,
-	}, "v1.0.0", false)
+	}, "v1.0.0")
 	if err == nil || !strings.Contains(err.Error(), "not the") {
 		t.Fatalf("foreign-platform asset not refused: %v", err)
 	}
 }
 
-func TestInstallSameVersionRequiresForceAndReverifies(t *testing.T) {
+func TestInstallSameVersionIsIdempotent(t *testing.T) {
 	inst, trusted := testInstaller(t)
 	payload, sum := writePayload(t, trusted, "bin")
 	pend := PendingInfo{Version: "v2.0.0", Path: payload, SHA256: sum}
-	if _, err := inst.Install(context.Background(), pend, "", false); err != nil {
+	if _, err := inst.Install(context.Background(), pend, ""); err != nil {
 		t.Fatal(err)
 	}
-	// Same version again: refused without force.
-	if _, err := inst.Install(context.Background(), pend, "", false); err == nil {
-		t.Fatal("duplicate install should be refused")
+	// Same version again with identical bytes: idempotent success — this is
+	// what lets a retried Switch proceed after a partial earlier attempt.
+	if _, err := inst.Install(context.Background(), pend, ""); err != nil {
+		t.Fatalf("idempotent reinstall failed: %v", err)
 	}
-	// With force the existing copy is re-verified and reused.
-	if _, err := inst.Install(context.Background(), pend, "", true); err != nil {
-		t.Fatalf("forced reinstall of identical payload failed: %v", err)
-	}
-	// Corrupt the staged copy: force must now refuse.
+	// Corrupt the staged copy: reinstall must now refuse.
 	if err := os.WriteFile(inst.versionBinary("v2.0.0"), []byte("corrupt"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := inst.Install(context.Background(), pend, "", true); err == nil {
-		t.Fatal("force reinstall accepted a corrupted staged copy")
+	if _, err := inst.Install(context.Background(), pend, ""); err == nil {
+		t.Fatal("reinstall accepted a corrupted staged copy")
 	}
 }
 
@@ -180,11 +177,11 @@ func TestRollbackToRestoresPreviousEntry(t *testing.T) {
 	inst, trusted := testInstaller(t)
 	p1, s1 := writePayload(t, trusted, "v1")
 	p2, s2 := writePayload(t, trusted, "v2")
-	if _, err := inst.Install(context.Background(), PendingInfo{Version: "v1.0.0", Path: p1, SHA256: s1}, "", false); err != nil {
+	if _, err := inst.Install(context.Background(), PendingInfo{Version: "v1.0.0", Path: p1, SHA256: s1}, ""); err != nil {
 		t.Fatal(err)
 	}
 	prevBin, _ := inst.BinPath()
-	if _, err := inst.Install(context.Background(), PendingInfo{Version: "v2.0.0", Path: p2, SHA256: s2}, "v1.0.0", false); err != nil {
+	if _, err := inst.Install(context.Background(), PendingInfo{Version: "v2.0.0", Path: p2, SHA256: s2}, "v1.0.0"); err != nil {
 		t.Fatal(err)
 	}
 	if err := inst.RollbackTo(prevBin, "v1.0.0", s1); err != nil {

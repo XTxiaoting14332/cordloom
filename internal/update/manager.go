@@ -52,6 +52,10 @@ type Options struct {
 	// Switch hooks engage entry protection and perform the version switch
 	// (P1-2). nil or nil Switch leaves the manager in detect-only mode.
 	Switch *SwitchHooks
+	// Suppression, when set, blocks auto-install of versions that already
+	// failed an upgrade (crash-loop protection, P1-3). Shared with the
+	// boot-time rollback path via the on-disk suppressed.json.
+	Suppression *Suppression
 	// IdleWindow is the continuous idle time required before a switch
 	// attempt (default 60s). IdlePoll is the probe cadence (default 5s).
 	IdleWindow time.Duration
@@ -361,6 +365,26 @@ func (m *Manager) CheckNow() {
 	}()
 }
 
+// SuppressVersion records a failed upgrade target so the manager never
+// auto-installs it again (and clears any pending payload for it).
+func (m *Manager) SuppressVersion(v string) {
+	if m.opts.Suppression == nil {
+		return
+	}
+	m.opts.Suppression.Suppress(v, m.opts.Now())
+	_ = m.opts.Suppression.Save()
+	m.mu.Lock()
+	if m.state.Pending != nil && m.state.Pending.Version == v {
+		m.state.Pending = nil
+		m.idleSince = time.Time{}
+		m.idleFor = 0
+		m.readyNotified = false
+		m.probeGap = false
+		m.saveState()
+	}
+	m.mu.Unlock()
+}
+
 // CancelPending drops a downloaded-but-not-installed update and its files.
 // If a download is still in flight it is aborted and the pending payload is
 // never resurrected once the aborted transfer unwinds.
@@ -495,6 +519,22 @@ func (m *Manager) check(ctx context.Context, manual bool) {
 	ra := rel.FindAsset(asset)
 	if ra == nil {
 		m.failCheck(fmt.Sprintf("release %s has no asset for %s", rel.TagName, asset))
+		return
+	}
+	// A version that already failed an upgrade is suppressed: never
+	// download or attempt it again automatically (crash-loop protection).
+	if m.opts.Suppression != nil && m.opts.Suppression.IsSuppressed(rel.TagName, m.opts.Now(), 0) {
+		m.mu.Lock()
+		if m.state.Pending != nil && m.state.Pending.Version == rel.TagName {
+			m.state.Pending = nil
+			m.idleSince = time.Time{}
+			m.idleFor = 0
+			m.readyNotified = false
+			m.probeGap = false
+			m.saveState()
+		}
+		m.mu.Unlock()
+		m.finishCheck("ok", rel.TagName, "suppressed: version failed a previous upgrade")
 		return
 	}
 	wantPending := rel.TagName

@@ -1146,3 +1146,57 @@ func TestStopBoundaryExcludesCancelledMessages(t *testing.T) {
 		t.Fatalf("second stop cancel_seq=%d want %d", th.CancelSeq, postStop)
 	}
 }
+
+// BackupTo must produce a consistent, openable snapshot while the store is
+// live — the upgrade path relies on it before swapping binaries.
+func TestBackupToProducesConsistentSnapshot(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "main.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	cfg := &config.Config{
+		Defaults:     config.Defaults{MaxConcurrentRuns: 1, TurnBudget: 12},
+		SeedChannels: []config.SeedChannel{{DiscordChannelID: "dc-1", Name: "dev"}},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	// Write while the source stays open.
+	if _, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-x", AuthorType: "human", AuthorID: "u",
+		Kind: "speech", Content: "backup me",
+	}); err != nil {
+		// thread may not exist; seed a thread first
+		_ = st.CreateThread(ctx, Thread{
+			ID: "th-x", ChannelID: "ch-1", Title: "t",
+			WorkspacePath: dir, WorkspaceType: "empty", Status: "open", TurnBudget: 12,
+		})
+		if _, _, err := st.InsertMessage(ctx, Message{
+			ThreadID: "th-x", AuthorType: "human", AuthorID: "u",
+			Kind: "speech", Content: "backup me",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	backup := filepath.Join(dir, "backup.db")
+	if err := st.BackupTo(ctx, backup); err != nil {
+		t.Fatalf("BackupTo: %v", err)
+	}
+	bst, err := Open(backup)
+	if err != nil {
+		t.Fatalf("backup does not open: %v", err)
+	}
+	defer bst.CheckpointAndClose()
+	msgs, err := bst.ListThreadMessages(ctx, "th-x", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) == 0 {
+		t.Fatal("backup missing the message written before backup")
+	}
+}

@@ -54,6 +54,9 @@ func runWithArgs(args []string) int {
 	if len(args) > 0 && args[0] == "worker" {
 		return runWorker(args[1:])
 	}
+	if len(args) > 0 && args[0] == "__supervise" {
+		return runSupervisor(args[1:])
+	}
 	fs := flag.NewFlagSet("cordloom", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	cfgPath := fs.String("config", "config.toml", "path to TOML config file")
@@ -86,6 +89,75 @@ func runWithArgs(args []string) int {
 	}
 	slog.SetDefault(logger)
 	ctx := context.Background()
+
+	// P1-3 upgrade recovery runs before any subsystem starts: whichever
+	// version boots next resolves the persisted transaction — commit a
+	// healthy target via its deadline timer, roll back a failed one, or
+	// abort a half-finished install. Doing it this early means even a
+	// crash during store open still counts toward the boot budget.
+	exePath, _ := os.Executable()
+	installRoot := update.DetectInstallRoot(exePath)
+	updInstaller := &update.Installer{Root: installRoot, TrustedDir: filepath.Join(filepath.Dir(cfg.Server.DBPath), "updates")}
+	upgradeJournal := &update.Journal{Root: installRoot}
+	upgradeSuppression, supErr := update.LoadSuppression(installRoot)
+	if supErr != nil {
+		logger.Error("upgrade suppression file unreadable; treating as empty", "component", "update", "err", supErr)
+		upgradeSuppression = &update.Suppression{Root: installRoot, Failed: map[string]int64{}}
+	}
+	upgradeService := update.DetectService(ctx)
+	curSpec := update.SpecForCurrent()
+	launchSpec := update.StandaloneSpec{
+		InstallRoot: installRoot,
+		Args:        curSpec.Args,
+		Env:         curSpec.Env,
+		Dir:         curSpec.Dir,
+	}
+	var upgradeHold *update.UpgradeRecord
+	bootOutcome, bootRec, bootErr := upgradeJournal.RecoverOnBoot(version.Version, update.HealthWindow, update.MaxHealthBoots)
+	switch {
+	case bootErr != nil:
+		logger.Error("upgrade journal recovery failed", "component", "update", "err", bootErr)
+	case bootOutcome == update.BootHold:
+		upgradeHold = bootRec
+		logger.Info("upgrade health window engaged",
+			"component", "update", "to", bootRec.To, "boots", bootRec.Boots,
+			"deadline_unix", bootRec.DeadlineAt)
+	case bootOutcome == update.BootRollback:
+		logger.Warn("upgrade target failed health checks; rolling back",
+			"component", "update", "to", bootRec.To, "prev", bootRec.PrevVer, "boots", bootRec.Boots)
+		rolledBack := false
+		if bootRec.PrevBin != "" {
+			if rbErr := updInstaller.RollbackTo(bootRec.PrevBin, bootRec.PrevVer, ""); rbErr != nil {
+				logger.Error("upgrade rollback link swap failed", "component", "update", "err", rbErr)
+			} else {
+				rolledBack = true
+			}
+		}
+		upgradeSuppression.Suppress(bootRec.To, time.Now())
+		_ = upgradeSuppression.Save()
+		_ = upgradeJournal.MarkRolledBack(bootRec)
+		if rolledBack {
+			restarted := false
+			switch upgradeService.Kind {
+			case update.ServiceSystemdSystem, update.ServiceSystemdUser, update.ServiceLaunchd, update.ServiceWindowsTask:
+				if err := upgradeService.Restart(ctx); err == nil {
+					restarted = true
+				} else {
+					logger.Warn("service restart for rollback failed", "component", "update", "err", err)
+				}
+			}
+			if !restarted {
+				if err := update.EnsureSupervisor(updInstaller, launchSpec, upgradeService); err != nil {
+					logger.Error("rollback supervisor spawn failed", "component", "update", "err", err)
+				}
+				requestSelfStop()
+			}
+		}
+		return 0
+	case bootOutcome == update.BootAbort:
+		logger.Info("aborted incomplete upgrade transaction",
+			"component", "update", "to", bootRec.To)
+	}
 
 	if err := os.MkdirAll(cfg.Server.LogDir, 0o755); err != nil {
 		logger.Error("create log_dir failed", "component", "daemon", "err", err)
@@ -307,6 +379,31 @@ func runWithArgs(args []string) int {
 	coord.SetNotifier(dc)
 	sched.SetMessenger(dc)
 
+	// A boot inside an upgrade health window holds ALL new business writes
+	// (update draining) until the deadline timer commits the transaction —
+	// install success is only confirmed after the new version stays healthy.
+	if upgradeHold != nil {
+		sched.SetUpdateDraining(true)
+		go func(rec *update.UpgradeRecord) {
+			remaining := time.Until(time.Unix(rec.DeadlineAt, 0))
+			if remaining <= 0 {
+				remaining = update.HealthWindow
+			}
+			timer := time.NewTimer(remaining)
+			defer timer.Stop()
+			<-timer.C
+			j := &update.Journal{Root: installRoot}
+			if err := j.Commit(rec); err != nil {
+				logger.Error("upgrade commit failed", "component", "update", "err", err)
+			} else {
+				logger.Info("upgrade committed", "component", "update", "to", rec.To)
+			}
+			sched.SetUpdateDraining(false)
+			sched.ResumeUnconsumedHumanWork(context.Background())
+			sched.ResumePendingChains()
+		}(upgradeHold)
+	}
+
 	if err := dc.Start(); err != nil {
 		logger.Error("start discord gateway failed", "component", "discord", "err", err)
 		_ = dc.Close()
@@ -387,6 +484,7 @@ func runWithArgs(args []string) int {
 			return nil, nil
 		},
 	)
+	var updMgr *update.Manager
 	updMgr, updErr := update.NewManager(update.Options{
 		Store:              st,
 		Dir:                filepath.Join(filepath.Dir(cfg.Server.DBPath), "updates"),
@@ -406,8 +504,26 @@ func runWithArgs(args []string) int {
 				sched.ResumeUnconsumedHumanWork(context.Background())
 				sched.ResumePendingChains()
 			},
-			// Switch stays nil until P1-2 lands the verified installer.
+			// P1-2/P1-3: the real verified switch — backup, persisted
+			// transaction, atomic launch-entry swap, service/supervisor
+			// restart and self-exit. Recovery protections (journal, health
+			// window, rollback, suppression) are all in place.
+			Switch: func(sctx context.Context, p update.PendingInfo) error {
+				return switchVersion(sctx, p, upgradeDeps{
+					mgr:            updMgr,
+					inst:           updInstaller,
+					journal:        upgradeJournal,
+					svc:            upgradeService,
+					spec:           launchSpec,
+					sched:          sched,
+					st:             st,
+					probe:          updProbe,
+					currentVersion: version.Version,
+					log:            logger,
+				})
+			},
 		},
+		Suppression: upgradeSuppression,
 	})
 	updCtx, updCancel := context.WithCancel(context.Background())
 	defer updCancel()

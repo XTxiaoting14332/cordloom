@@ -1,0 +1,220 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"syscall"
+	"time"
+
+	"cordloom/internal/scheduler"
+	"cordloom/internal/store"
+	"cordloom/internal/update"
+)
+
+// update.go — P1-2/P1-3 wiring: the respawn supervisor entry point, the
+// boot-time upgrade recovery and the real Switch hook.
+
+// upgradeDeps bundles everything switchVersion needs.
+type upgradeDeps struct {
+	mgr            *update.Manager
+	inst           *update.Installer
+	journal        *update.Journal
+	svc            update.Service
+	spec           update.StandaloneSpec
+	sched          *scheduler.Scheduler
+	st             *store.Store
+	probe          update.ProbeFunc
+	currentVersion string
+	log            *slog.Logger
+	// restartFn/exitFn are test seams: when set they replace the real
+	// service/supervisor restart and self-stop so drills can observe the
+	// handoff without replacing the process.
+	restartFn func(ctx context.Context) error
+	exitFn    func()
+}
+
+// runSupervisor implements `cordloom __supervise --root=<dir> -- <args>`:
+// the respawn loop for unmanaged installs. It re-resolves the stable launch
+// entry on every spawn so version swaps take effect automatically.
+func runSupervisor(args []string) int {
+	root, daemonArgs, ok := update.ParseSupervisedArgs(args)
+	if !ok {
+		fmt.Fprintln(os.Stderr, "usage: cordloom __supervise --root=<install-root> -- <daemon args>")
+		return 2
+	}
+	if root == "" {
+		root = update.InstallRootFromEnv()
+	}
+	if root == "" {
+		fmt.Fprintln(os.Stderr, "__supervise requires --root or CORDLOOM_INSTALL_ROOT")
+		return 2
+	}
+	wd, _ := os.Getwd()
+	inst := &update.Installer{Root: root}
+	spec := update.StandaloneSpec{InstallRoot: root, Args: daemonArgs, Env: os.Environ(), Dir: wd}
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := update.RunSupervisor(ctx, inst, spec, func(f string, a ...any) {
+		log.Info(fmt.Sprintf(f, a...))
+	}); err != nil && !errors.Is(err, context.Canceled) {
+		log.Error("supervisor exited", "err", err)
+		return 1
+	}
+	return 0
+}
+
+// requestSelfStop asks this process to shut down through the normal signal
+// path so deferred cleanup (store checkpoint, Discord close) still runs.
+// Callers fall back to a hard exit if signal delivery is unavailable.
+func requestSelfStop() {
+	p, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		os.Exit(0)
+	}
+	if runtime.GOOS == "windows" {
+		_ = p.Signal(os.Interrupt)
+	} else {
+		_ = p.Signal(syscall.SIGTERM)
+	}
+	// Give the graceful path a moment, then hard-exit as a fallback.
+	time.AfterFunc(20*time.Second, func() { os.Exit(0) })
+}
+
+func probeBusy(counts map[string]int) bool {
+	for _, n := range counts {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func sha256FileHex(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// switchVersion is the real Switch hook: it re-validates that the update is
+// still wanted, freezes all new business writes, takes a consistent DB
+// backup, records the persisted upgrade transaction, installs the verified
+// payload through the atomic launch-entry swap, then hands off to the
+// service manager or respawn supervisor and asks this process to exit.
+//
+// Ordering guarantees:
+//   - settings/pending re-checked before touching disk;
+//   - backup precedes any binary mutation;
+//   - journal 'installed' is written only after the launch entry swapped;
+//   - business writes stay frozen until the new version commits health.
+func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) error {
+	if d.mgr != nil && !d.mgr.Enabled() {
+		return errors.New("auto-update was disabled before install")
+	}
+	d.sched.FreezeWrites()
+	// On success the process exits with writes still frozen — admissions
+	// stay blocked through shutdown so nothing new starts mid-teardown.
+	// Only failure paths unfreeze for a retry after a fresh idle window.
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			d.sched.UnfreezeWrites()
+		}
+	}()
+
+	upID := update.SanitizeUpgradeID(p.Version)
+	backupPath := d.journal.BackupDatabasePath(upID)
+	if err := os.MkdirAll(filepath.Dir(backupPath), 0o755); err != nil {
+		return err
+	}
+	var backupSHA string
+	if d.st != nil {
+		if err := d.st.BackupTo(ctx, backupPath); err != nil {
+			return fmt.Errorf("consistent database backup: %w", err)
+		}
+		backupSHA, _ = sha256FileHex(backupPath)
+	}
+
+	prevBin, _ := d.inst.BinPath()
+	prevVer := d.currentVersion
+	rec, err := d.journal.Begin(upID, prevVer, p.Version, backupPath, backupSHA, prevBin, prevVer)
+	if err != nil {
+		return fmt.Errorf("persist upgrade transaction: %w", err)
+	}
+	abort := func(err error) error {
+		_ = d.journal.Transition(rec, update.UpgradeAborted)
+		// Best-effort: if the launch entry already moved, point it back so
+		// the still-running old version stays authoritative.
+		if prevBin != "" && prevVer != "" {
+			_ = d.inst.RollbackTo(prevBin, prevVer, "")
+		}
+		return err
+	}
+
+	if _, err := d.inst.Install(ctx, p, d.currentVersion); err != nil {
+		return abort(fmt.Errorf("install %s: %w", p.Version, err))
+	}
+	if err := d.journal.Transition(rec, update.UpgradeInstalled); err != nil {
+		// The link already swapped; recovery on next boot resolves it.
+		d.log.Warn("journal transition to installed failed", "err", err)
+	}
+
+	// Final handoff probe: entry protection is fully engaged and writes are
+	// frozen, so anything still counted here means work slipped in — abort
+	// rather than restart under it.
+	if d.probe != nil {
+		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		counts, perr := d.probe(pctx)
+		cancel()
+		if perr != nil || probeBusy(counts) {
+			return abort(errors.New("in-flight work detected at switch handoff"))
+		}
+	}
+
+	if d.restartFn != nil {
+		if err := d.restartFn(ctx); err != nil {
+			return abort(fmt.Errorf("restart handoff: %w", err))
+		}
+		succeeded = true
+		if d.exitFn != nil {
+			d.exitFn()
+		} else {
+			requestSelfStop()
+		}
+		return nil
+	}
+
+	// Managed services restart through their unit — that preserves the
+	// launch command, args, env, cwd and user by construction. Unmanaged
+	// installs get a detached respawn supervisor (or reuse the existing
+	// one) before this process exits.
+	if d.svc.Unit != "" {
+		switch d.svc.Kind {
+		case update.ServiceSystemdSystem, update.ServiceSystemdUser, update.ServiceLaunchd, update.ServiceWindowsTask:
+			if err := d.svc.Restart(ctx); err != nil {
+				d.log.Warn("service restart failed; falling back to self-exit", "err", err)
+			}
+		}
+	}
+	if err := update.EnsureSupervisor(d.inst, d.spec, d.svc); err != nil {
+		d.log.Warn("ensure respawn supervisor failed", "err", err)
+	}
+	if d.exitFn != nil {
+		d.exitFn()
+	} else {
+		requestSelfStop()
+	}
+	succeeded = true
+	return nil
+}
