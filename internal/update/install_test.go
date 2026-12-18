@@ -2,15 +2,46 @@ package update
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"cordloom/internal/version"
 )
+
+// testSignKey is a throwaway ed25519 keypair standing in for the release
+// signing key; every staged payload gets a manifest signed with it.
+var (
+	testSignPriv = func() ed25519.PrivateKey {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+		return priv
+	}()
+	testSignPub = testSignPriv.Public().(ed25519.PublicKey)
+)
+
+// signPayloadDir writes SHA256SUMS.txt + .sig for the asset in dir,
+// mirroring what the release pipeline publishes next to each payload.
+func signPayloadDir(t *testing.T, dir, assetName, sumHex string) {
+	t.Helper()
+	manifest := []byte(sumHex + "  " + assetName + "\n")
+	if err := os.WriteFile(filepath.Join(dir, sumsAssetName), manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sig := EncodeSigBase64(SignManifest(testSignPriv, manifest))
+	if err := os.WriteFile(filepath.Join(dir, sigAssetName), []byte(sig+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func writePayload(t *testing.T, trustedDir, content string) (path, sum string) {
 	t.Helper()
@@ -25,6 +56,7 @@ func writePayload(t *testing.T, trustedDir, content string) (path, sum string) {
 		t.Fatal(err)
 	}
 	sum = fileSHA256(t, p)
+	signPayloadDir(t, dir, version.AssetName(), sum)
 	return p, sum
 }
 
@@ -42,7 +74,7 @@ func testInstaller(t *testing.T) (*Installer, string) {
 	t.Helper()
 	root := t.TempDir()
 	trusted := t.TempDir()
-	return &Installer{Root: root, TrustedDir: trusted}, trusted
+	return &Installer{Root: root, TrustedDir: trusted, VerifyKey: testSignPub}, trusted
 }
 
 func TestInstallSwapsLaunchEntryAtomically(t *testing.T) {
@@ -196,6 +228,127 @@ func TestRollbackToRestoresPreviousEntry(t *testing.T) {
 	}
 	if rec := inst.Current(); rec.Version != "v1.0.0" {
 		t.Fatalf("current record=%q want v1.0.0", rec.Version)
+	}
+}
+
+// The signed manifest is re-verified at install time: a payload whose
+// manifest is missing, unsigned-by-the-right-key, or disagrees with the
+// persisted hash must be refused even when the payload bytes themselves
+// hash correctly.
+func TestInstallReverifiesSignedManifest(t *testing.T) {
+	inst, trusted := testInstaller(t)
+
+	t.Run("missing manifest", func(t *testing.T) {
+		dir := filepath.Join(trusted, "nomft")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, version.AssetName())
+		if err := os.WriteFile(p, []byte("bin"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := inst.Install(context.Background(), PendingInfo{
+			Version: "v2.0.0", Path: p, SHA256: fileSHA256(t, p),
+		}, "v1.0.0")
+		if err == nil || !strings.Contains(err.Error(), "manifest") {
+			t.Fatalf("unsigned payload not refused: %v", err)
+		}
+	})
+
+	t.Run("forged signature", func(t *testing.T) {
+		payload, sum := writePayload(t, trusted, "forged")
+		// Re-sign the manifest with a DIFFERENT key.
+		_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+		manifest := []byte(sum + "  " + version.AssetName() + "\n")
+		sig := EncodeSigBase64(SignManifest(otherPriv, manifest))
+		if err := os.WriteFile(filepath.Join(filepath.Dir(payload), sigAssetName), []byte(sig+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inst.Install(context.Background(), PendingInfo{
+			Version: "v2.0.0", Path: payload, SHA256: sum,
+		}, "v1.0.0"); err == nil || !strings.Contains(err.Error(), "signature") {
+			t.Fatalf("forged signature not refused: %v", err)
+		}
+	})
+
+	t.Run("persisted hash disagrees with manifest", func(t *testing.T) {
+		payload, _ := writePayload(t, trusted, "real-bytes")
+		// Lie in persisted state: claim a different (but self-consistent
+		// length) hash. The on-disk check compares against p.SHA256, so
+		// craft p.SHA256 to match the FILE but not the manifest? That is
+		// impossible — file hash is fixed. Instead tamper the manifest
+		// entry while keeping a VALID signature over the tampered
+		// manifest: signature verifies, entry disagrees with p.SHA256.
+		dir := filepath.Dir(payload)
+		other := sha256.Sum256([]byte("other"))
+		tampered := []byte(hex.EncodeToString(other[:]) + "  " + version.AssetName() + "\n")
+		if err := os.WriteFile(filepath.Join(dir, sumsAssetName), tampered, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sig := EncodeSigBase64(SignManifest(testSignPriv, tampered))
+		if err := os.WriteFile(filepath.Join(dir, sigAssetName), []byte(sig+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inst.Install(context.Background(), PendingInfo{
+			Version: "v2.0.0", Path: payload, SHA256: fileSHA256(t, payload),
+		}, "v1.0.0"); err == nil || !strings.Contains(err.Error(), "disagrees") {
+			t.Fatalf("manifest/persisted disagreement not refused: %v", err)
+		}
+	})
+}
+
+// The install-root lock is cross-process: a second Install on the same
+// root must wait (and can be made to fail via ctx) rather than interleave
+// payload writes.
+func TestInstallRootLockExcludesConcurrentInstall(t *testing.T) {
+	inst, trusted := testInstaller(t)
+	payload, sum := writePayload(t, trusted, "locked")
+
+	unlock, err := lockInstallRoot(context.Background(), inst.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err = inst.Install(ctx, PendingInfo{Version: "v2.0.0", Path: payload, SHA256: sum}, "v1.0.0")
+	if err == nil {
+		t.Fatal("install proceeded while the root lock was held")
+	}
+	// After release the same install succeeds.
+	unlock()
+	if _, err := inst.Install(context.Background(), PendingInfo{Version: "v2.0.0", Path: payload, SHA256: sum}, "v1.0.0"); err != nil {
+		t.Fatalf("install after lock release failed: %v", err)
+	}
+}
+
+// InstallGuarded runs the caller's check after staging and before the
+// swap: a guard failure leaves the launch entry untouched.
+func TestInstallGuardedPreSwapCheck(t *testing.T) {
+	inst, trusted := testInstaller(t)
+	payload, sum := writePayload(t, trusted, "guarded")
+
+	guardRan := false
+	_, err := inst.InstallGuarded(context.Background(), PendingInfo{
+		Version: "v2.0.0", Path: payload, SHA256: sum,
+	}, "v1.0.0", func() error {
+		guardRan = true
+		return errors.New("cancelled at the last moment")
+	})
+	if err == nil || !strings.Contains(err.Error(), "pre-swap") {
+		t.Fatalf("guard failure not surfaced: %v", err)
+	}
+	if !guardRan {
+		t.Fatal("guard never ran")
+	}
+	// Launch entry must NOT exist — the swap never happened.
+	if _, err := inst.BinPath(); err == nil {
+		t.Fatal("guard failure still swapped the launch entry")
+	}
+	// The verified staged copy remains (idempotent for a retry).
+	if _, err := os.Stat(inst.versionBinary("v2.0.0")); err != nil {
+		t.Fatalf("staged copy missing after guard abort: %v", err)
 	}
 }
 

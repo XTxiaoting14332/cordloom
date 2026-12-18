@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -17,6 +19,19 @@ import (
 	"cordloom/internal/store"
 	"cordloom/internal/update"
 	"cordloom/internal/version"
+)
+
+// drillSignKey is a throwaway release-signing keypair; every staged
+// payload gets a manifest signed with it, mirroring production releases.
+var (
+	drillSignPriv = func() ed25519.PrivateKey {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+		return priv
+	}()
+	drillSignPub = drillSignPriv.Public().(ed25519.PublicKey)
 )
 
 // upgradeDrillFixture wires switchVersion against temp dirs: a temp install
@@ -64,7 +79,7 @@ func newUpgradeDrill(t *testing.T) *upgradeDrillFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inst := &update.Installer{Root: root, TrustedDir: dlDir}
+	inst := &update.Installer{Root: root, TrustedDir: dlDir, VerifyKey: drillSignPub}
 	journal := &update.Journal{Root: root}
 	supp, err := update.LoadSuppression(root)
 	if err != nil {
@@ -112,7 +127,18 @@ func (f *upgradeDrillFixture) writePayload(t *testing.T, ver, content string) up
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256([]byte(content))
-	return update.PendingInfo{Version: ver, Path: p, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(content))}
+	sumHex := hex.EncodeToString(sum[:])
+	// Signed manifest + signature beside the payload, as the release
+	// pipeline publishes them — install now re-verifies both.
+	manifest := []byte(sumHex + "  " + version.AssetName() + "\n")
+	if err := os.WriteFile(filepath.Join(dir, "SHA256SUMS.txt"), manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SHA256SUMS.txt.sig"),
+		[]byte(update.EncodeSigBase64(update.SignManifest(drillSignPriv, manifest))+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return update.PendingInfo{Version: ver, Path: p, SHA256: sumHex, Size: int64(len(content))}
 }
 
 // seedV1 installs v1.0.0 through the real installer so the drill has a

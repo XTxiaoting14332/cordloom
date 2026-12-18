@@ -2,6 +2,7 @@ package update
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -82,7 +83,11 @@ type Installer struct {
 	// refused so a tampered state file cannot point the installer at an
 	// arbitrary path.
 	TrustedDir string
-	Now        func() time.Time
+	// VerifyKey overrides the embedded release signing public key. nil
+	// uses ReleasePublicKey — production never sets this; tests inject a
+	// throwaway keypair.
+	VerifyKey ed25519.PublicKey
+	Now       func() time.Time
 }
 
 func (i *Installer) now() time.Time {
@@ -193,9 +198,17 @@ func (i *Installer) validatePayload(p PendingInfo, currentVersion string) (paylo
 	if err != nil {
 		return "", "", err
 	}
+	// Resolve symlinks before the containment check: a symlink inside the
+	// trusted tree pointing outside must not smuggle a foreign payload in.
+	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		abs = resolved
+	}
 	trusted, err := filepath.Abs(i.TrustedDir)
 	if err != nil {
 		return "", "", err
+	}
+	if rtrel, rerr := filepath.EvalSymlinks(trusted); rerr == nil {
+		trusted = rtrel
 	}
 	rel, err := filepath.Rel(trusted, abs)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
@@ -214,12 +227,58 @@ func (i *Installer) validatePayload(p PendingInfo, currentVersion string) (paylo
 	if !strings.EqualFold(got, p.SHA256) {
 		return "", "", fmt.Errorf("payload hash mismatch: recorded %s, on-disk %s", p.SHA256, got)
 	}
+	// Re-verify the SIGNED manifest that vouched for this payload at
+	// download time. Persisted Pending.SHA256 is only a cross-check —
+	// the manifest + detached signature are the trust root and are
+	// re-read from disk NOW, so a tampered state file, swapped payload
+	// directory or missing manifest can never reach the swap.
+	if err := i.verifySignedManifest(abs, p.SHA256); err != nil {
+		return "", "", err
+	}
 	// Version gate: refuse downgrades and equal-version "upgrades".
 	cur := strings.TrimSpace(currentVersion)
 	if cur != "" && !IsNewerVersion(p.Version, cur) {
 		return "", "", fmt.Errorf("refusing non-upgrade: target %s is not newer than running %s", p.Version, cur)
 	}
 	return abs, got, nil
+}
+
+// verifySignedManifest re-reads SHA256SUMS.txt + its detached signature
+// from the payload's own directory, verifies the signature against the
+// release public key, and requires the manifest entry for this asset to
+// exist and agree with the persisted payload hash.
+func (i *Installer) verifySignedManifest(payloadPath, persistedSHA string) error {
+	dir := filepath.Dir(payloadPath)
+	manifest, err := os.ReadFile(filepath.Join(dir, sumsAssetName))
+	if err != nil {
+		return fmt.Errorf("release manifest unreadable: %w", err)
+	}
+	sigBytes, err := os.ReadFile(filepath.Join(dir, sigAssetName))
+	if err != nil {
+		return fmt.Errorf("release signature unreadable: %w", err)
+	}
+	pub := i.VerifyKey
+	if pub == nil {
+		pub, err = ReleasePublicKey()
+		if err != nil {
+			return err
+		}
+	}
+	if err := VerifyManifestSignature(pub, manifest, sigBytes); err != nil {
+		return fmt.Errorf("release signature re-verification failed: %w", err)
+	}
+	sums, err := ParseSHA256SUMS(manifest)
+	if err != nil {
+		return fmt.Errorf("release manifest re-parse failed: %w", err)
+	}
+	want, ok := sums[filepath.Base(payloadPath)]
+	if !ok {
+		return fmt.Errorf("%s missing from signed SHA256SUMS", filepath.Base(payloadPath))
+	}
+	if !strings.EqualFold(want, persistedSHA) {
+		return fmt.Errorf("persisted payload hash %s disagrees with signed manifest %s", persistedSHA, want)
+	}
+	return nil
 }
 
 // stage copies the verified payload into versions/<ver>/ and re-hashes the
@@ -346,7 +405,27 @@ func (i *Installer) writeCurrentRecord(v, sum, payload string) error {
 // idempotent for an already-verified same-version payload. On success the
 // caller is expected to restart through the service manager or supervisor;
 // the on-disk state is already consistent for the next boot either way.
-func (i *Installer) Install(ctx context.Context, p PendingInfo, currentVersion string) (binPath string, err error) {
+func (i *Installer) Install(ctx context.Context, p PendingInfo, currentVersion string) (string, error) {
+	return i.InstallGuarded(ctx, p, currentVersion, nil)
+}
+
+// InstallGuarded is Install with a caller-supplied check run AFTER the
+// payload is staged and immediately BEFORE the launch-entry swap — the
+// last possible moment to re-verify that the update is still wanted
+// (enabled flag, pending identity, cancellation). A guard failure leaves
+// the staged copy in place (verified, idempotent) but never touches the
+// launch entry.
+//
+// The whole validate→stage→swap→record sequence runs under a
+// cross-process install-root lock so two daemons sharing an install root
+// can never interleave payload writes.
+func (i *Installer) InstallGuarded(ctx context.Context, p PendingInfo, currentVersion string, guard func() error) (binPath string, err error) {
+	unlock, err := lockInstallRoot(ctx, i.Root)
+	if err != nil {
+		return "", fmt.Errorf("install root lock: %w", err)
+	}
+	defer unlock()
+
 	payloadPath, sum, err := i.validatePayload(p, currentVersion)
 	if err != nil {
 		return "", err
@@ -354,6 +433,11 @@ func (i *Installer) Install(ctx context.Context, p PendingInfo, currentVersion s
 	bin, err := i.stage(payloadPath, p.Version, sum)
 	if err != nil {
 		return "", err
+	}
+	if guard != nil {
+		if err := guard(); err != nil {
+			return "", fmt.Errorf("pre-swap verification: %w", err)
+		}
 	}
 	// Point the stable entry at the staged binary. current.json is written
 	// AFTER the swap: a crash between them leaves a working new binary with

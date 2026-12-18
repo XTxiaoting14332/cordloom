@@ -131,18 +131,19 @@ func sha256FileHex(path string) (string, error) {
 //   - journal 'installed' is written only after the launch entry swapped;
 //   - business writes stay frozen until the new version commits health.
 func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) error {
-	if d.mgr != nil {
-		en, err := d.mgr.EnabledStrict()
-		if err != nil {
-			return fmt.Errorf("cannot verify auto-update setting: %w", err)
-		}
-		if !en {
-			return errors.New("auto-update was disabled before install")
-		}
-		// A version that already failed an upgrade is never retried.
-		if d.mgr.Suppressed(p.Version) {
-			return fmt.Errorf("version %s is suppressed after a previous failed upgrade", p.Version)
-		}
+	if d.mgr == nil || d.inst == nil || d.journal == nil || d.sched == nil || d.st == nil {
+		return errors.New("upgrade dependencies incomplete; refusing install")
+	}
+	en, err := d.mgr.EnabledStrict()
+	if err != nil {
+		return fmt.Errorf("cannot verify auto-update setting: %w", err)
+	}
+	if !en {
+		return errors.New("auto-update was disabled before install")
+	}
+	// A version that already failed an upgrade is never retried.
+	if d.mgr.Suppressed(p.Version) {
+		return fmt.Errorf("version %s is suppressed after a previous failed upgrade", p.Version)
 	}
 	d.sched.FreezeWrites()
 	// On success the process exits with writes still frozen — admissions
@@ -200,25 +201,31 @@ func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) err
 	// Final pre-install re-verification: the enabled flag, the pending
 	// payload's identity (version + hash + path — a cancel/re-download
 	// since the idle window must abort) and suppression are re-read NOW,
-	// immediately before any binary mutation.
-	if d.mgr != nil {
+	// immediately before any binary mutation. The SAME check runs again
+	// inside InstallGuarded after staging, immediately before the
+	// launch-entry swap — the last possible abort point.
+	reverify := func() error {
 		en, err := d.mgr.EnabledStrict()
 		if err != nil {
-			return abort(fmt.Errorf("cannot re-verify auto-update setting: %w", err))
+			return fmt.Errorf("cannot re-verify auto-update setting: %w", err)
 		}
 		if !en {
-			return abort(errors.New("auto-update disabled during switch"))
+			return errors.New("auto-update disabled during switch")
 		}
 		cur := d.mgr.PendingSnapshot()
 		if cur == nil || cur.Version != p.Version || cur.SHA256 != p.SHA256 || cur.Path != p.Path {
-			return abort(errors.New("pending update changed or was cancelled before install"))
+			return errors.New("pending update changed or was cancelled before install")
 		}
 		if d.mgr.Suppressed(p.Version) {
-			return abort(fmt.Errorf("version %s suppressed before install", p.Version))
+			return fmt.Errorf("version %s suppressed before install", p.Version)
 		}
+		return nil
+	}
+	if err := reverify(); err != nil {
+		return abort(err)
 	}
 
-	if _, err := d.inst.Install(ctx, p, d.currentVersion); err != nil {
+	if _, err := d.inst.InstallGuarded(ctx, p, d.currentVersion, reverify); err != nil {
 		return abort(fmt.Errorf("install %s: %w", p.Version, err))
 	}
 	if err := d.journal.Transition(rec, update.UpgradeInstalled); err != nil {
