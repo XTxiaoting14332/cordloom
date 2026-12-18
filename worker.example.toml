@@ -19,6 +19,16 @@ approval_timeout = 5                  # Minutes
 # Advertised to the Hub as this node's execution-slot ceiling; the
 # effective per-node limit is min(this, hub max_concurrent_runs).
 # max_concurrent = 0                  # 0 = no node-specific cap
+# Local auto-update authorization for coordinated rolling upgrades.
+# The Hub may ask this worker to upgrade, but the worker always runs its
+# own configured, signature-verified release pipeline — it never accepts
+# a URL, binary or command from the Hub. false keeps this worker
+# detect-only; Hubs defer it instead of forcing an upgrade.
+# auto_update = true
+# Directory for worker update state (verified payloads, journal-adjacent
+# files). Defaults to a per-user cordloom directory — never inside
+# workspace_root.
+# state_dir = ""
 
 # Repeat [[workers]] to connect the same Worker process to additional Hub instances:
 # [[workers]]

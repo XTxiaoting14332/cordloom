@@ -104,6 +104,10 @@ type Scheduler struct {
 	semMu             sync.Mutex
 	activeSlotsByNode map[string]int
 	semNotify         chan struct{}
+	// pausedNodes holds nodes temporarily excluded from NEW work
+	// assignment (coordinated rolling upgrades). In-flight work is
+	// untouched; waiters re-check on every semNotify broadcast.
+	pausedNodes map[string]string
 	// assignMu serializes DAG node selection + claim so concurrent
 	// frontier tasks observe each other's persisted assignment when
 	// load-balancing — without it two tasks could pick the same
@@ -137,6 +141,7 @@ func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordi
 		authErrors:        make(map[string]string),
 		activeSlotsByNode: make(map[string]int),
 		semNotify:         make(chan struct{}),
+		pausedNodes:       make(map[string]string),
 		dagEngines:        make(map[string]*dagEngine),
 	}
 	s.workflow = workflow.New(st, s.workflowNodeExec, nil)
@@ -1155,6 +1160,38 @@ func (s *Scheduler) dispatchableAgents(nodeID string, enabled []store.Agent) []s
 	return available
 }
 
+// PauseNode/UnpauseNode bracket a coordinated node upgrade: while a
+// node is paused, serial turns bound to it wait in acquireSlot and DAG
+// assignment steers away from it (explicit pins defer instead of
+// failing). In-flight work is never touched. Both broadcast semNotify
+// so every waiter re-evaluates immediately.
+func (s *Scheduler) PauseNode(nodeID, reason string) {
+	nodeID = node.NormalizeNodeID(nodeID)
+	s.semMu.Lock()
+	s.pausedNodes[nodeID] = reason
+	close(s.semNotify)
+	s.semNotify = make(chan struct{})
+	s.semMu.Unlock()
+}
+
+func (s *Scheduler) UnpauseNode(nodeID string) {
+	nodeID = node.NormalizeNodeID(nodeID)
+	s.semMu.Lock()
+	delete(s.pausedNodes, nodeID)
+	close(s.semNotify)
+	s.semNotify = make(chan struct{})
+	s.semMu.Unlock()
+}
+
+// nodePausedReason reports whether NEW assignments to nodeID are paused.
+func (s *Scheduler) nodePausedReason(nodeID string) (string, bool) {
+	nodeID = node.NormalizeNodeID(nodeID)
+	s.semMu.Lock()
+	defer s.semMu.Unlock()
+	r, ok := s.pausedNodes[nodeID]
+	return r, ok
+}
+
 // acquireSlot blocks until an execution slot is free and returns how long the
 // caller waited (queue_ms metric). A zero duration means the slot was free.
 func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, agentID, nodeID string) (time.Duration, error) {
@@ -1175,6 +1212,22 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 			maxConc = nodeCap
 		}
 		s.semMu.Lock()
+		if reason, paused := s.pausedNodes[nid]; paused {
+			ch := s.semNotify
+			s.semMu.Unlock()
+			s.mu.Lock()
+			tc.waitReason = fmt.Sprintf("节点 %s 正在升级（%s），等待恢复", nid, reason)
+			s.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				s.mu.Lock()
+				tc.waitReason = ""
+				s.mu.Unlock()
+				return 0, ctx.Err()
+			case <-ch:
+			}
+			continue
+		}
 		if s.activeSlotsByNode[nid] < maxConc {
 			s.activeSlotsByNode[nid]++
 			s.semMu.Unlock()

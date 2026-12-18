@@ -23,6 +23,15 @@ const (
 	// Old workers ignore the unknown envelope type; the next runtime.run_turn
 	// request re-seeds state for workers that missed it.
 	msgTypeBypassSync = "bypass_sync"
+	// msgTypeUpdateCoord is a Hub -> Worker update coordination frame
+	// (hold/release/check). It carries no URL, binary or command — the
+	// worker only ever installs releases from its own configured trusted
+	// source after signature verification.
+	msgTypeUpdateCoord = "update_coord"
+	// msgTypeUpdateEvent is a Worker -> Hub update progress report. The
+	// Hub mirrors it into NodeInfo.Update so coordinators and the WebUI
+	// observe live upgrade state without a side channel.
+	msgTypeUpdateEvent = "update_event"
 )
 
 const (
@@ -47,6 +56,11 @@ const (
 	methodRuntimeRunTurn       = "runtime.run_turn"
 	methodRuntimeCancel        = "runtime.cancel"
 	methodRuntimeModels        = "runtime.models"
+	// methodNodeIdleStatus asks a worker for its in-flight work counts so
+	// the Hub can confirm a node is fully drained before coordinating an
+	// upgrade. Workers that predate it answer "unknown method" — callers
+	// must treat that as "cannot confirm idle" and defer, never assume.
+	methodNodeIdleStatus = "node.idle_status"
 )
 
 const errCodeAuthRequired = "auth_required"
@@ -221,6 +235,63 @@ type approvalRespPayload struct {
 	Approved bool   `json:"approved"`
 	Status   string `json:"status"`
 	Error    string `json:"error,omitempty"`
+}
+
+// UpdateCoordPayload is the Hub -> Worker coordination frame. Action is
+// one of "hold" (reject new work on this connection), "release" (lift the
+// hold) or "check" (trigger an immediate release check+verified download
+// through the worker's own trusted update source). Version names the
+// release the Hub is rolling toward; workers never fetch arbitrary URLs,
+// binaries or commands from this frame.
+type UpdateCoordPayload struct {
+	AttemptID string `json:"attempt_id"`
+	Action    string `json:"action"`
+	Version   string `json:"version,omitempty"`
+}
+
+// UpdateCoordAction values for UpdateCoordPayload.Action.
+const (
+	UpdateCoordHold    = "hold"
+	UpdateCoordRelease = "release"
+	UpdateCoordCheck   = "check"
+)
+
+// UpdateEventPayload is the Worker -> Hub progress report. Phase is a
+// coarse lifecycle marker (held/released/checking/downloading/ready/
+// switching/switched/failed/deferred); Detail carries a bounded reason
+// string for operators and the WebUI.
+type UpdateEventPayload struct {
+	AttemptID string `json:"attempt_id,omitempty"`
+	Phase     string `json:"phase"`
+	Version   string `json:"version,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+// Update event phases reported worker -> hub.
+const (
+	UpdatePhaseHeld        = "held"
+	UpdatePhaseReleased    = "released"
+	UpdatePhaseChecking    = "checking"
+	UpdatePhaseDownloading = "downloading"
+	UpdatePhaseReady       = "ready"
+	UpdatePhaseSwitching   = "switching"
+	UpdatePhaseSwitched    = "switched"
+	UpdatePhaseFailed      = "failed"
+	UpdatePhaseDeferred    = "deferred"
+)
+
+// idleStatusReq is an empty payload for methodNodeIdleStatus.
+type IdleStatusResp struct {
+	// Busy is true while ANY in-flight work exists — this connection's
+	// turns/execs/approvals/requests plus every sibling connection the
+	// worker process serves (a process upgrade kills them all).
+	Busy       bool `json:"busy"`
+	Turns      int  `json:"turns"`
+	Execs      int  `json:"execs"`
+	Approvals  int  `json:"approvals"`
+	Requests   int  `json:"requests"`
+	Held       bool `json:"held"`
+	UpdateHold bool `json:"update_hold"`
 }
 
 // bypassSyncPayload carries one thread's bypass-approval flag. Workers key

@@ -34,6 +34,11 @@ import (
 // selection instead of the thread-bound node.
 const dagAutoNodeHint = "auto"
 
+// errNodePaused marks an assignment decision deferred because the chosen
+// node is paused for a coordinated upgrade. It is NOT a task failure:
+// the engine requeues the claim and retries once the node resumes.
+var errNodePaused = errors.New("execution node paused for upgrade")
+
 // normalizeNodeHint canonicalizes the dispatch node hint. "" and
 // "auto" (case-insensitive) are keywords; anything else is an explicit
 // node id kept verbatim — capability checks at assign time produce the
@@ -58,6 +63,9 @@ type nodeCandidate struct {
 	info       node.NodeInfo
 	activeSlot int
 	activeDag  int
+	// paused marks a node temporarily excluded from NEW assignments
+	// (coordinated rolling upgrade). In-flight work is unaffected.
+	paused bool
 }
 
 // assignDagTaskNode resolves the execution node for a ready DAG task.
@@ -90,6 +98,9 @@ func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t st
 		if c == nil {
 			return dagAssignment{}, fmt.Errorf("node %s is not online", id)
 		}
+		if c.paused {
+			return dagAssignment{}, fmt.Errorf("%w: %s", errNodePaused, id)
+		}
 		if err := checkDagNodeCapability(c.info, t, agent, bound); err != nil {
 			return dagAssignment{}, fmt.Errorf("node %s cannot run task %s: %w", id, t.ID, err)
 		}
@@ -114,17 +125,27 @@ func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t st
 		// "auto": write-dependency tasks collapse to the workspace node —
 		// no other node can prove it holds the same result SHAs.
 		if hasWriteDeps {
+			if _, paused := s.nodePausedReason(bound); paused {
+				return dagAssignment{}, fmt.Errorf("%w: %s", errNodePaused, bound)
+			}
 			return pick(bound, "auto:write_deps_workspace:"+bound)
 		}
 		// "auto": workspace node first when capable, else least-loaded.
-		if c := byID[bound]; c != nil && checkDagNodeCapability(c.info, t, agent, bound) == nil {
+		// Paused nodes are skipped — work migrates to surviving nodes
+		// for the duration of a coordinated upgrade.
+		if c := byID[bound]; c != nil && !c.paused && checkDagNodeCapability(c.info, t, agent, bound) == nil {
 			snap, _ := json.Marshal(c.info)
 			return dagAssignment{nodeID: bound, reason: "auto:workspace_node", snapshot: string(snap)}, nil
 		}
 		var best *nodeCandidate
+		sawPaused := false
 		for i := range cands {
 			c := &cands[i]
 			if err := checkDagNodeCapability(c.info, t, agent, bound); err != nil {
+				continue
+			}
+			if c.paused {
+				sawPaused = true
 				continue
 			}
 			if best == nil || lessLoaded(c, best) {
@@ -132,6 +153,9 @@ func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t st
 			}
 		}
 		if best == nil {
+			if sawPaused {
+				return dagAssignment{}, fmt.Errorf("%w: all capable nodes paused for upgrade", errNodePaused)
+			}
 			return dagAssignment{}, fmt.Errorf("no online node can run task %s (runtime %q, access %s)", t.ID, agent.Runtime, t.Access)
 		}
 		return pick(best.info.ID, "auto:least_loaded:"+best.info.ID)
@@ -219,6 +243,16 @@ func dagSnapshotConnID(snapshot string) string {
 // Terminal tasks are untouched (guarded updates). Live engines are
 // woken so dependency re-evaluation observes the new statuses.
 func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
+	// A node paused for a coordinated upgrade is EXPECTED to drop its
+	// connection mid-roll — the drain already proved zero in-flight
+	// work, so there is nothing to freeze. Treating the switch
+	// disconnect as node loss would park healthy threads in
+	// outcome_unknown.
+	if reason, paused := s.nodePausedReason(nodeID); paused {
+		s.logger.Info("node disconnect ignored: paused for upgrade",
+			"component", "scheduler", "node_id", nodeID, "conn_id", connID, "reason", reason)
+		return
+	}
 	ctx := context.Background()
 	tasks, err := s.store.ListDagTasksForNode(ctx, nodeID)
 	if err != nil {
@@ -417,7 +451,8 @@ func (s *Scheduler) dagNodeCandidates(ctx context.Context) ([]nodeCandidate, err
 		if !info.Online {
 			continue
 		}
-		c := nodeCandidate{info: info, activeSlot: slots[info.ID]}
+		_, paused := s.nodePausedReason(info.ID)
+		c := nodeCandidate{info: info, activeSlot: slots[info.ID], paused: paused}
 		if n, err := s.store.CountActiveDagTasksForNode(ctx, info.ID); err == nil {
 			c.activeDag = n
 		}

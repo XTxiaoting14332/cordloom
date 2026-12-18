@@ -11,6 +11,7 @@ import (
 	"os"
 	goruntime "runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,6 +43,71 @@ type WorkerConfig struct {
 	Logger        *slog.Logger
 	// Runtimes optionally overrides the default runtime map (mainly for tests).
 	Runtimes map[string]runtime.Runtime
+	// Version is the worker binary's cordloom version, reported to the
+	// Hub in hello so rolling upgrades can verify the post-restart
+	// handshake. Empty means "unknown" — Hubs treat the node as
+	// not safely upgradable.
+	Version string
+	// Shared optionally links every node.Worker in this process so
+	// update coordination sees process-wide in-flight work: a version
+	// switch restarts the whole process and kills ALL hub connections,
+	// so idle must be confirmed across every sibling connection.
+	Shared *WorkerSharedState
+	// Updater, when set, gives the worker update capability: hello
+	// reports NodeInfo.Update and update_coord "check" frames trigger a
+	// verified download through the host's own trusted release source.
+	// hold/release frames are handled by the connection itself.
+	Updater WorkerUpdater
+}
+
+// WorkerUpdater is the host-process hook that gives a worker node
+// auto-update capability. Implementations live in cmd/cordloom and own
+// the update.Manager; the node package only relays coordination frames
+// and reports status. A worker NEVER accepts URLs, binaries or commands
+// from the Hub — "check" only asks the local manager to re-run its own
+// configured, signature-verified release pipeline.
+type WorkerUpdater interface {
+	// Status returns the snapshot advertised in hello / update events.
+	Status() NodeUpdateInfo
+	// OnCoord handles coordination actions that need the host process
+	// ("check"). report emits worker -> hub update_event frames on the
+	// originating connection; it is safe to call asynchronously.
+	OnCoord(ctx context.Context, coord UpdateCoordPayload, report func(phase, detail string))
+}
+
+// WorkerSharedState links every node.Worker of one OS process so the
+// update path can compute process-wide in-flight work. A worker process
+// may serve several Hubs; upgrading it drops every connection at once.
+type WorkerSharedState struct {
+	mu      sync.Mutex
+	workers []*Worker
+}
+
+// NewWorkerSharedState creates the shared registry for a worker process.
+func NewWorkerSharedState() *WorkerSharedState {
+	return &WorkerSharedState{}
+}
+
+func (s *WorkerSharedState) add(w *Worker) {
+	s.mu.Lock()
+	s.workers = append(s.workers, w)
+	s.mu.Unlock()
+}
+
+// busy sums in-flight work across every registered worker's live
+// connections. Counts are (turns, execs, approvals, requests).
+func (s *WorkerSharedState) Busy() (turns, execs, approvals, reqs int) {
+	s.mu.Lock()
+	workers := append([]*Worker(nil), s.workers...)
+	s.mu.Unlock()
+	for _, w := range workers {
+		t, e, a, r := w.connBusy()
+		turns += t
+		execs += e
+		approvals += a
+		reqs += r
+	}
+	return
 }
 
 // Worker runs on a remote machine, connects to the Hub over WebSocket, and executes
@@ -56,6 +122,14 @@ type Worker struct {
 	logger    *slog.Logger
 
 	seq atomic.Int64
+
+	// conns tracks live hub connections for process-wide busy counts.
+	connsMu sync.Mutex
+	conns   map[*workerConn]struct{}
+	// updateHold is the process-wide "switching" gate set by the host
+	// updater while a version switch is in flight: every connection —
+	// present and future — rejects new work until the process exits.
+	updateHold atomic.Bool
 }
 
 type workerConnCtxKey struct{}
@@ -81,6 +155,15 @@ type workerConn struct {
 	closed   bool
 	appMu    sync.Mutex
 	appWait  map[string]chan approvalRespPayload
+	// hold rejects NEW work requests on this connection while a Hub
+	// coordinates an upgrade drain. In-flight work and cancel/status
+	// methods are always admitted. Atomic because the idle_status
+	// handler reads it from a handler goroutine while the read loop
+	// writes it.
+	hold atomic.Bool
+	// reqs counts in-flight request handlers (workspace.*/runtime.*
+	// RPCs) for the idle_status report.
+	reqs     atomic.Int64
 	turnMu   sync.Mutex
 	turns    map[string]context.CancelFunc // runID -> cancel
 	sessTurn map[string]context.CancelFunc // sessionID -> cancel
@@ -165,6 +248,10 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		wsMgr:     workspace.NewManager(cfg.WorkspaceRoot),
 		modelDisc: runtime.NewModelDiscoverer(runtime.ModelDiscovererOptions{}),
 		logger:    cfg.Logger,
+		conns:     make(map[*workerConn]struct{}),
+	}
+	if cfg.Shared != nil {
+		cfg.Shared.add(w)
 	}
 	w.coord = approval.NewRemoteCoordinator(w.requestApproval)
 
@@ -292,7 +379,7 @@ func (w *Worker) nodeInfo() NodeInfo {
 	} else {
 		rts = DetectAvailableRuntimes(w.runtimes)
 	}
-	return NodeInfo{
+	info := NodeInfo{
 		ID:              w.cfg.NodeID,
 		Name:            w.cfg.NodeName,
 		Hostname:        host,
@@ -301,12 +388,87 @@ func (w *Worker) nodeInfo() NodeInfo {
 		Runtimes:        rts,
 		Online:          true,
 		ProtocolVersion: NodeProtocolVersion,
+		Version:         w.cfg.Version,
 		Capabilities: NodeCapabilities{
 			WorkspaceTaskRPC: true, // worker always runs a workspace.Manager
 			VerifyExec:       true,
 			MaxConcurrent:    max(0, w.cfg.MaxConcurrent),
 		},
 	}
+	if w.cfg.Updater != nil {
+		info.Update = w.cfg.Updater.Status()
+		info.Update.Capable = true
+	}
+	return info
+}
+
+// registerConn/unregisterConn track live connections for process-wide
+// busy accounting (see WorkerSharedState).
+func (w *Worker) registerConn(wc *workerConn) {
+	w.connsMu.Lock()
+	w.conns[wc] = struct{}{}
+	w.connsMu.Unlock()
+}
+
+func (w *Worker) unregisterConn(wc *workerConn) {
+	w.connsMu.Lock()
+	delete(w.conns, wc)
+	w.connsMu.Unlock()
+}
+
+// connBusy sums in-flight work on this worker's live connections:
+// running turns, workspace.exec processes, pending approvals and
+// in-flight request handlers.
+func (w *Worker) connBusy() (turns, execs, approvals, reqs int) {
+	w.connsMu.Lock()
+	conns := make([]*workerConn, 0, len(w.conns))
+	for wc := range w.conns {
+		conns = append(conns, wc)
+	}
+	w.connsMu.Unlock()
+	for _, wc := range conns {
+		turns += len(wc.turnsSnapshot())
+		execs += wc.execCount()
+		approvals += wc.approvalCount()
+		reqs += int(wc.reqs.Load())
+	}
+	return
+}
+
+// InFlightWork reports this worker's own in-flight work (single-hub
+// view). Multi-hub processes should use the shared registry instead.
+func (w *Worker) InFlightWork() int {
+	t, e, a, r := w.connBusy()
+	return t + e + a + r
+}
+
+// WorkerConnectListener is optionally implemented by a WorkerUpdater to
+// learn when the worker completes a hub handshake — the upgrade commit
+// timer arms only after real connectivity is proven, mirroring the
+// Hub's Listen-then-commit ordering.
+type WorkerConnectListener interface {
+	OnWorkerConnected()
+}
+
+// BroadcastUpdateEvent pushes an update_event frame on EVERY live hub
+// connection so all coordinating Hubs observe the same upgrade phase.
+func (w *Worker) BroadcastUpdateEvent(ev UpdateEventPayload) {
+	w.connsMu.Lock()
+	conns := make([]*workerConn, 0, len(w.conns))
+	for wc := range w.conns {
+		conns = append(conns, wc)
+	}
+	w.connsMu.Unlock()
+	for _, wc := range conns {
+		wc.emitUpdateEvent(ev)
+	}
+}
+
+// SetUpdateHold engages/releases the process-wide switch gate: while
+// held, every connection rejects new work requests. The host updater
+// calls this around the verified version switch.
+func (w *Worker) SetUpdateHold(on bool) {
+	w.updateHold.Store(on)
 }
 
 func (wc *workerConn) writeEnvelope(env Envelope) error {
@@ -358,7 +520,11 @@ func (w *Worker) connectAndServe(ctx context.Context) error {
 
 	connCtx, connCancel := context.WithCancel(ctx)
 	wc := newWorkerConn(w, conn, connCtx, connCancel)
-	defer wc.close()
+	w.registerConn(wc)
+	defer func() {
+		w.unregisterConn(wc)
+		wc.close()
+	}()
 
 	if err := wc.writeEnvelope(Envelope{
 		Type:    msgTypeHello,
@@ -376,6 +542,9 @@ func (w *Worker) connectAndServe(ctx context.Context) error {
 		return fmt.Errorf("hub rejected hello: %s", ack.Error)
 	}
 	wc.connID = ack.ConnID
+	if l, ok := w.cfg.Updater.(WorkerConnectListener); ok {
+		l.OnWorkerConnected()
+	}
 
 	w.logger.Info("worker registered with hub",
 		"component", "worker",
@@ -434,7 +603,26 @@ func (w *Worker) connectAndServe(ctx context.Context) error {
 			if err := json.Unmarshal(env.Payload, &p); err == nil {
 				wc.applyThreadBypass(p.ThreadID, p.Bypass, p.Seq)
 			}
+		case msgTypeUpdateCoord:
+			var p UpdateCoordPayload
+			if err := json.Unmarshal(env.Payload, &p); err == nil {
+				wc.handleUpdateCoord(p)
+			}
 		case msgTypeReq:
+			// Update drain: while this connection is held (or the whole
+			// process is switching), NEW work requests are rejected so
+			// the Hub's idle check converges. Cancels and the idle_status
+			// probe itself always pass — the drain must remain observable
+			// and cancellable.
+			if wc.held() && !updateCoordAllowedMethod(env.Method) {
+				_ = wc.writeEnvelope(Envelope{
+					Type:      msgTypeResp,
+					ID:        env.ID,
+					Error:     "node is held for a coordinated upgrade",
+					ErrorCode: "node_held",
+				})
+				continue
+			}
 			// Apply the run_turn bypass snapshot in read-loop order through
 			// the same seq guard as bypass_sync: the hub samples IsBypass
 			// before the frame is marshalled and written, so a !bypass
@@ -452,7 +640,18 @@ func (w *Worker) connectAndServe(ctx context.Context) error {
 					wc.applyThreadBypass(probe.ThreadID, probe.Bypass, probe.BypassSeq)
 				}
 			}
-			go wc.handleReq(env)
+			// The idle_status probe must not count itself as in-flight
+			// work — otherwise the Hub's drain check can never converge.
+			countsReq := env.Method != methodNodeIdleStatus
+			if countsReq {
+				wc.reqs.Add(1)
+			}
+			go func() {
+				if countsReq {
+					defer wc.reqs.Add(-1)
+				}
+				wc.handleReq(env)
+			}()
 		}
 	}
 }
@@ -482,6 +681,97 @@ func (wc *workerConn) threadBypass(threadID string) bool {
 	wc.bypassMu.RLock()
 	defer wc.bypassMu.RUnlock()
 	return wc.bypass[threadID].on
+}
+
+// held reports whether this connection currently rejects new work —
+// either an explicit Hub "hold" or the process-wide switch gate.
+func (wc *workerConn) held() bool {
+	return wc.hold.Load() || wc.w.updateHold.Load()
+}
+
+// updateCoordAllowedMethod lists request methods admitted while held:
+// cancels (in-flight work must stay stoppable) and the idle probe the
+// Hub uses to confirm the drain.
+func updateCoordAllowedMethod(method string) bool {
+	switch method {
+	case methodRuntimeCancel, methodWorkspaceExecCancel, methodNodeIdleStatus:
+		return true
+	}
+	return false
+}
+
+// emitUpdateEvent pushes a worker -> hub update progress frame. Safe to
+// call from any goroutine; write failures just drop the report (the Hub
+// also observes state via hello/version on reconnect).
+func (wc *workerConn) emitUpdateEvent(ev UpdateEventPayload) {
+	if ev.AttemptID == "" {
+		// attempt id is coordination-scoped; events without one are
+		// still useful as live status.
+	}
+	_ = wc.writeEnvelope(Envelope{Type: msgTypeUpdateEvent, Payload: mustMarshal(ev)})
+}
+
+// handleUpdateCoord processes Hub -> Worker update coordination frames.
+// hold/release are connection-local and immediate; "check" is delegated
+// to the host updater which runs the worker's own verified pipeline.
+func (wc *workerConn) handleUpdateCoord(p UpdateCoordPayload) {
+	switch p.Action {
+	case UpdateCoordHold:
+		wc.hold.Store(true)
+		wc.emitUpdateEvent(UpdateEventPayload{
+			AttemptID: p.AttemptID, Phase: UpdatePhaseHeld, Version: p.Version,
+			Detail: "new work paused for coordinated upgrade",
+		})
+	case UpdateCoordRelease:
+		wc.hold.Store(false)
+		wc.emitUpdateEvent(UpdateEventPayload{
+			AttemptID: p.AttemptID, Phase: UpdatePhaseReleased, Version: p.Version,
+		})
+	case UpdateCoordCheck:
+		if wc.w.cfg.Updater == nil {
+			wc.emitUpdateEvent(UpdateEventPayload{
+				AttemptID: p.AttemptID, Phase: UpdatePhaseDeferred, Version: p.Version,
+				Detail: "worker has no update capability",
+			})
+			return
+		}
+		wc.emitUpdateEvent(UpdateEventPayload{
+			AttemptID: p.AttemptID, Phase: UpdatePhaseChecking, Version: p.Version,
+		})
+		go wc.w.cfg.Updater.OnCoord(wc.ctx, p, func(phase, detail string) {
+			wc.emitUpdateEvent(UpdateEventPayload{
+				AttemptID: p.AttemptID, Phase: phase, Version: p.Version, Detail: detail,
+			})
+		})
+	default:
+		wc.emitUpdateEvent(UpdateEventPayload{
+			AttemptID: p.AttemptID, Phase: UpdatePhaseDeferred, Version: p.Version,
+			Detail: "unknown update_coord action " + strconv.Quote(p.Action),
+		})
+	}
+}
+
+// turnsSnapshot returns the run ids with in-flight turns.
+func (wc *workerConn) turnsSnapshot() map[string]struct{} {
+	wc.turnMu.Lock()
+	defer wc.turnMu.Unlock()
+	out := make(map[string]struct{}, len(wc.turns))
+	for id := range wc.turns {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+func (wc *workerConn) execCount() int {
+	wc.execMu.Lock()
+	defer wc.execMu.Unlock()
+	return len(wc.execs)
+}
+
+func (wc *workerConn) approvalCount() int {
+	wc.appMu.Lock()
+	defer wc.appMu.Unlock()
+	return len(wc.appWait)
 }
 
 func (wc *workerConn) cancelAllApprovals() {
@@ -968,6 +1258,26 @@ func (wc *workerConn) handleReq(env Envelope) {
 			_ = rt.Cancel(req.SessionID)
 		}
 		replyOK(nil)
+
+	case methodNodeIdleStatus:
+		// Process-wide truth: a version switch restarts EVERY hub
+		// connection this worker serves, so busy must aggregate the
+		// shared registry, not just this socket.
+		var turns, execs, approvals, reqs int
+		if w.cfg.Shared != nil {
+			turns, execs, approvals, reqs = w.cfg.Shared.Busy()
+		} else {
+			turns, execs, approvals, reqs = w.connBusy()
+		}
+		replyOK(IdleStatusResp{
+			Busy:       turns+execs+approvals+reqs > 0,
+			Turns:      turns,
+			Execs:      execs,
+			Approvals:  approvals,
+			Requests:   reqs,
+			Held:       wc.hold.Load(),
+			UpdateHold: w.updateHold.Load(),
+		})
 
 	case methodRuntimeModels:
 		var req runtimeModelsReq

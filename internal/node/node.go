@@ -98,6 +98,32 @@ type NodeInfo struct {
 	// Task assignment snapshots capture it so a delayed offline callback
 	// can prove which connection generation a claim belonged to.
 	ConnID string `json:"conn_id,omitempty"`
+	// Version is the node's cordloom build version, reported in hello by
+	// workers new enough to include it. Empty means "too old to report" —
+	// coordinators must treat the node as not safely upgradable.
+	Version string `json:"version,omitempty"`
+	// Update is the worker's live auto-update snapshot (capability,
+	// local enablement, current phase). Absent/zero on old workers and
+	// on the local Hub node.
+	Update NodeUpdateInfo `json:"update,omitempty"`
+}
+
+// NodeUpdateInfo is the update-relevant slice of a worker's hello/status.
+// It lets the Hub decide — before sending any coordination frame — whether
+// a node can participate in a rolling upgrade at all.
+type NodeUpdateInfo struct {
+	// Capable marks a worker that implements the update_coord protocol
+	// and runs its own verified update pipeline. Old workers report false.
+	Capable bool `json:"capable"`
+	// Enabled mirrors the worker's LOCAL auto-update setting. A hub can
+	// never override it — disabled workers are deferred, not forced.
+	Enabled bool `json:"enabled"`
+	// State is the coarse lifecycle phase: "" (idle/unknown), "held",
+	// "checking", "downloading", "ready", "switching", "upgraded",
+	// "failed", "deferred".
+	State  string `json:"state,omitempty"`
+	Target string `json:"target,omitempty"`
+	Detail string `json:"detail,omitempty"`
 }
 
 // Executor abstracts all machine-local operations (workspace + runtimes) for a single node.

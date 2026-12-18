@@ -15,13 +15,24 @@ import (
 	"syscall"
 	"time"
 
-	"cordloom/internal/scheduler"
 	"cordloom/internal/store"
 	"cordloom/internal/update"
 )
 
 // update.go — P1-2/P1-3 wiring: the respawn supervisor entry point, the
 // boot-time upgrade recovery and the real Switch hook.
+
+// writeGate is the business-write protection surface switchVersion and
+// the commit timer need. *scheduler.Scheduler implements it for the Hub;
+// the worker process implements it with connection holds (a worker has
+// no scheduler — the Hub owns admission).
+type writeGate interface {
+	FreezeWrites()
+	UnfreezeWrites()
+	SetUpdateDraining(on bool)
+	ResumeUnconsumedHumanWork(ctx context.Context)
+	ResumePendingChains()
+}
 
 // upgradeDeps bundles everything switchVersion needs.
 type upgradeDeps struct {
@@ -30,7 +41,7 @@ type upgradeDeps struct {
 	journal        *update.Journal
 	svc            update.Service
 	spec           update.StandaloneSpec
-	sched          *scheduler.Scheduler
+	gate           writeGate
 	st             *store.Store
 	probe          update.ProbeFunc
 	currentVersion string
@@ -111,7 +122,7 @@ func requestSelfStop() {
 // the upgrade stays unconfirmed and the daemon keeps draining until the
 // journal resolves (this process, a later retry, or the supervisor
 // committing on our behalf past its grace window).
-func runUpgradeCommitTimer(rec *update.UpgradeRecord, j *update.Journal, sched *scheduler.Scheduler, log *slog.Logger) {
+func runUpgradeCommitTimer(rec *update.UpgradeRecord, j *update.Journal, gate writeGate, log *slog.Logger) {
 	delay := time.Until(time.Unix(rec.DeadlineAt, 0))
 	if delay < 0 {
 		delay = 0
@@ -140,9 +151,9 @@ func runUpgradeCommitTimer(rec *update.UpgradeRecord, j *update.Journal, sched *
 		time.Sleep(15 * time.Second)
 	}
 resolved:
-	sched.SetUpdateDraining(false)
-	sched.ResumeUnconsumedHumanWork(context.Background())
-	sched.ResumePendingChains()
+	gate.SetUpdateDraining(false)
+	gate.ResumeUnconsumedHumanWork(context.Background())
+	gate.ResumePendingChains()
 }
 
 func probeBusy(counts map[string]int) bool {
@@ -175,7 +186,7 @@ func sha256FileHex(path string) (string, error) {
 //   - journal 'installed' is written only after the launch entry swapped;
 //   - business writes stay frozen until the new version commits health.
 func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) error {
-	if d.mgr == nil || d.inst == nil || d.journal == nil || d.sched == nil || d.st == nil {
+	if d.mgr == nil || d.inst == nil || d.journal == nil || d.gate == nil || d.st == nil {
 		return errors.New("upgrade dependencies incomplete; refusing install")
 	}
 	en, err := d.mgr.EnabledStrict()
@@ -189,14 +200,14 @@ func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) err
 	if d.mgr.Suppressed(p.Version) {
 		return fmt.Errorf("version %s is suppressed after a previous failed upgrade", p.Version)
 	}
-	d.sched.FreezeWrites()
+	d.gate.FreezeWrites()
 	// On success the process exits with writes still frozen — admissions
 	// stay blocked through shutdown so nothing new starts mid-teardown.
 	// Only failure paths unfreeze for a retry after a fresh idle window.
 	succeeded := false
 	defer func() {
 		if !succeeded {
-			d.sched.UnfreezeWrites()
+			d.gate.UnfreezeWrites()
 		}
 	}()
 

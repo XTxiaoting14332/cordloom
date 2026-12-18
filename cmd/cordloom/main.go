@@ -549,18 +549,33 @@ func runWithArgs(args []string) int {
 				sched.ResumeUnconsumedHumanWork(context.Background())
 				sched.ResumePendingChains()
 			},
-			// P1-2/P1-3: the real verified switch — backup, persisted
-			// transaction, atomic launch-entry swap, service/supervisor
-			// restart and self-exit. Recovery protections (journal, health
-			// window, rollback, suppression) are all in place.
+			// P1-2/P1-3 + P2-1: workers roll FIRST through the same
+			// verified pipeline, coordinated per-node (pause → hold →
+			// drain → worker-side check/install/restart → reconnect
+			// version verify). The Hub switches last so mixed-version
+			// fleets keep working on the additive node protocol. A
+			// worker upgrade FAILURE aborts this switch — the fleet
+			// never splits across a half-applied roll; deferred nodes
+			// (offline/old/disabled/busy) are reported, not forced.
 			Switch: func(sctx context.Context, p update.PendingInfo) error {
+				reports, rollErr := sched.RollNodeUpgrade(sctx, scheduler.NodeUpgradeOptions{
+					TargetVersion: p.Version,
+				})
+				for _, r := range reports {
+					logger.Info("worker roll outcome",
+						"component", "update", "node_id", r.NodeID,
+						"outcome", r.Outcome, "detail", r.Detail)
+				}
+				if rollErr != nil {
+					return fmt.Errorf("worker rolling upgrade: %w", rollErr)
+				}
 				return switchVersion(sctx, p, upgradeDeps{
 					mgr:            updMgr,
 					inst:           updInstaller,
 					journal:        upgradeJournal,
 					svc:            upgradeService,
 					spec:           launchSpec,
-					sched:          sched,
+					gate:           sched,
 					st:             st,
 					probe:          updProbe,
 					currentVersion: version.Version,
@@ -793,6 +808,15 @@ func runWorker(args []string) int {
 	}
 	slog.SetDefault(logger)
 
+	// Process-wide update fleet: state store, verified-switch pipeline,
+	// boot-time journal recovery and the hub-coordination endpoint. It
+	// exists BEFORE the node.Worker objects so every hub connection in
+	// this process shares one upgrade authority and one busy registry.
+	fleet, fleetExit := setupWorkerFleet(context.Background(), args, specs, logger)
+	if fleetExit >= 0 {
+		return fleetExit
+	}
+
 	envToken := os.Getenv("CORDLOOM_WORKER_TOKEN")
 	workers := make([]*node.Worker, 0, len(specs))
 	for i := range specs {
@@ -838,6 +862,9 @@ func runWorker(args []string) int {
 			ApprovalTimeout: time.Duration(s.ApprovalTimeout) * time.Minute,
 			MaxConcurrent:   s.MaxConcurrent,
 			Logger:          logger.With("hub", hubWS),
+			Version:         version.Version,
+			Shared:          fleet.shared,
+			Updater:         fleet,
 		})
 		if err != nil {
 			logger.Error("init worker failed", "component", "worker", "hub", hubWS, "err", err)
@@ -846,6 +873,7 @@ func runWorker(args []string) int {
 			}
 			return 1
 		}
+		fleet.addWorker(w)
 		workers = append(workers, w)
 		logger.Info("worker starting",
 			"component", "worker",
@@ -862,6 +890,7 @@ func runWorker(args []string) int {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	fleet.run(ctx)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

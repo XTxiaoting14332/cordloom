@@ -94,7 +94,7 @@ func newUpgradeDrill(t *testing.T) *upgradeDrillFixture {
 	}
 	f.deps = upgradeDeps{
 		mgr: mgr, inst: inst, journal: journal, svc: f.svc, spec: f.spec,
-		sched: sched, st: st, currentVersion: "v1.0.0", log: slog.Default(),
+		gate: sched, st: st, currentVersion: "v1.0.0", log: slog.Default(),
 		probe: func(context.Context) (map[string]int, error) {
 			if f.probeBusy {
 				return map[string]int{"late_work": 1}, nil

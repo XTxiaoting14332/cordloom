@@ -269,11 +269,68 @@ func (m *Manager) InFlightWork() int {
 	m.mu.RUnlock()
 	n := 0
 	for _, rn := range nodes {
-		rn.mu.Lock()
-		n += len(rn.pending) + len(rn.turns)
-		rn.mu.Unlock()
+		n += rn.inFlight()
 	}
 	return n
+}
+
+// inFlight counts this connection's pending RPC envelopes and active
+// remote turns — the hub-observable share of a node's busy state.
+func (rn *RemoteNode) inFlight() int {
+	rn.mu.Lock()
+	defer rn.mu.Unlock()
+	return len(rn.pending) + len(rn.turns)
+}
+
+// RemoteInFlight reports one node's hub-side in-flight count. Combined
+// with the worker's own node.idle_status reply and scheduler slot/DAG
+// counts it forms the complete drain picture for a coordinated upgrade.
+func (m *Manager) RemoteInFlight(nodeID string) (int, bool) {
+	m.mu.RLock()
+	rn := m.remote[nodeID]
+	m.mu.RUnlock()
+	if rn == nil {
+		return 0, false
+	}
+	return rn.inFlight(), true
+}
+
+// SendUpdateCoord delivers a Hub -> Worker update coordination frame
+// (hold/release/check). It never carries a URL, binary or command — the
+// worker only re-runs its own trusted, signature-verified pipeline.
+func (m *Manager) SendUpdateCoord(nodeID string, p UpdateCoordPayload) error {
+	m.mu.RLock()
+	rn := m.remote[nodeID]
+	m.mu.RUnlock()
+	if rn == nil {
+		return fmt.Errorf("%w: %s", ErrNodeOffline, nodeID)
+	}
+	return rn.writeEnvelope(Envelope{
+		Type:    msgTypeUpdateCoord,
+		Payload: mustMarshal(p),
+	})
+}
+
+// NodeIdleStatus queries a worker's authoritative in-flight counts via
+// the node.idle_status RPC. ok=false means the worker could not answer
+// (offline, old protocol, timeout) — callers must treat that as
+// "cannot confirm idle" and defer the upgrade, never assume drained.
+func (m *Manager) NodeIdleStatus(ctx context.Context, nodeID string) (IdleStatusResp, bool) {
+	exec, err := m.Get(nodeID)
+	if err != nil {
+		return IdleStatusResp{}, false
+	}
+	rn, ok := exec.(*RemoteNode)
+	if !ok {
+		return IdleStatusResp{}, false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var out IdleStatusResp
+	if err := rn.call(cctx, methodNodeIdleStatus, struct{}{}, &out); err != nil {
+		return IdleStatusResp{}, false
+	}
+	return out, true
 }
 
 // Shutdown closes all active remote worker WebSocket connections.
@@ -474,6 +531,20 @@ func (rn *RemoteNode) Info() NodeInfo {
 	return rn.info
 }
 
+// applyUpdateEvent folds a worker -> hub update progress report into the
+// live NodeInfo so ListNodes (and through it the scheduler coordinator
+// and WebUI) observes upgrade phase without a side channel. Terminal
+// phases clear the transient target so a later roll starts clean.
+func (rn *RemoteNode) applyUpdateEvent(ep UpdateEventPayload) {
+	rn.mu.Lock()
+	defer rn.mu.Unlock()
+	rn.info.Update.State = ep.Phase
+	rn.info.Update.Detail = ep.Detail
+	if ep.Version != "" {
+		rn.info.Update.Target = ep.Version
+	}
+}
+
 func (rn *RemoteNode) touch() {
 	rn.mu.Lock()
 	rn.info.LastSeen = time.Now().Unix()
@@ -576,6 +647,15 @@ func (rn *RemoteNode) run() {
 				continue
 			}
 			go rn.handleApprovalReq(env)
+		case msgTypeUpdateEvent:
+			if env.ConnID != rn.connID {
+				continue
+			}
+			var ep UpdateEventPayload
+			if err := json.Unmarshal(env.Payload, &ep); err != nil {
+				continue
+			}
+			rn.applyUpdateEvent(ep)
 		}
 	}
 }

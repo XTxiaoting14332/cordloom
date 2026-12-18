@@ -78,6 +78,14 @@ type WorkerConfig struct {
 	// max_concurrent_runs setting" — the effective per-node cap is the
 	// smaller of the two.
 	MaxConcurrent int `toml:"max_concurrent"`
+	// StateDir locates the worker's local update state (settings, verified
+	// payloads, suppression). Empty defaults to a per-user cordloom
+	// directory — never inside workspace_root, which holds task trees.
+	StateDir string `toml:"state_dir"`
+	// AutoUpdate is the worker's LOCAL update authorization: nil (unset)
+	// defaults to enabled, matching the Hub default; an explicit false
+	// keeps the worker detect-only — Hubs must defer it, never force.
+	AutoUpdate *bool `toml:"auto_update"`
 }
 
 // LogConfig controls daemon log output format, minimum level, and ANSI colors.

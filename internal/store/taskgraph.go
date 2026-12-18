@@ -356,6 +356,28 @@ func (s *Store) SetDagTaskNodeOutcome(ctx context.Context, graphID, taskID, stat
 	})
 }
 
+// ReleaseDagTaskReady returns a claimed-but-unstarted 'ready' task to
+// 'pending' so a later engine pass re-evaluates node assignment — used
+// when the chosen node is temporarily unavailable for NEW work (paused
+// for a coordinated upgrade). Unlike RequeueDagTaskNode this is not a
+// node migration: attempt counters stay untouched and assigned_node is
+// cleared so the next claim records a fresh decision.
+func (s *Store) ReleaseDagTaskReady(ctx context.Context, graphID, taskID string) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"ready"},
+			`status = 'pending', assigned_node = '', assign_reason = '',
+			 node_snapshot = '', lease_owner = '', lease_expires_at = 0`)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
 // RequeueDagTaskNode returns an assigned (claimed but not yet running)
 // task to 'pending' so the engine re-assigns it — used only for read
 // tasks whose node vanished before any remote turn could start. The

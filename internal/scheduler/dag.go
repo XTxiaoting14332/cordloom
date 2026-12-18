@@ -37,6 +37,10 @@ const (
 	// dagEnginePoll is the safety-net wake interval if a completion signal
 	// is ever missed; normal progress is event-driven.
 	dagEnginePoll = 30 * time.Second
+	// dagNodePauseRetry is how long a claimed task waits before returning
+	// to 'pending' when its node is paused for a coordinated upgrade —
+	// long enough to avoid claim churn, short enough to resume promptly.
+	dagNodePauseRetry = 15 * time.Second
 	// dagDepResultsRunes bounds the aggregate dependency-results block a
 	// single task prompt may carry, so 16 large predecessors cannot flood
 	// one task's input.
@@ -319,6 +323,21 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	assign, err := e.sched.assignDagTaskNode(sctx, th, t, agent, e.taskHasWriteDeps(t))
 	if err != nil {
 		e.sched.assignMu.Unlock()
+		if errors.Is(err, errNodePaused) {
+			// Node paused for a coordinated upgrade: this is a defer,
+			// not a failure. Back off briefly (the task stays 'ready'
+			// meanwhile so no duplicate launches), then return it to
+			// 'pending' for the next engine pass.
+			select {
+			case <-e.ctx.Done():
+			case <-time.After(dagNodePauseRetry):
+			}
+			if rerr := e.sched.store.ReleaseDagTaskReady(context.Background(), e.graphID, t.ID); rerr != nil && !isStoreConflict(rerr) {
+				e.sched.logger.Warn("dag paused-node requeue failed",
+					"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID, "err", logging.Redact(rerr.Error()))
+			}
+			return
+		}
 		e.finishTask(t, "failed", "", "node assignment: "+err.Error())
 		return
 	}
