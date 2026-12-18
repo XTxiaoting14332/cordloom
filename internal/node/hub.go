@@ -221,6 +221,36 @@ func (m *Manager) FindNodeWithRuntime(rtID string) (Executor, string) {
 	return nil, ""
 }
 
+// SyncThreadBypass broadcasts a thread's bypass-approval state to every
+// connected remote worker. DAG tasks may be assigned to any capable node,
+// so the update cannot be targeted at the thread's bound node alone.
+// Workers that miss the frame (offline, reconnecting, or running an old
+// protocol that ignores it) re-seed the same value from the next
+// runtime.run_turn request, so delivery is best-effort by design.
+func (m *Manager) SyncThreadBypass(threadID string, on bool) {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return
+	}
+	payload := mustMarshal(bypassSyncPayload{ThreadID: threadID, Bypass: on})
+	m.mu.RLock()
+	nodes := make([]*RemoteNode, 0, len(m.remote))
+	for _, rn := range m.remote {
+		nodes = append(nodes, rn)
+	}
+	m.mu.RUnlock()
+	for _, rn := range nodes {
+		if err := rn.writeEnvelope(Envelope{Type: msgTypeBypassSync, Payload: payload}); err != nil {
+			m.logger.Debug("bypass sync write failed",
+				"component", "node",
+				"node_id", rn.Info().ID,
+				"thread_id", threadID,
+				"err", err,
+			)
+		}
+	}
+}
+
 // Shutdown closes all active remote worker WebSocket connections.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()

@@ -287,6 +287,78 @@ func TestAPIRuntimePerAgentCredentials(t *testing.T) {
 	}
 }
 
+// TestAPIRuntimeRunCommandBypass covers the API runtime's high-risk shell
+// path: thread bypass must approve writable-role commands without reaching
+// the approval coordinator, must not override plan-mode denies, and must
+// keep prompting once bypass is switched back off mid-turn.
+func TestAPIRuntimeRunCommandBypass(t *testing.T) {
+	ws := t.TempDir()
+	rt := NewAPIRuntime(APIRuntimeOptions{Provider: "openai"}) // no Coordinator: any approval attempt fails fast
+	th := store.Thread{ID: "th-bp", WorkspacePath: ws}
+	agent := store.Agent{ID: "a1", Mode: "accept-edits"}
+
+	victim := filepath.Join(ws, "victim.txt")
+	if err := os.WriteFile(victim, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bypass := false
+	ctx := WithTurnMeta(context.Background(), TurnMeta{
+		RunID:    "run-bp",
+		IsBypass: func() bool { return bypass },
+		ThreadID: "th-bp",
+	})
+	runCmd := func() (string, bool) {
+		return rt.execTool(ctx, agent, th, apiToolCall{
+			Name:     "run_command",
+			ArgsJSON: `{"command":"rm -f victim.txt"}`,
+		}, nil)
+	}
+
+	// Bypass off + no approval channel → the High decision must still try
+	// to reach a coordinator and fail closed.
+	msg, isErr := runCmd()
+	if !isErr || !strings.Contains(msg, "无法发起审批") {
+		t.Fatalf("expected approval-required failure without bypass, got isErr=%v msg=%q", isErr, msg)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("command must not run without approval: %v", err)
+	}
+
+	// Bypass on mid-turn (live IsBypass) → executes without any coordinator.
+	bypass = true
+	msg, isErr = runCmd()
+	if isErr {
+		t.Fatalf("expected bypassed command to succeed, got %q", msg)
+	}
+	if _, err := os.Stat(victim); !os.IsNotExist(err) {
+		t.Fatalf("expected victim.txt deleted under bypass, stat err=%v", err)
+	}
+
+	// Bypass off again → approval required once more (restored, not latched).
+	bypass = false
+	if err := os.WriteFile(victim, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msg, isErr = runCmd()
+	if !isErr || !strings.Contains(msg, "无法发起审批") {
+		t.Fatalf("expected approval restored after bypass off, got isErr=%v msg=%q", isErr, msg)
+	}
+
+	// Plan mode is never bypassed: Classify denies the delete outright.
+	bypass = true
+	msg, isErr = rt.execTool(ctx, store.Agent{ID: "p1", Mode: "plan"}, th, apiToolCall{
+		Name:     "run_command",
+		ArgsJSON: `{"command":"rm -f victim.txt"}`,
+	}, nil)
+	if !isErr || !strings.Contains(msg, "只读") {
+		t.Fatalf("expected plan-mode deny despite bypass, got isErr=%v msg=%q", isErr, msg)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("plan mode must not delete under bypass: %v", err)
+	}
+}
+
 func TestAPIRuntimeConfirmedModel(t *testing.T) {
 	rt := NewAPIRuntime(APIRuntimeOptions{Provider: "openai"})
 	th := store.Thread{ID: "th-model", WorkspacePath: t.TempDir()}

@@ -1152,22 +1152,28 @@ func (r *APIRuntime) execTool(ctx context.Context, agent store.Agent, thread sto
 			return desc, true
 		case approval.High:
 			meta := TurnMetaFromContext(ctx)
-			if r.opts.Coordinator == nil || meta.RunID == "" {
-				return fmt.Sprintf("高风险命令需要审批 (%s)，当前无法发起审批", desc), true
-			}
-			if meta.OnApprovalWait != nil {
-				meta.OnApprovalWait(true)
-			}
-			approvalThreadID := thread.ID
-			if meta.ThreadID != "" {
-				approvalThreadID = meta.ThreadID
-			}
-			ok, _, err := r.opts.Coordinator.Request(ctx, meta.RunID, approvalThreadID, fmt.Sprintf("%s: `%s`", desc, command), r.approvalTimeout())
-			if meta.OnApprovalWait != nil {
-				meta.OnApprovalWait(false)
-			}
-			if err != nil || !ok {
-				return "高风险命令未获批准或已超时", true
+			// Thread bypass approves High-risk commands for writable
+			// roles only — plan mode never reaches High for shell commands,
+			// but keep the guard explicit like the ACP permission path.
+			bypassed := agent.Mode != "plan" && meta.IsBypass != nil && meta.IsBypass()
+			if !bypassed {
+				if r.opts.Coordinator == nil || meta.RunID == "" {
+					return fmt.Sprintf("高风险命令需要审批 (%s)，当前无法发起审批", desc), true
+				}
+				if meta.OnApprovalWait != nil {
+					meta.OnApprovalWait(true)
+				}
+				approvalThreadID := thread.ID
+				if meta.ThreadID != "" {
+					approvalThreadID = meta.ThreadID
+				}
+				ok, _, err := r.opts.Coordinator.Request(ctx, meta.RunID, approvalThreadID, fmt.Sprintf("%s: `%s`", desc, command), r.approvalTimeout())
+				if meta.OnApprovalWait != nil {
+					meta.OnApprovalWait(false)
+				}
+				if err != nil || !ok {
+					return "高风险命令未获批准或已超时", true
+				}
 			}
 		}
 		return runWorkspaceShell(ctx, wsPath, command)

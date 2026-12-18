@@ -17,6 +17,12 @@ const (
 	msgTypeEvent        = "event"
 	msgTypeApprovalReq  = "approval_req"
 	msgTypeApprovalResp = "approval_resp"
+	// msgTypeBypassSync pushes a thread's bypass-approval state to workers
+	// mid-connection so permission decisions made after a !bypass toggle
+	// observe the current value instead of the per-turn run_turn snapshot.
+	// Old workers ignore the unknown envelope type; the next runtime.run_turn
+	// request re-seeds state for workers that missed it.
+	msgTypeBypassSync = "bypass_sync"
 )
 
 const (
@@ -209,6 +215,13 @@ type approvalRespPayload struct {
 	Approved bool   `json:"approved"`
 	Status   string `json:"status"`
 	Error    string `json:"error,omitempty"`
+}
+
+// bypassSyncPayload carries one thread's bypass-approval flag. Workers key
+// it by ThreadID so concurrent turns of different threads stay isolated.
+type bypassSyncPayload struct {
+	ThreadID string `json:"thread_id"`
+	Bypass   bool   `json:"bypass"`
 }
 
 func mustMarshal(v any) json.RawMessage {

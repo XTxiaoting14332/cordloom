@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -360,6 +361,214 @@ func TestHubWorkerEndToEnd(t *testing.T) {
 	}
 	if !errors.Is(err, ErrNodeOffline) {
 		t.Fatalf("expected ErrNodeOffline after worker disconnect, got %v", err)
+	}
+}
+
+// bypassProbeRuntime samples TurnMeta.IsBypass twice per turn — once at
+// start, once after the test releases the turn — so tests can prove that
+// hub-side bypass changes reach the worker's live permission state
+// mid-turn instead of staying frozen at the run_turn snapshot.
+type bypassProbeRuntime struct {
+	mu      sync.Mutex
+	samples []bool
+	started chan int
+	gate    chan struct{}
+}
+
+func (b *bypassProbeRuntime) EnsureSession(_ context.Context, agent store.Agent, thread store.Thread, _ string) (string, error) {
+	return "sess-" + agent.ID + "-" + thread.ID, nil
+}
+
+func (b *bypassProbeRuntime) sample(ctx context.Context) {
+	meta := runtime.TurnMetaFromContext(ctx)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.samples = append(b.samples, meta.IsBypass != nil && meta.IsBypass())
+}
+
+func (b *bypassProbeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEvent func(runtime.Event)) (string, error) {
+	b.sample(ctx)
+	b.mu.Lock()
+	started, gate := b.started, b.gate
+	b.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- 1:
+		default:
+		}
+	}
+	select {
+	case <-gate:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	b.sample(ctx)
+	return "probe-reply:" + sessionID, nil
+}
+
+func (b *bypassProbeRuntime) Cancel(_ string) error { return nil }
+
+// arm prepares the channels the next RunTurn will signal on and returns
+// the started signal plus a release func for that turn.
+func (b *bypassProbeRuntime) arm() (<-chan int, func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.started = make(chan int, 1)
+	b.gate = make(chan struct{})
+	started, gate := b.started, b.gate
+	return started, func() { close(gate) }
+}
+
+func (b *bypassProbeRuntime) got() []bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]bool(nil), b.samples...)
+}
+
+func TestHubWorkerBypassSyncMidTurn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	repoDir := filepath.Join(dir, "worker-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.CheckpointAndClose()
+
+	coord := approval.NewCoordinator(st, nil)
+	local := NewLocalNode(workspace.NewManager(filepath.Join(dir, "hub-ws")), map[string]runtime.Runtime{
+		"mock": runtime.NewMockRuntime(nil),
+	})
+	mgr := NewManager(local, coord, "secret-worker-token", nil)
+	defer mgr.Shutdown()
+
+	srv := httptest.NewServer(http.HandlerFunc(mgr.HandleWorkerWS))
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	probe := &bypassProbeRuntime{}
+	w, err := NewWorker(WorkerConfig{
+		HubURL:        wsURL,
+		Token:         "secret-worker-token",
+		NodeID:        "mac-mini",
+		NodeName:      "Mac Mini",
+		WorkspaceRoot: filepath.Join(dir, "worker-ws"),
+		Runtimes:      map[string]runtime.Runtime{"probe": probe},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerCtx, workerCancel := context.WithCancel(ctx)
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- w.Run(workerCtx) }()
+	defer func() {
+		workerCancel()
+		select {
+		case <-workerDone:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	var exec Executor
+	for time.Now().Before(deadline) {
+		exec, err = mgr.Get("mac-mini")
+		if err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("worker failed to register: %v", err)
+	}
+
+	rt, ok := exec.Runtime("probe")
+	if !ok {
+		t.Fatal("probe runtime not advertised on worker")
+	}
+	sid, err := rt.EnsureSession(ctx, store.Agent{ID: "a1"}, store.Thread{ID: "th-bp"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// hubBypass stands in for the scheduler's live !bypass state: the hub
+	// samples it once per RunTurn into run_turn.bypass, exactly like
+	// remoteRuntime.RunTurn does.
+	var hubBypass int32
+	newTurnCtx := func(runID string) context.Context {
+		return runtime.WithTurnMeta(ctx, runtime.TurnMeta{
+			RunID:    runID,
+			ThreadID: "th-bp",
+			IsBypass: func() bool { return atomic.LoadInt32(&hubBypass) != 0 },
+		})
+	}
+	type turnHandle struct {
+		done    <-chan error
+		release func()
+	}
+	startTurn := func(runID string) turnHandle {
+		started, release := probe.arm()
+		done := make(chan error, 1)
+		go func() {
+			_, err := rt.RunTurn(newTurnCtx(runID), sid, "go", nil)
+			done <- err
+		}()
+		<-started
+		return turnHandle{done: done, release: release}
+	}
+	// flushRoundTrip forces the worker's read loop past any queued
+	// bypass_sync frame: the synchronous RPC response can only arrive
+	// after earlier envelopes were processed in order.
+	flush := func() {
+		t.Helper()
+		if _, err := exec.InspectLocalPath(ctx, repoDir); err != nil {
+			t.Fatalf("flush round trip failed: %v", err)
+		}
+	}
+	finish := func(h turnHandle) {
+		t.Helper()
+		h.release()
+		if err := <-h.done; err != nil {
+			t.Fatalf("RunTurn failed: %v", err)
+		}
+	}
+
+	// Turn 1: snapshot bypass=false; a bypass_sync for ANOTHER thread must
+	// not leak into this thread's permission state.
+	t1 := startTurn("run-bp-1")
+	mgr.SyncThreadBypass("th-other", true)
+	flush()
+	finish(t1)
+	if got := probe.got(); len(got) != 2 || got[0] || got[1] {
+		t.Fatalf("expected [false,false] with foreign-thread bypass sync, got %v", got)
+	}
+
+	// Turn 2: !bypass on mid-turn — the sync frame flips the live lookup
+	// even though the run_turn snapshot said false (the screenshot bug).
+	// samples[2] is the turn-start snapshot (false), samples[3] the live
+	// value after bypass_sync (true).
+	t2 := startTurn("run-bp-2")
+	mgr.SyncThreadBypass("th-bp", true)
+	flush()
+	finish(t2)
+	if got := probe.got(); len(got) != 4 || got[2] || !got[3] {
+		t.Fatalf("expected [false,true] for mid-turn bypass sync, got %v", got)
+	}
+
+	// Turn 3: bypass on at turn start seeds true via run_turn; !bypass off
+	// mid-turn must restore approvals on subsequent permission checks.
+	atomic.StoreInt32(&hubBypass, 1)
+	t3 := startTurn("run-bp-3")
+	mgr.SyncThreadBypass("th-bp", false)
+	flush()
+	finish(t3)
+	if got := probe.got(); len(got) != 6 || !got[4] || got[5] {
+		t.Fatalf("expected [true,false] for mid-turn bypass off, got %v", got)
 	}
 }
 

@@ -1078,17 +1078,23 @@ func TestNodeIsolationDefaultAgentCannotBypassRuntimeFilter(t *testing.T) {
 
 func startRemoteWorkerForSchedulerTest(t *testing.T, sched *Scheduler, localRT runtime.Runtime) {
 	t.Helper()
+	startRemoteWorkerForSchedulerTestRuntimes(t, sched, localRT, map[string]runtime.Runtime{
+		"remote-mock": runtime.NewMockRuntime(reportHandler),
+	})
+}
+
+func startRemoteWorkerForSchedulerTestRuntimes(t *testing.T, sched *Scheduler, localRT runtime.Runtime, workerRTs map[string]runtime.Runtime) {
+	t.Helper()
 	local := node.NewLocalNode(workspace.NewManager(t.TempDir()), map[string]runtime.Runtime{"mock": localRT})
 	mgr := node.NewManagerWithAuth(local, nil, "tok", nil, nil)
 	srv := httptest.NewServer(http.HandlerFunc(mgr.HandleWorkerWS))
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
-	workerRT := runtime.NewMockRuntime(reportHandler)
 	w, err := node.NewWorker(node.WorkerConfig{
 		HubURL:        wsURL,
 		Token:         "tok",
 		NodeID:        "worker-x",
 		WorkspaceRoot: filepath.Join(t.TempDir(), "worker-ws"),
-		Runtimes:      map[string]runtime.Runtime{"remote-mock": workerRT},
+		Runtimes:      workerRTs,
 	})
 	if err != nil {
 		srv.Close()
@@ -1172,6 +1178,117 @@ func TestNodeIsolationRemoteThreadRejectsLocalAgent(t *testing.T) {
 	}
 	if !fm.hasSystem("无法参与本 Thread") {
 		t.Fatalf("expected node isolation system message, events=%+v", fm.events)
+	}
+}
+
+// TestBypassMidTurnPropagatesToRemoteWorker reproduces the reported bug:
+// !bypass toggled while a remote turn is in flight must reach the worker's
+// live permission state — the run_turn snapshot alone left high-risk
+// commands prompting for approval after bypass was enabled.
+func TestBypassMidTurnPropagatesToRemoteWorker(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, mockRT := setupSchedulerTest(t, reportHandler)
+
+	type turnCtl struct {
+		started chan struct{}
+		release chan struct{}
+	}
+	ctls := make(chan turnCtl, 4)
+	var mu sync.Mutex
+	var samples []bool
+	probeHandler := func(runCtx context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		meta := runtime.TurnMetaFromContext(runCtx)
+		mu.Lock()
+		samples = append(samples, meta.IsBypass != nil && meta.IsBypass())
+		mu.Unlock()
+		ctl := <-ctls
+		close(ctl.started)
+		select {
+		case <-ctl.release:
+		case <-runCtx.Done():
+			return "", runCtx.Err()
+		}
+		mu.Lock()
+		samples = append(samples, meta.IsBypass != nil && meta.IsBypass())
+		mu.Unlock()
+		return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+	}
+	startRemoteWorkerForSchedulerTestRuntimes(t, sched, mockRT, map[string]runtime.Runtime{
+		"remote-probe": runtime.NewMockRuntime(probeHandler),
+	})
+
+	if err := st.CreateAgent(ctx, store.Agent{ID: "remote-agent", Name: "远端代理", Runtime: "remote-probe", Mode: "accept-edits", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateChannel(ctx, store.Channel{ID: "ch-remote", DiscordChannelID: "dc-remote", Name: "remote", DefaultAgentID: "remote-agent", NodeID: "worker-x", TurnBudget: 12}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, store.Thread{
+		ID:              "th-remote",
+		ChannelID:       "ch-remote",
+		DiscordThreadID: "dth-remote",
+		Title:           "remote bypass",
+		WorkspacePath:   t.TempDir(),
+		WorkspaceType:   "empty",
+		NodeID:          "worker-x",
+		Status:          "open",
+		TurnBudget:      12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	exec, err := sched.getNodeMgr().Get("worker-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A synchronous worker RPC flushes the bypass_sync frame: the response
+	// can only arrive after earlier envelopes were processed in order.
+	flushBypass := func() {
+		t.Helper()
+		if _, err := exec.InspectLocalPath(ctx, t.TempDir()); err != nil {
+			t.Fatalf("bypass flush failed: %v", err)
+		}
+	}
+	gotSamples := func() []bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]bool(nil), samples...)
+	}
+
+	// Turn 1: bypass off at start; !bypass on mid-turn must flip the live
+	// lookup — samples [snapshot=false, live=true].
+	ctl1 := turnCtl{started: make(chan struct{}), release: make(chan struct{})}
+	ctls <- ctl1
+	if err := sched.HandleHumanMessage(ctx, "th-remote", "执行任务", "m-rb1"); err != nil {
+		t.Fatal(err)
+	}
+	<-ctl1.started
+	if err := sched.HandleHumanMessage(ctx, "th-remote", "!bypass on", "m-rb2"); err != nil {
+		t.Fatal(err)
+	}
+	flushBypass()
+	close(ctl1.release)
+	waitIdle(t, sched, "th-remote")
+	if got := gotSamples(); len(got) != 2 || got[0] || !got[1] {
+		t.Fatalf("expected remote mid-turn bypass on [false,true], got %v", got)
+	}
+
+	// Turn 2: bypass on seeds the run_turn snapshot true; !bypass off
+	// mid-turn must restore approval checks — samples [true,false].
+	ctl2 := turnCtl{started: make(chan struct{}), release: make(chan struct{})}
+	ctls <- ctl2
+	if err := sched.HandleHumanMessage(ctx, "th-remote", "再来一轮", "m-rb3"); err != nil {
+		t.Fatal(err)
+	}
+	<-ctl2.started
+	if err := sched.HandleHumanMessage(ctx, "th-remote", "!bypass off", "m-rb4"); err != nil {
+		t.Fatal(err)
+	}
+	flushBypass()
+	close(ctl2.release)
+	waitIdle(t, sched, "th-remote")
+	if got := gotSamples(); len(got) != 4 || !got[2] || got[3] {
+		t.Fatalf("expected remote mid-turn bypass off [true,false], got %v", got)
 	}
 }
 

@@ -493,6 +493,13 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 		}
 		enabled := tc.bypassApproval
 		s.mu.Unlock()
+		// Push the new state to remote workers so in-flight turns observe
+		// it on their next permission check instead of keeping the
+		// run_turn snapshot. Best-effort: offline nodes re-seed from the
+		// next run_turn request.
+		if nm := s.getNodeMgr(); nm != nil {
+			nm.SyncThreadBypass(threadID, enabled)
+		}
 		if m := s.getMessenger(); m != nil {
 			if enabled {
 				_ = m.SendSystemMessage(ctx, th, "⚡ 已开启当前子区 **Bypass 免审批模式**：可写角色的工具与命令将直接放行（`plan` 只读角色仍禁止修改文件）。发送 `!bypass off` 可恢复审批。")
@@ -2274,7 +2281,8 @@ func (s *Scheduler) runRuntimeWithProgress(
 	s.mu.Unlock()
 
 	turnCtx = runtime.WithTurnMeta(turnCtx, runtime.TurnMeta{
-		RunID: runID,
+		RunID:    runID,
+		ThreadID: th.ID,
 		OnMCPPrepare: func(st runtime.MCPPrepareStats) {
 			mt.setMCP(st)
 		},

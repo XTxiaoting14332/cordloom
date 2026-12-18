@@ -87,6 +87,12 @@ type workerConn struct {
 	execMu   sync.Mutex
 	execs    map[string]context.CancelFunc // execID -> cancel (workspace.exec)
 	execDead map[string]struct{}           // cancel seen before exec registered
+	// bypass tracks the hub-side !bypass state per thread for this
+	// connection. runtime.run_turn seeds it (in read-loop order) and
+	// bypass_sync frames update it mid-turn, so TurnMeta.IsBypass reads
+	// the live value instead of a stale per-turn snapshot.
+	bypassMu sync.RWMutex
+	bypass   map[string]bool // threadID -> bypass approval enabled
 }
 
 func newWorkerConn(w *Worker, conn *websocket.Conn, ctx context.Context, cancel context.CancelFunc) *workerConn {
@@ -100,6 +106,7 @@ func newWorkerConn(w *Worker, conn *websocket.Conn, ctx context.Context, cancel 
 		sessTurn: make(map[string]context.CancelFunc),
 		execs:    make(map[string]context.CancelFunc),
 		execDead: make(map[string]struct{}),
+		bypass:   make(map[string]bool),
 	}
 }
 
@@ -410,10 +417,53 @@ func (w *Worker) connectAndServe(ctx context.Context) error {
 					ch <- resp
 				}
 			}
+		case msgTypeBypassSync:
+			var p bypassSyncPayload
+			if err := json.Unmarshal(env.Payload, &p); err == nil {
+				wc.setThreadBypass(p.ThreadID, p.Bypass)
+			}
 		case msgTypeReq:
+			// Seed the thread's bypass state in read-loop order so a
+			// bypass_sync frame delivered after this request always wins
+			// over the run_turn snapshot — the snapshot can predate a
+			// !bypass toggle that the sync frame already reflects.
+			if env.Method == methodRuntimeRunTurn {
+				var probe struct {
+					ThreadID string `json:"thread_id"`
+					Bypass   bool   `json:"bypass"`
+				}
+				if err := json.Unmarshal(env.Payload, &probe); err == nil {
+					wc.setThreadBypass(probe.ThreadID, probe.Bypass)
+				}
+			}
 			go wc.handleReq(env)
 		}
 	}
+}
+
+// setThreadBypass records the hub-side bypass state for a thread. A false
+// value deletes the entry so the map only holds threads with bypass on.
+func (wc *workerConn) setThreadBypass(threadID string, on bool) {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return
+	}
+	wc.bypassMu.Lock()
+	defer wc.bypassMu.Unlock()
+	if wc.bypass == nil {
+		wc.bypass = make(map[string]bool)
+	}
+	if on {
+		wc.bypass[threadID] = true
+	} else {
+		delete(wc.bypass, threadID)
+	}
+}
+
+func (wc *workerConn) threadBypass(threadID string) bool {
+	wc.bypassMu.RLock()
+	defer wc.bypassMu.RUnlock()
+	return wc.bypass[threadID]
 }
 
 func (wc *workerConn) cancelAllApprovals() {
@@ -834,7 +884,15 @@ func (wc *workerConn) handleReq(env Envelope) {
 		turnCtx = runtime.WithTurnMeta(turnCtx, runtime.TurnMeta{
 			RunID:    req.RunID,
 			ThreadID: req.ThreadID,
-			IsBypass: func() bool { return req.Bypass },
+			IsBypass: func() bool {
+				// Live lookup: bypass_sync frames and later run_turn
+				// seeds keep this current for the whole turn. Older hubs
+				// omit thread_id — fall back to the per-turn snapshot.
+				if req.ThreadID != "" {
+					return wc.threadBypass(req.ThreadID)
+				}
+				return req.Bypass
+			},
 		})
 
 		wc.turnMu.Lock()
