@@ -3,9 +3,20 @@
 package update
 
 import (
+	"errors"
 	"os/exec"
 	"syscall"
 )
+
+// pidGone reports whether pid no longer exists. ESRCH means gone; EPERM
+// means it exists but is not ours to signal — still alive.
+func pidGone(pid int) bool {
+	if pid <= 0 {
+		return true
+	}
+	err := syscall.Kill(pid, 0)
+	return errors.Is(err, syscall.ESRCH)
+}
 
 // setChildProcAttr gives the supervised child its own process group so a
 // signal aimed at the supervisor does not blindly kill it mid-write.

@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,9 +34,12 @@ type upgradeDrillFixture struct {
 	spec    update.StandaloneSpec
 	deps    upgradeDeps
 
-	restarted bool
-	exited    bool
-	probeBusy bool
+	restarted      bool
+	exited         bool
+	probeBusy      bool
+	supervisorErr  error
+	supervisorSpec update.StandaloneSpec
+	supervisorCall int
 }
 
 func newUpgradeDrill(t *testing.T) *upgradeDrillFixture {
@@ -73,7 +78,7 @@ func newUpgradeDrill(t *testing.T) *upgradeDrillFixture {
 	}
 	f.deps = upgradeDeps{
 		mgr: mgr, inst: inst, journal: journal, svc: f.svc, spec: f.spec,
-		sched: sched, st: st, currentVersion: "v1.0.0",
+		sched: sched, st: st, currentVersion: "v1.0.0", log: slog.Default(),
 		probe: func(context.Context) (map[string]int, error) {
 			if f.probeBusy {
 				return map[string]int{"late_work": 1}, nil
@@ -85,6 +90,11 @@ func newUpgradeDrill(t *testing.T) *upgradeDrillFixture {
 			return nil
 		},
 		exitFn: func() { f.exited = true },
+		supervisorFn: func(spec update.StandaloneSpec) error {
+			f.supervisorCall++
+			f.supervisorSpec = spec
+			return f.supervisorErr
+		},
 	}
 	_ = supp
 	_ = ctx
@@ -119,6 +129,7 @@ func TestSwitchDrillSuccess(t *testing.T) {
 	f := newUpgradeDrill(t)
 	f.seedV1(t)
 	pend := f.writePayload(t, "v2.0.0", "v2-binary")
+	f.mgr.SetPendingForTest(pend)
 
 	if err := switchVersion(context.Background(), pend, f.deps); err != nil {
 		t.Fatalf("switchVersion: %v", err)
@@ -164,6 +175,7 @@ func TestSwitchDrillDisabledRefusesBeforeDiskWrites(t *testing.T) {
 	f := newUpgradeDrill(t)
 	f.seedV1(t)
 	pend := f.writePayload(t, "v2.0.0", "v2")
+	f.mgr.SetPendingForTest(pend)
 	if err := f.st.SetSetting(context.Background(), "update_enabled", "false"); err != nil {
 		t.Fatal(err)
 	}
@@ -189,6 +201,7 @@ func TestSwitchDrillHandoffProbeBusyRollsBack(t *testing.T) {
 	f := newUpgradeDrill(t)
 	f.seedV1(t)
 	pend := f.writePayload(t, "v2.0.0", "v2")
+	f.mgr.SetPendingForTest(pend)
 	f.probeBusy = true
 
 	err := switchVersion(context.Background(), pend, f.deps)
@@ -215,6 +228,7 @@ func TestSwitchDrillCorruptPayloadRefused(t *testing.T) {
 	f := newUpgradeDrill(t)
 	f.seedV1(t)
 	pend := f.writePayload(t, "v2.0.0", "v2")
+	f.mgr.SetPendingForTest(pend)
 	// Tamper: rewrite the payload after recording its hash.
 	if err := os.WriteFile(pend.Path, []byte("tampered"), 0o644); err != nil {
 		t.Fatal(err)
@@ -241,6 +255,7 @@ func TestSwitchDrillPlainEntryFirstUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	pend := f.writePayload(t, "v2.0.0", "v2-binary")
+	f.mgr.SetPendingForTest(pend)
 
 	if err := switchVersion(context.Background(), pend, f.deps); err != nil {
 		t.Fatalf("switchVersion: %v", err)
@@ -273,6 +288,7 @@ func TestSwitchDrillPlainEntryAbortRestoresRealBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	pend := f.writePayload(t, "v2.0.0", "v2-binary")
+	f.mgr.SetPendingForTest(pend)
 	f.probeBusy = true // force the post-install abort path
 
 	if err := switchVersion(context.Background(), pend, f.deps); err == nil {
@@ -296,5 +312,102 @@ func TestSwitchDrillPlainEntryAbortRestoresRealBinary(t *testing.T) {
 	fi, err := os.Stat(bin)
 	if err != nil || fi.IsDir() {
 		t.Fatalf("rolled-back target unreadable: %v", err)
+	}
+}
+
+// A managed-service restart that fails AND whose unit does not respawn on
+// clean exit must ABORT the switch: entry restored, writes unfrozen, this
+// process keeps running — the service never goes offline.
+func TestSwitchDrillManagedRestartFailsAborts(t *testing.T) {
+	f := newUpgradeDrill(t)
+	f.seedV1(t)
+	pend := f.writePayload(t, "v2.0.0", "v2")
+	f.mgr.SetPendingForTest(pend)
+	// Bogus unit: systemctl restart fails, LoadState is not "always".
+	f.deps.svc = update.Service{Kind: update.ServiceSystemdUser, Unit: "cordloom-drill-nonexistent.service"}
+	f.deps.restartFn = nil // exercise the REAL service path
+
+	if err := switchVersion(context.Background(), pend, f.deps); err == nil {
+		t.Fatal("switch succeeded despite failed service restart")
+	}
+	if f.exited {
+		t.Fatal("process exited without a confirmed takeover")
+	}
+	bin, _ := f.inst.BinPath()
+	if bin != f.inst.VersionBinaryForTest("v1.0.0") {
+		t.Fatalf("entry not restored to v1: %q", bin)
+	}
+	if f.sched.WritesFrozen() {
+		t.Fatal("writesFrozen not released on handoff abort")
+	}
+}
+
+// Standalone handoff: supervisor spawn that cannot be confirmed aborts
+// the switch instead of exiting into the void. The spec must carry our
+// PID so the supervisor waits for our exit before spawning the new
+// version.
+func TestSwitchDrillSupervisorUnconfirmedAborts(t *testing.T) {
+	f := newUpgradeDrill(t)
+	f.seedV1(t)
+	pend := f.writePayload(t, "v2.0.0", "v2")
+	f.mgr.SetPendingForTest(pend)
+	f.deps.restartFn = nil
+	f.deps.svc = update.Service{Kind: update.ServiceNone}
+	f.supervisorErr = errors.New("no heartbeat")
+
+	if err := switchVersion(context.Background(), pend, f.deps); err == nil {
+		t.Fatal("switch succeeded without confirmed supervisor")
+	}
+	if f.exited {
+		t.Fatal("exited without supervisor")
+	}
+	if f.supervisorCall != 1 || f.supervisorSpec.WaitPID != os.Getpid() {
+		t.Fatalf("supervisor spec wrong: calls=%d waitpid=%d", f.supervisorCall, f.supervisorSpec.WaitPID)
+	}
+	bin, _ := f.inst.BinPath()
+	if bin != f.inst.VersionBinaryForTest("v1.0.0") {
+		t.Fatalf("entry not restored: %q", bin)
+	}
+	if f.sched.WritesFrozen() {
+		t.Fatal("writesFrozen not released")
+	}
+}
+
+func TestSwitchDrillSupervisorConfirmedExits(t *testing.T) {
+	f := newUpgradeDrill(t)
+	f.seedV1(t)
+	pend := f.writePayload(t, "v2.0.0", "v2")
+	f.mgr.SetPendingForTest(pend)
+	f.deps.restartFn = nil
+	f.deps.svc = update.Service{Kind: update.ServiceNone}
+
+	if err := switchVersion(context.Background(), pend, f.deps); err != nil {
+		t.Fatalf("switchVersion: %v", err)
+	}
+	if !f.exited || f.supervisorCall != 1 {
+		t.Fatalf("handoff incomplete: exited=%v calls=%d", f.exited, f.supervisorCall)
+	}
+}
+
+// The pending payload identity is re-verified immediately before install:
+// a cancel/re-download during the window aborts before any binary write.
+func TestSwitchDrillPendingChangedAborts(t *testing.T) {
+	f := newUpgradeDrill(t)
+	f.seedV1(t)
+	pend := f.writePayload(t, "v2.0.0", "v2")
+	f.mgr.SetPendingForTest(pend)
+	// Simulate cancel+redownload: pending now points elsewhere.
+	other := f.writePayload(t, "v3.0.0", "v3")
+	f.mgr.SetPendingForTest(other)
+
+	if err := switchVersion(context.Background(), pend, f.deps); err == nil {
+		t.Fatal("switch proceeded with stale pending identity")
+	}
+	if _, err := os.Stat(f.inst.VersionDirForTest("v2.0.0")); !os.IsNotExist(err) {
+		t.Fatal("stale pending still staged v2")
+	}
+	bin, _ := f.inst.BinPath()
+	if bin != f.inst.VersionBinaryForTest("v1.0.0") {
+		t.Fatalf("entry moved: %q", bin)
 	}
 }

@@ -497,6 +497,13 @@ func (i *Installer) RollbackTo(prevBin, prevVer, prevSum string) error {
 	if _, err := os.Stat(prevBin); err != nil {
 		return fmt.Errorf("previous binary missing: %w", err)
 	}
+	if prevSum == "" {
+		// Audit record should carry the real digest; compute it rather
+		// than persist an empty hash.
+		if h, err := hashFile(prevBin); err == nil {
+			prevSum = h
+		}
+	}
 	if err := i.swapLink(prevBin); err != nil {
 		return err
 	}

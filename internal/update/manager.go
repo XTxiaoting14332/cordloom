@@ -209,17 +209,56 @@ func (m *Manager) record(kind, ver, detail string) {
 
 // Enabled resolves auto-update on/off: DB setting > config default.
 func (m *Manager) Enabled() bool {
+	en, err := m.EnabledStrict()
+	if err != nil {
+		return m.opts.DefaultEnabled
+	}
+	return en
+}
+
+// EnabledStrict is Enabled but reports settings-read failures instead of
+// silently falling back — the install path must refuse to proceed when
+// the on/off flag cannot be read.
+func (m *Manager) EnabledStrict() (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if raw, ok := m.opts.Store.GetSetting(ctx, settingEnabled); ok {
+	raw, ok, err := m.opts.Store.GetSettingStrict(ctx, settingEnabled)
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", settingEnabled, err)
+	}
+	if ok {
 		switch strings.ToLower(strings.TrimSpace(raw)) {
 		case "1", "true", "on", "yes":
-			return true
+			return true, nil
 		case "0", "false", "off", "no":
-			return false
+			return false, nil
 		}
 	}
-	return m.opts.DefaultEnabled
+	return m.opts.DefaultEnabled, nil
+}
+
+// SetPendingForTest injects a pending payload into persisted state
+// (tests only — production pending marks come from verified downloads).
+func (m *Manager) SetPendingForTest(p PendingInfo) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state.Pending = &p
+}
+
+// PendingSnapshot returns a copy of the pending payload, or nil.
+func (m *Manager) PendingSnapshot() *PendingInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state.Pending == nil {
+		return nil
+	}
+	p := *m.state.Pending
+	return &p
+}
+
+// Suppressed reports whether version already failed an upgrade.
+func (m *Manager) Suppressed(v string) bool {
+	return m.opts.Suppression != nil && m.opts.Suppression.IsSuppressed(v, m.opts.Now(), 0)
 }
 
 // Interval resolves the check interval: DB setting (clamped 5–1440) >

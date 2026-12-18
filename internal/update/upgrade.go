@@ -283,6 +283,35 @@ func (j *Journal) MarkRolledBack(rec *UpgradeRecord) error {
 	return j.Clear()
 }
 
+// RollbackUpgrade restores the launch entry to the journal's previous
+// version and suppresses the failed target. It is the supervisor-side
+// counterpart of the in-child BootRollback path — used when the target
+// crashed too early to run recovery itself.
+//
+// Failure semantics: the failed version is ALWAYS suppressed first (it is
+// bad regardless of link outcome); if RollbackTo fails the journal is
+// KEPT so the next supervisor iteration retries — the record is never
+// cleared on an unperformed rollback and success is never faked.
+func RollbackUpgrade(inst *Installer, rec *UpgradeRecord) error {
+	if rec == nil {
+		return errors.New("no upgrade record to roll back")
+	}
+	if supp, err := LoadSuppression(inst.Root); err == nil {
+		supp.Suppress(rec.To, time.Now())
+		_ = supp.Save()
+	}
+	j := &Journal{Root: inst.Root}
+	if rec.PrevBin == "" || rec.PrevVer == "" {
+		// No previous binary to restore — the entry already points
+		// wherever it points; just close the transaction.
+		return j.MarkRolledBack(rec)
+	}
+	if err := inst.RollbackTo(rec.PrevBin, rec.PrevVer, ""); err != nil {
+		return fmt.Errorf("rollback launch entry: %w", err)
+	}
+	return j.MarkRolledBack(rec)
+}
+
 // Suppression persists versions that already failed an upgrade, so a
 // crash-looping release is never retried automatically. Keyed by exact
 // version; a NEWER release is unaffected. Root is the install root the

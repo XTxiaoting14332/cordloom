@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -39,6 +40,9 @@ type upgradeDeps struct {
 	// handoff without replacing the process.
 	restartFn func(ctx context.Context) error
 	exitFn    func()
+	// supervisorFn replaces EnsureSupervisor in drills so tests never
+	// spawn a real detached supervisor.
+	supervisorFn func(spec update.StandaloneSpec) error
 }
 
 // runSupervisor implements `cordloom __supervise --root=<dir> -- <args>`:
@@ -60,6 +64,14 @@ func runSupervisor(args []string) int {
 	wd, _ := os.Getwd()
 	inst := &update.Installer{Root: root}
 	spec := update.StandaloneSpec{InstallRoot: root, Args: daemonArgs, Env: os.Environ(), Dir: wd}
+	// The replaced process's PID rides in the environment: the supervisor
+	// waits for it to fully exit before the first spawn so the new version
+	// never races the old one's port/DB holds.
+	if p := os.Getenv(update.WaitPIDEnv); p != "" {
+		if pid, err := strconv.Atoi(p); err == nil && pid > 0 {
+			spec.WaitPID = pid
+		}
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -119,8 +131,18 @@ func sha256FileHex(path string) (string, error) {
 //   - journal 'installed' is written only after the launch entry swapped;
 //   - business writes stay frozen until the new version commits health.
 func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) error {
-	if d.mgr != nil && !d.mgr.Enabled() {
-		return errors.New("auto-update was disabled before install")
+	if d.mgr != nil {
+		en, err := d.mgr.EnabledStrict()
+		if err != nil {
+			return fmt.Errorf("cannot verify auto-update setting: %w", err)
+		}
+		if !en {
+			return errors.New("auto-update was disabled before install")
+		}
+		// A version that already failed an upgrade is never retried.
+		if d.mgr.Suppressed(p.Version) {
+			return fmt.Errorf("version %s is suppressed after a previous failed upgrade", p.Version)
+		}
 	}
 	d.sched.FreezeWrites()
 	// On success the process exits with writes still frozen — admissions
@@ -175,6 +197,27 @@ func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) err
 		return err
 	}
 
+	// Final pre-install re-verification: the enabled flag, the pending
+	// payload's identity (version + hash + path — a cancel/re-download
+	// since the idle window must abort) and suppression are re-read NOW,
+	// immediately before any binary mutation.
+	if d.mgr != nil {
+		en, err := d.mgr.EnabledStrict()
+		if err != nil {
+			return abort(fmt.Errorf("cannot re-verify auto-update setting: %w", err))
+		}
+		if !en {
+			return abort(errors.New("auto-update disabled during switch"))
+		}
+		cur := d.mgr.PendingSnapshot()
+		if cur == nil || cur.Version != p.Version || cur.SHA256 != p.SHA256 || cur.Path != p.Path {
+			return abort(errors.New("pending update changed or was cancelled before install"))
+		}
+		if d.mgr.Suppressed(p.Version) {
+			return abort(fmt.Errorf("version %s suppressed before install", p.Version))
+		}
+	}
+
 	if _, err := d.inst.Install(ctx, p, d.currentVersion); err != nil {
 		return abort(fmt.Errorf("install %s: %w", p.Version, err))
 	}
@@ -195,39 +238,58 @@ func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) err
 		}
 	}
 
-	if d.restartFn != nil {
-		if err := d.restartFn(ctx); err != nil {
-			return abort(fmt.Errorf("restart handoff: %w", err))
-		}
-		succeeded = true
+	exitSelf := func() {
 		if d.exitFn != nil {
 			d.exitFn()
 		} else {
 			requestSelfStop()
 		}
+	}
+
+	if d.restartFn != nil {
+		// Test seam: the drill decides whether handoff "succeeded".
+		if err := d.restartFn(ctx); err != nil {
+			return abort(fmt.Errorf("restart handoff: %w", err))
+		}
+		succeeded = true
+		exitSelf()
 		return nil
 	}
 
-	// Managed services restart through their unit — that preserves the
-	// launch command, args, env, cwd and user by construction. Unmanaged
-	// installs get a detached respawn supervisor (or reuse the existing
-	// one) before this process exits.
-	if d.svc.Unit != "" {
-		switch d.svc.Kind {
-		case update.ServiceSystemdSystem, update.ServiceSystemdUser, update.ServiceLaunchd, update.ServiceWindowsTask:
-			if err := d.svc.Restart(ctx); err != nil {
-				d.log.Warn("service restart failed; falling back to self-exit", "err", err)
+	managed := d.svc.Kind == update.ServiceSystemdSystem || d.svc.Kind == update.ServiceSystemdUser ||
+		d.svc.Kind == update.ServiceLaunchd || d.svc.Kind == update.ServiceWindowsTask
+	if managed {
+		// Explicit restart first — systemctl --user / launchctl kickstart
+		// work without elevated rights for the owner. When that fails, a
+		// unit whose policy respawns on clean exit(0) still provides a
+		// safe handoff; anything else means NOBODY confirmed taking over,
+		// so the switch is undone and THIS process keeps running — the
+		// service never goes offline for a failed upgrade.
+		if err := d.svc.Restart(ctx); err != nil {
+			d.log.Warn("service restart failed", "err", err)
+			if !d.svc.WillRespawnOnExit(ctx) {
+				return abort(fmt.Errorf("service restart failed and unit %s does not respawn on exit: %w", d.svc.Unit, err))
+			}
+			d.log.Info("unit respawns on clean exit; handing off", "unit", d.svc.Unit)
+		}
+	} else {
+		// Standalone: a VERIFIED respawn supervisor must exist before we
+		// exit — EnsureSupervisor waits for its heartbeat, and the
+		// supervisor itself waits for THIS pid to exit (WaitPID) before
+		// spawning the new version, so port/DB are never double-held.
+		spec := d.spec
+		spec.WaitPID = os.Getpid()
+		ensure := d.supervisorFn
+		if ensure == nil {
+			ensure = func(s update.StandaloneSpec) error {
+				return update.EnsureSupervisor(d.inst, s, d.svc)
 			}
 		}
+		if err := ensure(spec); err != nil {
+			return abort(fmt.Errorf("respawn supervisor not confirmed: %w", err))
+		}
 	}
-	if err := update.EnsureSupervisor(d.inst, d.spec, d.svc); err != nil {
-		d.log.Warn("ensure respawn supervisor failed", "err", err)
-	}
-	if d.exitFn != nil {
-		d.exitFn()
-	} else {
-		requestSelfStop()
-	}
+	exitSelf()
 	succeeded = true
 	return nil
 }

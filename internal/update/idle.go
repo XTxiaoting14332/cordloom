@@ -154,6 +154,22 @@ func (m *Manager) idleTick(ctx context.Context) {
 		m.mu.Unlock()
 		return
 	}
+	// A persisted pending for a version that already failed an upgrade is
+	// never retried — covers payloads restored from state after a rollback.
+	if m.Suppressed(pend.Version) {
+		m.mu.Lock()
+		if m.state.Pending != nil && m.state.Pending.Version == pend.Version {
+			m.state.Pending = nil
+			m.idleSince = time.Time{}
+			m.idleFor = 0
+			m.readyNotified = false
+			m.probeGap = false
+			m.saveState()
+		}
+		m.mu.Unlock()
+		m.record("suppressed", pend.Version, "pending cleared: version previously failed upgrade")
+		return
+	}
 	if !m.Enabled() {
 		m.resetIdle()
 		return

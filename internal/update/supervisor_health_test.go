@@ -1,0 +1,257 @@
+package update
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// writeScript installs an executable shell script as a versioned binary.
+func writeScript(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readLines(t *testing.T, path string) []string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if l != "" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// A target that crashes before readiness, repeatedly and independently of
+// the journal, must be rolled back by the SUPERVISOR — the child is too
+// broken to run recovery itself. Covers config-panic/exec-failure class.
+func TestSupervisorRollsBackPreReadyCrashLoop(t *testing.T) {
+	root := t.TempDir()
+	inst := &Installer{Root: root}
+	marker := filepath.Join(t.TempDir(), "runs")
+	v1 := filepath.Join(root, "versions", "v1.0.0", "cordloom")
+	v2 := filepath.Join(root, "versions", "v2.0.0", "cordloom")
+	writeScript(t, v1, "echo v1 >> "+marker+"\nexit 1\n")
+	writeScript(t, v2, "echo v2 >> "+marker+"\nexit 1\n")
+	if err := inst.swapLink(v2); err != nil {
+		t.Fatal(err)
+	}
+	j := &Journal{Root: root}
+	rec, err := j.Begin("v2.0.0", "v1.0.0", "v2.0.0", "", "", v1, "v1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Transition(rec, UpgradeInstalled); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSupervisor(ctx, inst, StandaloneSpec{
+			InstallRoot:    root,
+			Args:           []string{},
+			Env:            []string{},
+			Dir:            root,
+			StartupTimeout: 2 * time.Second,
+		}, func(string, ...any) {})
+	}()
+
+	// Wait for the rollback: suppression recorded + journal cleared.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		supp, err := LoadSuppression(root)
+		if err == nil && supp.IsSuppressed("v2.0.0", time.Now(), 0) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("supervisor never rolled back the crash-looping target")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if rec2, _ := j.Load(); rec2 != nil {
+		t.Fatalf("journal still active after supervisor rollback: %+v", rec2)
+	}
+	// The launch entry now resolves to the previous version.
+	bin, err := inst.BinPath()
+	if err != nil || bin != v1 {
+		t.Fatalf("entry not rolled back: %q err=%v", bin, err)
+	}
+	// And the previous version actually ran afterwards.
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		lines := readLines(t, marker)
+		if len(lines) > 0 && lines[len(lines)-1] == "v1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("previous version never respawned; runs=%v", lines)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("supervisor did not stop")
+	}
+}
+
+// A target that stays alive but never proves readiness (hang before the
+// listener binds — e.g. wedged config load) is killed at StartupTimeout
+// and counted toward rollback.
+func TestSupervisorKillsStartupHang(t *testing.T) {
+	root := t.TempDir()
+	inst := &Installer{Root: root}
+	marker := filepath.Join(t.TempDir(), "runs")
+	v1 := filepath.Join(root, "versions", "v1.0.0", "cordloom")
+	v2 := filepath.Join(root, "versions", "v2.0.0", "cordloom")
+	writeScript(t, v1, "echo v1 >> "+marker+"\nexit 1\n")
+	writeScript(t, v2, "exec sleep 30\n") // alive forever, never ready
+	if err := inst.swapLink(v2); err != nil {
+		t.Fatal(err)
+	}
+	j := &Journal{Root: root}
+	rec, err := j.Begin("v2.0.0", "v1.0.0", "v2.0.0", "", "", v1, "v1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Transition(rec, UpgradeInstalled); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSupervisor(ctx, inst, StandaloneSpec{
+			InstallRoot:    root,
+			Args:           []string{},
+			Env:            []string{},
+			Dir:            root,
+			StartupTimeout: 1500 * time.Millisecond,
+		}, func(string, ...any) {})
+	}()
+
+	deadline := time.Now().Add(35 * time.Second)
+	for {
+		supp, err := LoadSuppression(root)
+		if err == nil && supp.IsSuppressed("v2.0.0", time.Now(), 0) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("hung target was never rolled back")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	cancel()
+	<-done
+}
+
+// A healthy target proves readiness via the ready file; when the child
+// then fails to commit before deadline+grace, the SUPERVISOR commits on
+// its behalf — the upgrade resolves without trusting the child process.
+func TestSupervisorCommitsOnBehalfAfterDeadline(t *testing.T) {
+	old := commitGrace
+	commitGrace = time.Second
+	defer func() { commitGrace = old }()
+
+	root := t.TempDir()
+	inst := &Installer{Root: root}
+	v1 := filepath.Join(root, "versions", "v1.0.0", "cordloom")
+	v2 := filepath.Join(root, "versions", "v2.0.0", "cordloom")
+	readyPath := filepath.Join(root, "ready.json")
+	// Child publishes a matching readiness record (version + own pid),
+	// then idles — it has no commit logic, like a wedged timer would.
+	writeScript(t, v2, "printf '{\"version\":\"v2.0.0\",\"pid\":%s}' \"$$\" > \"$CORDLOOM_READY_FILE\"\nexec sleep 30\n")
+	writeScript(t, v1, "exit 1\n")
+	if err := inst.swapLink(v2); err != nil {
+		t.Fatal(err)
+	}
+	j := &Journal{Root: root}
+	deadline := time.Now().Add(2 * time.Second).Unix()
+	rec := &UpgradeRecord{
+		ID: "v2.0.0", From: "v1.0.0", To: "v2.0.0",
+		State: UpgradeHealthPending, Boots: 1,
+		PrevBin: v1, PrevVer: "v1.0.0",
+		Created: time.Now().Unix(), DeadlineAt: deadline,
+	}
+	if err := j.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	_ = readyPath
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSupervisor(ctx, inst, StandaloneSpec{
+			InstallRoot:    root,
+			Args:           []string{},
+			Env:            []string{},
+			Dir:            root,
+			StartupTimeout: 5 * time.Second,
+		}, func(string, ...any) {})
+	}()
+
+	// Journal must be cleared by deadline+grace while the child still runs.
+	waitUntil := time.Now().Add(15 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(root, "upgrade.json")); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(waitUntil) {
+			t.Fatal("supervisor never committed the healthy upgrade")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	// The child is still alive — commit did not kill it.
+	select {
+	case err := <-done:
+		t.Fatalf("supervisor exited early: %v", err)
+	default:
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("supervisor did not stop")
+	}
+}
+
+func TestHeartbeatFresh(t *testing.T) {
+	root := t.TempDir()
+	if heartbeatFresh(root, time.Second) {
+		t.Fatal("fresh heartbeat reported on empty root")
+	}
+	writeHeartbeat(root)
+	if !heartbeatFresh(root, 5*time.Second) {
+		t.Fatal("heartbeat not fresh after write")
+	}
+	if heartbeatFresh(root, time.Nanosecond) {
+		t.Fatal("stale heartbeat reported as fresh")
+	}
+}
+
+func TestPidGone(t *testing.T) {
+	if pidGone(os.Getpid()) {
+		t.Fatal("live pid reported gone")
+	}
+	if !pidGone(-1) || !pidGone(0) {
+		t.Fatal("invalid pid not reported gone")
+	}
+}

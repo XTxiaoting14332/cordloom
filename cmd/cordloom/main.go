@@ -385,19 +385,40 @@ func runWithArgs(args []string) int {
 	if upgradeHold != nil {
 		sched.SetUpdateDraining(true)
 		go func(rec *update.UpgradeRecord) {
-			remaining := time.Until(time.Unix(rec.DeadlineAt, 0))
-			if remaining <= 0 {
-				remaining = update.HealthWindow
+			j := &update.Journal{Root: installRoot}
+			delay := time.Until(time.Unix(rec.DeadlineAt, 0))
+			if delay < 0 {
+				delay = 0
 			}
-			timer := time.NewTimer(remaining)
+			timer := time.NewTimer(delay)
 			defer timer.Stop()
 			<-timer.C
-			j := &update.Journal{Root: installRoot}
-			if err := j.Commit(rec); err != nil {
-				logger.Error("upgrade commit failed", "component", "update", "err", err)
-			} else {
-				logger.Info("upgrade committed", "component", "update", "to", rec.To)
+			// Commit retry loop: a failed commit must NEVER release
+			// business writes — the upgrade stays unconfirmed and the
+			// daemon keeps draining until the journal resolves (this
+			// process, a later retry, or the supervisor committing on
+			// our behalf past its grace window).
+			for {
+				fresh, err := j.Load()
+				switch {
+				case err != nil:
+					logger.Error("upgrade journal reload failed; writes stay frozen", "component", "update", "err", err)
+				case fresh == nil:
+					// Resolved externally — committed by the supervisor
+					// or cleared by a rollback.
+					goto resolved
+				default:
+					if err := j.Commit(fresh); err != nil {
+						logger.Error("upgrade commit failed; writes stay frozen, retrying", "component", "update", "err", err)
+						time.Sleep(15 * time.Second)
+						continue
+					}
+					logger.Info("upgrade committed", "component", "update", "to", fresh.To)
+					goto resolved
+				}
+				time.Sleep(15 * time.Second)
 			}
+		resolved:
 			sched.SetUpdateDraining(false)
 			sched.ResumeUnconsumedHumanWork(context.Background())
 			sched.ResumePendingChains()
@@ -548,6 +569,15 @@ func runWithArgs(args []string) int {
 			"component", "daemon",
 			"webui_addr", cfg.Server.WebUIAddr,
 		)
+		// Upgrade readiness proof for the independent supervisor: written
+		// only after store open+migrations, scheduler/Discord startup AND
+		// the HTTP listener is bound — the supervisor verifies the version
+		// inside matches the journal's target before trusting the boot.
+		if rf := os.Getenv(update.ReadyFileEnv); rf != "" {
+			if err := update.WriteReadyFile(rf, version.Version); err != nil {
+				logger.Warn("publish upgrade readiness failed", "component", "update", "err", err)
+			}
+		}
 		// Kick off the startup role reconciliation only after the listener is
 		// bound: a port conflict must not trigger Discord role mutations. The
 		// pass is asynchronous, gated by role_sync_enabled inside, and tracked

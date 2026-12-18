@@ -750,6 +750,21 @@ func (s *Store) GetSetting(ctx context.Context, key string) (string, bool) {
 	return val, true
 }
 
+// GetSettingStrict is GetSetting but distinguishes a read failure from a
+// missing key — callers gating destructive actions must refuse on error
+// rather than fall back to a default.
+func (s *Store) GetSettingStrict(ctx context.Context, key string) (string, bool, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = ?", key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
+}
+
 func (s *Store) GetSettingInt(ctx context.Context, key string, fallback int) int {
 	var val string
 	if err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = ?", key).Scan(&val); err != nil {

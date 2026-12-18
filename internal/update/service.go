@@ -208,6 +208,26 @@ func (s Service) Restart(ctx context.Context) error {
 	}
 }
 
+// WillRespawnOnExit reports whether the service manager will restart the
+// unit after a CLEAN exit(0). Only systemd Restart=always qualifies —
+// on-failure/on-abnormal/on-success do not fire on exit code 0, and a
+// missing/unknown policy must be treated as "will not respawn" so the
+// caller falls back to an explicit restart or aborts the switch.
+func (s Service) WillRespawnOnExit(ctx context.Context) bool {
+	if s.Kind != ServiceSystemdSystem && s.Kind != ServiceSystemdUser {
+		return false
+	}
+	args := []string{"show", s.Unit, "--property=Restart", "--value"}
+	if s.Kind == ServiceSystemdUser {
+		args = append([]string{"--user"}, args...)
+	}
+	out, err := commandOutput(ctx, 3*time.Second, "systemctl", args...)
+	if err != nil {
+		return false
+	}
+	return out == "always"
+}
+
 func runCmd(ctx context.Context, timeout time.Duration, name string, args ...string) error {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -217,62 +237,4 @@ func runCmd(ctx context.Context, timeout time.Duration, name string, args ...str
 		return fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return nil
-}
-
-// StandaloneSpec carries everything the respawn supervisor needs to
-// relaunch the daemon identically after an upgrade (or a crash).
-type StandaloneSpec struct {
-	InstallRoot string
-	Args        []string // daemon args (without argv[0] and without -- separator)
-	Env         []string
-	Dir         string
-}
-
-// SupervisorEnv marks a child process as supervised so the Switch path
-// knows it only needs to exit — the parent respawns it.
-const SupervisorEnv = "CORDLOOM_SUPERVISED"
-
-// IsSupervised reports whether this process was launched by the respawn
-// supervisor.
-func IsSupervised() bool {
-	return os.Getenv(SupervisorEnv) == "1"
-}
-
-// RestartDelay is the base backoff between supervisor respawns; it doubles
-// on consecutive fast failures up to maxRestartDelay.
-const (
-	restartDelayBase = 2 * time.Second
-	restartDelayMax  = 30 * time.Second
-)
-
-// RestartBackoff computes the nth respawn delay (n starts at 1).
-func RestartBackoff(n int) time.Duration {
-	d := restartDelayBase
-	for i := 1; i < n && d < restartDelayMax; i++ {
-		d *= 2
-	}
-	if d > restartDelayMax {
-		d = restartDelayMax
-	}
-	return d
-}
-
-// ParseSupervisedArgs splits `cordloom __supervise --root=<dir> -- <args>`.
-// Everything after a literal "--" is the daemon argument vector; ok reports
-// whether the separator was found.
-func ParseSupervisedArgs(args []string) (root string, daemonArgs []string, ok bool) {
-	for i, a := range args {
-		if a == "--" {
-			return root, args[i+1:], true
-		}
-		if strings.HasPrefix(a, "--root=") {
-			root = strings.TrimPrefix(a, "--root=")
-		}
-	}
-	return "", nil, false
-}
-
-// SupervisedMarker returns the env addition marking a supervised child.
-func SupervisedMarker() string {
-	return SupervisorEnv + "=1"
 }
