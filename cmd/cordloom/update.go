@@ -383,3 +383,59 @@ func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) err
 	succeeded = true
 	return nil
 }
+
+// openStoreWithUpgradeRestore opens the SQLite store and, when booting inside
+// an upgrade health window OR on the first boot after a rollback, restores
+// the hash- and integrity-verified pre-upgrade backup if opening or
+// QuickCheck fails.
+func openStoreWithUpgradeRestore(ctx context.Context, dbPath, installRoot string, upgradeHold *update.UpgradeRecord, logger *slog.Logger) (*store.Store, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	var backupPath, backupSHA string
+	if upgradeHold != nil && upgradeHold.BackupPath != "" {
+		backupPath = upgradeHold.BackupPath
+		backupSHA = upgradeHold.BackupSHA
+	} else if mk, err := update.LoadRolledBackMarker(installRoot); err == nil && mk != nil && mk.BackupPath != "" {
+		backupPath = mk.BackupPath
+		backupSHA = mk.BackupSHA
+	}
+
+	st, err := store.Open(dbPath)
+	if err != nil && backupPath != "" {
+		logger.Warn("store open failed during upgrade/rollback; attempting verified backup restore",
+			"component", "update", "err", err, "backup", backupPath)
+		if rerr := store.RestoreBackup(dbPath, backupPath, backupSHA); rerr != nil {
+			logger.Error("upgrade backup restore failed", "component", "update", "err", rerr)
+		} else {
+			logger.Warn("pre-upgrade database backup restored; failed database preserved alongside",
+				"component", "update", "db", dbPath)
+			st, err = store.Open(dbPath)
+		}
+	}
+	if err != nil {
+		logger.Error("open store failed", "component", "store", "err", err)
+		return nil, err
+	}
+
+	if upgradeHold != nil || backupPath != "" {
+		if qerr := st.QuickCheck(ctx); qerr != nil {
+			logger.Error("store integrity check failed during upgrade/rollback; restoring backup",
+				"component", "update", "err", qerr)
+			_ = st.CheckpointAndClose()
+			if backupPath == "" {
+				return nil, qerr
+			}
+			if rerr := store.RestoreBackup(dbPath, backupPath, backupSHA); rerr != nil {
+				logger.Error("upgrade backup restore failed", "component", "update", "err", rerr)
+				return nil, rerr
+			}
+			st, err = store.Open(dbPath)
+			if err != nil {
+				logger.Error("open store failed after backup restore", "component", "store", "err", err)
+				return nil, err
+			}
+		}
+	}
+	return st, nil
+}

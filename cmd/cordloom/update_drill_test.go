@@ -598,3 +598,76 @@ func TestSwitchDrillSupervisedSkipsSystemdRestart(t *testing.T) {
 		t.Fatalf("entry not swapped to v2: %q", bin)
 	}
 }
+
+func TestPostRollbackBootRestoresCorruptDBFromBackup(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "db", "cordloom.db")
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting(ctx, "canary_key", "pre-upgrade-ok"); err != nil {
+		t.Fatal(err)
+	}
+
+	j := &update.Journal{Root: root}
+	backupPath := j.BackupDatabasePath("v2.0.0")
+	if err := os.MkdirAll(filepath.Dir(backupPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.BackupTo(ctx, backupPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+	backupSHA, err := sha256FileHex(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prevBin := filepath.Join(root, "versions", "v1.0.0", "cordloom")
+	if err := os.MkdirAll(filepath.Dir(prevBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prevBin, []byte("v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := j.Begin("v2.0.0", "v1.0.0", "v2.0.0", backupPath, backupSHA, prevBin, "v1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := &update.Installer{Root: root}
+	if err := update.RollbackUpgrade(inst, rec); err != nil {
+		t.Fatal(err)
+	}
+	// upgrade.json is cleared on rollback, so upgradeHold is nil on the next boot.
+	if l, _ := j.Load(); l != nil {
+		t.Fatalf("expected journal cleared on rollback, got %+v", l)
+	}
+
+	// Simulate the failed v2 binary leaving a corrupted database on disk.
+	if err := os.WriteFile(dbPath, []byte("not-a-sqlite-database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	restored, err := openStoreWithUpgradeRestore(ctx, dbPath, root, nil, slog.Default())
+	if err != nil {
+		t.Fatalf("post-rollback openStoreWithUpgradeRestore failed: %v", err)
+	}
+	defer restored.CheckpointAndClose()
+
+	all, err := restored.GetAllSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all["canary_key"] != "pre-upgrade-ok" {
+		t.Fatalf("restored DB missing pre-upgrade setting: %+v", all)
+	}
+	failedMatches, _ := filepath.Glob(dbPath + ".failed-*")
+	if len(failedMatches) == 0 {
+		t.Fatal("expected failed DB scene preserved under .failed-*")
+	}
+}

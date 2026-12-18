@@ -20,7 +20,6 @@ import (
 	"cordloom/internal/node"
 	"cordloom/internal/runtime"
 	"cordloom/internal/scheduler"
-	"cordloom/internal/store"
 	"cordloom/internal/update"
 	"cordloom/internal/version"
 	"cordloom/internal/webui"
@@ -185,44 +184,9 @@ func runWithArgs(args []string) int {
 		return 1
 	}
 
-	st, err := store.Open(cfg.Server.DBPath)
-	// Conditional restore (planner ruling): inside an upgrade health
-	// window a database that cannot be opened is replaced by the
-	// hash+integrity-verified pre-upgrade backup; the failed database and
-	// its WAL/SHM sidecars are preserved under .failed-<ts> names. A
-	// compatible database is always kept — migrations are additive.
-	if err != nil && upgradeHold != nil && upgradeHold.BackupPath != "" {
-		logger.Warn("store open failed during upgrade; attempting verified backup restore",
-			"component", "update", "err", err, "backup", upgradeHold.BackupPath)
-		if rerr := store.RestoreBackup(cfg.Server.DBPath, upgradeHold.BackupPath, upgradeHold.BackupSHA); rerr != nil {
-			logger.Error("upgrade backup restore failed", "component", "update", "err", rerr)
-		} else {
-			logger.Warn("pre-upgrade database backup restored; failed database preserved alongside",
-				"component", "update", "db", cfg.Server.DBPath)
-			st, err = store.Open(cfg.Server.DBPath)
-		}
-	}
+	st, err := openStoreWithUpgradeRestore(ctx, cfg.Server.DBPath, installRoot, upgradeHold, logger)
 	if err != nil {
-		logger.Error("open store failed", "component", "store", "err", err)
 		return 1
-	}
-	// Post-open integrity check inside the health window: a database that
-	// opens but fails quick_check gets the same restore treatment.
-	if upgradeHold != nil {
-		if qerr := st.QuickCheck(ctx); qerr != nil {
-			logger.Error("store integrity check failed during upgrade; restoring backup",
-				"component", "update", "err", qerr)
-			_ = st.CheckpointAndClose()
-			if rerr := store.RestoreBackup(cfg.Server.DBPath, upgradeHold.BackupPath, upgradeHold.BackupSHA); rerr != nil {
-				logger.Error("upgrade backup restore failed", "component", "update", "err", rerr)
-				return 1
-			}
-			st, err = store.Open(cfg.Server.DBPath)
-			if err != nil {
-				logger.Error("open store failed after backup restore", "component", "store", "err", err)
-				return 1
-			}
-		}
 	}
 	defer func() {
 		if err := st.CheckpointAndClose(); err != nil {

@@ -1,7 +1,6 @@
 package update
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -199,7 +198,7 @@ func TestRollbackUpgradeSuccessClosesJournal(t *testing.T) {
 	if err := os.WriteFile(prevBin, []byte("v1"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := j.Begin("up-rb2", "v1.0.0", "v2.0.0", "", "", prevBin, "v1.0.0")
+	rec, err := j.Begin("up-rb2", "v1.0.0", "v2.0.0", "/tmp/backup-rb2.db", "deadbeef", prevBin, "v1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,16 +212,16 @@ func TestRollbackUpgradeSuccessClosesJournal(t *testing.T) {
 	if err != nil || bin != prevBin {
 		t.Fatalf("entry not restored: %q err=%v", bin, err)
 	}
-	b, err := os.ReadFile(RolledBackMarkerPath(root))
-	if err != nil {
-		t.Fatal("rollback audit marker missing")
+	mk, err := LoadRolledBackMarker(root)
+	if err != nil || mk == nil {
+		t.Fatalf("rollback audit marker missing: mk=%+v err=%v", mk, err)
 	}
-	var mk rolledBackMarker
-	if err := json.Unmarshal(b, &mk); err != nil {
-		t.Fatal(err)
-	}
-	if mk.To != "v2.0.0" || mk.PrevVer != "v1.0.0" {
+	if mk.To != "v2.0.0" || mk.PrevVer != "v1.0.0" || mk.BackupPath != "/tmp/backup-rb2.db" || mk.BackupSHA != "deadbeef" {
 		t.Fatalf("marker contents wrong: %+v", mk)
+	}
+	// LoadRolledBackMarker must not delete rolled-back.json; Manager.drainRolledBackMarker owns removal.
+	if _, err := os.Stat(RolledBackMarkerPath(root)); err != nil {
+		t.Fatalf("LoadRolledBackMarker removed marker unexpectedly: %v", err)
 	}
 }
 

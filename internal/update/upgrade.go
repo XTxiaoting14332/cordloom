@@ -282,10 +282,12 @@ func (j *Journal) MarkRolledBack(rec *UpgradeRecord) error {
 	if rec != nil {
 		rec.State = UpgradeRolledBack
 		_ = j.Save(rec)
-		if b, err := json.Marshal(rolledBackMarker{
-			To:      rec.To,
-			PrevVer: rec.PrevVer,
-			At:      time.Now().Unix(),
+		if b, err := json.Marshal(RolledBackMarker{
+			To:         rec.To,
+			PrevVer:    rec.PrevVer,
+			BackupPath: rec.BackupPath,
+			BackupSHA:  rec.BackupSHA,
+			At:         time.Now().Unix(),
 		}); err == nil {
 			_ = os.WriteFile(RolledBackMarkerPath(j.Root), b, 0o600)
 		}
@@ -293,16 +295,37 @@ func (j *Journal) MarkRolledBack(rec *UpgradeRecord) error {
 	return j.Clear()
 }
 
-// rolledBackMarker is the one-shot audit hint left by MarkRolledBack.
-type rolledBackMarker struct {
-	To      string `json:"to"`
-	PrevVer string `json:"prev_ver"`
-	At      int64  `json:"at"`
+// RolledBackMarker is the one-shot audit and backup-restore hint left by
+// MarkRolledBack.
+type RolledBackMarker struct {
+	To         string `json:"to"`
+	PrevVer    string `json:"prev_ver"`
+	BackupPath string `json:"backup_path,omitempty"`
+	BackupSHA  string `json:"backup_sha256,omitempty"`
+	At         int64  `json:"at"`
 }
 
 // RolledBackMarkerPath returns the marker location under an install root.
 func RolledBackMarkerPath(root string) string {
 	return filepath.Join(root, "rolled-back.json")
+}
+
+// LoadRolledBackMarker reads the rollback marker without deleting it so
+// store startup can still access BackupPath/BackupSHA before Manager boots.
+// Returns (nil, nil) when no marker exists.
+func LoadRolledBackMarker(root string) (*RolledBackMarker, error) {
+	b, err := os.ReadFile(RolledBackMarkerPath(root))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var mk RolledBackMarker
+	if err := json.Unmarshal(b, &mk); err != nil {
+		return nil, err
+	}
+	return &mk, nil
 }
 
 // RollbackUpgrade restores the launch entry to the journal's previous

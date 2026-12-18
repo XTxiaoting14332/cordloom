@@ -194,7 +194,7 @@ func (m *Manager) drainRolledBackMarker() {
 		return
 	}
 	_ = os.Remove(p)
-	var mk rolledBackMarker
+	var mk RolledBackMarker
 	if err := json.Unmarshal(b, &mk); err != nil {
 		return
 	}
