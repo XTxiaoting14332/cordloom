@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -535,7 +536,22 @@ func (f *workerFleet) installWhenAuthorized(a *installAuth, pend update.PendingI
 		AttemptID: a.attemptID, Phase: node.UpdatePhaseSwitching, Version: a.display,
 		Detail: "verified payload authorized; installing",
 	})
-	err = switchVersion(fctx, pend, f.deps)
+	// The authorization must stay provable right up to the launch-entry
+	// swap: switchVersion runs this inside EVERY pre-swap reverify, so a
+	// release/deadline/conn-loss landing during backup, staging or
+	// journal work still aborts before any binary mutation. Once the
+	// entry swaps the install is committed and completes normally.
+	d := f.deps
+	d.authRecheck = func() error {
+		if !f.authCurrent(a) {
+			return errors.New("install authorization no longer valid")
+		}
+		if f.healthHold.Load() {
+			return errors.New("post-upgrade health window still active")
+		}
+		return nil
+	}
+	err = switchVersion(fctx, pend, d)
 	if err != nil {
 		f.broadcast(node.UpdateEventPayload{
 			AttemptID: a.attemptID, Phase: node.UpdatePhaseFailed, Version: a.display,

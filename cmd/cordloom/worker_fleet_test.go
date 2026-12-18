@@ -796,3 +796,64 @@ func TestWorkerFleetHealthHoldVisibility(t *testing.T) {
 		t.Fatal("hold still engaged after full release")
 	}
 }
+
+// A release landing AFTER authorization but BEFORE the launch-entry
+// swap — inside the backup/journal/staging window — must still abort:
+// every pre-swap reverify re-proves the authorization, so a cancelled
+// attempt cannot complete an install. The swap itself is the point of
+// no return; this test parks the switch inside that window.
+func TestWorkerFleetReleaseDuringStagingAbortsInstall(t *testing.T) {
+	d := newWorkerFleetDrill(t, "v2.0.0", "v2-payload")
+	d.stagePending(t, "v2.0.0")
+
+	// Park switchVersion after journal.Begin — the backup/journal work
+	// is done, the launch-entry swap has NOT happened yet.
+	hookEntered := make(chan struct{})
+	releaseHook := make(chan struct{})
+	var once sync.Once
+	d.fleet.deps.preInstallHook = func() {
+		once.Do(func() { close(hookEntered) })
+		<-releaseHook
+	}
+
+	var mu sync.Mutex
+	var phases []string
+	d.fleet.OnCoord(d.ctx, node.UpdateCoordPayload{
+		AttemptID: "att-stg", Action: node.UpdateCoordCheck, Version: "v2.0.0",
+		DeadlineUnix: time.Now().Add(10 * time.Minute).Unix(),
+	}, coordReport(&phases, &mu))
+
+	// Idle window elapses → install reaches the staging window.
+	select {
+	case <-hookEntered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("install never reached the pre-swap staging window")
+	}
+	if !d.fleet.shared.Held() {
+		t.Fatal("process hold not engaged during staging")
+	}
+
+	// Hub cancels while backup/journal work is still in flight, then
+	// lets the switch proceed to its pre-swap reverify.
+	d.fleet.CoordReleased("att-stg")
+	close(releaseHook)
+
+	// The reverify must reject the dead authorization: journal aborted,
+	// hold released, handoff never reached.
+	waitFor(t, "hold release after staging abort", 5*time.Second, func() bool {
+		return !d.fleet.shared.Held()
+	})
+	time.Sleep(200 * time.Millisecond) // let the error path settle
+	if d.restartedNow() || d.exitedNow() {
+		t.Fatal("install handoff ran on a released authorization")
+	}
+	// Journal.Load hides terminal records — read the raw file to prove
+	// the switch reached journal.Begin and was aborted, not skipped.
+	jb, err := os.ReadFile(filepath.Join(d.root, "upgrade.json"))
+	if err != nil {
+		t.Fatalf("journal file missing after staging abort: %v", err)
+	}
+	if !strings.Contains(string(jb), `"state": "aborted"`) {
+		t.Fatalf("journal not aborted: %s", jb)
+	}
+}

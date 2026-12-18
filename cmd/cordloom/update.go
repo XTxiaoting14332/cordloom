@@ -54,6 +54,16 @@ type upgradeDeps struct {
 	// supervisorFn replaces EnsureSupervisor in drills so tests never
 	// spawn a real detached supervisor.
 	supervisorFn func(spec update.StandaloneSpec) error
+	// authRecheck is an optional extra guard run inside every pre-swap
+	// reverify — workers use it to keep the coordinated install
+	// authorization (attempt validity, deadline, conn liveness, release
+	// state) checked right up to the launch-entry swap. The swap itself
+	// is the point of no return: once it succeeds the install completes.
+	authRecheck func() error
+	// preInstallHook is a test seam invoked after journal.Begin and
+	// before the first reverify, letting drills pause inside the
+	// backup/staging window to prove cancellation still aborts.
+	preInstallHook func()
 }
 
 // runSupervisor implements `cordloom __supervise --root=<dir> -- <args>`:
@@ -243,6 +253,9 @@ func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) err
 	if err != nil {
 		return fmt.Errorf("persist upgrade transaction: %w", err)
 	}
+	if d.preInstallHook != nil {
+		d.preInstallHook()
+	}
 	abort := func(err error) error {
 		_ = d.journal.Transition(rec, update.UpgradeAborted)
 		// Best-effort: if the launch entry already moved, point it back so
@@ -253,13 +266,22 @@ func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) err
 		return err
 	}
 
-	// Final pre-install re-verification: the enabled flag, the pending
-	// payload's identity (version + hash + path — a cancel/re-download
-	// since the idle window must abort) and suppression are re-read NOW,
-	// immediately before any binary mutation. The SAME check runs again
-	// inside InstallGuarded after staging, immediately before the
-	// launch-entry swap — the last possible abort point.
+	// Final pre-install re-verification: the install authorization (when
+	// coordinated), the enabled flag, the pending payload's identity
+	// (version + hash + path — a cancel/re-download since the idle window
+	// must abort) and suppression are re-read NOW, immediately before any
+	// binary mutation. The SAME check runs again inside InstallGuarded
+	// after staging, immediately before the launch-entry swap — the last
+	// possible abort point; once the entry swaps the install is committed.
 	reverify := func() error {
+		// Coordinated installs additionally prove their authorization is
+		// still live — release/deadline/conn loss during backup, staging
+		// or journal work must abort before the launch-entry swap.
+		if d.authRecheck != nil {
+			if err := d.authRecheck(); err != nil {
+				return err
+			}
+		}
 		en, err := d.mgr.EnabledStrict()
 		if err != nil {
 			return fmt.Errorf("cannot re-verify auto-update setting: %w", err)
