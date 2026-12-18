@@ -268,3 +268,31 @@ func TestBuildRebuildHistoryStripsActions(t *testing.T) {
 		t.Fatalf("speech content lost: %s", out)
 	}
 }
+
+func TestBuildRebuildWorkspaceContext(t *testing.T) {
+	if got := BuildRebuildWorkspaceContext(WorkspaceRebuildSnapshot{Branch: "feat/x"}, 2500); got != "" {
+		t.Fatalf("expected empty snapshot when no activity present, got %q", got)
+	}
+
+	out := BuildRebuildWorkspaceContext(WorkspaceRebuildSnapshot{
+		Branch:      "agent-thread-th-1",
+		BaseRef:     "main",
+		HeadSHA:     "abcdef1234567890",
+		Commits:     "abcdef1 feat: step one",
+		DiffStat:    " internal/a.go | 10 +++++++---\n 1 file changed",
+		DirtyStatus: " M internal/b.go",
+		PlanMD:      "- [x] step 1\n- [ ] step 2",
+	}, 2500)
+	for _, want := range []string{"agent-thread-th-1", "main", "abcdef12", "feat: step one", "internal/a.go", "internal/b.go", "PLAN.md", "[ ] step 2"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in workspace snapshot:\n%s", want, out)
+		}
+	}
+
+	capped := BuildRebuildWorkspaceContext(WorkspaceRebuildSnapshot{
+		PlanMD: strings.Repeat("计划条目-", 200),
+	}, 120)
+	if len([]rune(capped)) > 120 {
+		t.Fatalf("expected <= 120 runes, got %d", len([]rune(capped)))
+	}
+}

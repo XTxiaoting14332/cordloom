@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -93,6 +95,8 @@ type Scheduler struct {
 	// right before the admission lock — it lets a test flip updateDraining
 	// in the exact window between the early check and the locked recheck.
 	preAdmitHook func()
+	// nowFn overrides wall-clock time when set (tests only).
+	nowFn func() time.Time
 
 	mu             sync.Mutex
 	threads        map[string]*threadCtrl
@@ -1700,6 +1704,9 @@ func (s *Scheduler) executeSingleTurn(
 	pHash := prompt.ComputePromptHash(fingerprint)
 
 	sess, sessErr := s.store.GetSession(ctx, agent.ID, th.ID)
+	nowSec := s.nowTime().Unix()
+	coldWakeSec := int64(s.effectiveColdWakeMin(ctx)) * 60
+	maxSessTurns := s.effectiveSessionMaxTurns(ctx)
 	needRebuild := false
 	rebuildReason := ""
 	switch {
@@ -1709,6 +1716,12 @@ func (s *Scheduler) executeSingleTurn(
 	case sess.PromptHash != pHash:
 		needRebuild = true
 		rebuildReason = "prompt_changed"
+	case coldWakeSec > 0 && sess.UpdatedAt > 0 && nowSec-sess.UpdatedAt >= coldWakeSec:
+		needRebuild = true
+		rebuildReason = "cold_wake"
+	case maxSessTurns > 0 && sess.Turns >= maxSessTurns:
+		needRebuild = true
+		rebuildReason = "turn_cap"
 	}
 
 	var runtimeSID string
@@ -1873,10 +1886,25 @@ func (s *Scheduler) executeSingleTurn(
 		}
 		runtimeSID = sid
 		budget := s.effectiveTurnBudget(ctx, th, ch)
+		wsSnap := s.collectRebuildWorkspaceContext(ctx, th)
+		var rebuildParts []string
+		if wsSnap != "" {
+			rebuildParts = append(rebuildParts, "以下是当前工作区快照：\n\n"+wsSnap)
+		}
 		if histText != "" {
-			turnPrompt = fmt.Sprintf("以下是本 Thread 近期上下文：\n\n%s\n\n[系统: 本轮已用 %d/%d 步]\n请基于以上最新进展继续你的工作。", histText, th.TurnsUsed+1, budget)
+			rebuildParts = append(rebuildParts, "以下是本 Thread 近期上下文：\n\n"+histText)
+		}
+		var rebuildNote string
+		switch rebuildReason {
+		case "cold_wake":
+			rebuildNote = "[系统: 会话闲置已过缓存窗口，已自动重建精简会话以避免冷启动重算冗长历史。]\n"
+		case "turn_cap":
+			rebuildNote = "[系统: 会话已达轮次归档上限，已自动重建精简会话以保持上下文清爽。]\n"
+		}
+		if len(rebuildParts) > 0 {
+			turnPrompt = strings.Join(rebuildParts, "\n\n") + fmt.Sprintf("\n\n%s[系统: 本轮已用 %d/%d 步]\n请基于以上最新进展继续你的工作。", rebuildNote, th.TurnsUsed+1, budget)
 		} else {
-			turnPrompt = fmt.Sprintf("[系统: 本轮已用 %d/%d 步]\n请开始处理。", th.TurnsUsed+1, budget)
+			turnPrompt = fmt.Sprintf("%s[系统: 本轮已用 %d/%d 步]\n请开始处理。", rebuildNote, th.TurnsUsed+1, budget)
 		}
 	} else {
 		budget := s.effectiveTurnBudget(ctx, th, ch)
@@ -1972,6 +2000,10 @@ func (s *Scheduler) executeSingleTurn(
 	if maxSeenID > lastSeenMsgID {
 		lastSeenMsgID = maxSeenID
 	}
+	nextTurns := sess.Turns + 1
+	if needRebuild {
+		nextTurns = 1
+	}
 	_ = s.store.UpsertSession(ctx, store.Session{
 		AgentID:          agent.ID,
 		ThreadID:         th.ID,
@@ -1981,6 +2013,8 @@ func (s *Scheduler) executeSingleTurn(
 		MemHash:          pendingMemHash,
 		BatchStable:      pendingBatchStable,
 		BatchProg:        pendingBatchProg,
+		Turns:            nextTurns,
+		UpdatedAt:        s.nowTime().Unix(),
 	})
 
 	// Check human preemption BEFORE parsing/repair so interruptions always win.
@@ -2870,6 +2904,79 @@ func (s *Scheduler) effectiveTurnBudget(ctx context.Context, th store.Thread, ch
 		return globalBudget
 	}
 	return th.TurnBudget
+}
+
+const (
+	defaultSessionColdWakeMin = 15
+	defaultSessionMaxTurns    = 12
+	rebuildSnapshotTimeout    = 3 * time.Second
+	maxRebuildPlanBytes       = 16 * 1024
+)
+
+func (s *Scheduler) nowTime() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+func (s *Scheduler) effectiveColdWakeMin(ctx context.Context) int {
+	val, ok := s.store.GetSetting(ctx, "session_cold_wake_min")
+	if !ok {
+		return defaultSessionColdWakeMin
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(val))
+	if err != nil {
+		return defaultSessionColdWakeMin
+	}
+	if n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func (s *Scheduler) effectiveSessionMaxTurns(ctx context.Context) int {
+	val, ok := s.store.GetSetting(ctx, "session_max_turns")
+	if !ok {
+		return defaultSessionMaxTurns
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(val))
+	if err != nil {
+		return defaultSessionMaxTurns
+	}
+	if n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func (s *Scheduler) collectRebuildWorkspaceContext(ctx context.Context, th store.Thread) string {
+	wsPath := strings.TrimSpace(th.WorkspacePath)
+	if wsPath == "" || (th.WorkspaceType != "worktree" && th.WorkspaceType != "dir") {
+		return ""
+	}
+	snap := prompt.WorkspaceRebuildSnapshot{
+		Branch:  th.BranchName,
+		BaseRef: th.BaseRef,
+	}
+	if th.WorkspaceType == "worktree" && strings.TrimSpace(th.NodeID) != "" {
+		snapCtx, cancel := context.WithTimeout(ctx, rebuildSnapshotTimeout)
+		if diff, err := s.collectDiffSummary(snapCtx, th.NodeID, wsPath, th.BaseRef); err == nil {
+			snap.HeadSHA = diff.HeadSHA
+			snap.Commits = diff.Commits
+			snap.DiffStat = diff.Stat
+			snap.DirtyStatus = diff.DirtyStatus
+		}
+		cancel()
+	}
+	planPath := filepath.Join(wsPath, workspace.InboxDirName, "PLAN.md")
+	if data, err := os.ReadFile(planPath); err == nil {
+		if len(data) > maxRebuildPlanBytes {
+			data = data[:maxRebuildPlanBytes]
+		}
+		snap.PlanMD = string(data)
+	}
+	return prompt.BuildRebuildWorkspaceContext(snap, 2500)
 }
 
 // isOutcomeUnknown reports whether a turn error means the prompt may have

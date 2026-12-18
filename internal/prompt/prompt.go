@@ -496,6 +496,80 @@ func BuildRebuildHistory(msgs []store.Message, agentNames map[string]string, max
 	return strings.Join(selectHistoryEntries(entries, maxRunes), "\n\n"), maxID
 }
 
+// WorkspaceRebuildSnapshot carries compact workspace state injected on
+// session rebuilds (Constructed Initial Context) so cold-woken agents
+// orient immediately without re-reading the repository from scratch.
+type WorkspaceRebuildSnapshot struct {
+	Branch      string
+	BaseRef     string
+	HeadSHA     string
+	Commits     string
+	DiffStat    string
+	DirtyStatus string
+	PlanMD      string
+}
+
+func boundWorkspaceRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 || s == "" {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	return strings.TrimSpace(string(r[:maxRunes-1])) + "…"
+}
+
+// BuildRebuildWorkspaceContext formats a bounded Constructed Initial Context
+// snapshot of git state and PLAN.md for rebuilt sessions. Returns "" when no
+// substantive workspace activity is present.
+func BuildRebuildWorkspaceContext(snap WorkspaceRebuildSnapshot, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = 2500
+	}
+	commits := boundWorkspaceRunes(snap.Commits, 600)
+	diffStat := boundWorkspaceRunes(snap.DiffStat, 600)
+	dirty := boundWorkspaceRunes(snap.DirtyStatus, 400)
+	plan := boundWorkspaceRunes(snap.PlanMD, 1200)
+	if commits == "" && diffStat == "" && dirty == "" && plan == "" {
+		return ""
+	}
+	var sections []string
+	var metaParts []string
+	if br := strings.TrimSpace(snap.Branch); br != "" {
+		metaParts = append(metaParts, "分支 `"+br+"`")
+	}
+	if base := strings.TrimSpace(snap.BaseRef); base != "" {
+		metaParts = append(metaParts, "基准 `"+base+"`")
+	}
+	if sha := strings.TrimSpace(snap.HeadSHA); sha != "" {
+		if len(sha) > 8 {
+			sha = sha[:8]
+		}
+		metaParts = append(metaParts, "HEAD `"+sha+"`")
+	}
+	if len(metaParts) > 0 {
+		sections = append(sections, strings.Join(metaParts, " | "))
+	}
+	if commits != "" {
+		sections = append(sections, "近期提交：\n"+commits)
+	}
+	if diffStat != "" {
+		sections = append(sections, "变更文件：\n"+diffStat)
+	}
+	if dirty != "" {
+		sections = append(sections, "未提交改动：\n"+dirty)
+	}
+	if plan != "" {
+		sections = append(sections, "PLAN.md（.agent-channel-inbox/PLAN.md）：\n"+plan)
+	}
+	return boundWorkspaceRunes(strings.Join(sections, "\n\n"), maxRunes)
+}
+
 func formatSpeaker(m store.Message, agentNames map[string]string) string {
 	switch m.AuthorType {
 	case "human":

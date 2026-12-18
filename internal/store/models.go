@@ -153,6 +153,11 @@ type Session struct {
 	// runtime session.
 	BatchStable string `json:"batch_stable"`
 	BatchProg   string `json:"batch_prog"`
+	// Turns counts consecutive turns executed on this runtime session since
+	// creation/rebuild; UpdatedAt stores the unix timestamp of the last
+	// completed turn for cold-wake cache-window detection.
+	Turns     int   `json:"turns"`
+	UpdatedAt int64 `json:"updated_at"`
 }
 
 // RunMetrics holds per-stage wall-clock timings for a run, in milliseconds.

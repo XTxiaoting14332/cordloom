@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -938,5 +940,169 @@ func TestHistoryReadFailureAbortsAndRedelivers(t *testing.T) {
 		if !strings.Contains(last, want) {
 			t.Fatalf("recovered turn missing undelivered message %q:\n%.800s", want, last)
 		}
+	}
+}
+
+func TestColdWakeRebuildsSessionWithWorkspaceContext(t *testing.T) {
+	ctx := context.Background()
+	rt := newRecRuntime(reportHandler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+
+	repoDir := t.TempDir()
+	runGitCmd := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGitCmd(repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repoDir, "add", "README.md")
+	runGitCmd(repoDir, "commit", "-m", "initial")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "work.txt"), []byte("step1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repoDir, "add", "work.txt")
+	runGitCmd(repoDir, "commit", "-m", "feat: cold wake checkpoint")
+	if err := os.MkdirAll(filepath.Join(repoDir, workspace.InboxDirName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, workspace.InboxDirName, "PLAN.md"), []byte("- [x] step1\n- [ ] step2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.CreateThread(ctx, store.Thread{
+		ID:              "th-cw",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-cw",
+		Title:           "cold-wake",
+		WorkspacePath:   repoDir,
+		WorkspaceType:   "worktree",
+		BranchName:      "main",
+		BaseRef:         "HEAD~1",
+		NodeID:          "local",
+		Status:          "open",
+		TurnBudget:      12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	curNow := time.Unix(1700000000, 0)
+	sched.nowFn = func() time.Time { return curNow }
+
+	send := func(text string) {
+		t.Helper()
+		if err := sched.HandleHumanMessage(ctx, "th-cw", text, fmt.Sprintf("cw-%d", time.Now().UnixNano())); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t, sched, "th-cw")
+	}
+
+	send("@执行者 第一轮")
+	curNow = curNow.Add(5 * time.Minute)
+	send("@执行者 缓存内第二轮")
+	curNow = curNow.Add(16 * time.Minute)
+	send("@执行者 过窗后第三轮")
+
+	runs, err := st.ListRuns(ctx, "th-cw", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Slice(runs, func(i, j int) bool { return runs[i].TriggerMsgID < runs[j].TriggerMsgID })
+	if len(runs) != 3 {
+		t.Fatalf("expected 3 runs, got %d", len(runs))
+	}
+	if runs[0].Metrics.RebuildReason != "new_session" {
+		t.Fatalf("run 0 rebuildReason=%q want new_session", runs[0].Metrics.RebuildReason)
+	}
+	if runs[1].Metrics.RebuildReason != "" {
+		t.Fatalf("run 1 rebuildReason=%q want incremental", runs[1].Metrics.RebuildReason)
+	}
+	if runs[2].Metrics.RebuildReason != "cold_wake" {
+		t.Fatalf("run 2 rebuildReason=%q want cold_wake", runs[2].Metrics.RebuildReason)
+	}
+
+	ensured, resumed, _, turns := rt.snapshot()
+	if ensured != 2 || resumed != 1 {
+		t.Fatalf("ensured=%d resumed=%d, want 2 / 1", ensured, resumed)
+	}
+	coldPrompt := turns[2].prompt
+	for _, want := range []string{"工作区快照", "cold wake checkpoint", "work.txt", "PLAN.md", "[ ] step2", "缓存窗口"} {
+		if !strings.Contains(coldPrompt, want) {
+			t.Fatalf("cold_wake prompt missing %q:\n%s", want, coldPrompt)
+		}
+	}
+
+	sess, err := st.GetSession(ctx, "executor", "th-cw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Turns != 1 {
+		t.Fatalf("expected sess.Turns reset to 1 after cold_wake, got %d", sess.Turns)
+	}
+
+	// Setting session_cold_wake_min=0 disables time-based rebuilds.
+	if err := st.SetSetting(ctx, "session_cold_wake_min", "0"); err != nil {
+		t.Fatal(err)
+	}
+	curNow = curNow.Add(2 * time.Hour)
+	send("@执行者 禁用后第四轮")
+	runs, _ = st.ListRuns(ctx, "th-cw", 10)
+	sort.Slice(runs, func(i, j int) bool { return runs[i].TriggerMsgID < runs[j].TriggerMsgID })
+	if runs[3].Metrics.RebuildReason != "" {
+		t.Fatalf("expected incremental after disabling cold_wake, got %q", runs[3].Metrics.RebuildReason)
+	}
+}
+
+func TestTurnCapRebuildsSession(t *testing.T) {
+	ctx := context.Background()
+	rt := newRecRuntime(reportHandler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "session_max_turns", "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	send := func(text string) {
+		t.Helper()
+		if err := sched.HandleHumanMessage(ctx, "th-1", text, fmt.Sprintf("tc-%d", time.Now().UnixNano())); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t, sched, "th-1")
+	}
+
+	send("@执行者 第1轮")
+	send("@执行者 第2轮")
+	send("@执行者 第3轮")
+
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Slice(runs, func(i, j int) bool { return runs[i].TriggerMsgID < runs[j].TriggerMsgID })
+	if len(runs) != 3 {
+		t.Fatalf("expected 3 runs, got %d", len(runs))
+	}
+	if runs[0].Metrics.RebuildReason != "new_session" || runs[1].Metrics.RebuildReason != "" || runs[2].Metrics.RebuildReason != "turn_cap" {
+		t.Fatalf("unexpected rebuild reasons: %q, %q, %q", runs[0].Metrics.RebuildReason, runs[1].Metrics.RebuildReason, runs[2].Metrics.RebuildReason)
+	}
+	sess, err := st.GetSession(ctx, "executor", "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Turns != 1 {
+		t.Fatalf("expected sess.Turns=1 after turn_cap rebuild, got %d", sess.Turns)
 	}
 }

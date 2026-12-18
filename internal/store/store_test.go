@@ -1267,3 +1267,31 @@ func TestThreadGitPushHeadLifecycle(t *testing.T) {
 		t.Fatal("expected pushed head to be removed on DeleteThread")
 	}
 }
+
+func TestSessionTurnsAndUpdatedAtRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if err := st.UpsertSession(ctx, Session{
+		AgentID:          "planner",
+		ThreadID:         "th-1",
+		RuntimeSessionID: "rs-1",
+		PromptHash:       "ph-1",
+		LastSeenMsgID:    42,
+		MemHash:          "mh-1",
+		BatchStable:      "bs-1",
+		BatchProg:        "bp-1",
+		Turns:            4,
+		UpdatedAt:        1700000123,
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+
+	got, err := st.GetSession(ctx, "planner", "th-1")
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if got.Turns != 4 || got.UpdatedAt != 1700000123 {
+		t.Fatalf("got Turns=%d UpdatedAt=%d, want 4 / 1700000123", got.Turns, got.UpdatedAt)
+	}
+}
