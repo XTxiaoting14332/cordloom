@@ -29,3 +29,25 @@ func setChildProcAttr(cmd *exec.Cmd) {
 func setDetachedProcAttr(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 }
+
+// terminateChildGroup sends SIGTERM to the child's process group so the
+// daemon and any spawned subprocesses shut down cleanly.
+func terminateChildGroup(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
+		return
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+	}
+}
+
+// killChildGroup forcefully terminates the child's process group when
+// graceful shutdown times out or startup hangs.
+func killChildGroup(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
+		return
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+		_ = cmd.Process.Kill()
+	}
+}

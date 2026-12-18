@@ -403,3 +403,101 @@ func TestWaitPIDGoneReturnsForDeadPid(t *testing.T) {
 		t.Fatalf("waitPIDGone took %v for an already-dead pid", elapsed)
 	}
 }
+
+func TestSupervisorGracefulShutdownForwardsSIGTERM(t *testing.T) {
+	root := t.TempDir()
+	inst := &Installer{Root: root}
+	started := filepath.Join(t.TempDir(), "started")
+	graceful := filepath.Join(t.TempDir(), "graceful")
+	v1 := filepath.Join(root, "versions", "v1.0.0", "cordloom")
+	writeScript(t, v1, ""+
+		"trap 'echo graceful > \""+graceful+"\"; exit 0' TERM\n"+
+		"echo ok > \""+started+"\"\n"+
+		"while true; do sleep 0.05; done\n")
+	if err := os.Symlink(v1, filepath.Join(root, "cordloom")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSupervisor(ctx, inst, StandaloneSpec{
+			InstallRoot: root,
+			Args:        []string{},
+			Env:         []string{},
+			Dir:         root,
+		}, nil)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(started); err != nil {
+		cancel()
+		t.Fatal("child never started")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("supervisor did not exit after graceful SIGTERM")
+	}
+
+	b, err := os.ReadFile(graceful)
+	if err != nil || strings.TrimSpace(string(b)) != "graceful" {
+		t.Fatalf("expected child to handle SIGTERM gracefully, got %q err=%v", string(b), err)
+	}
+}
+
+func TestSupervisorShutdownEscalatesToSIGKILL(t *testing.T) {
+	oldGrace := shutdownGrace
+	shutdownGrace = 300 * time.Millisecond
+	defer func() { shutdownGrace = oldGrace }()
+
+	root := t.TempDir()
+	inst := &Installer{Root: root}
+	started := filepath.Join(t.TempDir(), "started")
+	v1 := filepath.Join(root, "versions", "v1.0.0", "cordloom")
+	writeScript(t, v1, ""+
+		"trap '' TERM\n"+
+		"echo ok > \""+started+"\"\n"+
+		"while true; do sleep 0.1; done\n")
+	if err := os.Symlink(v1, filepath.Join(root, "cordloom")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSupervisor(ctx, inst, StandaloneSpec{
+			InstallRoot: root,
+			Args:        []string{},
+			Env:         []string{},
+			Dir:         root,
+		}, nil)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(started); err != nil {
+		cancel()
+		t.Fatal("child never started")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("supervisor did not escalate to SIGKILL after grace elapsed")
+	}
+}

@@ -678,7 +678,10 @@ func setupWorkerFleet(ctx context.Context, daemonArgs []string, specs []config.W
 			return fleet, 1
 		}
 		restarted := false
-		if svc.Kind == update.ServiceSystemdSystem || svc.Kind == update.ServiceSystemdUser ||
+		if update.IsSupervised() {
+			requestSelfStop()
+			restarted = true
+		} else if svc.Kind == update.ServiceSystemdSystem || svc.Kind == update.ServiceSystemdUser ||
 			svc.Kind == update.ServiceLaunchd || svc.Kind == update.ServiceWindowsTask {
 			if err := svc.Restart(ctx); err == nil {
 				restarted = true
@@ -688,8 +691,6 @@ func setupWorkerFleet(ctx context.Context, daemonArgs []string, specs []config.W
 		}
 		if !restarted {
 			switch {
-			case update.IsSupervised():
-				requestSelfStop()
 			case (svc.Kind == update.ServiceSystemdSystem || svc.Kind == update.ServiceSystemdUser ||
 				svc.Kind == update.ServiceLaunchd || svc.Kind == update.ServiceWindowsTask) && svc.WillRespawnOnExit(ctx):
 				requestSelfStop()

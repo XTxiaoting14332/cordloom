@@ -575,3 +575,26 @@ func TestUpgradeCommitTimerExternalResolutionReleases(t *testing.T) {
 		t.Fatal("writes still draining after external resolution")
 	}
 }
+
+func TestSwitchDrillSupervisedSkipsSystemdRestart(t *testing.T) {
+	t.Setenv(update.SupervisorEnv, "1")
+	f := newUpgradeDrill(t)
+	f.seedV1(t)
+	pend := f.writePayload(t, "v2.0.0", "v2")
+	f.mgr.SetPendingForTest(pend)
+	// Broken systemctl would fail if called — supervised path must bypass it.
+	installFakeSystemctl(t, 1, "no")
+	f.deps.svc = update.Service{Kind: update.ServiceSystemdUser, Unit: "nonexistent-should-not-restart.service"}
+	f.deps.restartFn = nil
+
+	if err := switchVersion(context.Background(), pend, f.deps); err != nil {
+		t.Fatalf("supervised switchVersion failed: %v", err)
+	}
+	if !f.exited {
+		t.Fatal("supervised switchVersion must exit child cleanly for supervisor handoff")
+	}
+	bin, _ := f.inst.BinPath()
+	if bin != f.inst.VersionBinaryForTest("v2.0.0") {
+		t.Fatalf("entry not swapped to v2: %q", bin)
+	}
+}

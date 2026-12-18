@@ -342,7 +342,13 @@ func switchVersion(ctx context.Context, p update.PendingInfo, d upgradeDeps) err
 
 	managed := d.svc.Kind == update.ServiceSystemdSystem || d.svc.Kind == update.ServiceSystemdUser ||
 		d.svc.Kind == update.ServiceLaunchd || d.svc.Kind == update.ServiceWindowsTask
-	if managed {
+	if update.IsSupervised() {
+		// Already running under `cordloom __supervise` (including systemd
+		// units whose ExecStart invokes __supervise): exiting cleanly hands
+		// off directly to the respawn supervisor without sending SIGTERM to
+		// our own supervisor via `systemctl restart`.
+		d.log.Info("supervised child exiting for version handoff")
+	} else if managed {
 		// Explicit restart first — systemctl --user / launchctl kickstart
 		// work without elevated rights for the owner. When that fails, a
 		// unit whose policy respawns on clean exit(0) still provides a

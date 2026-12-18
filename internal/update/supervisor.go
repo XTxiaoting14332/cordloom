@@ -92,6 +92,11 @@ const waitPIDTimeout = 120 * time.Second
 // process. A var (not const) so tests can shrink it.
 var commitGrace = 60 * time.Second
 
+// shutdownGrace bounds how long the supervisor waits after forwarding
+// SIGTERM to its child before escalating to SIGKILL on the process group.
+// A var (not const) so tests can shorten it.
+var shutdownGrace = 15 * time.Second
+
 // preBootCrashLimit matches the journal's MaxHealthBoots: that many
 // ready-less exits means the target cannot boot at all → rollback.
 const preBootCrashLimit = MaxHealthBoots
@@ -380,8 +385,7 @@ func RunSupervisor(ctx context.Context, inst *Installer, spec StandaloneSpec, lo
 			case runErr = <-waitCh:
 				break waitLoop
 			case <-ctx.Done():
-				_ = cmd.Process.Kill()
-				<-waitCh
+				stopChildGracefully(cmd, waitCh, shutdownGrace)
 				return ctx.Err()
 			case <-poll.C:
 				now := time.Now()
@@ -408,7 +412,7 @@ func RunSupervisor(ctx context.Context, inst *Installer, spec StandaloneSpec, lo
 					}
 					if now.After(startupDeadline) {
 						log("supervisor: %s produced no readiness in %s; killing", wantVer, spec.StartupTimeout)
-						_ = cmd.Process.Kill()
+						killChildGroup(cmd)
 						runErr = <-waitCh
 						break waitLoop
 					}
@@ -465,6 +469,24 @@ func RunSupervisor(ctx context.Context, inst *Installer, spec StandaloneSpec, lo
 		if !sleepCtx(ctx, RestartBackoff(failures)) {
 			return ctx.Err()
 		}
+	}
+}
+
+// stopChildGracefully asks the supervised child process group to exit
+// cleanly (SIGTERM) and only escalates to SIGKILL after grace elapses.
+func stopChildGracefully(cmd *exec.Cmd, waitCh <-chan error, grace time.Duration) {
+	terminateChildGroup(cmd)
+	if grace <= 0 {
+		grace = 15 * time.Second
+	}
+	t := time.NewTimer(grace)
+	defer t.Stop()
+	select {
+	case <-waitCh:
+		return
+	case <-t.C:
+		killChildGroup(cmd)
+		<-waitCh
 	}
 }
 

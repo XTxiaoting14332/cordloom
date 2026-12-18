@@ -140,7 +140,12 @@ func runWithArgs(args []string) int {
 			upgradeService.Kind == update.ServiceLaunchd ||
 			upgradeService.Kind == update.ServiceWindowsTask
 		restarted := false
-		if managed {
+		if update.IsSupervised() {
+			// The respawn supervisor re-resolves the (now restored)
+			// launch entry on its next spawn — exiting IS the handoff.
+			requestSelfStop()
+			restarted = true
+		} else if managed {
 			if err := upgradeService.Restart(ctx); err == nil {
 				restarted = true
 			} else {
@@ -149,10 +154,6 @@ func runWithArgs(args []string) int {
 		}
 		if !restarted {
 			switch {
-			case update.IsSupervised():
-				// The respawn supervisor re-resolves the (now restored)
-				// launch entry on its next spawn — exiting IS the handoff.
-				requestSelfStop()
 			case managed && upgradeService.WillRespawnOnExit(ctx):
 				// Restart=always: a clean exit respawns into the restored
 				// version without any systemctl privilege.
