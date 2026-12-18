@@ -2580,3 +2580,273 @@ func TestDagPoolClaimingDistributesAcrossIdleAgents(t *testing.T) {
 		t.Fatalf("expected auto tasks claimed by distinct agents, got %q and %q", tasks2["auto-a"].AgentID, tasks2["auto-b"].AgentID)
 	}
 }
+
+func TestDagPerTaskReviewPassAndReworkLoop(t *testing.T) {
+	ctx := context.Background()
+	repo, git := gitRepoForDagTest(t)
+	baseSHA := git("rev-parse", "HEAD")
+
+	var writeAttempts atomic.Int32
+	var reviewAttempts atomic.Int32
+	var sawFeedbackOnRework atomic.Bool
+	var sawPriorCodeOnRework atomic.Bool
+	var plannerTurns atomic.Int32
+
+	handler := func(_ context.Context, agent store.Agent, th store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			plannerTurns.Add(1)
+			return "派发带单卡审查的卡片。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"单卡返工流水线\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"feat\",\"agent\":\"执行者\",\"goal\":\"编写 app.txt 并处理边界\",\"review\":true,\"max_retries\":2}]}}\n```", nil
+		}
+		if agent.ID == "reviewer" {
+			r := reviewAttempts.Add(1)
+			data, _ := os.ReadFile(filepath.Join(th.WorkspacePath, "app.txt"))
+			if r == 1 {
+				if !strings.Contains(string(data), "v1") {
+					return "", fmt.Errorf("reviewer expected v1 on branch, got %q", string(data))
+				}
+				return "TASK_FAILED: missing nil check in app.txt", nil
+			}
+			if !strings.Contains(string(data), "v2-fixed") {
+				return "", fmt.Errorf("reviewer expected v2-fixed on branch, got %q", string(data))
+			}
+			return "审查通过，边界已修复。", nil
+		}
+		w := writeAttempts.Add(1)
+		if w == 1 {
+			if err := os.WriteFile(filepath.Join(th.WorkspacePath, "app.txt"), []byte("v1\n"), 0o644); err != nil {
+				return "", err
+			}
+			return "已实现初版。", nil
+		}
+		if strings.Contains(p, "missing nil check") {
+			sawFeedbackOnRework.Store(true)
+		}
+		if b, err := os.ReadFile(filepath.Join(th.WorkspacePath, "app.txt")); err == nil && strings.Contains(string(b), "v1") {
+			sawPriorCodeOnRework.Store(true)
+		}
+		if err := os.WriteFile(filepath.Join(th.WorkspacePath, "app.txt"), []byte("v2-fixed\n"), 0o644); err != nil {
+			return "", err
+		}
+		return "已根据审查意见修复。", nil
+	}
+
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, store.Thread{
+		ID:              "th-rev",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-rev",
+		Title:           "review-loop",
+		WorkspacePath:   repo,
+		WorkspaceType:   "worktree",
+		BranchName:      "main",
+		BaseRef:         baseSHA,
+		NodeID:          "local",
+		Status:          "open",
+		TurnBudget:      30,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-rev", "@规划者 开始", "rev-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-rev")
+	graphs, _ := st.ListTaskGraphs(ctx, "th-rev", 5)
+	if len(graphs) != 1 {
+		t.Fatalf("expected 1 graph, got %+v", graphs)
+	}
+	g := waitDagSettled(t, sched, st, "th-rev", graphs[0].ID)
+
+	if g.Status != "done" {
+		t.Fatalf("graph status=%q summary=%s", g.Status, g.Summary)
+	}
+	if writeAttempts.Load() != 2 || reviewAttempts.Load() != 2 {
+		t.Fatalf("attempts write=%d review=%d, want 2/2", writeAttempts.Load(), reviewAttempts.Load())
+	}
+	if !sawFeedbackOnRework.Load() || !sawPriorCodeOnRework.Load() {
+		t.Fatalf("rework context missing feedback=%v priorCode=%v", sawFeedbackOnRework.Load(), sawPriorCodeOnRework.Load())
+	}
+	if plannerTurns.Load() != 1 {
+		t.Fatalf("planner should NOT be woken during rework or auto_report (turns=%d)", plannerTurns.Load())
+	}
+	task := graphTasks(t, st, g.ID)["feat"]
+	if task.RetryCount != 1 || task.Status != "succeeded" {
+		t.Fatalf("unexpected feat task: %+v", task)
+	}
+	if content, err := os.ReadFile(filepath.Join(repo, "app.txt")); err != nil || string(content) != "v2-fixed\n" {
+		t.Fatalf("parent workspace app.txt = %q err=%v", content, err)
+	}
+}
+
+func TestDagPerTaskReviewExhaustsRetriesAndWakesCoordinator(t *testing.T) {
+	ctx := context.Background()
+	var plannerTurns atomic.Int32
+	var reviewTurns atomic.Int32
+	handler := func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			n := plannerTurns.Add(1)
+			if n == 1 {
+				return "派发。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"耗尽重试\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"feat\",\"agent\":\"执行者\",\"goal\":\"改动\",\"review\":true,\"max_retries\":1}]}}\n```", nil
+			}
+			return "收到失败，已转汇报。\n\n```action\n{\"action\":\"report\",\"summary\":\"escalated\"}\n```", nil
+		}
+		if agent.ID == "reviewer" {
+			reviewTurns.Add(1)
+			return "TASK_FAILED: 持续未通过", nil
+		}
+		return "完成改动。", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 开始", "rev-ex-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	graphs, _ := st.ListTaskGraphs(ctx, "th-1", 5)
+	g := waitDagSettled(t, sched, st, "th-1", graphs[0].ID)
+
+	if g.Status != "failed" {
+		t.Fatalf("expected failed graph, got %q", g.Status)
+	}
+	if reviewTurns.Load() != 2 {
+		t.Fatalf("expected 2 review turns (initial + 1 retry), got %d", reviewTurns.Load())
+	}
+	if plannerTurns.Load() != 2 {
+		t.Fatalf("expected coordinator woken after exhausting retries, turns=%d", plannerTurns.Load())
+	}
+}
+
+func TestDagPerTaskReviewOverlapsWithSiblingWrite(t *testing.T) {
+	ctx := context.Background()
+	repo, git := gitRepoForDagTest(t)
+	baseSHA := git("rev-parse", "HEAD")
+
+	aReviewStarted := make(chan struct{})
+	releaseB := make(chan struct{})
+	bStarted := make(chan struct{})
+
+	handler := func(_ context.Context, agent store.Agent, th store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "reviewer" {
+			close(aReviewStarted)
+			return "通过。", nil
+		}
+		if strings.Contains(p, "卡片B") {
+			close(bStarted)
+			<-releaseB
+			_ = os.WriteFile(filepath.Join(th.WorkspacePath, "b.txt"), []byte("b\n"), 0o644)
+			return "B完成。", nil
+		}
+		_ = os.WriteFile(filepath.Join(th.WorkspacePath, "a.txt"), []byte("a\n"), 0o644)
+		return "A完成。", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, store.Thread{
+		ID:              "th-overlap",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-overlap",
+		Title:           "overlap",
+		WorkspacePath:   repo,
+		WorkspaceType:   "worktree",
+		BranchName:      "main",
+		BaseRef:         baseSHA,
+		NodeID:          "local",
+		Status:          "open",
+		TurnBudget:      20,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := sched.SubmitBoardTasks(ctx, "th-overlap", SubmitBoardRequest{
+		AutoReport: true,
+		Tasks: []BoardTaskInput{
+			{ID: "card-a", Agent: "executor", Goal: "卡片A", Review: true},
+			{ID: "card-b", Agent: "executor", Goal: "卡片B"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitBoardTasks: %v", err)
+	}
+
+	<-bStarted
+	// On isolated git worktrees, card-a's review must overlap while card-b is still running.
+	select {
+	case <-aReviewStarted:
+	case <-time.After(3 * time.Second):
+		close(releaseB)
+		t.Fatal("card-a review did not overlap while card-b was running")
+	}
+	close(releaseB)
+	g := waitDagSettled(t, sched, st, "th-overlap", res.GraphID)
+	if g.Status != "done" {
+		t.Fatalf("graph=%q summary=%s", g.Status, g.Summary)
+	}
+}
+
+func TestSubmitBoardTasksAppendToActiveGraph(t *testing.T) {
+	ctx := context.Background()
+	aStarted := make(chan struct{})
+	releaseA := make(chan struct{})
+
+	handler := func(_ context.Context, _ store.Agent, _ store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+		if strings.Contains(p, "先跑卡片A") {
+			close(aStarted)
+			<-releaseA
+			return "A结果", nil
+		}
+		if !strings.Contains(p, "A结果") {
+			return "", fmt.Errorf("appended card B did not receive A result")
+		}
+		return "B结果", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	res1, err := sched.SubmitBoardTasks(ctx, "th-1", SubmitBoardRequest{
+		AutoReport: true,
+		Tasks: []BoardTaskInput{
+			{ID: "card-a", Agent: "executor", Goal: "先跑卡片A"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("submit 1: %v", err)
+	}
+	<-aStarted
+
+	res2, err := sched.SubmitBoardTasks(ctx, "th-1", SubmitBoardRequest{
+		Append: true,
+		Tasks: []BoardTaskInput{
+			{ID: "card-b", Agent: "auto", Goal: "后续卡片B", Deps: []string{"card-a"}},
+		},
+	})
+	if err != nil {
+		close(releaseA)
+		t.Fatalf("append submit: %v", err)
+	}
+	if !res2.Appended || res2.GraphID != res1.GraphID {
+		close(releaseA)
+		t.Fatalf("expected append to %q, got %+v", res1.GraphID, res2)
+	}
+	close(releaseA)
+
+	g := waitDagSettled(t, sched, st, "th-1", res1.GraphID)
+	if g.Status != "done" {
+		t.Fatalf("graph status=%q summary=%s", g.Status, g.Summary)
+	}
+	tasks := graphTasks(t, st, res1.GraphID)
+	if len(tasks) != 2 || tasks["card-a"].Status != "succeeded" || tasks["card-b"].Status != "succeeded" {
+		t.Fatalf("unexpected tasks after append: %+v", tasks)
+	}
+}
