@@ -8,6 +8,8 @@ import {
   niceStep,
   pctOf,
   svgText,
+  svgTextPx,
+  taskDurationMs,
 } from './executionModel'
 
 const agentName = (id: string) => ({ exec: '执行者', rev: '审查者', plan: '规划者' } as Record<string, string>)[id] || ''
@@ -127,6 +129,20 @@ describe('buildWaterfall stage segments', () => {
     expect(e.segments.some((s) => (s as { kind: string }).kind === 'approval')).toBe(false)
     expect(m.t0).toBeLessThanOrEqual(997_000)
     expect(m.t1).toBeGreaterThanOrEqual(1_005_500)
+  })
+
+  it('keeps a measured 0ms first event instead of showing "unseen"', () => {
+    const run = makeRun({
+      metrics: makeMetrics({ first_event_ms: 0, first_event_seen: true, runtime_ms: 5000 }),
+    })
+    const e = buildWaterfall([run], [], agentName, 2_000_000).entries[0]
+    expect(e.firstEventMs).toBe(0)
+    // …while unseen stays null.
+    const unseen = makeRun({
+      id: 'u',
+      metrics: makeMetrics({ first_event_ms: 0, first_event_seen: false }),
+    })
+    expect(buildWaterfall([unseen], [], agentName, 2_000_000).entries[0].firstEventMs).toBeNull()
   })
 
   it('falls back to a single runtime bar when metrics are missing', () => {
@@ -273,6 +289,35 @@ describe('layoutTaskGraph', () => {
   })
 })
 
+describe('taskDurationMs', () => {
+  const NOW = 1_800_000_000_000
+
+  it('prefers duration_s when present', () => {
+    const t = makeTask({ duration_s: 42, started_at: 1000, finished_at: 2000, status: 'succeeded' })
+    expect(taskDurationMs(t, NOW)).toBe(42_000)
+  })
+
+  it('extends running tasks with a valid start to now', () => {
+    const t = makeTask({ status: 'running', started_at: 1_799_999_900, finished_at: 0, duration_s: 0 })
+    expect(taskDurationMs(t, NOW)).toBe(100_000)
+  })
+
+  it('uses finished-started for tasks that ran but lack duration_s', () => {
+    const t = makeTask({ status: 'cancelled', started_at: 1000, finished_at: 1042, duration_s: 0 })
+    expect(taskDurationMs(t, NOW)).toBe(42_000)
+  })
+
+  it('returns null for skipped tasks with finished_at but no started_at (no epoch bug)', () => {
+    const t = makeTask({ status: 'skipped', started_at: 0, finished_at: 1_700_000_000, duration_s: 0 })
+    expect(taskDurationMs(t, NOW)).toBeNull()
+  })
+
+  it('returns null for never-started and stuck tasks', () => {
+    expect(taskDurationMs(makeTask({ status: 'pending' }), NOW)).toBeNull()
+    expect(taskDurationMs(makeTask({ status: 'outcome_unknown', started_at: 1000, finished_at: 0 }), NOW)).toBeNull()
+  })
+})
+
 describe('computeWaterfallDomain', () => {
   it('shrinks the axis to a filtered subset instead of the full history', () => {
     // Two batches far apart on the timeline.
@@ -315,5 +360,17 @@ describe('axis helpers', () => {
     const long = 'a'.repeat(30)
     expect([...svgText(long, 10)].length).toBe(10)
     expect(svgText(long, 10).endsWith('…')).toBe(true)
+  })
+
+  it('svgTextPx fits CJK text where a char budget would overflow', () => {
+    // 30 CJK chars at 9.5px ≈ 285px — far beyond a 180px node interior.
+    const cjk = '解析工作流批次中的运行指标，重建排队准备执行与交棒四个阶段的耗时区间并处理缺失数据'
+    const out = svgTextPx(cjk, 180, 9.5)
+    expect(out.endsWith('…')).toBe(true)
+    expect([...out].length).toBeLessThan([...cjk].length)
+    // …and the estimate used for the budget agrees the result fits.
+    expect(out.length).toBeLessThanOrEqual([...cjk].length)
+    // Short latin text passes through untouched.
+    expect(svgTextPx('t-metrics · node-1 · write', 180, 9)).toBe('t-metrics · node-1 · write')
   })
 })

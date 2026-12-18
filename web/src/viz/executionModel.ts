@@ -102,7 +102,7 @@ export interface PendingTask {
   status: string
   meta: VizMeta
   nodeId: string
-  durationMs: number
+  durationMs: number | null
   error: string
   runId: string
 }
@@ -169,6 +169,33 @@ function num(v: unknown): number {
   return Number.isFinite(n) && n > 0 ? n : 0
 }
 
+/** Statuses where a DAG task is actively executing (elapsed grows to now). */
+const LIVE_DAG_TASK_STATUS = new Set(['running'])
+
+/**
+ * taskDurationMs computes a DAG task's elapsed time in ms, or null when no
+ * honest duration exists:
+ *   - duration_s > 0 wins (authoritative, written at finish);
+ *   - finished_at > started_at > 0 gives the real span (covers cancelled/
+ *     interrupted tasks that did run);
+ *   - status 'running' with a valid started_at extends to nowMs;
+ *   - everything else (never started, skipped with finished_at but no
+ *     started_at, stuck states) returns null → render as "—".
+ * The started_at=0 && finished_at>0 case must NOT produce an epoch-sized
+ * duration.
+ */
+export function taskDurationMs(t: DagTask, nowMs: number): number | null {
+  const durS = num(t.duration_s)
+  if (durS > 0) return durS * 1000
+  const startedMs = t.started_at > 0 ? t.started_at * 1000 : 0
+  const finishedMs = t.finished_at > 0 ? t.finished_at * 1000 : 0
+  if (startedMs > 0 && finishedMs > startedMs) return finishedMs - startedMs
+  if (LIVE_DAG_TASK_STATUS.has(t.status) && startedMs > 0) {
+    return Math.max(0, nowMs - startedMs)
+  }
+  return null
+}
+
 /**
  * buildWaterfall converts run records (+ DAG graphs for linkage and pending
  * tasks) into timeline entries on one shared millisecond axis.
@@ -201,7 +228,7 @@ export function buildWaterfall(
         status: t.status,
         meta: vizStatusMeta(t.status),
         nodeId: t.assigned_node,
-        durationMs: num(t.duration_s) * 1000,
+        durationMs: taskDurationMs(t, nowMs),
         error: t.error,
         runId: t.run_id,
       })
@@ -258,9 +285,11 @@ export function buildWaterfall(
         if (handoffMs > 0) {
           segments.push({ kind: 'handoff', start: rtEnd, end: rtEnd + handoffMs })
         }
-        if (m.first_event_seen && num(m.first_event_ms) > 0) {
-          const fe = num(m.first_event_ms)
-          firstEventMs = fe <= runDur ? fe : null
+        // first_event_seen distinguishes a measured 0ms from "never seen" —
+        // keep the real zero instead of dropping it.
+        if (m.first_event_seen) {
+          const fe = Number(m.first_event_ms)
+          if (Number.isFinite(fe) && fe >= 0 && fe <= runDur) firstEventMs = fe
         }
         approvalWaitMs = num(m.approval_wait_ms)
       } else {
@@ -388,7 +417,9 @@ export interface TreeNode {
   goal: string
   status: string
   meta: VizMeta
-  durationMs: number
+  /** Elapsed ms, or null when no honest duration exists (not started /
+   *  skipped before start / unknown outcome). */
+  durationMs: number | null
   nodeId: string
   access: string
   error: string
@@ -446,6 +477,7 @@ export function layoutTaskGraph(
   graph: TaskGraph,
   agentName: (id: string) => string,
   nodeLabel: (id: string) => string,
+  nowMs: number = Date.now(),
 ): GraphLayout {
   const tasks = graph.tasks || []
   const byID = new Map(tasks.map((t) => [t.id, t]))
@@ -486,7 +518,7 @@ export function layoutTaskGraph(
     goal: graph.summary || '',
     status: graph.status,
     meta: vizStatusMeta(graph.status === 'active' ? 'active' : graph.status === 'done' ? 'done' : graph.status === 'failed' ? 'failed' : graph.status),
-    durationMs: 0,
+    durationMs: null,
     nodeId: '',
     access: '',
     error: '',
@@ -520,7 +552,7 @@ export function layoutTaskGraph(
         goal: t.goal,
         status: t.status,
         meta: vizStatusMeta(t.status),
-        durationMs: num(t.duration_s) * 1000,
+        durationMs: taskDurationMs(t, nowMs),
         nodeId: nodeLabel(t.assigned_node),
         access: t.access,
         error: t.error,
@@ -551,4 +583,35 @@ export function layoutTaskGraph(
 export function svgText(s: string, n: number): string {
   const chars = [...(s || '')]
   return chars.length <= n ? s : chars.slice(0, Math.max(1, n - 1)).join('') + '…'
+}
+
+/** Advance-width estimate for SVG <text> (no DOM measurement available in
+ *  SSR/tests): CJK/full-width glyphs ≈ 1em, latin/digits ≈ 0.56em,
+ *  spaces and narrow punctuation ≈ 0.35em. Deliberately conservative. */
+function estTextWidth(s: string, fontSize: number): number {
+  let w = 0
+  for (const ch of s) {
+    const cp = ch.codePointAt(0) || 0
+    if (cp >= 0x2e80 || ch === '…') w += fontSize
+    else if (ch === ' ' || ch === '·') w += fontSize * 0.35
+    else w += fontSize * 0.56
+  }
+  return w
+}
+
+/** Truncate s so its estimated rendered width fits maxPx at fontSize,
+ *  appending '…' when cut. Use for fixed-width SVG boxes where a raw
+ *  character budget would overflow on CJK text. */
+export function svgTextPx(s: string, maxPx: number, fontSize: number): string {
+  const str = s || ''
+  if (estTextWidth(str, fontSize) <= maxPx) return str
+  const chars = [...str]
+  let lo = 0
+  let hi = chars.length
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (estTextWidth(chars.slice(0, mid).join('') + '…', fontSize) <= maxPx) lo = mid
+    else hi = mid - 1
+  }
+  return chars.slice(0, lo).join('') + '…'
 }

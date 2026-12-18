@@ -336,13 +336,31 @@ describe('ExecutionViz tree view', () => {
     expect(detail.textContent).toContain('运行中')
   })
 
-  it('offers a log button for tasks that produced a run', () => {
-    const onOpenRunLog = vi.fn()
+  it('fetches and shows the run log inline for tasks that produced a run', async () => {
+    const fetchRunLog = vi.fn().mockResolvedValue('LOG-LINE-1\nLOG-LINE-2')
     const g = makeGraph([makeTask({ id: 't1', run_id: 'run-9', status: 'succeeded' })])
-    renderViz({ graphs: [g], onOpenRunLog })
+    renderViz({ graphs: [g], fetchRunLog })
     fireEvent.click(screen.getByRole('button', { name: '分配树' }))
     fireEvent.click(screen.getByTestId('tree-node-t1'))
     fireEvent.click(screen.getByRole('button', { name: '查看执行日志' }))
-    expect(onOpenRunLog).toHaveBeenCalledWith('run-9')
+    expect(fetchRunLog).toHaveBeenCalledWith('run-9')
+    expect(await screen.findByText(/LOG-LINE-1/)).toBeTruthy()
+    // Toggle closes the inline log.
+    fireEvent.click(screen.getByRole('button', { name: '收起日志' }))
+    expect(screen.queryByTestId('viz-log')).toBeNull()
+  })
+
+  it('shows an explicit empty-log hint when the run has no log', async () => {
+    const fetchRunLog = vi.fn().mockResolvedValue('')
+    renderViz({
+      runs: [makeRun({ id: 'r-empty', action: 'dag_task' })],
+      fetchRunLog,
+    })
+    fireEvent.click(within(screen.getByTestId('wf-row-r-empty')).getByRole('button'))
+    fireEvent.click(screen.getByRole('button', { name: '查看执行日志' }))
+    expect(await screen.findByText(/暂无日志记录/)).toBeTruthy()
+    // Task/run detail fields remain visible alongside the hint.
+    const detail = screen.getByTestId('viz-detail')
+    expect(detail.textContent).toContain('执行者')
   })
 })

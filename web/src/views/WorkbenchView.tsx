@@ -1598,7 +1598,7 @@ export function WorkbenchView({
                   graphs={taskGraphs}
                   agents={agents}
                   nodeLabel={nodeLabel}
-                  onOpenRunLog={(id) => void openRunLog(id)}
+                  fetchRunLog={async (id) => (await api.runLog(id, 300)).log}
                   hasMoreRuns={runsPage.hasMore}
                   loading={runsLoading}
                   resetKey={selectedThread?.id}

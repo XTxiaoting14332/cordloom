@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ListTree, Workflow } from 'lucide-react'
 import type { Agent, Run, TaskGraph, ThreadBatchWithStats } from '../types'
 import { fmtDuration, fmtTime } from '../utils'
@@ -8,7 +8,8 @@ import {
   computeWaterfallDomain,
   layoutTaskGraph,
   pctOf,
-  svgText,
+  svgTextPx,
+  taskDurationMs,
   TREE_BUS_X,
   vizStatusMeta,
   type PendingTask,
@@ -28,9 +29,14 @@ export interface ExecutionVizProps {
   graphs: TaskGraph[]
   agents: Agent[]
   nodeLabel: (id: string) => string
-  onOpenRunLog?: (runId: string) => void
+  /** Fetches a run's log tail for inline display in the detail panel.
+   *  Works for runs that aren't in the loaded run list (e.g. older DAG
+   *  task runs); resolves to the log text, empty string when none exists. */
+  fetchRunLog?: (runId: string) => Promise<string>
   hasMoreRuns?: boolean
   loading?: boolean
+  /** Initial view mode (defaults to the waterfall). */
+  defaultView?: ViewMode
   /** Changes when the underlying thread changes — clears selection/filter. */
   resetKey?: string
 }
@@ -83,12 +89,13 @@ export function ExecutionViz({
   graphs,
   agents,
   nodeLabel,
-  onOpenRunLog,
+  fetchRunLog,
   hasMoreRuns,
   loading,
+  defaultView,
   resetKey,
 }: ExecutionVizProps) {
-  const [view, setView] = useState<ViewMode>('waterfall')
+  const [view, setView] = useState<ViewMode>(defaultView ?? 'waterfall')
   const [filter, setFilter] = useState('')
   const [collapsed, setCollapsed] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
@@ -221,10 +228,11 @@ export function ExecutionViz({
               filter={filter}
               selected={selected}
               onSelect={select}
-              onOpenRunLog={onOpenRunLog}
+              fetchRunLog={fetchRunLog}
               graphs={graphs}
               agentName={agentName}
               nodeLabel={nodeLabel}
+              nowMs={nowMs}
               hasMoreRuns={hasMoreRuns}
               loading={loading}
             />
@@ -235,7 +243,8 @@ export function ExecutionViz({
               nodeLabel={nodeLabel}
               selected={selected}
               onSelect={select}
-              onOpenRunLog={onOpenRunLog}
+              fetchRunLog={fetchRunLog}
+              nowMs={nowMs}
             />
           )}
         </div>
@@ -255,10 +264,11 @@ function WaterfallView({
   filter,
   selected,
   onSelect,
-  onOpenRunLog,
+  fetchRunLog,
   graphs,
   agentName,
   nodeLabel,
+  nowMs,
   hasMoreRuns,
   loading,
 }: {
@@ -268,10 +278,11 @@ function WaterfallView({
   filter: string
   selected: string | null
   onSelect: (key: string) => void
-  onOpenRunLog?: (runId: string) => void
+  fetchRunLog?: (runId: string) => Promise<string>
   graphs: TaskGraph[]
   agentName: (id: string) => string
   nodeLabel: (id: string) => string
+  nowMs: number
   hasMoreRuns?: boolean
   loading?: boolean
 }) {
@@ -409,7 +420,8 @@ function WaterfallView({
         pending={model.pending}
         agentName={agentName}
         nodeLabel={nodeLabel}
-        onOpenRunLog={onOpenRunLog}
+        fetchRunLog={fetchRunLog}
+        nowMs={nowMs}
       />
     </div>
   )
@@ -472,7 +484,7 @@ function WaterfallRow({
               <i
                 className="absolute top-0 h-full w-[2px] bg-sky-500"
                 style={{ left: `${pctOf(e.startMs + e.firstEventMs, t0, span)}%` }}
-                title={`首个文本事件 +${fmtDuration(e.firstEventMs)}`}
+                title={`首个文本事件 +${fmtOffsetMs(e.firstEventMs)}`}
               />
             )}
             {e.approvalWaitMs > 0 && (
@@ -502,14 +514,16 @@ function TreeView({
   nodeLabel,
   selected,
   onSelect,
-  onOpenRunLog,
+  fetchRunLog,
+  nowMs,
 }: {
   graphs: TaskGraph[]
   agentName: (id: string) => string
   nodeLabel: (id: string) => string
   selected: string | null
   onSelect: (key: string) => void
-  onOpenRunLog?: (runId: string) => void
+  fetchRunLog?: (runId: string) => Promise<string>
+  nowMs: number
 }) {
   if (graphs.length === 0) {
     return (
@@ -528,6 +542,7 @@ function TreeView({
           nodeLabel={nodeLabel}
           selected={selected}
           onSelect={onSelect}
+          nowMs={nowMs}
         />
       ))}
       <VizDetail
@@ -537,7 +552,8 @@ function TreeView({
         pending={[]}
         agentName={agentName}
         nodeLabel={nodeLabel}
-        onOpenRunLog={onOpenRunLog}
+        fetchRunLog={fetchRunLog}
+        nowMs={nowMs}
       />
     </div>
   )
@@ -549,16 +565,18 @@ function GraphTree({
   nodeLabel,
   selected,
   onSelect,
+  nowMs,
 }: {
   graph: TaskGraph
   agentName: (id: string) => string
   nodeLabel: (id: string) => string
   selected: string | null
   onSelect: (key: string) => void
+  nowMs: number
 }) {
   const layout = useMemo(
-    () => layoutTaskGraph(graph, agentName, nodeLabel),
-    [graph, agentName, nodeLabel],
+    () => layoutTaskGraph(graph, agentName, nodeLabel, nowMs),
+    [graph, agentName, nodeLabel, nowMs],
   )
   const arrowId = `viz-arrow-${useId().replace(/[^a-zA-Z0-9]/g, '')}`
   const done = layout.nodes.filter((n) => n.status === 'succeeded').length
@@ -630,7 +648,6 @@ function GraphTree({
             node={layout.coord}
             selected={selected === layout.coord.key}
             onSelect={onSelect}
-            isCoord
           />
           {layout.nodes.map((n) => (
             <TreeNodeShape key={n.key} node={n} selected={selected === n.key} onSelect={onSelect} />
@@ -657,15 +674,17 @@ function TreeNodeShape({
   node,
   selected,
   onSelect,
-  isCoord,
 }: {
   node: TreeNode
   selected: boolean
   onSelect: (key: string) => void
-  isCoord?: boolean
 }) {
   const { x, y, w, h } = node
   const statusColor = SVG_TONE[node.meta.tone]
+  // Pixel budgets: 14px side padding; the title also reserves ~46px on the
+  // right for the end-anchored status label so the two never collide.
+  const innerW = w - 28
+  const titleW = innerW - 46
   return (
     <g
       onClick={() => onSelect(node.key)}
@@ -683,26 +702,27 @@ function TreeNodeShape({
       <rect x={x} y={y} width={4} height={h} rx={2} fill={statusColor} />
       <circle cx={x + 14} cy={y + 16} r={3.5} fill={statusColor} />
       <text x={x + 22} y={y + 20} fontSize="12" fontWeight="600" fill="#0A2540" className="fill-[#0A2540] dark:fill-slate-100">
-        {svgText(node.title, isCoord ? 16 : 18)}
+        {svgTextPx(node.title, titleW, 12)}
       </text>
       <text x={x + w - 10} y={y + 20} fontSize="9" fontWeight="600" textAnchor="end" fill={statusColor}>
         {node.meta.label}
       </text>
       <text x={x + 14} y={y + 36} fontSize="9.5" fill="#8792A2" fontFamily="monospace">
-        {svgText(node.subtitle, 26)}
+        {svgTextPx(node.subtitle, innerW, 9.5)}
       </text>
       <text x={x + 14} y={y + 52} fontSize="9.5" fill="#697386" className="fill-[#697386] dark:fill-slate-400">
-        {svgText(node.goal || '—', 30)}
+        {svgTextPx(node.goal || '—', innerW, 9.5)}
       </text>
       <text x={x + 14} y={y + 68} fontSize="9" fill="#8792A2">
-        {svgText(
-          `${node.durationMs > 0 ? fmtDuration(node.durationMs) : node.status ? node.meta.label : ''}${node.nodeId ? ` · ${node.nodeId}` : ''}${node.access ? ` · ${node.access}` : ''}`,
-          30,
+        {svgTextPx(
+          `${node.durationMs != null && node.durationMs > 0 ? fmtDuration(node.durationMs) : node.status ? node.meta.label : ''}${node.nodeId ? ` · ${node.nodeId}` : ''}${node.access ? ` · ${node.access}` : ''}`,
+          innerW,
+          9,
         )}
       </text>
       {node.error ? (
         <text x={x + 14} y={y + 79} fontSize="8.5" fill="#F43F5E">
-          {svgText(node.error, 30)}
+          {svgTextPx(node.error, innerW, 8.5)}
         </text>
       ) : null}
     </g>
@@ -713,6 +733,13 @@ function TreeNodeShape({
 // Shared detail panel
 // ---------------------------------------------------------------------------
 
+type LogState =
+  | { state: 'idle' }
+  | { state: 'loading' }
+  | { state: 'ok'; text: string }
+  | { state: 'empty' }
+  | { state: 'error' }
+
 function VizDetail({
   selected,
   entries,
@@ -720,7 +747,8 @@ function VizDetail({
   pending,
   agentName,
   nodeLabel,
-  onOpenRunLog,
+  fetchRunLog,
+  nowMs,
 }: {
   selected: string | null
   entries: WaterfallEntry[]
@@ -728,12 +756,41 @@ function VizDetail({
   pending: PendingTask[]
   agentName: (id: string) => string
   nodeLabel: (id: string) => string
-  onOpenRunLog?: (runId: string) => void
+  fetchRunLog?: (runId: string) => Promise<string>
+  nowMs: number
 }) {
   const detail = useMemo(
-    () => resolveDetail(selected, entries, graphs, pending, agentName, nodeLabel),
-    [selected, entries, graphs, pending, agentName, nodeLabel],
+    () => resolveDetail(selected, entries, graphs, pending, agentName, nodeLabel, nowMs),
+    [selected, entries, graphs, pending, agentName, nodeLabel, nowMs],
   )
+  const [log, setLog] = useState<LogState>({ state: 'idle' })
+  const logRunId = detail?.runId
+  const logRunIdRef = useRef(logRunId)
+  logRunIdRef.current = logRunId
+
+  // Reset the inline log whenever the selection or its run changes.
+  useEffect(() => {
+    setLog({ state: 'idle' })
+  }, [selected, logRunId])
+
+  const toggleLog = useCallback(async () => {
+    const rid = logRunIdRef.current
+    if (!rid || !fetchRunLog) return
+    if (log.state === 'ok' || log.state === 'empty') {
+      setLog({ state: 'idle' })
+      return
+    }
+    setLog({ state: 'loading' })
+    try {
+      const text = await fetchRunLog(rid)
+      // Ignore late responses after the selection moved on.
+      if (logRunIdRef.current !== rid) return
+      setLog(text && text.trim() ? { state: 'ok', text } : { state: 'empty' })
+    } catch {
+      if (logRunIdRef.current === rid) setLog({ state: 'error' })
+    }
+  }, [log, fetchRunLog])
+
   if (!selected) return null
   if (!detail) {
     return (
@@ -742,19 +799,20 @@ function VizDetail({
       </div>
     )
   }
+  const logOpen = log.state !== 'idle'
   return (
     <div className="mt-3 rounded-lg border border-[#E3E8EE] bg-slate-50/60 px-3 py-2.5 dark:border-slate-700 dark:bg-slate-800/40" data-testid="viz-detail">
       <div className="flex flex-wrap items-center gap-2">
         <span className={`h-2 w-2 rounded-full ${TONE_DOT[detail.tone]}`} />
         <span className="text-xs font-semibold text-[#0A2540] dark:text-slate-100">{detail.title}</span>
         <span className={`text-[10px] font-medium ${TONE_TEXT[detail.tone]}`}>{detail.statusLabel}</span>
-        {detail.runId && onOpenRunLog ? (
+        {detail.runId && fetchRunLog ? (
           <button
             type="button"
-            onClick={() => onOpenRunLog(detail.runId!)}
+            onClick={() => void toggleLog()}
             className="ml-auto rounded-md bg-[#635BFF] px-2 py-0.5 text-[10px] font-medium text-white hover:bg-[#5449E0]"
           >
-            查看执行日志
+            {logOpen ? '收起日志' : '查看执行日志'}
           </button>
         ) : null}
       </div>
@@ -773,6 +831,22 @@ function VizDetail({
           {detail.error}
         </p>
       ) : null}
+      {logOpen && (
+        <div className="mt-2 rounded-md bg-[#0A2540] p-2.5" data-testid="viz-log">
+          {log.state === 'loading' && <div className="text-[11px] text-slate-400">加载日志中…</div>}
+          {log.state === 'ok' && (
+            <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all font-mono text-[10.5px] leading-relaxed text-slate-200">
+              {log.text}
+            </pre>
+          )}
+          {log.state === 'empty' && (
+            <div className="text-[11px] text-slate-400">
+              该执行暂无日志记录（DAG 子任务可能未采集独立日志）；以上保留任务结果与错误信息。
+            </div>
+          )}
+          {log.state === 'error' && <div className="text-[11px] text-rose-300">日志加载失败，请稍后重试。</div>}
+        </div>
+      )}
     </div>
   )
 }
@@ -795,6 +869,7 @@ function resolveDetail(
   pending: PendingTask[],
   agentName: (id: string) => string,
   nodeLabel: (id: string) => string,
+  nowMs: number,
 ): DetailModel | null {
   if (!selected) return null
   if (selected.startsWith('run:')) {
@@ -815,7 +890,7 @@ function resolveDetail(
     const notes: string[] = []
     if (e.hasMetrics) {
       notes.push(
-        `分阶段：排队 ${fmtMs(e.queueMs)} · 准备 ${fmtMs(e.prepareMs)} · 交棒 ${fmtMs(e.handoffMs)} · 首事件 ${e.firstEventMs != null ? `+${fmtDuration(e.firstEventMs)}` : '未出现'} · 审批等待 ${fmtDuration(e.approvalWaitMs)}（Runtime 子集，不重复累计）`,
+        `分阶段：排队 ${fmtMs(e.queueMs)} · 准备 ${fmtMs(e.prepareMs)} · 交棒 ${fmtMs(e.handoffMs)} · 首事件 ${e.firstEventMs != null ? `+${fmtOffsetMs(e.firstEventMs)}` : '未出现'} · 审批等待 ${fmtDuration(e.approvalWaitMs)}（Runtime 子集，不重复累计）`,
       )
     } else {
       notes.push('该记录缺少分阶段指标，仅显示总耗时。')
@@ -836,13 +911,13 @@ function resolveDetail(
     for (const g of graphs) {
       const t = (g.tasks || []).find((x) => `task:${g.id}:${x.id}` === selected)
       if (t) {
-        const dur = num(t.duration_s) * 1000 || (t.finished_at > t.started_at ? (t.finished_at - t.started_at) * 1000 : 0)
+        const dur = taskDurationMs(t, nowMs)
         const meta = vizStatusMeta(t.status)
         const tAgent = agentName(t.agent_id) || t.agent_name || t.agent_id
         const fields: Array<[string, string]> = [
           ['Agent', tAgent],
           ['状态', meta.label],
-          ['耗时', dur > 0 ? fmtDuration(dur) : '—'],
+          ['耗时', dur != null ? fmtDuration(dur) : '—'],
           ['执行节点', nodeLabel(t.assigned_node) || t.assigned_node || '—'],
           ['权限', t.access || '—'],
           ['依赖', (t.dep_ids || []).join(', ') || '无'],
@@ -901,10 +976,6 @@ function resolveDetail(
 }
 
 // helpers local to detail rendering (kept tiny to avoid model churn)
-function num(v: unknown): number {
-  const n = Number(v)
-  return Number.isFinite(n) && n > 0 ? n : 0
-}
 /** Live/metric-less runs report duration_ms=0 — fall back to the bar span,
  *  matching what the waterfall row already displays. */
 function runDurationMs(e: WaterfallEntry): number {
@@ -913,5 +984,9 @@ function runDurationMs(e: WaterfallEntry): number {
   return 0
 }
 function fmtMs(ms: number): string {
+  return ms > 0 ? fmtDuration(ms) : '0ms'
+}
+/** Offset formatter that keeps a measured 0ms visible (fmtDuration(0) is '-'). */
+function fmtOffsetMs(ms: number): string {
   return ms > 0 ? fmtDuration(ms) : '0ms'
 }
