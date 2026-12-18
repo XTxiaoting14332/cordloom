@@ -143,6 +143,22 @@ describe('buildUpdateSteps', () => {
     expect(nodeStateLabel(n)).toBe('离线')
   })
 
+  it('does not report done while the node is still in the held health window', () => {
+    // Version already matches the target but the node reports held —
+    // the roll is NOT finished until the health hold releases.
+    const held = node({
+      version: 'v2.0.0',
+      update: { capable: true, enabled: true, state: 'held', target: 'v2.0.0' },
+    })
+    expect(nodeStepState(held, 'v2.0.0')).toBe('active')
+    // A genuinely finished node (no phase, version matches) is done.
+    const done = node({
+      version: 'v2.0.0',
+      update: { capable: true, enabled: true, state: '', target: 'v2.0.0' },
+    })
+    expect(nodeStepState(done, 'v2.0.0')).toBe('done')
+  })
+
   it('nodeStateLabel maps worker phases to Chinese labels', () => {
     expect(nodeStateLabel(node({ update: { capable: true, enabled: true, state: 'held' } }))).toBe('健康检查保护中')
     expect(nodeStateLabel(node({ update: { capable: true, enabled: true, state: 'switching' } }))).toBe('切换版本中')

@@ -887,13 +887,28 @@ export function WorkbenchView({
     e.preventDefault()
     if (!selectedThread || !composerText.trim()) return
     setSendingMsg(true)
+    // Snapshot the send context: the draft clear below must only touch the
+    // composer state that actually produced this request.
+    const sentThreadId = selectedThread.id
+    const sentRaw = composerText
+    const text = sentRaw.trim()
     try {
-      const text = composerText.trim()
-      await api.sendThreadMessage(selectedThread.id, text)
-      // Sent text is no longer a draft — clear the per-thread key so a
-      // later restore cannot resurrect it.
-      saveDraft(selectedThread.id, '')
-      setComposerText('')
+      await api.sendThreadMessage(sentThreadId, text)
+      // The sent text left the draft on ITS thread — clear that key even
+      // if the user switched threads mid-flight (the switch effect
+      // re-saved the outgoing text under the original thread id).
+      saveDraft(sentThreadId, '')
+      // Only touch the composer while it still belongs to the sent
+      // thread; strip exactly the sent prefix so text typed during the
+      // flight survives, and never wipe another thread's draft.
+      if (draftThreadRef.current === sentThreadId) {
+        const cur = composerTextRef.current
+        if (cur === sentRaw) {
+          setComposerText('')
+        } else if (cur.startsWith(sentRaw)) {
+          setComposerText(cur.slice(sentRaw.length))
+        }
+      }
       toast('指令已发送', 'ok')
       await Promise.all([
         loadThreadMessages(selectedThread.id, { silent: true }),

@@ -781,4 +781,57 @@ describe('composer drafts (P2-2)', () => {
     expect((screen.getByPlaceholderText(/发送消息追问/) as HTMLInputElement).value).toBe('keep me')
     expect(sessionStorage.getItem('cordloom:draft:th-a')).toBe('keep me')
   })
+
+  it('strips only the sent prefix when the user keeps typing mid-flight', async () => {
+    const pending = deferred<{ ok: boolean }>()
+    mockApi.sendThreadMessage.mockReturnValue(pending.promise)
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    const input = await screen.findByPlaceholderText(/发送消息追问/) as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'hello' } })
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    })
+    expect(mockApi.sendThreadMessage).toHaveBeenCalledWith('th-a', 'hello')
+
+    // User keeps typing while the request is in flight.
+    fireEvent.change(input, { target: { value: 'hello world' } })
+    await act(async () => {
+      pending.resolve({ ok: true })
+    })
+
+    // The sent prefix is gone; the in-flight edit survives as the draft.
+    expect((screen.getByPlaceholderText(/发送消息追问/) as HTMLInputElement).value).toBe(' world')
+    expect(sessionStorage.getItem('cordloom:draft:th-a')).toBe(' world')
+  })
+
+  it('does not wipe another thread\'s composer when a delayed send resolves after a switch', async () => {
+    const pending = deferred<{ ok: boolean }>()
+    mockApi.sendThreadMessage.mockReturnValue(pending.promise)
+    const { rerender } = render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    const inputA = await screen.findByPlaceholderText(/发送消息追问/) as HTMLInputElement
+    fireEvent.change(inputA, { target: { value: 'send me' } })
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    })
+    expect(mockApi.sendThreadMessage).toHaveBeenCalledWith('th-a', 'send me')
+
+    // Switch to th-b while th-a's send is still in flight, then draft there.
+    rerender(renderView({ threads, selectedThreadId: 'th-b', activeSubTab: 'messages' }))
+    await act(async () => {})
+    const inputB = screen.getByPlaceholderText(/发送消息追问/) as HTMLInputElement
+    expect(inputB.value).toBe('')
+    fireEvent.change(inputB, { target: { value: 'draft for B' } })
+    expect(sessionStorage.getItem('cordloom:draft:th-b')).toBe('draft for B')
+
+    // th-a's send resolves late: its own draft key clears, th-b's composer
+    // and draft are untouched.
+    await act(async () => {
+      pending.resolve({ ok: true })
+    })
+    expect((screen.getByPlaceholderText(/发送消息追问/) as HTMLInputElement).value).toBe('draft for B')
+    expect(sessionStorage.getItem('cordloom:draft:th-b')).toBe('draft for B')
+    expect(sessionStorage.getItem('cordloom:draft:th-a')).toBeNull()
+  })
 })

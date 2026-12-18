@@ -155,19 +155,21 @@ export default function App() {
         if (seq !== refreshSeq.current || !aliveRef.current) return
         setNodes(nds)
         setUpdateStatus(upd)
-        // P2-2 recovery: the first successful poll after a drop compares
-        // the backend build identity. A changed version or frontend asset
-        // bundle means the upgrade landed — reload once so the page picks
-        // up new embedded assets; the sessionStorage guard prevents loops.
+        // P2-2/P2-3 recovery: EVERY successful poll compares the backend
+        // build identity — a fast restart can complete entirely between
+        // two polls without the connection ever looking "down". A changed
+        // version or frontend asset bundle means the upgrade landed —
+        // reload once so the page picks up new embedded assets; the
+        // sessionStorage guard prevents loops.
         const wasDown = connRef.current === 'down'
         const prevKey = lastVersionKeyRef.current
         const newKey = versionKey(upd)
         if (newKey) lastVersionKeyRef.current = newKey
         connRef.current = 'ok'
         setConnState('ok')
-        if (wasDown) {
+        const versionChanged = prevKey !== '' && newKey !== '' && prevKey !== newKey
+        if (versionChanged || wasDown) {
           const nextAsset = await fetchIndexAssetName()
-          const versionChanged = prevKey !== '' && newKey !== '' && prevKey !== newKey
           const assetChanged = nextAsset !== '' && nextAsset !== currentAssetName()
           if (versionChanged || assetChanged) {
             const guardKey = reloadGuardKey(newKey || prevKey, nextAsset || currentAssetName())
@@ -208,8 +210,10 @@ export default function App() {
         // A rejected fetch without an HTTP status means the backend is
         // unreachable (upgrade restart, network loss) — flag the
         // reconnect state. ApiError means the server answered, so the
-        // connection itself is fine even if the call failed.
-        if (!(err instanceof ApiError)) {
+        // connection itself is fine even if the call failed. Only the
+        // newest poll may move connState: a stale failure must not
+        // overwrite a newer success.
+        if (!(err instanceof ApiError) && seq === refreshSeq.current) {
           connRef.current = 'down'
           setConnState('down')
         }
@@ -307,39 +311,59 @@ export default function App() {
       resetSessionLists()
       setAuthState('login')
     })
+    let cancelled = false
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
     void (async () => {
-      try {
-        const h = await api.health()
-        setTokenEnabled(h.token_enabled)
-        if (!h.authenticated) {
-          setAuthState('login')
+      // P2-3: the first load must survive a backend restart — a page
+      // opened mid-upgrade retries network-level failures instead of
+      // dropping onto the login screen. HTTP errors mean the server
+      // answered, so those still resolve to login immediately. The
+      // cancelled flag keeps a superseded effect from writing state.
+      for (;;) {
+        try {
+          const h = await api.health()
+          if (cancelled) return
+          setTokenEnabled(h.token_enabled)
+          if (!h.authenticated) {
+            if (!cancelled) setAuthState('login')
+            return
+          }
+          const [ov, rts, ags, chs, thsPage, papsPage, upd, nds] = await Promise.all([
+            api.overview(),
+            api.runtimes(),
+            api.agents(),
+            api.channels(),
+            api.threads({ limit: 100 }),
+            api.approvals({ status: 'pending', limit: 500 }),
+            api.updateStatus().catch(() => null),
+            api.nodes().catch(() => [] as NodeInfo[]),
+          ])
+          if (cancelled) return
+          setOverview(ov)
+          setRuntimes(rts)
+          setAgents(ags)
+          setChannels(chs)
+          setPendingApprovals(papsPage.items)
+          setUpdateStatus(upd)
+          setNodes(nds)
+          lastVersionKeyRef.current = versionKey(upd)
+          setThreadsPage({ items: thsPage.items, nextCursor: thsPage.nextCursor, hasMore: thsPage.hasMore, loadingMore: false })
+          syncHashRoute()
+          setAuthState('authed')
           return
+        } catch (err) {
+          if (cancelled) return
+          if (err instanceof ApiError) {
+            setAuthState('login')
+            return
+          }
+          await sleep(3000)
         }
-        const [ov, rts, ags, chs, thsPage, papsPage, upd, nds] = await Promise.all([
-          api.overview(),
-          api.runtimes(),
-          api.agents(),
-          api.channels(),
-          api.threads({ limit: 100 }),
-          api.approvals({ status: 'pending', limit: 500 }),
-          api.updateStatus().catch(() => null),
-          api.nodes().catch(() => [] as NodeInfo[]),
-        ])
-        setOverview(ov)
-        setRuntimes(rts)
-        setAgents(ags)
-        setChannels(chs)
-        setPendingApprovals(papsPage.items)
-        setUpdateStatus(upd)
-        setNodes(nds)
-        lastVersionKeyRef.current = versionKey(upd)
-        setThreadsPage({ items: thsPage.items, nextCursor: thsPage.nextCursor, hasMore: thsPage.hasMore, loadingMore: false })
-        syncHashRoute()
-        setAuthState('authed')
-      } catch {
-        setAuthState('login')
       }
     })()
+    return () => {
+      cancelled = true
+    }
   }, [syncHashRoute, resetSessionLists])
 
   useEffect(() => {

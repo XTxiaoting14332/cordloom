@@ -241,6 +241,49 @@ describe('App upgrade disconnect & recovery', () => {
     expect(screen.queryByText(/断开连接，正在自动重连/)).toBeNull()
     expect(reloadSpy).not.toHaveBeenCalled()
   })
+
+  it('reloads once when a fast restart changes the version between normal polls', async () => {
+    render(<App />)
+    await settle()
+
+    // The backend restarted and upgraded entirely between two polls —
+    // every request succeeded, so connState never went down. The version
+    // key comparison must still catch it.
+    mockApi.updateStatus.mockResolvedValue(upd('v0.4.1', 'bbb2222'))
+    await poll()
+    expect(reloadSpy).toHaveBeenCalledTimes(1)
+
+    // Polls on the new build do not reload again.
+    await poll()
+    expect(reloadSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries the initial load through a network failure instead of showing login', async () => {
+    mockApi.health.mockRejectedValueOnce(new TypeError('fetch failed'))
+    render(<App />)
+    await settle()
+
+    // First attempt failed at fetch level — still connecting, not login.
+    expect(screen.getByText(/正在连接/)).toBeTruthy()
+    expect(screen.queryByPlaceholderText(/webui_token/)).toBeNull()
+    expect(mockApi.health).toHaveBeenCalledTimes(1)
+
+    // The retry delay elapses; the backend is back and the app loads.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3100)
+    })
+    await settle(8)
+    expect(mockApi.health.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(screen.queryByText(/正在连接/)).toBeNull()
+    expect(screen.getAllByText('工作台').length).toBeGreaterThan(0)
+  })
+
+  it('still resolves to login when the initial health check gets an HTTP error', async () => {
+    mockApi.health.mockRejectedValue(new ApiError('unauthorized', 401))
+    render(<App />)
+    await settle(8)
+    expect(screen.getByPlaceholderText(/webui_token/)).toBeTruthy()
+  })
 })
 
 describe('App view-state restore', () => {

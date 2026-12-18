@@ -72,7 +72,9 @@ export function nodeStepState(n: NodeInfo, target: string): UpdateStep['state'] 
   if (!u.capable) return 'skipped'
   const st = u.state || ''
   const tgt = u.target || target
-  if (tgt && n.version && semverEq(n.version, tgt)) return 'done'
+  // Reported phases win over version equality: a node inside the held
+  // health window already runs the target but is NOT done upgrading —
+  // showing "done" there would lie about the roll's real progress.
   if (st === 'failed') return 'failed'
   if (st === 'deferred' || st === 'released') return 'pending'
   if (IN_PROGRESS_NODE_STATES.has(st)) return 'active'
