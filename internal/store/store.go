@@ -89,6 +89,13 @@ CREATE TABLE IF NOT EXISTS thread_git_reports (
     PRIMARY KEY(thread_id, head_sha)
 );
 
+CREATE TABLE IF NOT EXISTS thread_git_pushes (
+    thread_id  TEXT NOT NULL,
+    head_sha   TEXT NOT NULL,
+    pushed_at  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(thread_id, head_sha)
+);
+
 CREATE TABLE IF NOT EXISTS thread_batches (
     id             TEXT PRIMARY KEY,
     thread_id      TEXT NOT NULL,
@@ -1716,6 +1723,7 @@ func (s *Store) DeleteThread(ctx context.Context, threadID string) error {
 		"DELETE FROM sessions WHERE thread_id = ?",
 		"DELETE FROM messages WHERE thread_id = ?",
 		"DELETE FROM thread_git_reports WHERE thread_id = ?",
+		"DELETE FROM thread_git_pushes WHERE thread_id = ?",
 		"DELETE FROM thread_batches WHERE thread_id = ?",
 		"DELETE FROM dag_tasks WHERE thread_id = ?",
 		"DELETE FROM task_graphs WHERE thread_id = ?",
@@ -1746,6 +1754,22 @@ func (s *Store) HasThreadGitReportHead(ctx context.Context, threadID, head strin
 func (s *Store) MarkThreadGitReportHead(ctx context.Context, threadID, head string) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO thread_git_reports(thread_id, head_sha, reported_at) VALUES(?, ?, ?)
+	`, threadID, head, time.Now().Unix())
+	return err
+}
+
+func (s *Store) HasThreadGitPushHead(ctx context.Context, threadID, head string) (bool, error) {
+	var exists int
+	err := s.db.QueryRowContext(ctx, "SELECT 1 FROM thread_git_pushes WHERE thread_id = ? AND head_sha = ?", threadID, head).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *Store) MarkThreadGitPushHead(ctx context.Context, threadID, head string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO thread_git_pushes(thread_id, head_sha, pushed_at) VALUES(?, ?, ?)
 	`, threadID, head, time.Now().Unix())
 	return err
 }

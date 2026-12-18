@@ -819,3 +819,55 @@ func TestManagerInFlightTracksMutatingOps(t *testing.T) {
 		t.Fatal("workspace mutation did not touch the activity clock")
 	}
 }
+
+func TestCollectDiffPopulatesUpstreamSHAAfterPush(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	bare := filepath.Join(t.TempDir(), "remote.git")
+	if _, err := runGit(ctx, "", "clone", "--bare", repo, bare); err != nil {
+		t.Fatalf("clone bare: %v", err)
+	}
+	if _, err := runGit(ctx, repo, "remote", "add", "origin", bare); err != nil {
+		t.Fatalf("remote add origin: %v", err)
+	}
+
+	mgr := NewManager(t.TempDir())
+	prep, err := mgr.Prepare(ctx, "th-up", store.Channel{ID: "ch-up", RepoPath: repo})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Cleanup(ctx, prep.WorkspacePath, prep.WorkspaceType) })
+
+	if err := os.WriteFile(filepath.Join(prep.WorkspacePath, "f.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, prep.WorkspacePath, "add", "f.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, prep.WorkspacePath, "commit", "-m", "add f"); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := CollectDiff(ctx, prep.WorkspacePath, prep.BaseRef, 64*1024)
+	if err != nil {
+		t.Fatalf("CollectDiff before push: %v", err)
+	}
+	if before.HeadSHA == "" {
+		t.Fatal("expected non-empty HeadSHA")
+	}
+	if before.UpstreamSHA != "" {
+		t.Fatalf("expected empty UpstreamSHA before push, got %q", before.UpstreamSHA)
+	}
+
+	if err := PushBranch(ctx, prep.WorkspacePath, prep.BranchName); err != nil {
+		t.Fatalf("PushBranch: %v", err)
+	}
+
+	after, err := CollectDiff(ctx, prep.WorkspacePath, prep.BaseRef, 64*1024)
+	if err != nil {
+		t.Fatalf("CollectDiff after push: %v", err)
+	}
+	if after.UpstreamSHA != after.HeadSHA {
+		t.Fatalf("expected UpstreamSHA (%q) == HeadSHA (%q) after push", after.UpstreamSHA, after.HeadSHA)
+	}
+}

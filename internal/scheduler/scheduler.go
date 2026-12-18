@@ -2463,6 +2463,13 @@ func (s *Scheduler) handleGitReportPush(ctx context.Context, th store.Thread, ch
 		return
 	}
 	diff, diffErr := s.collectDiff(ctx, th.NodeID, th.WorkspacePath, th.BaseRef, 256*1024)
+	if diffErr != nil && s.logger != nil {
+		s.logger.Warn("collect diff failed in git report",
+			"component", "scheduler",
+			"thread_id", th.ID,
+			"node_id", th.NodeID,
+			"err", logging.Redact(diffErr.Error()))
+	}
 	headSHA := strings.TrimSpace(diff.HeadSHA)
 	alreadyReported := false
 	if headSHA != "" {
@@ -2485,7 +2492,8 @@ func (s *Scheduler) handleGitReportPush(ctx context.Context, th store.Thread, ch
 				summaryParts = append(summaryParts, "```diff\n"+strings.TrimSpace(diff.Patch)+"\n```")
 			}
 		}
-		if baseURL := s.getWebUIURL(); baseURL != "" {
+		hasDiffContent := diffErr == nil && (strings.TrimSpace(diff.Commits) != "" || strings.TrimSpace(diff.Stat) != "" || diff.Dirty)
+		if baseURL := s.getWebUIURL(); baseURL != "" && (hasDiffContent || diffErr != nil) {
 			summaryParts = append(summaryParts, fmt.Sprintf("🔎 WebUI Diff 审阅：%s/#diff/%s", baseURL, th.ID))
 		}
 	}
@@ -2499,7 +2507,10 @@ func (s *Scheduler) handleGitReportPush(ctx context.Context, th store.Thread, ch
 		_ = s.store.MarkThreadGitReportHead(ctx, th.ID, headSHA)
 	}
 
-	if diffErr == nil && diff.Dirty {
+	if diffErr != nil {
+		return
+	}
+	if diff.Dirty {
 		if m := s.getMessenger(); m != nil {
 			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("提醒：工作区仍有未提交改动，已跳过推送：\n```\n%s\n```", diff.DirtyStatus))
 		}
@@ -2507,6 +2518,17 @@ func (s *Scheduler) handleGitReportPush(ctx context.Context, th store.Thread, ch
 	}
 	if strings.TrimSpace(ch.RepoURL) == "" {
 		return
+	}
+	if strings.TrimSpace(diff.Commits) == "" {
+		return
+	}
+	if headSHA != "" && strings.TrimSpace(diff.UpstreamSHA) == headSHA {
+		return
+	}
+	if headSHA != "" {
+		if pushed, err := s.store.HasThreadGitPushHead(ctx, th.ID, headSHA); err == nil && pushed {
+			return
+		}
 	}
 
 	// Required automated verification must pass on the current workspace
@@ -2537,12 +2559,17 @@ func (s *Scheduler) handleGitReportPush(ctx context.Context, th store.Thread, ch
 			if m := s.getMessenger(); m != nil {
 				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("推送分支 `%s` 失败：%v", th.BranchName, err))
 			}
-		} else if m := s.getMessenger(); m != nil {
-			msg := fmt.Sprintf("分支 `%s` 已推送至远端。", th.BranchName)
-			if cmp := workspace.GitHubCompareURL(ch.RepoURL, th.BaseRef, th.BranchName); cmp != "" {
-				msg += fmt.Sprintf("\n🔗 GitHub Compare：%s", cmp)
+		} else {
+			if headSHA != "" {
+				_ = s.store.MarkThreadGitPushHead(ctx, th.ID, headSHA)
 			}
-			_ = m.SendSystemMessage(ctx, th, msg)
+			if m := s.getMessenger(); m != nil {
+				msg := fmt.Sprintf("分支 `%s` 已推送至远端。", th.BranchName)
+				if cmp := workspace.GitHubCompareURL(ch.RepoURL, th.BaseRef, th.BranchName); cmp != "" {
+					msg += fmt.Sprintf("\n🔗 GitHub Compare：%s", cmp)
+				}
+				_ = m.SendSystemMessage(ctx, th, msg)
+			}
 		}
 	}
 }

@@ -3435,3 +3435,254 @@ func TestStopThreadCancelsVerificationOnly(t *testing.T) {
 	runs, _ := st.ListWorkflowRuns(ctx, "th-1", 10)
 	t.Fatalf("expected verification run cancelled, got %+v", runs)
 }
+
+type autoApproveNotifier struct {
+	coord *approval.Coordinator
+	mu    sync.Mutex
+	descs []string
+}
+
+func (n *autoApproveNotifier) SendApprovalPrompt(_ context.Context, _, approvalID, actionDesc string) (string, error) {
+	n.mu.Lock()
+	n.descs = append(n.descs, actionDesc)
+	n.mu.Unlock()
+	go func() {
+		_, _ = n.coord.Decide(context.Background(), approvalID, "approved")
+	}()
+	return "dmsg-" + approvalID, nil
+}
+
+func (n *autoApproveNotifier) UpdateApprovalPrompt(_ context.Context, _, _, _, _ string) error {
+	return nil
+}
+
+func (n *autoApproveNotifier) count(substr string) int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	c := 0
+	for _, d := range n.descs {
+		if strings.Contains(d, substr) {
+			c++
+		}
+	}
+	return c
+}
+
+func setupPushDedupFixture(t *testing.T) (workspace.PrepareResult, string) {
+	t.Helper()
+	ctx := context.Background()
+	repo := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.email", "t@example.com"},
+		{"config", "user.name", "Test"},
+	} {
+		gitOutputForSchedulerTest(t, repo, args...)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitOutputForSchedulerTest(t, repo, "add", "README.md")
+	gitOutputForSchedulerTest(t, repo, "commit", "-m", "init")
+
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	gitOutputForSchedulerTest(t, "", "clone", "--bare", repo, bare)
+	gitOutputForSchedulerTest(t, repo, "remote", "add", "origin", bare)
+
+	wsMgr := workspace.NewManager(t.TempDir())
+	prep, err := wsMgr.Prepare(ctx, "th-push-dedup", store.Channel{ID: "ch-1", RepoPath: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = wsMgr.Cleanup(context.Background(), prep.WorkspacePath, prep.WorkspaceType)
+	})
+	return prep, bare
+}
+
+func configurePushChannel(t *testing.T, st *store.Store, repoURL string) {
+	t.Helper()
+	ctx := context.Background()
+	ch, err := st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.RepoURL = repoURL
+	ch.AutoPushBranch = false
+	if err := st.UpdateChannel(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGitReportPushDeduplicationAndGuards(t *testing.T) {
+	ctx := context.Background()
+	prep, bare := setupPushDedupFixture(t)
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return reportAction("完成。"), nil
+	})
+	sched.SetWebUIPublicURL("http://127.0.0.1:8787")
+	notifier := &autoApproveNotifier{coord: sched.coord}
+	sched.coord.SetNotifier(notifier)
+	configurePushChannel(t, st, "https://github.com/org/repo")
+
+	if err := st.CreateThread(ctx, store.Thread{
+		ID:              "th-push-dedup",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-push-dedup",
+		Title:           "push dedup",
+		WorkspacePath:   prep.WorkspacePath,
+		WorkspaceType:   prep.WorkspaceType,
+		BranchName:      prep.BranchName,
+		BaseRef:         prep.BaseRef,
+		NodeID:          store.DefaultNodeID,
+		Status:          "open",
+		TurnBudget:      12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Clean worktree with zero commits ahead of base_ref: 0 approvals, 0 pushes, 0 WebUI diff links.
+	if err := sched.HandleHumanMessage(ctx, "th-push-dedup", "问答一", "m-pd-0"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-push-dedup")
+	if got := notifier.count("推送分支"); got != 0 {
+		t.Fatalf("expected 0 push approvals with zero commits, got %d", got)
+	}
+	if got := fm.countSystem("已推送至远端"); got != 0 {
+		t.Fatalf("expected 0 pushes with zero commits, got %d", got)
+	}
+	if got := fm.countSystem("WebUI Diff 审阅"); got != 0 {
+		t.Fatalf("expected 0 WebUI diff links on clean zero-commit report, got %d", got)
+	}
+
+	// 2. First commit -> 1 approval, 1 push, persisted in thread_git_pushes.
+	commitReportFileForSchedulerTest(t, prep.WorkspacePath, "a.txt", "a\n", "commit a")
+	head1 := gitOutputForSchedulerTest(t, prep.WorkspacePath, "rev-parse", "HEAD")
+	if err := sched.HandleHumanMessage(ctx, "th-push-dedup", "实现 A", "m-pd-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-push-dedup")
+	if got := notifier.count("推送分支"); got != 1 {
+		t.Fatalf("expected 1 push approval after first commit, got %d", got)
+	}
+	if got := fm.countSystem("已推送至远端"); got != 1 {
+		t.Fatalf("expected 1 push after first commit, got %d", got)
+	}
+	if pushed, err := st.HasThreadGitPushHead(ctx, "th-push-dedup", head1); err != nil || !pushed {
+		t.Fatalf("expected head1 %s recorded as pushed (pushed=%v err=%v)", head1, pushed, err)
+	}
+	if remoteSHA := gitOutputForSchedulerTest(t, bare, "rev-parse", "refs/heads/"+prep.BranchName); remoteSHA != head1 {
+		t.Fatalf("remote branch %s = %s, want %s", prep.BranchName, remoteSHA, head1)
+	}
+
+	// 3. Second report at same HEAD -> 0 additional approvals, 0 additional pushes.
+	if err := sched.HandleHumanMessage(ctx, "th-push-dedup", "纯问答", "m-pd-2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-push-dedup")
+	if got := notifier.count("推送分支"); got != 1 {
+		t.Fatalf("expected same HEAD not to re-request push approval, got %d", got)
+	}
+	if got := fm.countSystem("已推送至远端"); got != 1 {
+		t.Fatalf("expected same HEAD not to re-push, got %d", got)
+	}
+
+	// 4. New commit -> triggers 1 more approval and 1 more push (total 2).
+	commitReportFileForSchedulerTest(t, prep.WorkspacePath, "b.txt", "b\n", "commit b")
+	head2 := gitOutputForSchedulerTest(t, prep.WorkspacePath, "rev-parse", "HEAD")
+	if err := sched.HandleHumanMessage(ctx, "th-push-dedup", "实现 B", "m-pd-3"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-push-dedup")
+	if got := notifier.count("推送分支"); got != 2 {
+		t.Fatalf("expected new commit to trigger 2nd push approval, got %d", got)
+	}
+	if got := fm.countSystem("已推送至远端"); got != 2 {
+		t.Fatalf("expected new commit to trigger 2nd push, got %d", got)
+	}
+	if remoteSHA := gitOutputForSchedulerTest(t, bare, "rev-parse", "refs/heads/"+prep.BranchName); remoteSHA != head2 {
+		t.Fatalf("remote branch %s = %s, want %s", prep.BranchName, remoteSHA, head2)
+	}
+}
+
+func TestGitReportSkipsPushWhenUpstreamMatchesHead(t *testing.T) {
+	ctx := context.Background()
+	prep, _ := setupPushDedupFixture(t)
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return reportAction("完成。"), nil
+	})
+	notifier := &autoApproveNotifier{coord: sched.coord}
+	sched.coord.SetNotifier(notifier)
+	configurePushChannel(t, st, "https://github.com/org/repo")
+
+	commitReportFileForSchedulerTest(t, prep.WorkspacePath, "manual.txt", "m\n", "manual commit")
+	// Simulate an agent/user pushing manually via shell before reporting (no thread_git_pushes row).
+	gitOutputForSchedulerTest(t, prep.WorkspacePath, "push", "-u", "origin", prep.BranchName)
+
+	if err := st.CreateThread(ctx, store.Thread{
+		ID:              "th-push-upstream",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-push-upstream",
+		Title:           "push upstream",
+		WorkspacePath:   prep.WorkspacePath,
+		WorkspaceType:   prep.WorkspaceType,
+		BranchName:      prep.BranchName,
+		BaseRef:         prep.BaseRef,
+		NodeID:          store.DefaultNodeID,
+		Status:          "open",
+		TurnBudget:      12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-push-upstream", "汇报", "m-up-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-push-upstream")
+
+	if got := notifier.count("推送分支"); got != 0 {
+		t.Fatalf("expected 0 push approvals when upstream matches HEAD, got %d", got)
+	}
+	if got := fm.countSystem("已推送至远端"); got != 0 {
+		t.Fatalf("expected 0 pushes when upstream matches HEAD, got %d", got)
+	}
+}
+
+func TestGitReportFailsClosedOnCollectDiffError(t *testing.T) {
+	ctx := context.Background()
+	st, sched, fm, _ := setupSchedulerTest(t, func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return reportAction("完成。"), nil
+	})
+	notifier := &autoApproveNotifier{coord: sched.coord}
+	sched.coord.SetNotifier(notifier)
+	configurePushChannel(t, st, "https://github.com/org/repo")
+
+	if err := st.CreateThread(ctx, store.Thread{
+		ID:              "th-push-err",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-push-err",
+		Title:           "push err",
+		WorkspacePath:   filepath.Join(t.TempDir(), "does-not-exist"),
+		WorkspaceType:   "worktree",
+		BranchName:      "agent-thread-th-push-err",
+		BaseRef:         "main",
+		NodeID:          store.DefaultNodeID,
+		Status:          "open",
+		TurnBudget:      12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-push-err", "汇报", "m-err-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-push-err")
+
+	if got := notifier.count("推送分支"); got != 0 {
+		t.Fatalf("expected 0 push approvals on collectDiff error, got %d", got)
+	}
+	if got := fm.countSystem("已推送至远端"); got != 0 {
+		t.Fatalf("expected 0 pushes on collectDiff error, got %d", got)
+	}
+}

@@ -113,6 +113,7 @@ type DiffSummary struct {
 	Stat        string `json:"stat"`
 	Commits     string `json:"commits"`
 	HeadSHA     string `json:"head_sha"`
+	UpstreamSHA string `json:"upstream_sha,omitempty"`
 	Patch       string `json:"patch"`
 	LineCount   int    `json:"line_count"`
 	Truncated   bool   `json:"truncated"`
@@ -520,6 +521,9 @@ func collectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int,
 	out.DirtyStatus = porcelain
 	if head, err := runGit(ctx, wsPath, "rev-parse", "HEAD"); err == nil {
 		out.HeadSHA = strings.TrimSpace(head)
+	}
+	if upstream, err := runGit(ctx, wsPath, "rev-parse", "--verify", "@{u}"); err == nil {
+		out.UpstreamSHA = strings.TrimSpace(upstream)
 	}
 
 	ref := strings.TrimSpace(baseRef)

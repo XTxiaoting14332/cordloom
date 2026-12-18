@@ -1200,3 +1200,70 @@ func TestBackupToProducesConsistentSnapshot(t *testing.T) {
 		t.Fatal("backup missing the message written before backup")
 	}
 }
+
+func TestThreadGitPushHeadLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	cfg := &config.Config{
+		Defaults:     config.Defaults{MaxConcurrentRuns: 1, TurnBudget: 12},
+		SeedChannels: []config.SeedChannel{{DiscordChannelID: "dc-1", Name: "dev"}},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, Thread{
+		ID: "th-push", ChannelID: "ch-1", DiscordThreadID: "dth-push", Title: "push",
+		WorkspacePath: t.TempDir(), WorkspaceType: "worktree", BranchName: "agent-thread-th-push",
+		Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	has, err := st.HasThreadGitPushHead(ctx, "th-push", sha)
+	if err != nil {
+		t.Fatalf("HasThreadGitPushHead initial: %v", err)
+	}
+	if has {
+		t.Fatal("expected pushed head to be false before mark")
+	}
+
+	if err := st.MarkThreadGitPushHead(ctx, "th-push", sha); err != nil {
+		t.Fatalf("MarkThreadGitPushHead: %v", err)
+	}
+	if err := st.MarkThreadGitPushHead(ctx, "th-push", sha); err != nil {
+		t.Fatalf("MarkThreadGitPushHead idempotent: %v", err)
+	}
+
+	has, err = st.HasThreadGitPushHead(ctx, "th-push", sha)
+	if err != nil {
+		t.Fatalf("HasThreadGitPushHead after mark: %v", err)
+	}
+	if !has {
+		t.Fatal("expected pushed head to be true after mark")
+	}
+
+	// ResetThreadSeq clears context/report dedup, but must preserve pushed SHA dedup.
+	if _, err := st.ResetThreadSeq(ctx, "th-push"); err != nil {
+		t.Fatalf("ResetThreadSeq: %v", err)
+	}
+	has, err = st.HasThreadGitPushHead(ctx, "th-push", sha)
+	if err != nil {
+		t.Fatalf("HasThreadGitPushHead after reset: %v", err)
+	}
+	if !has {
+		t.Fatal("expected pushed head to survive ResetThread")
+	}
+
+	if err := st.DeleteThread(ctx, "th-push"); err != nil {
+		t.Fatalf("DeleteThread: %v", err)
+	}
+	has, err = st.HasThreadGitPushHead(ctx, "th-push", sha)
+	if err != nil {
+		t.Fatalf("HasThreadGitPushHead after delete: %v", err)
+	}
+	if has {
+		t.Fatal("expected pushed head to be removed on DeleteThread")
+	}
+}
