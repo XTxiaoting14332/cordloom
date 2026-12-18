@@ -196,6 +196,15 @@ export function taskDurationMs(t: DagTask, nowMs: number): number | null {
   return null
 }
 
+/** True when any DAG task is mid-flight with a valid start — the tree's live
+ *  durations need the same 1s tick as live waterfall runs, even when the
+ *  task's run record hasn't been loaded into `runs` yet. */
+export function hasLiveDagTask(graphs: TaskGraph[]): boolean {
+  return (graphs || []).some((g) =>
+    (g.tasks || []).some((t) => LIVE_DAG_TASK_STATUS.has(t.status) && t.started_at > 0),
+  )
+}
+
 /**
  * buildWaterfall converts run records (+ DAG graphs for linkage and pending
  * tasks) into timeline entries on one shared millisecond axis.

@@ -6,6 +6,7 @@ import {
   axisTicks,
   buildWaterfall,
   computeWaterfallDomain,
+  hasLiveDagTask,
   layoutTaskGraph,
   pctOf,
   svgTextPx,
@@ -117,8 +118,10 @@ export function ExecutionViz({
   )
 
   const hasLive = useMemo(
-    () => model.entries.some((e) => e.live && e.startMs != null),
-    [model],
+    () =>
+      model.entries.some((e) => e.live && e.startMs != null) ||
+      hasLiveDagTask(graphs),
+    [model, graphs],
   )
   useEffect(() => {
     if (!hasLive) return
@@ -171,7 +174,7 @@ export function ExecutionViz({
       <header className="flex flex-wrap items-center gap-2 border-b border-[#E3E8EE] px-4 py-2.5 dark:border-slate-700/60">
         <Workflow className="h-4 w-4 text-[#635BFF]" />
         <h3 className="text-sm font-semibold text-[#0A2540] dark:text-slate-100">执行可视化</h3>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           <div className="flex rounded-lg border border-[#E3E8EE] p-0.5 dark:border-slate-700">
             {(
               [
@@ -198,7 +201,7 @@ export function ExecutionViz({
             <select
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              className="rounded-lg border border-[#E3E8EE] bg-white px-2 py-1 text-[11px] text-slate-600 outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+              className="max-w-[9rem] truncate rounded-lg border border-[#E3E8EE] bg-white px-2 py-1 text-[11px] text-slate-600 outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 sm:max-w-[18rem]"
               aria-label="可视化筛选"
             >
               {filterOptions.map((o) => (

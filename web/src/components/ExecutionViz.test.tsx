@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Agent, DagTask, Run, TaskGraph, ThreadBatchWithStats } from '../types'
 import { ExecutionViz } from './ExecutionViz'
@@ -362,5 +362,57 @@ describe('ExecutionViz tree view', () => {
     // Task/run detail fields remain visible alongside the hint.
     const detail = screen.getByTestId('viz-detail')
     expect(detail.textContent).toContain('执行者')
+  })
+
+  it('ticks live DAG task durations without run records, then clears the timer', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_800_000_000_000)
+    try {
+      const started = Math.floor(Date.now() / 1000) - 30
+      const liveGraph = () =>
+        makeGraph([
+          makeTask({ id: 'lt', status: 'running', started_at: started, finished_at: 0, duration_s: 0 }),
+        ])
+      const { rerender, unmount } = renderViz({ runs: [], graphs: [liveGraph()] })
+      fireEvent.click(screen.getByRole('button', { name: '分配树' }))
+      const node = screen.getByTestId('tree-node-lt')
+      expect(node.textContent).toContain('30.0s')
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+
+      act(() => {
+        vi.advanceTimersByTime(5000)
+      })
+      expect(node.textContent).toContain('35.0s')
+
+      // The detail panel reads the same ticking nowMs.
+      fireEvent.click(node)
+      expect(screen.getByTestId('viz-detail').textContent).toContain('35.0s')
+
+      // Completing the task flips hasLive off → the interval is cleared.
+      rerender(
+        <ExecutionViz
+          runs={[]}
+          batches={[]}
+          graphs={[
+            makeGraph([
+              makeTask({
+                id: 'lt',
+                status: 'succeeded',
+                started_at: started,
+                finished_at: started + 40,
+                duration_s: 40,
+              }),
+            ]),
+          ]}
+          agents={agents}
+          nodeLabel={nodeLabel}
+        />,
+      )
+      expect(vi.getTimerCount()).toBe(0)
+      unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
