@@ -8,8 +8,13 @@ Type=simple
 User=cordloom
 Group=cordloom
 WorkingDirectory=/opt/cordloom
-ExecStart=/opt/cordloom/cordloom -config /opt/cordloom/config.toml
-Restart=on-failure
+# The service supervises the respawn supervisor, which owns child
+# lifecycle: version swaps, pre-boot crash rollback, startup-hang kills
+# and health-window commits all happen WITHOUT systemctl privileges.
+# systemd only needs to (re)start this entry — Restart=always also makes
+# a clean child-initiated exit hand off to the next version.
+ExecStart=/opt/cordloom/cordloom __supervise --root=/opt/cordloom -- -config /opt/cordloom/config.toml
+Restart=always
 RestartSec=5s
 UMask=0077
 

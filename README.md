@@ -131,6 +131,7 @@ Or run `./deploy/install.sh` directly from a local clone (uses `./bin/cordloom` 
 Deployment notes:
 - Keep `config.toml` (`0600`) and the database directory outside `workspaces/`.
 - On 1 GB RAM Linux hosts, the generated system service includes `MemoryHigh=768M`, `MemoryMax=950M`, and `OOMPolicy=continue` (see [`deploy/cordloom.service`](./deploy/cordloom.service)). Configuring 1-2 GB of swap is recommended.
+- The unit runs `cordloom __supervise` as its main process: systemd owns supervisor liveness (`Restart=always`) while the supervisor owns the daemon child — version swaps, startup-crash rollback, hang kills and health commits all happen inside the service account with no `systemctl` privileges. To migrate an existing install, re-run `install.sh` (it rewrites the unit) or edit `ExecStart` to `__supervise --root=<install-dir> -- <original args>` plus `Restart=always`, then `systemctl daemon-reload` and restart the unit.
 
 ## Running Remote Workers
 

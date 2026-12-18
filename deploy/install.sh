@@ -263,8 +263,12 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=${INSTALL_DIR}
 Environment="PATH=${SERVICE_PATH}"
-ExecStart=${INSTALL_DIR}/cordloom -config ${INSTALL_DIR}/config.toml
-Restart=on-failure
+# systemd manages the respawn supervisor; the supervisor owns child
+# lifecycle (version swaps, crash rollback, health commits) so updates
+# never need interactive systemctl privileges. Restart=always lets a
+# clean child-initiated exit respawn into the swapped version.
+ExecStart=${INSTALL_DIR}/cordloom __supervise --root=${INSTALL_DIR} -- -config ${INSTALL_DIR}/config.toml
+Restart=always
 RestartSec=5s
 UMask=0077
 
@@ -293,8 +297,12 @@ User=${RUN_AS}
 Group=${RUN_GROUP}
 WorkingDirectory=${INSTALL_DIR}
 Environment="PATH=${SERVICE_PATH}"
-ExecStart=${INSTALL_DIR}/cordloom -config ${INSTALL_DIR}/config.toml
-Restart=on-failure
+# systemd manages the respawn supervisor; the supervisor owns child
+# lifecycle (version swaps, crash rollback, health commits) so updates
+# never need interactive systemctl privileges. Restart=always lets a
+# clean child-initiated exit respawn into the swapped version.
+ExecStart=${INSTALL_DIR}/cordloom __supervise --root=${INSTALL_DIR} -- -config ${INSTALL_DIR}/config.toml
+Restart=always
 RestartSec=5s
 UMask=0077
 

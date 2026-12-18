@@ -142,6 +142,7 @@ curl -fsSL https://cordloom.n1ghtw1nd.com/install.sh | sudo bash -s -- --uninsta
 部署建议：
 - 将 `config.toml`（权限 `0600`）与数据库目录存放在 `workspaces/` 之外。
 - 1GB 内存 Linux 主机下，系统服务模板（[`deploy/cordloom.service`](./deploy/cordloom.service)）已内置 `MemoryHigh=768M`、`MemoryMax=950M` 与 `OOMPolicy=continue`，建议配合 1-2GB Swap 使用。
+- unit 的主进程是 `cordloom __supervise`：systemd 只负责监督进程存活（`Restart=always`），版本切换、启动崩溃回滚、挂起杀死与健康提交均由监督进程在服务账户内完成，无需 `systemctl` 权限。已有安装迁移：重新运行 `install.sh`（会重写 unit），或手动将 `ExecStart` 改为 `__supervise --root=<安装目录> -- <原参数>` 并设 `Restart=always`，然后 `systemctl daemon-reload` 并重启服务。
 
 ## 接入远程 Worker
 
