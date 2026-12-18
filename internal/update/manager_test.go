@@ -129,6 +129,48 @@ func setReleaseVersion(t *testing.T, v string) {
 	t.Cleanup(func() { version.Version = old })
 }
 
+func TestManagerDrainsRolledBackMarker(t *testing.T) {
+	setReleaseVersion(t, "v0.3.0")
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	fg := newFakeGitHub(t, &ReleaseInfo{TagName: "v0.3.0"}, nil)
+	dbPath := filepath.Join(t.TempDir(), "cordloom.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+	root := t.TempDir()
+	marker := `{"to":"v9.9.9","prev_ver":"v0.3.0","at":1700000000}`
+	if err := os.WriteFile(RolledBackMarkerPath(root), []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(Options{
+		Store:       st,
+		Client:      &ReleaseClient{BaseURL: fg.srv.URL, Repo: "o/r"},
+		Dir:         t.TempDir(),
+		VerifyKey:   pub,
+		Suppression: &Suppression{Root: root, Failed: map[string]int64{}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, ev := range m.Status().Events {
+		if ev.Kind == "rolled_back" && ev.Version == "v9.9.9" {
+			found = true
+			if !strings.Contains(ev.Detail, "v0.3.0") {
+				t.Fatalf("rollback detail missing restored version: %q", ev.Detail)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("rolled_back audit event missing")
+	}
+	if _, err := os.Stat(RolledBackMarkerPath(root)); !os.IsNotExist(err) {
+		t.Fatal("marker not consumed")
+	}
+}
+
 func TestManagerUpToDate(t *testing.T) {
 	setReleaseVersion(t, "v0.3.0")
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)

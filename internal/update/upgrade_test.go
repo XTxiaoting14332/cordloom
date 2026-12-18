@@ -1,6 +1,7 @@
 package update
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -211,6 +212,17 @@ func TestRollbackUpgradeSuccessClosesJournal(t *testing.T) {
 	bin, err := inst.BinPath()
 	if err != nil || bin != prevBin {
 		t.Fatalf("entry not restored: %q err=%v", bin, err)
+	}
+	b, err := os.ReadFile(RolledBackMarkerPath(root))
+	if err != nil {
+		t.Fatal("rollback audit marker missing")
+	}
+	var mk rolledBackMarker
+	if err := json.Unmarshal(b, &mk); err != nil {
+		t.Fatal(err)
+	}
+	if mk.To != "v2.0.0" || mk.PrevVer != "v1.0.0" {
+		t.Fatalf("marker contents wrong: %+v", mk)
 	}
 }
 

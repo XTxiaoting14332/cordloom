@@ -110,6 +110,7 @@ type Status struct {
 	// P1-1 idle-gate snapshot: continuous idle time while a payload is
 	// pending, the last probe sample, and switch/drain state.
 	IdleForSec    int64               `json:"idle_for_sec"`
+	IdleWindowSec int64               `json:"idle_window_sec"`
 	ReadyToSwitch bool                `json:"ready_to_switch"`
 	Switching     bool                `json:"switching"`
 	Draining      bool                `json:"draining"`
@@ -174,7 +175,29 @@ func NewManager(opts Options) (*Manager, error) {
 		stopCh:  make(chan struct{}),
 	}
 	m.loadState()
+	m.drainRolledBackMarker()
 	return m, nil
+}
+
+// drainRolledBackMarker converts the on-disk rollback marker (written by
+// Journal.MarkRolledBack on either the in-child or supervisor path) into a
+// one-shot audit event, then removes it. Runs once at boot; a missing or
+// corrupt marker is ignored.
+func (m *Manager) drainRolledBackMarker() {
+	if m.opts.Suppression == nil || m.opts.Suppression.Root == "" {
+		return
+	}
+	p := RolledBackMarkerPath(m.opts.Suppression.Root)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	_ = os.Remove(p)
+	var mk rolledBackMarker
+	if err := json.Unmarshal(b, &mk); err != nil {
+		return
+	}
+	m.record("rolled_back", mk.To, fmt.Sprintf("health check failed; restored %s", mk.PrevVer))
 }
 
 func (m *Manager) loadState() {
@@ -484,6 +507,7 @@ func (m *Manager) Status() Status {
 		FailCount:      m.state.FailCount,
 		LastResult:     m.state.LastResult,
 		IdleForSec:     int64(m.idleFor / time.Second),
+		IdleWindowSec:  int64(m.idleWindow() / time.Second),
 		ReadyToSwitch:  m.readyNotified,
 		Switching:      m.switching,
 		Draining:       m.draining,

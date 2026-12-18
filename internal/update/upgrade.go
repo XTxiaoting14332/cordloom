@@ -274,13 +274,35 @@ func (j *Journal) Commit(rec *UpgradeRecord) error {
 }
 
 // MarkRolledBack records the rollback outcome then clears the journal —
-// the suppression record lives in the manager state, not here.
+// the suppression record lives in the manager state, not here. A one-shot
+// rolled-back.json marker is left under the install root so the next
+// Manager boot can write the rollback into the audit log (the process
+// performing the rollback exits or restarts before it could record it).
 func (j *Journal) MarkRolledBack(rec *UpgradeRecord) error {
 	if rec != nil {
 		rec.State = UpgradeRolledBack
 		_ = j.Save(rec)
+		if b, err := json.Marshal(rolledBackMarker{
+			To:      rec.To,
+			PrevVer: rec.PrevVer,
+			At:      time.Now().Unix(),
+		}); err == nil {
+			_ = os.WriteFile(RolledBackMarkerPath(j.Root), b, 0o600)
+		}
 	}
 	return j.Clear()
+}
+
+// rolledBackMarker is the one-shot audit hint left by MarkRolledBack.
+type rolledBackMarker struct {
+	To      string `json:"to"`
+	PrevVer string `json:"prev_ver"`
+	At      int64  `json:"at"`
+}
+
+// RolledBackMarkerPath returns the marker location under an install root.
+func RolledBackMarkerPath(root string) string {
+	return filepath.Join(root, "rolled-back.json")
 }
 
 // RollbackUpgrade restores the launch entry to the journal's previous
