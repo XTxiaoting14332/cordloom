@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -152,6 +153,12 @@ for line in sys.stdin:
             pid = "perm-%d" % seq
             seq += 1
             pending_perm[pid] = mid
+            options = [
+                {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+                {"optionId": "allow_always", "kind": "allow_always", "name": "Always allow"},
+                {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}]
+            if os.environ.get("FAKE_KIMI_PERM_NO_ONCE"):
+                options = [o for o in options if o["optionId"] != "allow_once"]
             send({"jsonrpc": "2.0", "id": pid,
                   "method": "session/request_permission",
                   "params": {
@@ -160,10 +167,7 @@ for line in sys.stdin:
                                    "title": "run_command",
                                    "rawInput": {"command": "rm -rf build/"},
                                    "locations": []},
-                      "options": [
-                          {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
-                          {"optionId": "allow_always", "kind": "allow_always", "name": "Always allow"},
-                          {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}]}})
+                      "options": options}})
         else:
             text_turn(mid, "pong")
     sys.stdout.flush()
@@ -483,6 +487,210 @@ func TestKimiACPRequestPermissionAllowAndReject(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestKimiACPBypassPermissionSingleUse verifies that a thread-bypass
+// approval of a high-risk command (the rm -rf case from the bug report)
+// only ever selects a single-use allow option — never allow_always, which
+// would keep auto-approving inside the agent client after !bypass off.
+// It also covers toggling back to human approval, the plan hard-deny, and
+// the fail-closed case where the agent offers no single-use allow option.
+func TestKimiACPBypassPermissionSingleUse(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakeKimi(t)
+	dump := filepath.Join(t.TempDir(), "kimi.jsonl")
+	t.Setenv("FAKE_KIMI_MODE", "perm")
+	t.Setenv("FAKE_KIMI_DUMP", dump)
+
+	st := kimiNewStore(t)
+	coord := approval.NewCoordinator(st, nil)
+	rt := NewACPRuntime(kimiTestOptions(script, dump, coord))
+	t.Cleanup(rt.Shutdown)
+
+	agent := store.Agent{ID: "k", Mode: "accept-edits"}
+	th := store.Thread{ID: "th-bypass-perm", WorkspacePath: ws}
+	sid, err := rt.EnsureSession(ctx, agent, th, "")
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+
+	// bypass stands in for the scheduler's live !bypass state.
+	var bypass int32
+	metaCtx := WithTurnMeta(ctx, TurnMeta{
+		RunID:    "run-bypass-perm",
+		ThreadID: th.ID,
+		IsBypass: func() bool { return atomic.LoadInt32(&bypass) != 0 },
+	})
+
+	approvalCount := func() int {
+		t.Helper()
+		apps, err := st.ListApprovalsFiltered(ctx, "", th.ID, 20)
+		if err != nil {
+			t.Fatalf("list approvals: %v", err)
+		}
+		return len(apps)
+	}
+	// Each perm-mode turn appends exactly one {"permission": outcome}
+	// record; outcomes[i] is the i-th permission reply sent to the agent.
+	permissionOutcomes := func() []string {
+		t.Helper()
+		var out []string
+		for _, rec := range kimiDumpRecords(t, dump) {
+			if raw, ok := rec["permission"]; ok {
+				b, _ := json.Marshal(raw)
+				out = append(out, string(b))
+			}
+		}
+		return out
+	}
+	// runTurnBypass expects the turn to complete without any coordinator
+	// round-trip (bypass on, or plan hard-deny).
+	runTurnBypass := func() {
+		t.Helper()
+		reply, err := rt.RunTurn(metaCtx, sid, "delete build dir", nil)
+		if err != nil {
+			t.Fatalf("runturn: %v", err)
+		}
+		if !strings.HasPrefix(reply, "perm-") {
+			t.Fatalf("unexpected reply %q", reply)
+		}
+	}
+	// runTurnApproved expects the turn to park on a human approval which
+	// we approve — exactly one coordinator request per turn.
+	runTurnApproved := func() {
+		t.Helper()
+		ch := make(chan error, 1)
+		go func() {
+			_, err := rt.RunTurn(metaCtx, sid, "delete build dir", nil)
+			ch <- err
+		}()
+		decidePendingApproval(t, st, coord, th.ID, "approved")
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("runturn: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("runturn did not finish after approval decision")
+		}
+	}
+
+	// Turn 1: bypass on — auto-approved, must pick allow_once (never
+	// allow_always) and must NOT create a coordinator approval record.
+	atomic.StoreInt32(&bypass, 1)
+	runTurnBypass()
+	if got := approvalCount(); got != 0 {
+		t.Fatalf("bypass turn created %d approval records, want 0", got)
+	}
+
+	// Turn 2: bypass off — restores the human approval path; an approved
+	// High decision still selects the single-use option.
+	atomic.StoreInt32(&bypass, 0)
+	runTurnApproved()
+	if got := approvalCount(); got != 1 {
+		t.Fatalf("expected exactly 1 approval record after bypass-off turn, got %d", got)
+	}
+
+	// Turn 3: bypass back on — auto-approved again with allow_once; no
+	// further approval records.
+	atomic.StoreInt32(&bypass, 1)
+	runTurnBypass()
+	if got := approvalCount(); got != 1 {
+		t.Fatalf("bypass re-enabled turn created extra approvals, got %d", got)
+	}
+
+	outcomes := permissionOutcomes()
+	if len(outcomes) != 3 {
+		t.Fatalf("expected 3 permission outcomes, got %v", outcomes)
+	}
+	for i, want := range []string{`"optionId":"allow_once"`, `"optionId":"allow_once"`, `"optionId":"allow_once"`} {
+		if !strings.Contains(outcomes[i], want) {
+			t.Fatalf("outcome[%d] = %s, want optionId %s", i, outcomes[i], want)
+		}
+		if strings.Contains(outcomes[i], "allow_always") {
+			t.Fatalf("outcome[%d] granted permanent permission: %s", i, outcomes[i])
+		}
+	}
+
+	// Plan mode stays hard-denied even with bypass on: the permission
+	// reply must be a rejection and no approval record may appear.
+	planAgent := store.Agent{ID: "kp", Name: "KimiPlan", Mode: "plan"}
+	planTh := store.Thread{ID: "th-bypass-plan", WorkspacePath: ws}
+	planSid, err := rt.EnsureSession(ctx, planAgent, planTh, "")
+	if err != nil {
+		t.Fatalf("plan ensure: %v", err)
+	}
+	planCtx := WithTurnMeta(ctx, TurnMeta{
+		RunID:    "run-bypass-plan",
+		ThreadID: planTh.ID,
+		IsBypass: func() bool { return true },
+	})
+	reply, err := rt.RunTurn(planCtx, planSid, "delete build dir", nil)
+	if err != nil {
+		t.Fatalf("plan runturn: %v", err)
+	}
+	if !strings.HasPrefix(reply, "perm-") {
+		t.Fatalf("unexpected plan reply %q", reply)
+	}
+	planApps, err := st.ListApprovalsFiltered(ctx, "", planTh.ID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planApps) != 0 {
+		t.Fatalf("plan+bypass created %d approval records, want 0", len(planApps))
+	}
+	outcomes = permissionOutcomes()
+	if len(outcomes) != 4 || !strings.Contains(outcomes[3], `"optionId":"reject_once"`) {
+		t.Fatalf("plan outcome = %v, want reject_once", outcomes)
+	}
+}
+
+// TestKimiACPBypassNoSingleUseOptionFailsClosed covers agents that offer
+// no allow_once option: bypass must not fall back to allow_always (a
+// permanent grant), so the reply fails closed to the reject option.
+func TestKimiACPBypassNoSingleUseOptionFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	script := writeFakeKimi(t)
+	dump := filepath.Join(t.TempDir(), "kimi.jsonl")
+	t.Setenv("FAKE_KIMI_MODE", "perm")
+	t.Setenv("FAKE_KIMI_PERM_NO_ONCE", "1")
+	t.Setenv("FAKE_KIMI_DUMP", dump)
+
+	st := kimiNewStore(t)
+	coord := approval.NewCoordinator(st, nil)
+	rt := NewACPRuntime(kimiTestOptions(script, dump, coord))
+	t.Cleanup(rt.Shutdown)
+
+	agent := store.Agent{ID: "k", Mode: "accept-edits"}
+	th := store.Thread{ID: "th-bypass-no-once", WorkspacePath: ws}
+	sid, err := rt.EnsureSession(ctx, agent, th, "")
+	if err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	metaCtx := WithTurnMeta(ctx, TurnMeta{
+		RunID:    "run-bypass-no-once",
+		ThreadID: th.ID,
+		IsBypass: func() bool { return true },
+	})
+	reply, err := rt.RunTurn(metaCtx, sid, "delete build dir", nil)
+	if err != nil {
+		t.Fatalf("runturn: %v", err)
+	}
+	if !strings.HasPrefix(reply, "perm-") {
+		t.Fatalf("unexpected reply %q", reply)
+	}
+	for _, rec := range kimiDumpRecords(t, dump) {
+		raw, _ := json.Marshal(rec["permission"])
+		if strings.Contains(string(raw), "allow_always") {
+			t.Fatalf("bypass granted permanent permission without a single-use option: %s", raw)
+		}
+		if strings.Contains(string(raw), `"optionId":"reject_once"`) {
+			return
+		}
+	}
+	t.Fatalf("expected fail-closed reject_once outcome, recs=%v", kimiDumpRecords(t, dump))
 }
 
 func TestKimiACPCancelRerunResumeAndCrash(t *testing.T) {

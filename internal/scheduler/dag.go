@@ -993,6 +993,14 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 			}
 			return false
 		},
+		BypassState: func() (bool, uint64) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if tc := s.threads[e.threadID]; tc != nil {
+				return tc.bypassApproval, tc.bypassSeq
+			}
+			return false, 0
+		},
 		OnApprovalWait: func(waiting bool) {
 			s.mu.Lock()
 			if tc := s.threads[e.threadID]; tc != nil {

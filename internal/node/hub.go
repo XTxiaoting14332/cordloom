@@ -227,12 +227,15 @@ func (m *Manager) FindNodeWithRuntime(rtID string) (Executor, string) {
 // Workers that miss the frame (offline, reconnecting, or running an old
 // protocol that ignores it) re-seed the same value from the next
 // runtime.run_turn request, so delivery is best-effort by design.
-func (m *Manager) SyncThreadBypass(threadID string, on bool) {
+// seq is the scheduler-side per-thread generation of this state: workers
+// reject frames older than what they already applied, so toggles whose
+// broadcasts overtake each other still converge on the newest value.
+func (m *Manager) SyncThreadBypass(threadID string, on bool, seq uint64) {
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" {
 		return
 	}
-	payload := mustMarshal(bypassSyncPayload{ThreadID: threadID, Bypass: on})
+	payload := mustMarshal(bypassSyncPayload{ThreadID: threadID, Bypass: on, Seq: seq})
 	m.mu.RLock()
 	nodes := make([]*RemoteNode, 0, len(m.remote))
 	for _, rn := range m.remote {
@@ -880,8 +883,13 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 	if runID == "" {
 		runID = fmt.Sprintf("rturn-%d", r.node.mgr.reqSeq.Add(1))
 	}
-	bypass := false
-	if meta.IsBypass != nil {
+	// Sample the bypass flag and its generation atomically: the pair must
+	// describe one scheduler state, or a worker could store a value under
+	// a newer seq than the toggle that produced it.
+	bypass, bypassSeq := false, uint64(0)
+	if meta.BypassState != nil {
+		bypass, bypassSeq = meta.BypassState()
+	} else if meta.IsBypass != nil {
 		bypass = meta.IsBypass()
 	}
 
@@ -905,6 +913,7 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 		Prompt:    prompt,
 		RunID:     runID,
 		Bypass:    bypass,
+		BypassSeq: bypassSeq,
 		ThreadID:  meta.ThreadID,
 	}, &resp)
 	if err != nil {

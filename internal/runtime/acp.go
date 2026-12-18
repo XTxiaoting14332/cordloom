@@ -1113,13 +1113,19 @@ func (a *ACPRuntime) handleReverseRequest(p *acpProc, env rpcEnvelope) {
 		meta := TurnMetaFromContext(turnCtx)
 		isBypass := meta.IsBypass != nil && meta.IsBypass()
 
+		// bypassHigh marks decisions auto-approved by the temporary thread
+		// bypass. Such approvals must only ever select a single-use option:
+		// allow_always would make the agent client keep auto-approving
+		// after !bypass off, outliving the grant.
+		bypassHigh := dec == approval.High && isBypass && agent.Mode != "plan"
+
 		allowOpt := pickPermOption(req.Options, "allow_once")
-		if dec == approval.Allow || (dec == approval.High && isBypass && agent.Mode != "plan") {
+		if dec == approval.Allow {
 			if alwaysOpt := pickPermOption(req.Options, "allow_always"); alwaysOpt != "" {
 				allowOpt = alwaysOpt
 			}
 		}
-		if allowOpt == "" {
+		if allowOpt == "" && !bypassHigh {
 			allowOpt = pickPermOption(req.Options, "allow")
 		}
 		rejectOpt := pickPermOption(req.Options, "reject")
@@ -1139,7 +1145,7 @@ func (a *ACPRuntime) handleReverseRequest(p *acpProc, env rpcEnvelope) {
 				onEvent(Event{Kind: "notice", Text: fmt.Sprintf("⛔ 已拦截只读角色越界操作：%s (%s)", desc, label)})
 			}
 		case approval.High:
-			if isBypass && agent.Mode != "plan" {
+			if bypassHigh {
 				approved = true
 			} else if a.opts.Coordinator != nil && meta.RunID != "" {
 				if meta.OnApprovalWait != nil {

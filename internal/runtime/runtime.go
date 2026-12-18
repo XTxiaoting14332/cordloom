@@ -81,6 +81,11 @@ type TurnMeta struct {
 	ThreadID       string
 	OnApprovalWait func(waiting bool)
 	IsBypass       func() bool
+	// BypassState, when set, atomically returns the thread's bypass flag
+	// and its per-thread generation. Remote runtimes forward both so the
+	// worker can order bypass_sync frames against per-turn snapshots.
+	// IsBypass remains the live read used by local permission checks.
+	BypassState func() (on bool, seq uint64)
 	// OnMCPPrepare, when set, receives this turn's MCP preparation stats.
 	OnMCPPrepare func(stats MCPPrepareStats)
 }

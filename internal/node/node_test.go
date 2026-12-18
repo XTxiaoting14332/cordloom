@@ -425,9 +425,23 @@ func (b *bypassProbeRuntime) got() []bool {
 	return append([]bool(nil), b.samples...)
 }
 
-func TestHubWorkerBypassSyncMidTurn(t *testing.T) {
+// bypassFixture wires a hub Manager to a real worker WebSocket connection
+// backed by bypassProbeRuntime, so tests can drive run_turn snapshots and
+// bypass_sync frames over the wire and observe the worker's live
+// TurnMeta.IsBypass samples.
+type bypassFixture struct {
+	mgr     *Manager
+	exec    Executor
+	rt      runtime.Runtime
+	probe   *bypassProbeRuntime
+	ctx     context.Context
+	repoDir string
+}
+
+func newBypassFixture(t *testing.T) *bypassFixture {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(cancel)
 
 	dir := t.TempDir()
 	repoDir := filepath.Join(dir, "worker-repo")
@@ -438,17 +452,17 @@ func TestHubWorkerBypassSyncMidTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.CheckpointAndClose()
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
 
 	coord := approval.NewCoordinator(st, nil)
 	local := NewLocalNode(workspace.NewManager(filepath.Join(dir, "hub-ws")), map[string]runtime.Runtime{
 		"mock": runtime.NewMockRuntime(nil),
 	})
 	mgr := NewManager(local, coord, "secret-worker-token", nil)
-	defer mgr.Shutdown()
+	t.Cleanup(mgr.Shutdown)
 
 	srv := httptest.NewServer(http.HandlerFunc(mgr.HandleWorkerWS))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 
 	probe := &bypassProbeRuntime{}
@@ -466,13 +480,13 @@ func TestHubWorkerBypassSyncMidTurn(t *testing.T) {
 	workerCtx, workerCancel := context.WithCancel(ctx)
 	workerDone := make(chan error, 1)
 	go func() { workerDone <- w.Run(workerCtx) }()
-	defer func() {
+	t.Cleanup(func() {
 		workerCancel()
 		select {
 		case <-workerDone:
 		case <-time.After(3 * time.Second):
 		}
-	}()
+	})
 
 	deadline := time.Now().Add(5 * time.Second)
 	var exec Executor
@@ -491,14 +505,136 @@ func TestHubWorkerBypassSyncMidTurn(t *testing.T) {
 	if !ok {
 		t.Fatal("probe runtime not advertised on worker")
 	}
-	sid, err := rt.EnsureSession(ctx, store.Agent{ID: "a1"}, store.Thread{ID: "th-bp"}, "")
+	_, err = rt.EnsureSession(ctx, store.Agent{ID: "a1"}, store.Thread{ID: "th-bp"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	return &bypassFixture{mgr: mgr, exec: exec, rt: rt, probe: probe, ctx: ctx, repoDir: repoDir}
+}
 
-	// hubBypass stands in for the scheduler's live !bypass state: the hub
-	// samples it once per RunTurn into run_turn.bypass, exactly like
-	// remoteRuntime.RunTurn does.
+// flush forces the worker's read loop past any queued bypass_sync frame:
+// the synchronous RPC response can only arrive after earlier envelopes
+// were processed in order.
+func (f *bypassFixture) flush(t *testing.T) {
+	t.Helper()
+	if _, err := f.exec.InspectLocalPath(f.ctx, f.repoDir); err != nil {
+		t.Fatalf("flush round trip failed: %v", err)
+	}
+}
+
+func TestHubWorkerBypassSyncMidTurn(t *testing.T) {
+	f := newBypassFixture(t)
+	ctx := f.ctx
+
+	// Each turn carries an explicit (bypass, seq) snapshot pair — exactly
+	// what scheduler's TurnMeta.BypassState produces when remoteRuntime
+	// samples it at RunTurn start. seq mirrors threadCtrl.bypassSeq: every
+	// logical !bypass toggle bumps it.
+	newTurnCtx := func(runID string, bypass bool, seq uint64) context.Context {
+		return runtime.WithTurnMeta(ctx, runtime.TurnMeta{
+			RunID:       runID,
+			ThreadID:    "th-bp",
+			IsBypass:    func() bool { return bypass },
+			BypassState: func() (bool, uint64) { return bypass, seq },
+		})
+	}
+	type turnHandle struct {
+		done    <-chan error
+		release func()
+	}
+	startTurn := func(runID string, bypass bool, seq uint64) turnHandle {
+		started, release := f.probe.arm()
+		done := make(chan error, 1)
+		go func() {
+			_, err := f.rt.RunTurn(newTurnCtx(runID, bypass, seq), "sess-a1-th-bp", "go", nil)
+			done <- err
+		}()
+		<-started
+		return turnHandle{done: done, release: release}
+	}
+	finish := func(h turnHandle) {
+		t.Helper()
+		h.release()
+		if err := <-h.done; err != nil {
+			t.Fatalf("RunTurn failed: %v", err)
+		}
+	}
+
+	// Turn 1: snapshot bypass=false; a bypass_sync for ANOTHER thread must
+	// not leak into this thread's permission state.
+	t1 := startTurn("run-bp-1", false, 0)
+	f.mgr.SyncThreadBypass("th-other", true, 1)
+	f.flush(t)
+	finish(t1)
+	if got := f.probe.got(); len(got) != 2 || got[0] || got[1] {
+		t.Fatalf("expected [false,false] with foreign-thread bypass sync, got %v", got)
+	}
+
+	// Turn 2: !bypass on mid-turn (seq 1) — the sync frame flips the live
+	// lookup even though the run_turn snapshot said false (the screenshot
+	// bug). samples[2] is the turn-start snapshot (false), samples[3] the
+	// live value after bypass_sync (true).
+	t2 := startTurn("run-bp-2", false, 0)
+	f.mgr.SyncThreadBypass("th-bp", true, 1)
+	f.flush(t)
+	finish(t2)
+	if got := f.probe.got(); len(got) != 4 || got[2] || !got[3] {
+		t.Fatalf("expected [false,true] for mid-turn bypass sync, got %v", got)
+	}
+
+	// Turn 3: bypass on at turn start seeds (true, seq1) via run_turn;
+	// !bypass off mid-turn (seq 2) must restore approvals on subsequent
+	// permission checks.
+	t3 := startTurn("run-bp-3", true, 1)
+	f.mgr.SyncThreadBypass("th-bp", false, 2)
+	f.flush(t)
+	finish(t3)
+	if got := f.probe.got(); len(got) != 6 || !got[4] || got[5] {
+		t.Fatalf("expected [true,false] for mid-turn bypass off, got %v", got)
+	}
+
+	// Turn 4: a bypass_sync delivered BEFORE the run_turn must not be
+	// rolled back by the turn's older snapshot. The hub samples
+	// BypassState before the frame is written, so a toggle can overtake
+	// the request on the wire — the (false, seq2) snapshot loses to the
+	// already-applied (true, seq3) sync, and the later (false, seq4)
+	// toggle still wins.
+	f.mgr.SyncThreadBypass("th-bp", true, 3)
+	f.flush(t)
+	t4 := startTurn("run-bp-4", false, 2) // stale pair sampled at seq 2
+	f.mgr.SyncThreadBypass("th-bp", false, 4)
+	f.flush(t)
+	finish(t4)
+	if got := f.probe.got(); len(got) != 8 || !got[6] || got[7] {
+		t.Fatalf("expected sync-before-run_turn to win over stale snapshot [true,false], got %v", got)
+	}
+
+	// Turn 5: concurrent !bypass toggles can broadcast out of order —
+	// here seq6(false) lands before the older seq5(true). The worker must
+	// reject the stale frame and keep seq6's value; a matching-seq
+	// run_turn then confirms it, and a newer seq7 sync still applies.
+	f.mgr.SyncThreadBypass("th-bp", false, 6)
+	f.mgr.SyncThreadBypass("th-bp", true, 5) // overtaken older toggle
+	f.flush(t)
+	t5 := startTurn("run-bp-5", false, 6)
+	f.mgr.SyncThreadBypass("th-bp", true, 7)
+	f.flush(t)
+	finish(t5)
+	if got := f.probe.got(); len(got) != 10 || got[8] || !got[9] {
+		t.Fatalf("expected out-of-order sync rejection then newest win [false,true], got %v", got)
+	}
+}
+
+// TestHubWorkerBypassSnapshotCompatOldHub covers hubs that predate
+// bypass_sync (v0.2.0): they send thread_id but never a seq, so every
+// run_turn snapshot carries seq 0 and must overwrite the stored state —
+// restoring exact per-turn snapshot semantics on the same connection.
+func TestHubWorkerBypassSnapshotCompatOldHub(t *testing.T) {
+	f := newBypassFixture(t)
+	ctx := f.ctx
+
+	// v0.2.0 remoteRuntime only sets IsBypass — no BypassState — so the
+	// hub samples a bare bool and the worker sees bypass_seq absent (0).
 	var hubBypass int32
 	newTurnCtx := func(runID string) context.Context {
 		return runtime.WithTurnMeta(ctx, runtime.TurnMeta{
@@ -512,23 +648,14 @@ func TestHubWorkerBypassSyncMidTurn(t *testing.T) {
 		release func()
 	}
 	startTurn := func(runID string) turnHandle {
-		started, release := probe.arm()
+		started, release := f.probe.arm()
 		done := make(chan error, 1)
 		go func() {
-			_, err := rt.RunTurn(newTurnCtx(runID), sid, "go", nil)
+			_, err := f.rt.RunTurn(newTurnCtx(runID), "sess-a1-th-bp", "go", nil)
 			done <- err
 		}()
 		<-started
 		return turnHandle{done: done, release: release}
-	}
-	// flushRoundTrip forces the worker's read loop past any queued
-	// bypass_sync frame: the synchronous RPC response can only arrive
-	// after earlier envelopes were processed in order.
-	flush := func() {
-		t.Helper()
-		if _, err := exec.InspectLocalPath(ctx, repoDir); err != nil {
-			t.Fatalf("flush round trip failed: %v", err)
-		}
 	}
 	finish := func(h turnHandle) {
 		t.Helper()
@@ -538,53 +665,22 @@ func TestHubWorkerBypassSyncMidTurn(t *testing.T) {
 		}
 	}
 
-	// Turn 1: snapshot bypass=false; a bypass_sync for ANOTHER thread must
-	// not leak into this thread's permission state.
-	t1 := startTurn("run-bp-1")
-	mgr.SyncThreadBypass("th-other", true)
-	flush()
-	finish(t1)
-	if got := probe.got(); len(got) != 2 || got[0] || got[1] {
-		t.Fatalf("expected [false,false] with foreign-thread bypass sync, got %v", got)
-	}
-
-	// Turn 2: !bypass on mid-turn — the sync frame flips the live lookup
-	// even though the run_turn snapshot said false (the screenshot bug).
-	// samples[2] is the turn-start snapshot (false), samples[3] the live
-	// value after bypass_sync (true).
-	t2 := startTurn("run-bp-2")
-	mgr.SyncThreadBypass("th-bp", true)
-	flush()
-	finish(t2)
-	if got := probe.got(); len(got) != 4 || got[2] || !got[3] {
-		t.Fatalf("expected [false,true] for mid-turn bypass sync, got %v", got)
-	}
-
-	// Turn 3: bypass on at turn start seeds true via run_turn; !bypass off
-	// mid-turn must restore approvals on subsequent permission checks.
+	// Turn A: snapshot bypass=true on the same connection + thread.
 	atomic.StoreInt32(&hubBypass, 1)
-	t3 := startTurn("run-bp-3")
-	mgr.SyncThreadBypass("th-bp", false)
-	flush()
-	finish(t3)
-	if got := probe.got(); len(got) != 6 || !got[4] || got[5] {
-		t.Fatalf("expected [true,false] for mid-turn bypass off, got %v", got)
+	tA := startTurn("run-old-1")
+	finish(tA)
+	if got := f.probe.got(); len(got) != 2 || !got[0] || !got[1] {
+		t.Fatalf("expected [true,true] for old-hub snapshot turn, got %v", got)
 	}
 
-	// Turn 4: a bypass_sync delivered BEFORE the run_turn must not be
-	// rolled back by the turn's older snapshot. The hub samples IsBypass
-	// before the frame is written, so a toggle can overtake the request
-	// on the wire — an unconditional seed would resurrect the stale
-	// value (here: wrongly re-enable bypass after it was turned off).
-	mgr.SyncThreadBypass("th-bp", true)
-	flush()
-	atomic.StoreInt32(&hubBypass, 0) // this turn's snapshot says false
-	t4 := startTurn("run-bp-4")
-	mgr.SyncThreadBypass("th-bp", false)
-	flush()
-	finish(t4)
-	if got := probe.got(); len(got) != 8 || !got[6] || got[7] {
-		t.Fatalf("expected sync-before-run_turn to win over stale snapshot [true,false], got %v", got)
+	// Turn B: the next turn's fresher snapshot (bypass=false, still seq 0)
+	// must overwrite — old hubs have no sync frames to correct a stale
+	// first-seen value, so per-turn snapshots stay authoritative.
+	atomic.StoreInt32(&hubBypass, 0)
+	tB := startTurn("run-old-2")
+	finish(tB)
+	if got := f.probe.got(); len(got) != 4 || got[2] || got[3] {
+		t.Fatalf("expected [false,false] per-turn snapshot on old hub, got %v", got)
 	}
 }
 

@@ -49,6 +49,7 @@ type threadCtrl struct {
 	running            bool
 	waitingApproval    bool
 	bypassApproval     bool
+	bypassSeq          uint64 // bumped on every !bypass toggle; orders remote sync frames
 	activeAgent        string
 	activeRunID        string
 	activeSessionID    string
@@ -492,13 +493,18 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 			return nil
 		}
 		enabled := tc.bypassApproval
+		// bump under the same lock as the flag so the (value, seq) pair
+		// stays atomic for BypassState samplers and bypass_sync frames.
+		tc.bypassSeq++
+		seq := tc.bypassSeq
 		s.mu.Unlock()
 		// Push the new state to remote workers so in-flight turns observe
 		// it on their next permission check instead of keeping the
-		// run_turn snapshot. Best-effort: offline nodes re-seed from the
-		// next run_turn request.
+		// run_turn snapshot. The seq lets workers drop stale frames when
+		// concurrent toggles' broadcasts overtake each other. Best-effort:
+		// offline nodes re-seed from the next run_turn request.
 		if nm := s.getNodeMgr(); nm != nil {
-			nm.SyncThreadBypass(threadID, enabled)
+			nm.SyncThreadBypass(threadID, enabled, seq)
 		}
 		if m := s.getMessenger(); m != nil {
 			if enabled {
@@ -2290,6 +2296,11 @@ func (s *Scheduler) runRuntimeWithProgress(
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			return tc.bypassApproval
+		},
+		BypassState: func() (bool, uint64) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return tc.bypassApproval, tc.bypassSeq
 		},
 		OnApprovalWait: func(waiting bool) {
 			mt.onApprovalWait(waiting, time.Now())

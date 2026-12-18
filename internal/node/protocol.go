@@ -176,6 +176,12 @@ type runTurnReq struct {
 	Prompt    string `json:"prompt"`
 	RunID     string `json:"run_id"`
 	Bypass    bool   `json:"bypass"`
+	// BypassSeq is the thread's bypass-state generation at sampling time.
+	// Hubs that push bypass_sync frames bump it on every !bypass toggle so
+	// workers can drop stale snapshots that arrive after a newer sync.
+	// Old hubs omit it (seq 0), which workers treat as per-turn snapshot
+	// semantics.
+	BypassSeq uint64 `json:"bypass_seq,omitempty"`
 	// ThreadID is the REAL parent thread for approval routing — DAG
 	// task turns run under a scope-derived session identity, so without
 	// this the worker would file approvals against the virtual task
@@ -219,9 +225,14 @@ type approvalRespPayload struct {
 
 // bypassSyncPayload carries one thread's bypass-approval flag. Workers key
 // it by ThreadID so concurrent turns of different threads stay isolated.
+// Seq is the hub-side per-thread generation of this state: workers apply a
+// frame only when its seq is not older than the stored one, so concurrent
+// !bypass toggles whose broadcasts overtake each other still converge on
+// the newest state.
 type bypassSyncPayload struct {
 	ThreadID string `json:"thread_id"`
 	Bypass   bool   `json:"bypass"`
+	Seq      uint64 `json:"seq,omitempty"`
 }
 
 func mustMarshal(v any) json.RawMessage {
