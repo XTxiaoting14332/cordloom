@@ -282,6 +282,47 @@ describe('ExecutionViz panel', () => {
     )
     expect(screen.getByTestId('viz-detail')).toBeTruthy()
   })
+
+  it('defaults waterfall to recent 15 runs inside a bounded scrollable viewport and expands on 全部记录', () => {
+    const now = Math.floor(Date.now() / 1000)
+    const runs: Run[] = []
+    for (let i = 1; i <= 20; i++) {
+      const start = i <= 5 ? now - 4000 + i : now - 60 + i
+      runs.push(
+        makeRun({
+          id: `r${i}`,
+          started_at: start,
+          ended_at: start + 1,
+          duration_ms: 1000,
+        }),
+      )
+    }
+    renderViz({ runs })
+
+    const select = screen.getByLabelText('可视化筛选') as HTMLSelectElement
+    expect(select.value).toBe('recent:15')
+
+    const scrollBox = screen.getByTestId('waterfall-scroll')
+    expect(scrollBox.className).toContain('max-h-[360px]')
+    expect(scrollBox.className).toContain('overflow-auto')
+
+    for (let i = 1; i <= 5; i++) {
+      expect(screen.queryByTestId(`wf-row-r${i}`)).toBeNull()
+    }
+    for (let i = 6; i <= 20; i++) {
+      expect(screen.getByTestId(`wf-row-r${i}`)).toBeTruthy()
+    }
+
+    const viewText = screen.getByTestId('waterfall-view').textContent || ''
+    expect(viewText).toContain('展示最近 15 条')
+    expect(viewText).toMatch(/\d+s/)
+    expect(viewText).not.toContain('10m')
+
+    fireEvent.change(select, { target: { value: '' } })
+    for (let i = 1; i <= 20; i++) {
+      expect(screen.getByTestId(`wf-row-r${i}`)).toBeTruthy()
+    }
+  })
 })
 
 describe('ExecutionViz tree view', () => {

@@ -44,6 +44,8 @@ export interface ExecutionVizProps {
 
 type ViewMode = 'waterfall' | 'tree'
 
+const DEFAULT_FILTER = 'recent:15'
+
 const STAGE_LABEL: Record<string, string> = {
   queue: '排队',
   prepare: '准备',
@@ -97,7 +99,7 @@ export function ExecutionViz({
   resetKey,
 }: ExecutionVizProps) {
   const [view, setView] = useState<ViewMode>(defaultView ?? 'waterfall')
-  const [filter, setFilter] = useState('')
+  const [filter, setFilter] = useState(DEFAULT_FILTER)
   const [collapsed, setCollapsed] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -106,7 +108,7 @@ export function ExecutionViz({
   // threads (view mode and collapse preference are kept intentionally).
   useEffect(() => {
     setSelected(null)
-    setFilter('')
+    setFilter(DEFAULT_FILTER)
   }, [resetKey])
 
   const agentMap = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents])
@@ -129,8 +131,16 @@ export function ExecutionViz({
     return () => clearInterval(t)
   }, [hasLive])
 
-  // Filter: '' = all; 'batch:<id>'; 'graph:<id>'.
+  // Filter: 'recent:N' = newest N entries; '' = all; 'batch:<id>'; 'graph:<id>'.
   const { entries, pending } = useMemo(() => {
+    if (filter.startsWith('recent:')) {
+      const limit = Number(filter.slice(7))
+      const entries =
+        limit > 0 && model.entries.length > limit
+          ? model.entries.slice(-limit)
+          : model.entries
+      return { entries, pending: model.pending }
+    }
     if (filter === '') return { entries: model.entries, pending: model.pending }
     if (filter.startsWith('batch:')) {
       const bid = filter.slice(6)
@@ -155,7 +165,11 @@ export function ExecutionViz({
   }, [graphs, filter])
 
   const filterOptions = useMemo(() => {
-    const opts: Array<{ value: string; label: string }> = [{ value: '', label: '全部记录' }]
+    const opts: Array<{ value: string; label: string }> = [
+      { value: 'recent:15', label: '最近 15 条' },
+      { value: 'recent:30', label: '最近 30 条' },
+      { value: '', label: '全部记录' },
+    ]
     for (const b of batches) {
       opts.push({ value: `batch:${b.id}`, label: `批次 · ${b.goal || b.id.slice(0, 8)}` })
     }
@@ -315,40 +329,42 @@ function WaterfallView({
           {loading ? '加载执行记录…' : '暂无可展示的执行记录'}
         </div>
       ) : (
-        <div className="overflow-x-auto">
+        <div className="max-h-[360px] overflow-auto" data-testid="waterfall-scroll">
           <div className="min-w-[680px]">
             {/* Axis */}
-            <div className="mb-1 flex items-end">
-              <div className="w-44 shrink-0" />
-              <div className="relative mx-2 h-4 flex-1">
-                {ticks.map((tk) => (
-                  <span
-                    key={tk.pos}
-                    className="absolute top-0 whitespace-nowrap text-[9px] text-slate-400"
-                    style={{
-                      left: `${tk.pct}%`,
-                      transform:
-                        tk.align === 'start' ? 'none' : tk.align === 'end' ? 'translateX(-100%)' : 'translateX(-50%)',
-                    }}
-                  >
-                    {tk.label}
-                  </span>
-                ))}
+            <div className="sticky top-0 z-10 bg-white pb-0.5 dark:bg-[#111827]">
+              <div className="mb-1 flex items-end">
+                <div className="w-44 shrink-0" />
+                <div className="relative mx-2 h-4 flex-1">
+                  {ticks.map((tk) => (
+                    <span
+                      key={tk.pos}
+                      className="absolute top-0 whitespace-nowrap text-[9px] text-slate-400"
+                      style={{
+                        left: `${tk.pct}%`,
+                        transform:
+                          tk.align === 'start' ? 'none' : tk.align === 'end' ? 'translateX(-100%)' : 'translateX(-50%)',
+                      }}
+                    >
+                      {tk.label}
+                    </span>
+                  ))}
+                </div>
+                <div className="w-14 shrink-0" />
               </div>
-              <div className="w-14 shrink-0" />
-            </div>
-            <div className="mb-1 flex items-center">
-              <div className="w-44 shrink-0" />
-              <div className="relative mx-2 h-3 flex-1">
-                {ticks.map((tk) => (
-                  <i
-                    key={tk.pos}
-                    className="absolute top-0 h-full w-px bg-[#E3E8EE] dark:bg-slate-700"
-                    style={{ left: `${tk.pct}%` }}
-                  />
-                ))}
+              <div className="mb-1 flex items-center">
+                <div className="w-44 shrink-0" />
+                <div className="relative mx-2 h-3 flex-1">
+                  {ticks.map((tk) => (
+                    <i
+                      key={tk.pos}
+                      className="absolute top-0 h-full w-px bg-[#E3E8EE] dark:bg-slate-700"
+                      style={{ left: `${tk.pct}%` }}
+                    />
+                  ))}
+                </div>
+                <div className="w-14 shrink-0" />
               </div>
-              <div className="w-14 shrink-0" />
             </div>
 
             {/* Rows */}
@@ -411,8 +427,14 @@ function WaterfallView({
       )}
 
       <p className="mt-2 text-[10px] text-slate-400">
-        {filter ? `筛选范围内 ${entries.length} 条执行记录` : `时间轴覆盖已加载的 ${entries.length} 条执行记录`}
-        {!filter && hasMoreRuns ? '（还有更早记录未加载，点「加载更早」可扩展范围）' : ''}
+        {filter.startsWith('recent:') && entries.length < model.entries.length
+          ? `展示最近 ${entries.length} 条（共已加载 ${model.entries.length} 条，可切换「全部记录」或按批次筛选）`
+          : filter === '' || filter.startsWith('recent:')
+            ? `时间轴覆盖已加载的 ${entries.length} 条执行记录`
+            : `筛选范围内 ${entries.length} 条执行记录`}
+        {(filter === '' || filter.startsWith('recent:')) && hasMoreRuns
+          ? '（还有更早记录未加载，点「加载更早」可扩展范围）'
+          : ''}
         ；排队/准备/交棒按指标重建，审批等待与首事件见详情。
       </p>
 
