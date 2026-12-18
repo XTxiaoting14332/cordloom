@@ -56,6 +56,7 @@ type workerFleet struct {
 	released map[string]time.Time
 
 	upgrading  atomic.Bool
+	checkWG    sync.WaitGroup
 	armed      atomic.Bool
 	holdRec    *update.UpgradeRecord
 	healthHold atomic.Bool // post-upgrade journal health window engaged
@@ -237,6 +238,11 @@ func (f *workerFleet) OnCoord(ctx context.Context, coord node.UpdateCoordPayload
 		report(node.UpdatePhaseDeferred, "worker auto-update disabled")
 		return
 	}
+	if f.attemptReleased(coord.AttemptID) {
+		f.setCoord("", "", "")
+		report(node.UpdatePhaseDeferred, "coordination released before install authorization")
+		return
+	}
 	f.setCoord(node.UpdatePhaseChecking, "", target)
 
 	// Ask the local manager for a fresh check+verify cycle and wait for it
@@ -251,7 +257,9 @@ func (f *workerFleet) OnCoord(ctx context.Context, coord node.UpdateCoordPayload
 	defer cancelCheck()
 
 	checkCh := make(chan update.Status, 1)
+	f.checkWG.Add(1)
 	go func() {
+		defer f.checkWG.Done()
 		checkCh <- f.mgr.CheckSync(checkCtx)
 	}()
 

@@ -171,6 +171,7 @@ func newWorkerFleetDrill(t *testing.T, relTag, relPayload string) *workerFleetDr
 		coordPoll:  100 * time.Millisecond,
 	}
 	fleet.gate = workerWriteGate{fleet: fleet}
+	t.Cleanup(func() { fleet.checkWG.Wait() })
 	d := &workerFleetDrill{
 		fleet: fleet, root: root, dlDir: dlDir, st: st, mgr: mgr,
 		inst: inst, journal: journal, srv: srv, ctx: ctx, cancel: cancel,
