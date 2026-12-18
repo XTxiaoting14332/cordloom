@@ -39,9 +39,9 @@ export function vizStatusMeta(status: string): VizMeta {
 }
 
 // LIVE_RUN_STATUSES keep extending their bar toward "now" while polling
-// refreshes the run list.
-export const LIVE_RUN_STATUSES = new Set(['running', 'waiting_approval', 'queued'])
-export const LIVE_TASK_STATUSES = new Set(['running', 'assigned', 'ready', 'pending', 'awaiting_human'])
+// refreshes the run list. Runs are only ever persisted as "running" or
+// "waiting_approval" mid-flight; "queued" is never written to Run records.
+export const LIVE_RUN_STATUSES = new Set(['running', 'waiting_approval'])
 
 // ---------------------------------------------------------------------------
 // Waterfall
@@ -105,6 +105,40 @@ export interface PendingTask {
   durationMs: number
   error: string
   runId: string
+}
+
+export interface WaterfallDomain {
+  t0: number
+  t1: number
+  spanMs: number
+}
+
+/**
+ * computeWaterfallDomain derives the shared axis bounds from a set of
+ * entries — used both for the full model and for filtered subsets so the
+ * axis shrinks to the visible range instead of staying anchored to hidden
+ * history.
+ */
+export function computeWaterfallDomain(entries: WaterfallEntry[], nowMs: number): WaterfallDomain {
+  let t0 = Number.POSITIVE_INFINITY
+  let t1 = Number.NEGATIVE_INFINITY
+  for (const e of entries) {
+    for (const s of e.segments) {
+      if (s.start < t0) t0 = s.start
+      if (s.end > t1) t1 = s.end
+    }
+    if (e.startMs != null && e.startMs < t0) t0 = e.startMs
+    if (e.endMs != null && e.endMs > t1) t1 = e.endMs
+  }
+  if (!Number.isFinite(t0) || !Number.isFinite(t1)) {
+    t0 = nowMs - 60_000
+    t1 = nowMs
+  }
+  if (t1 <= t0) t1 = t0 + 1000
+  const pad = Math.max(500, (t1 - t0) * 0.02)
+  t0 -= pad
+  t1 += pad
+  return { t0, t1, spanMs: t1 - t0 }
 }
 
 export interface WaterfallModel {
@@ -273,27 +307,8 @@ export function buildWaterfall(
     return a.runId.localeCompare(b.runId)
   })
 
-  // Shared axis domain over visible segments + entry spans.
-  let t0 = Number.POSITIVE_INFINITY
-  let t1 = Number.NEGATIVE_INFINITY
-  for (const e of entries) {
-    for (const s of e.segments) {
-      if (s.start < t0) t0 = s.start
-      if (s.end > t1) t1 = s.end
-    }
-    if (e.startMs != null && e.startMs < t0) t0 = e.startMs
-    if (e.endMs != null && e.endMs > t1) t1 = e.endMs
-  }
-  if (!Number.isFinite(t0) || !Number.isFinite(t1)) {
-    t0 = nowMs - 60_000
-    t1 = nowMs
-  }
-  if (t1 <= t0) t1 = t0 + 1000
-  const pad = Math.max(500, (t1 - t0) * 0.02)
-  t0 -= pad
-  t1 += pad
-
-  return { entries, pending, t0, t1, spanMs: t1 - t0 }
+  const domain = computeWaterfallDomain(entries, nowMs)
+  return { entries, pending, ...domain }
 }
 
 // ---------------------------------------------------------------------------

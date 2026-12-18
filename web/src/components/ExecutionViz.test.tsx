@@ -174,6 +174,18 @@ describe('ExecutionViz panel', () => {
     expect(detail.textContent).toContain('首事件')
   })
 
+  it('shows a live run duration in detail instead of 0ms', () => {
+    const startedSec = Math.floor(Date.now() / 1000) - 30
+    renderViz({
+      runs: [makeRun({ id: 'lv', status: 'running', started_at: startedSec, ended_at: 0, duration_ms: 0 })],
+    })
+    fireEvent.click(within(screen.getByTestId('wf-row-lv')).getByRole('button'))
+    const detail = screen.getByTestId('viz-detail')
+    // duration_ms is 0 while running — detail must fall back to the live span.
+    expect(detail.textContent).toMatch(/耗时\s*\d/)
+    expect(detail.textContent).not.toContain('耗时0ms')
+  })
+
   it('filters rows by batch and graph selections', () => {
     const batches: ThreadBatchWithStats[] = [
       {
@@ -207,6 +219,50 @@ describe('ExecutionViz panel', () => {
     expect(screen.getByTestId('wf-row-gr')).toBeTruthy()
     expect(screen.queryByTestId('wf-row-br')).toBeNull()
     expect(screen.queryByTestId('wf-row-sr')).toBeNull()
+    // Filtered scope is stated in the range note.
+    expect(screen.getByText(/筛选范围内 1 条执行记录/)).toBeTruthy()
+  })
+
+  it('recomputes the axis domain over the filtered subset', () => {
+    // Two runs 1h apart; filtering to the recent one must not leave the
+    // axis stretched across the hidden older run (P2 regression).
+    const now = Math.floor(Date.now() / 1000)
+    renderViz({
+      runs: [
+        makeRun({ id: 'old', started_at: now - 4000, ended_at: now - 3999, duration_ms: 1000, batch_id: 'b-old' }),
+        makeRun({ id: 'new', started_at: now - 60, ended_at: now - 59, duration_ms: 1000, batch_id: 'b-new' }),
+      ],
+      batches: [
+        {
+          id: 'b-old', thread_id: 'th-1', goal: '旧批次', scope: '', acceptance: '',
+          owner_agent_id: 'exec', status: 'done', progress: '', progress_at: 0,
+          created_at: 0, updated_at: 0,
+          stats: {
+            batch_id: 'b-old', run_count: 1, metrics_count: 0, repair_count: 0, local_repairs: 0,
+            status_counts: {}, runtime_ms: 0, queue_ms: 0, prepare_ms: 0, approval_wait_ms: 0,
+            handoff_ms: 0, first_event_count: 0, avg_first_event_ms: 0, wall_ms: 0, last_activity_at: 0,
+          },
+        },
+        {
+          id: 'b-new', thread_id: 'th-1', goal: '新批次', scope: '', acceptance: '',
+          owner_agent_id: 'exec', status: 'done', progress: '', progress_at: 0,
+          created_at: 0, updated_at: 0,
+          stats: {
+            batch_id: 'b-new', run_count: 1, metrics_count: 0, repair_count: 0, local_repairs: 0,
+            status_counts: {}, runtime_ms: 0, queue_ms: 0, prepare_ms: 0, approval_wait_ms: 0,
+            handoff_ms: 0, first_event_count: 0, avg_first_event_ms: 0, wall_ms: 0, last_activity_at: 0,
+          },
+        },
+      ],
+    })
+    fireEvent.change(screen.getByLabelText('可视化筛选'), { target: { value: 'batch:b-new' } })
+    expect(screen.getByTestId('wf-row-new')).toBeTruthy()
+    expect(screen.queryByTestId('wf-row-old')).toBeNull()
+    // With a ~1min span the axis ticks are seconds-scale; the unfiltered
+    // ~66min span would produce '10m'-style labels instead.
+    const axis = screen.getByTestId('waterfall-view').textContent || ''
+    expect(axis).toMatch(/\d+s/)
+    expect(axis).not.toContain('10m')
   })
 
   it('lists pending DAG tasks and keeps selection across rerenders', () => {
@@ -249,6 +305,10 @@ describe('ExecutionViz tree view', () => {
     expect(container.querySelectorAll('.viz-dep-edge')).toHaveLength(3)
     // Dispatch bus: 3 structural paths + one tick per task.
     expect(container.querySelectorAll('.viz-dispatch path')).toHaveLength(3 + 4)
+    // Header done-count uses the same 'succeeded' criterion as the detail.
+    expect(screen.getByText(/2\/4 完成/)).toBeTruthy()
+    // The batch/graph filter only applies to the waterfall — hidden here.
+    expect(screen.queryByLabelText('可视化筛选')).toBeNull()
   })
 
   it('shows the same executor as separate parallel task nodes', () => {

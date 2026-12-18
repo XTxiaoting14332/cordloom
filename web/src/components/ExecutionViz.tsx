@@ -5,6 +5,7 @@ import { fmtDuration, fmtTime } from '../utils'
 import {
   axisTicks,
   buildWaterfall,
+  computeWaterfallDomain,
   layoutTaskGraph,
   pctOf,
   svgText,
@@ -135,6 +136,14 @@ export function ExecutionViz({
     return { entries: model.entries, pending: model.pending }
   }, [model, filter])
 
+  // Tree view honors a 'graph:' filter chosen in the waterfall; other
+  // filter kinds don't map onto DAG structure and show every graph.
+  const treeGraphs = useMemo(() => {
+    if (!filter.startsWith('graph:')) return graphs
+    const gid = filter.slice(6)
+    return graphs.filter((g) => g.id === gid)
+  }, [graphs, filter])
+
   const filterOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string }> = [{ value: '', label: '全部记录' }]
     for (const b of batches) {
@@ -178,18 +187,20 @@ export function ExecutionViz({
               </button>
             ))}
           </div>
-          <select
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            className="rounded-lg border border-[#E3E8EE] bg-white px-2 py-1 text-[11px] text-slate-600 outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
-            aria-label="可视化筛选"
-          >
-            {filterOptions.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.label}
-              </option>
-            ))}
-          </select>
+          {view === 'waterfall' && (
+            <select
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              className="rounded-lg border border-[#E3E8EE] bg-white px-2 py-1 text-[11px] text-slate-600 outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+              aria-label="可视化筛选"
+            >
+              {filterOptions.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          )}
           <button
             type="button"
             onClick={() => setCollapsed((c) => !c)}
@@ -207,6 +218,7 @@ export function ExecutionViz({
               model={model}
               entries={entries}
               pending={pending}
+              filter={filter}
               selected={selected}
               onSelect={select}
               onOpenRunLog={onOpenRunLog}
@@ -218,7 +230,7 @@ export function ExecutionViz({
             />
           ) : (
             <TreeView
-              graphs={graphs}
+              graphs={treeGraphs}
               agentName={agentName}
               nodeLabel={nodeLabel}
               selected={selected}
@@ -240,6 +252,7 @@ function WaterfallView({
   model,
   entries,
   pending,
+  filter,
   selected,
   onSelect,
   onOpenRunLog,
@@ -252,6 +265,7 @@ function WaterfallView({
   model: ReturnType<typeof buildWaterfall>
   entries: WaterfallEntry[]
   pending: PendingTask[]
+  filter: string
   selected: string | null
   onSelect: (key: string) => void
   onOpenRunLog?: (runId: string) => void
@@ -261,8 +275,11 @@ function WaterfallView({
   hasMoreRuns?: boolean
   loading?: boolean
 }) {
-  const { t0, t1 } = model
-  const span = Math.max(1, t1 - t0)
+  // Axis domain is recomputed over the *filtered* entries so batch/graph
+  // selection actually zooms the timeline instead of hiding rows only.
+  const domain = useMemo(() => computeWaterfallDomain(entries, model.t1), [entries, model.t1])
+  const { t0, t1 } = domain
+  const span = domain.spanMs
   const ticks = axisTicks(t0, t1)
   const started = entries.filter((e) => e.startMs != null)
   const notStarted = entries.filter((e) => e.startMs == null)
@@ -380,8 +397,8 @@ function WaterfallView({
       )}
 
       <p className="mt-2 text-[10px] text-slate-400">
-        时间轴覆盖已加载的 {entries.length} 条执行记录
-        {hasMoreRuns ? '（还有更早记录未加载，点「加载更早」可扩展范围）' : ''}
+        {filter ? `筛选范围内 ${entries.length} 条执行记录` : `时间轴覆盖已加载的 ${entries.length} 条执行记录`}
+        {!filter && hasMoreRuns ? '（还有更早记录未加载，点「加载更早」可扩展范围）' : ''}
         ；排队/准备/交棒按指标重建，审批等待与首事件见详情。
       </p>
 
@@ -544,7 +561,7 @@ function GraphTree({
     [graph, agentName, nodeLabel],
   )
   const arrowId = `viz-arrow-${useId().replace(/[^a-zA-Z0-9]/g, '')}`
-  const done = layout.nodes.filter((n) => n.meta.tone === 'emerald').length
+  const done = layout.nodes.filter((n) => n.status === 'succeeded').length
   const nodeByKey = useMemo(() => {
     const m = new Map<string, TreeNode>()
     m.set(layout.coord.key, layout.coord)
@@ -788,7 +805,7 @@ function resolveDetail(
       ['状态', e.meta.label],
       ['开始', e.startedAtSec > 0 ? fmtTime(e.startedAtSec) : '—'],
       ['结束', e.endedAtSec > 0 ? fmtTime(e.endedAtSec) : e.live ? '进行中' : '—'],
-      ['耗时', fmtDuration(e.durationMs)],
+      ['耗时', fmtDuration(runDurationMs(e))],
     ]
     if (e.action) fields.push(['类型', e.action === 'dag_task' ? 'DAG 任务' : e.action])
     if (e.batchId) fields.push(['批次', e.batchId.slice(0, 8)])
@@ -887,6 +904,13 @@ function resolveDetail(
 function num(v: unknown): number {
   const n = Number(v)
   return Number.isFinite(n) && n > 0 ? n : 0
+}
+/** Live/metric-less runs report duration_ms=0 — fall back to the bar span,
+ *  matching what the waterfall row already displays. */
+function runDurationMs(e: WaterfallEntry): number {
+  if (e.durationMs > 0) return e.durationMs
+  if (e.endMs != null && e.startMs != null) return Math.max(0, e.endMs - e.startMs)
+  return 0
 }
 function fmtMs(ms: number): string {
   return ms > 0 ? fmtDuration(ms) : '0ms'

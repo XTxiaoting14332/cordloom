@@ -3,6 +3,7 @@ import type { DagTask, Run, RunMetrics, TaskGraph } from '../types'
 import {
   axisTicks,
   buildWaterfall,
+  computeWaterfallDomain,
   layoutTaskGraph,
   niceStep,
   pctOf,
@@ -168,6 +169,14 @@ describe('buildWaterfall stage segments', () => {
     expect(e.segments[0]).toMatchObject({ kind: 'runtime', start: 1_000_000, end: now })
   })
 
+  it('does not treat queued runs as live (queued is never persisted on Run)', () => {
+    const q = makeRun({ id: 'q', status: 'queued', started_at: 1000, ended_at: 0, duration_ms: 0 })
+    const m = buildWaterfall([q], [], agentName, 2_000_000)
+    const e = m.entries[0]
+    expect(e.live).toBe(false)
+    expect(e.endMs).toBe(e.startMs)
+  })
+
   it('places overlapping parallel runs on one shared axis', () => {
     // Same executor, two overlapping windows — the whole point of the chart.
     const a = makeRun({ id: 'a', agent_id: 'exec', started_at: 1000, duration_ms: 10_000 })
@@ -261,6 +270,23 @@ describe('layoutTaskGraph', () => {
     expect(l.width).toBeGreaterThan(0)
     expect(l.height).toBeGreaterThan(0)
     expect(l.nodes[0].x).toBeGreaterThanOrEqual(0)
+  })
+})
+
+describe('computeWaterfallDomain', () => {
+  it('shrinks the axis to a filtered subset instead of the full history', () => {
+    // Two batches far apart on the timeline.
+    const old = makeRun({ id: 'old', started_at: 1000, ended_at: 1001, duration_ms: 1000, batch_id: 'b-old' })
+    const recent = makeRun({ id: 'new', started_at: 10_000, ended_at: 10_001, duration_ms: 1000, batch_id: 'b-new' })
+    const m = buildWaterfall([old, recent], [], agentName, 20_000_000)
+    const full = computeWaterfallDomain(m.entries, 20_000_000)
+    const filtered = computeWaterfallDomain(m.entries.filter((e) => e.batchId === 'b-new'), 20_000_000)
+    expect(full.spanMs).toBeGreaterThan(filtered.spanMs)
+    expect(filtered.t0).toBeGreaterThan(full.t0)
+    // The filtered domain tightly covers the recent run.
+    const e = m.entries.find((x) => x.runId === 'new')!
+    expect(filtered.t0).toBeLessThanOrEqual(e.startMs!)
+    expect(filtered.t1).toBeGreaterThanOrEqual(e.endMs!)
   })
 })
 
