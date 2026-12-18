@@ -3,6 +3,7 @@ package update
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -253,5 +254,86 @@ func TestPidGone(t *testing.T) {
 	}
 	if !pidGone(-1) || !pidGone(0) {
 		t.Fatal("invalid pid not reported gone")
+	}
+}
+
+// TestWaitPIDGoneHelperProcess is spawned as a child process by
+// TestWaitPIDGoneWaitsForExit; it just sleeps (or exits at once when the
+// sleep env is 0).
+func TestWaitPIDGoneHelperProcess(t *testing.T) {
+	if os.Getenv("CORDLOOM_TEST_HELPER") != "1" {
+		return
+	}
+	d := 30 * time.Second
+	if v := os.Getenv("CORDLOOM_TEST_HELPER_SLEEP"); v != "" {
+		if p, err := time.ParseDuration(v); err == nil {
+			d = p
+		}
+	}
+	time.Sleep(d)
+}
+
+// waitPIDGone must actually WAIT: a live replaced process blocks the
+// first spawn until it exits or the timeout elapses. Regression cover
+// for the inverted-condition bug that returned while the old process
+// was still alive.
+func TestWaitPIDGoneWaitsForExit(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWaitPIDGoneHelperProcess$")
+	cmd.Env = append(os.Environ(),
+		"CORDLOOM_TEST_HELPER=1", "CORDLOOM_TEST_HELPER_SLEEP=30s")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	killed := false
+	defer func() {
+		if !killed {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		waitPIDGone(context.Background(), pid, 10*time.Second)
+		close(done)
+	}()
+
+	// While the child lives the wait must NOT return.
+	select {
+	case <-done:
+		t.Fatal("waitPIDGone returned while the replaced pid was still alive")
+	case <-time.After(400 * time.Millisecond):
+	}
+
+	// Kill + reap: the wait must observe the exit well before its
+	// 10s timeout.
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	killed = true
+	_ = cmd.Wait()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waitPIDGone did not observe the child exit")
+	}
+}
+
+// A pid that is already gone returns immediately — no needless delay.
+func TestWaitPIDGoneReturnsForDeadPid(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWaitPIDGoneHelperProcess$")
+	cmd.Env = append(os.Environ(), "CORDLOOM_TEST_HELPER=1", "CORDLOOM_TEST_HELPER_SLEEP=0s")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	waitPIDGone(context.Background(), pid, 30*time.Second)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("waitPIDGone took %v for an already-dead pid", elapsed)
 	}
 }
