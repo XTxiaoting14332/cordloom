@@ -23,6 +23,7 @@ import { api } from '../api'
 import { DiffViewer } from '../components/DiffViewer'
 import { ExecutionViz } from '../components/ExecutionViz'
 import { Badge, ConfirmDialog, type BadgeTone } from '../components/ui'
+import { loadDraft, saveDraft } from '../updateView'
 import { emptyPage, mergeById, mergeFirstPage, mergeNextPage, type PageState } from './pageState'
 import type {
   Agent,
@@ -414,6 +415,10 @@ export function WorkbenchView({
   const [msgsPage, setMsgsPage] = useState<PageState<ThreadMessage>>(emptyPage())
   const [composerText, setComposerText] = useState('')
   const [sendingMsg, setSendingMsg] = useState(false)
+  // P2-2: composer drafts are per-thread in sessionStorage so an upgrade
+  // restart restores exactly the text belonging to the visible thread.
+  const draftThreadRef = useRef('')
+  const composerTextRef = useRef('')
   const msgEndRef = useRef<HTMLDivElement | null>(null)
   const msgScrollRef = useRef<HTMLDivElement | null>(null)
 
@@ -504,6 +509,23 @@ export function WorkbenchView({
     () => (selectedThread ? pendingApprovals.find((a) => a.thread_id === selectedThread.id) : undefined),
     [pendingApprovals, selectedThread],
   )
+
+  // P2-2 draft persistence: switching threads saves the outgoing text
+  // under ITS id and loads the incoming thread's own draft — drafts can
+  // never leak across threads or resurrect after a successful send.
+  useEffect(() => {
+    const tid = selectedThread?.id || ''
+    if (tid === draftThreadRef.current) return
+    const prev = draftThreadRef.current
+    if (prev) saveDraft(prev, composerTextRef.current)
+    draftThreadRef.current = tid
+    setComposerText(tid ? loadDraft(tid) : '')
+  }, [selectedThread?.id])
+
+  useEffect(() => {
+    composerTextRef.current = composerText
+    if (draftThreadRef.current) saveDraft(draftThreadRef.current, composerText)
+  }, [composerText])
 
   // beforeId > 0 loads an older page (prepended); otherwise refreshes the
   // newest page and merges so previously loaded history is preserved.
@@ -868,6 +890,9 @@ export function WorkbenchView({
     try {
       const text = composerText.trim()
       await api.sendThreadMessage(selectedThread.id, text)
+      // Sent text is no longer a draft — clear the per-thread key so a
+      // later restore cannot resurrect it.
+      saveDraft(selectedThread.id, '')
       setComposerText('')
       toast('指令已发送', 'ok')
       await Promise.all([

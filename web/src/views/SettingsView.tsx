@@ -4,10 +4,16 @@ import { api } from '../api'
 import { Badge, SelectField, type BadgeTone, type SelectOptionItem } from '../components/ui'
 import type { NodeInfo, NodeLoad, OverviewResponse, RuntimeInfo, SettingsMap, ToastType, UpdateStatus } from '../types'
 import { isNewerVersion } from '../utils'
+import { nodeStateLabel } from '../updateView'
 
 interface SettingsViewProps {
   runtimes: RuntimeInfo[]
   overview: OverviewResponse | null
+  // P2-2: the App-level poll owns updateStatus/nodes so the settings
+  // page does not run a second polling loop. When the props are absent
+  // (isolated tests) the view falls back to its own fetches.
+  updateStatus?: UpdateStatus | null
+  nodes?: NodeInfo[]
   onRefresh: () => Promise<void>
   toast: (msg: string, type?: ToastType) => void
 }
@@ -87,24 +93,28 @@ function fmtVer(v: string): string {
   return v.startsWith('v') ? v : `v${v}`
 }
 
-export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsViewProps) {
+export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes: propNodes, onRefresh, toast }: SettingsViewProps) {
   const [values, setValues] = useState<SettingsMap>({})
   const [initial, setInitial] = useState<SettingsMap>({})
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
-  const [nodes, setNodes] = useState<NodeInfo[]>([])
+  const [internalNodes, setNodes] = useState<NodeInfo[]>([])
   const [nodeLoads, setNodeLoads] = useState<Record<string, NodeLoad>>({})
   const [selectedNodeId, setSelectedNodeId] = useState<string>('all')
   const [nodeRuntimes, setNodeRuntimes] = useState<RuntimeInfo[] | null>(null)
   const [probes, setProbes] = useState<Record<string, ProbeState>>({})
   const [probingAll, setProbingAll] = useState(false)
-  const [upd, setUpd] = useState<UpdateStatus | null>(null)
+  const [localUpd, setUpd] = useState<UpdateStatus | null>(null)
   const [updBusy, setUpdBusy] = useState<string | null>(null)
   const [updEnabled, setUpdEnabled] = useState<boolean | null>(null)
   const [updInterval, setUpdInterval] = useState('')
-  // While the user is editing the update prefs, the 30s status poll must
+  // While the user is editing the update prefs, the status refresh must
   // not clobber the in-progress values.
   const updPrefsDirty = useRef(false)
+  // Prop-driven status wins; the internal fetch is only a fallback for
+  // standalone rendering (tests) so there is exactly one poll owner.
+  const upd = propUpd !== undefined ? propUpd : localUpd
+  const nodes = propNodes ?? internalNodes
 
   useEffect(() => {
     setLoading(true)
@@ -120,17 +130,22 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
       .finally(() => setLoading(false))
   }, [toast])
 
+  const propNodesRef = useRef(propNodes)
+  propNodesRef.current = propNodes
   useEffect(() => {
-    if (typeof api.nodes !== 'function') return
     let cancelled = false
-    api
-      .nodes()
-      .then((list) => {
-        if (!cancelled) setNodes(list)
-      })
-      .catch(() => {
-        // ignore if nodes endpoint is unavailable
-      })
+    // App supplies fresh nodes via prop; only fetch ourselves when the
+    // view is rendered standalone (tests / embedded use).
+    if (propNodesRef.current === undefined && typeof api.nodes === 'function') {
+      api
+        .nodes()
+        .then((list) => {
+          if (!cancelled) setNodes(list)
+        })
+        .catch(() => {
+          // ignore if nodes endpoint is unavailable
+        })
+    }
     if (typeof api.nodesLoad === 'function') {
       api
         .nodesLoad()
@@ -208,29 +223,38 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
 
   const loadUpdate = useCallback(async () => {
     try {
-      const s = await api.updateStatus()
-      setUpd(s)
-      if (!updPrefsDirty.current) {
-        setUpdEnabled(s.enabled)
-        setUpdInterval(String(s.interval_min))
-      }
+      setUpd(await api.updateStatus())
     } catch {
       // update manager unavailable (e.g. older daemon); leave section hidden
     }
   }, [])
 
+  // Keep the editable prefs in sync with whichever status source is
+  // active — but never clobber values the user is currently editing.
   useEffect(() => {
+    if (updPrefsDirty.current || !upd) return
+    setUpdEnabled(upd.enabled)
+    setUpdInterval(String(upd.interval_min))
+  }, [upd])
+
+  // Internal status poll is a fallback only: with the App prop present
+  // the shared 10s refresh already covers update status.
+  const propDriven = propUpd !== undefined
+  useEffect(() => {
+    if (propDriven) return
     void loadUpdate()
     const t = setInterval(() => void loadUpdate(), 30000)
     return () => clearInterval(t)
-  }, [loadUpdate])
+  }, [loadUpdate, propDriven])
 
   async function handleUpdateCheck() {
     setUpdBusy('check')
     try {
       setUpd(await api.updateCheck())
       toast('已触发版本检查', 'ok')
-      window.setTimeout(() => void loadUpdate(), 5000)
+      // Prop-driven mode: push fresh status through the shared refresh
+      // rather than relying on the next poll tick.
+      window.setTimeout(() => void onRefresh(), 5000)
     } catch (err) {
       toast(err instanceof Error ? err.message : '检查失败', 'err')
     } finally {
@@ -243,6 +267,7 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
     try {
       setUpd(await api.updateCancel())
       toast('已取消待安装更新', 'ok')
+      void onRefresh()
     } catch (err) {
       toast(err instanceof Error ? err.message : '取消失败', 'err')
     } finally {
@@ -262,7 +287,8 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
       await api.saveSettings({ update_enabled: updEnabled ? '1' : '0', update_interval_min: String(n) })
       updPrefsDirty.current = false
       toast('更新设置已保存', 'ok')
-      await loadUpdate()
+      await onRefresh()
+      if (!propDriven) await loadUpdate()
     } catch (err) {
       toast(err instanceof Error ? err.message : '保存失败', 'err')
     } finally {
@@ -472,8 +498,19 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
                   {upd.pending ? (
                     <>
                       <div className="font-medium">
-                        新版本 {fmtVer(upd.pending.version)} 已就绪（{fmtSize(upd.pending.size)}），{upd.downloading ? '下载中…' : '等待系统空闲后自动安装'}
+                        新版本 {fmtVer(upd.pending.version)} 已就绪（{fmtSize(upd.pending.size)}），
+                        {upd.switching || upd.draining
+                          ? '正在排空并切换…'
+                          : upd.downloading
+                            ? '下载中…'
+                            : '等待系统空闲后自动安装'}
                       </div>
+                      {!upd.switching && !upd.draining && (upd.idle_window_sec ?? 0) > 0 && (
+                        <div className="text-[11px] opacity-80 font-mono">
+                          连续空闲 {upd.idle_for_sec ?? 0}s / 需 {upd.idle_window_sec}s
+                          {upd.ready_to_switch ? ' — 空闲窗口已满足' : ''}
+                        </div>
+                      )}
                       <div className="text-[11px] opacity-80">原因：{upd.pending.reason || 'idle'} · 校验 SHA256 与发布签名后方可安装</div>
                     </>
                   ) : upd.downloading ? (
@@ -572,6 +609,72 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
                   </div>
                 </div>
               )}
+            </div>
+          </section>
+        )}
+
+        {/* Node update status — Hub + Workers through one list */}
+        {nodes.length > 0 && nodes.some((n) => n.version || n.update) && (
+          <section className="stripe-card overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#E3E8EE] dark:border-slate-800 flex items-center gap-2.5">
+              <span className="h-7 w-7 rounded-lg bg-[#635BFF]/10 text-[#635BFF] dark:text-[#A5A0FF] flex items-center justify-center">
+                <RefreshCw className="w-4 h-4" />
+              </span>
+              <h2 className="text-sm font-semibold text-[#0A2540] dark:text-white">节点更新状态</h2>
+            </div>
+            <div className="divide-y divide-[#E3E8EE] dark:divide-slate-800/80">
+              {nodes.map((n) => {
+                const u = n.update
+                const name = n.is_local ? '本机 (Hub)' : n.name || n.id
+                const version = n.version || (n.is_local && upd ? upd.current_version : '')
+                const stateLabel = nodeStateLabel(n)
+                const stateTone: BadgeTone =
+                  !n.online
+                    ? 'neutral'
+                    : u?.state === 'failed'
+                      ? 'red'
+                      : u?.state && ['held', 'checking', 'downloading', 'ready', 'switching', 'draining', 'pending'].includes(u.state)
+                        ? 'indigo'
+                        : 'emerald'
+                const capability = n.is_local
+                  ? '本机更新器'
+                  : !n.online
+                    ? '—'
+                    : u?.capable === false
+                      ? '旧版本'
+                      : u?.capable
+                        ? '支持协调更新'
+                        : '未知'
+                const detail =
+                  u?.detail ||
+                  (!n.online
+                    ? '离线'
+                    : u && u.capable !== false && u.enabled === false
+                      ? '节点本地已关闭自动更新'
+                      : '')
+                return (
+                  <div key={n.id} className="px-6 py-3.5 flex flex-wrap items-center gap-x-5 gap-y-1.5">
+                    <div className="min-w-0 flex items-center gap-2">
+                      <span className={`h-2 w-2 rounded-full shrink-0 ${n.online ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`} />
+                      <span className="text-[13px] font-medium text-[#0A2540] dark:text-slate-100 truncate">{name}</span>
+                      <span className="font-mono text-[10px] text-[#8792A2] dark:text-slate-500">{n.id}</span>
+                    </div>
+                    <div className="font-mono text-xs text-[#425466] dark:text-slate-300">
+                      {version ? (version.startsWith('v') ? version : `v${version}`) : '—'}
+                      {u?.target ? <span className="text-[#8792A2] dark:text-slate-500"> → {u.target}</span> : null}
+                    </div>
+                    <Badge tone={stateTone} dot={stateTone === 'indigo'}>
+                      {stateLabel}
+                    </Badge>
+                    <span className="text-[11px] text-[#697386] dark:text-slate-400">{capability}</span>
+                    {detail && (
+                      <span className="text-[11px] font-mono text-[#8792A2] dark:text-slate-500 truncate" title={detail}>
+                        {detail}
+                      </span>
+                    )}
+                  </div>
+                )
+              })}
             </div>
           </section>
         )}

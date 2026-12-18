@@ -32,6 +32,7 @@ import (
 	"cordloom/internal/scheduler"
 	"cordloom/internal/store"
 	"cordloom/internal/update"
+	"cordloom/internal/version"
 	"cordloom/internal/workspace"
 )
 
@@ -888,16 +889,58 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, _ *http.Request) {
+	var infos []node.NodeInfo
 	if s.nodeMgr == nil {
-		writeJSON(w, http.StatusOK, []node.NodeInfo{{
+		infos = []node.NodeInfo{{
 			ID:      node.LocalNodeID,
 			Name:    "本机 (Hub)",
 			Online:  true,
 			IsLocal: true,
-		}})
-		return
+		}}
+	} else {
+		infos = s.nodeMgr.ListNodes()
 	}
-	writeJSON(w, http.StatusOK, s.nodeMgr.ListNodes())
+	// The local Hub entry otherwise carries no update fields — synthesize
+	// them from the update manager so the node list shows Hub and Worker
+	// update state through the same shape.
+	if s.updateMgr != nil {
+		st := s.updateMgr.Status()
+		for i := range infos {
+			if !infos[i].IsLocal {
+				continue
+			}
+			infos[i].Version = version.Version
+			infos[i].Update = hubNodeUpdateInfo(st)
+		}
+	}
+	writeJSON(w, http.StatusOK, infos)
+}
+
+// hubNodeUpdateInfo maps the Hub's own update-manager snapshot onto the
+// worker update-info shape so /api/nodes consumers render one node list.
+// State tokens deliberately overlap the worker vocabulary; "pending" and
+// "draining" are Hub-local phases workers never report.
+func hubNodeUpdateInfo(st update.Status) node.NodeUpdateInfo {
+	info := node.NodeUpdateInfo{Capable: true, Enabled: st.Enabled}
+	switch {
+	case st.Switching:
+		info.State = node.UpdatePhaseSwitching
+	case st.Draining:
+		info.State = "draining"
+	case st.Checking:
+		info.State = node.UpdatePhaseChecking
+	case st.Downloading:
+		info.State = node.UpdatePhaseDownloading
+	case st.Pending != nil:
+		info.State = "pending"
+		info.Target = st.Pending.Version
+	}
+	if info.State == "" && st.LastError != "" && st.Pending == nil {
+		info.Detail = st.LastError
+	} else if st.Pending != nil && !st.ReadyToSwitch && !st.Switching && !st.Draining {
+		info.Detail = fmt.Sprintf("verified payload staged; idle %ds/%ds", st.IdleForSec, st.IdleWindowSec)
+	}
+	return info
 }
 
 // handleNodeLoad returns per-node execution load (active slots, in-flight

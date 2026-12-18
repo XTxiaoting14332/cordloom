@@ -73,6 +73,17 @@ export interface NodeCapabilities {
   max_concurrent?: number
 }
 
+// NodeUpdateInfo mirrors node.NodeUpdateInfo — the update-relevant slice
+// a node reports in hello/status (workers) or that the Hub synthesizes
+// for itself in /api/nodes.
+export interface NodeUpdateInfo {
+  capable: boolean
+  enabled: boolean
+  state?: string
+  target?: string
+  detail?: string
+}
+
 export interface NodeInfo {
   id: string
   name: string
@@ -86,6 +97,8 @@ export interface NodeInfo {
   last_seen?: number
   protocol_version?: number
   capabilities?: NodeCapabilities
+  version?: string
+  update?: NodeUpdateInfo
 }
 
 // NodeLoad mirrors scheduler.NodeLoadInfo — per-node execution capacity
@@ -461,6 +474,12 @@ export interface UpdateStatus {
   last_error: string
   fail_count: number
   last_result: string
+  idle_for_sec?: number
+  idle_window_sec?: number
+  ready_to_switch?: boolean
+  switching?: boolean
+  draining?: boolean
+  activity?: Record<string, number>
   events?: UpdateEventItem[]
 }
 

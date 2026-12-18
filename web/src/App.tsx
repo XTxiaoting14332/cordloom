@@ -1,9 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertTriangle, AtSign, Bot, FolderGit2, Layers, LogOut, Moon, RefreshCw, Settings, Sun } from 'lucide-react'
-import { api, setOnUnauthorized } from './api'
+import { api, ApiError, setOnUnauthorized } from './api'
 import { isNewerVersion } from './utils'
 import { Badge, ToastContainer } from './components/ui'
-import type { Agent, Approval, Channel, OverviewResponse, RuntimeInfo, Thread, ToastItem, ToastType, UpdateStatus } from './types'
+import { UpdateBanner } from './components/UpdateBanner'
+import {
+  alreadyReloadedFor,
+  loadViewState,
+  markReloaded,
+  pageReloader,
+  reloadGuardKey,
+  saveViewState,
+  updateInProgress,
+  upgradeRestartLikely,
+  versionKey,
+} from './updateView'
+import type { Agent, Approval, Channel, NodeInfo, OverviewResponse, RuntimeInfo, Thread, ToastItem, ToastType, UpdateStatus } from './types'
 import { AgentsView } from './views/AgentsView'
 import { ChannelsView } from './views/ChannelsView'
 import { DiscordRolesView } from './views/DiscordRolesView'
@@ -13,15 +25,56 @@ import { WorkbenchView, type ThreadFilter, type WorkbenchSubTab } from './views/
 
 type MainTab = 'workbench' | 'channels' | 'agents' | 'roles' | 'settings'
 
+const MAIN_TABS: readonly string[] = ['workbench', 'channels', 'agents', 'roles', 'settings']
+const SUB_TABS: readonly string[] = ['messages', 'runs', 'diff', 'approvals']
+const THREAD_FILTERS: readonly string[] = ['all', 'running', 'pending']
+
+// currentAssetName returns the hashed bundle name the page actually
+// loaded — the frontend build identifier used for change detection.
+function currentAssetName(): string {
+  const el = document.querySelector('script[type="module"][src*="/assets/"]')
+  const src = el?.getAttribute('src') || ''
+  const m = src.match(/assets\/[^/?#]+\.js/)
+  return m ? m[0] : ''
+}
+
+// fetchIndexAssetName reads the served index.html and extracts the asset
+// bundle it references — the NEW frontend build marker after a restart.
+// A changed bundle means the page must reload even when the backend
+// version string stayed identical.
+async function fetchIndexAssetName(): Promise<string> {
+  try {
+    const res = await fetch('/', { cache: 'no-store' })
+    if (!res.ok) return ''
+    const html = await res.text()
+    const m = html.match(/assets\/[^"'?]+\.js/)
+    return m ? m[0] : ''
+  } catch {
+    return ''
+  }
+}
+
 export default function App() {
   const [dark, setDark] = useState<boolean>(() => document.documentElement.classList.contains('dark'))
   const [authState, setAuthState] = useState<'loading' | 'login' | 'authed'>('loading')
   const [tokenEnabled, setTokenEnabled] = useState(false)
 
-  const [tab, setTab] = useState<MainTab>('workbench')
-  const [selectedThreadId, setSelectedThreadId] = useState('')
-  const [workbenchSubTab, setWorkbenchSubTab] = useState<WorkbenchSubTab>('messages')
-  const [threadFilter, setThreadFilter] = useState<ThreadFilter>('all')
+  // View state restores from sessionStorage (P2-2): tab, thread,
+  // workbench sub-tab and thread filter survive an upgrade restart.
+  // Deep-link hashes still win — syncHashRoute runs after first load.
+  const [tab, setTab] = useState<MainTab>(() => {
+    const v = loadViewState()
+    return v && MAIN_TABS.includes(v.tab) ? (v.tab as MainTab) : 'workbench'
+  })
+  const [selectedThreadId, setSelectedThreadId] = useState(() => loadViewState()?.threadId || '')
+  const [workbenchSubTab, setWorkbenchSubTab] = useState<WorkbenchSubTab>(() => {
+    const v = loadViewState()?.subTab
+    return v && SUB_TABS.includes(v) ? (v as WorkbenchSubTab) : 'messages'
+  })
+  const [threadFilter, setThreadFilter] = useState<ThreadFilter>(() => {
+    const v = loadViewState()?.filter
+    return v && THREAD_FILTERS.includes(v) ? (v as ThreadFilter) : 'all'
+  })
   const [focusRunId, setFocusRunId] = useState('')
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null)
@@ -37,6 +90,8 @@ export default function App() {
   const threads = threadsPage.items
   const [pendingApprovals, setPendingApprovals] = useState<Approval[]>([])
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null)
+  const [nodes, setNodes] = useState<NodeInfo[]>([])
+  const [connState, setConnState] = useState<'ok' | 'down'>('ok')
   const [refreshing, setRefreshing] = useState(false)
 
   const [toasts, setToasts] = useState<ToastItem[]>([])
@@ -47,6 +102,12 @@ export default function App() {
   const moreSeqRef = useRef(0)
   const aliveRef = useRef(true)
   const deletedThreadIdsRef = useRef<Set<string>>(new Set())
+  // Reconnect bookkeeping: connRef mirrors connState for use inside
+  // async callbacks; lastVersionKeyRef holds the last successfully
+  // observed backend build so a post-restart version/asset change can
+  // trigger exactly one reload.
+  const connRef = useRef<'ok' | 'down'>('ok')
+  const lastVersionKeyRef = useRef('')
   useEffect(() => {
     return () => {
       aliveRef.current = false
@@ -85,11 +146,38 @@ export default function App() {
           api.channels(),
           api.threads({ limit: 100 }),
           api.approvals({ status: 'pending', limit: 500 }),
-          api.updateStatus(),
+          // Auxiliary endpoints degrade independently: a missing update
+          // manager or node service must not blind the whole poll.
+          api.updateStatus().catch(() => null),
+          api.nodes().catch(() => [] as NodeInfo[]),
         ] as const
-        const [ov, ags, chs, thsPage, papsPage, upd] = await Promise.all(requests)
+        const [ov, ags, chs, thsPage, papsPage, upd, nds] = await Promise.all(requests)
         if (seq !== refreshSeq.current || !aliveRef.current) return
+        setNodes(nds)
         setUpdateStatus(upd)
+        // P2-2 recovery: the first successful poll after a drop compares
+        // the backend build identity. A changed version or frontend asset
+        // bundle means the upgrade landed — reload once so the page picks
+        // up new embedded assets; the sessionStorage guard prevents loops.
+        const wasDown = connRef.current === 'down'
+        const prevKey = lastVersionKeyRef.current
+        const newKey = versionKey(upd)
+        if (newKey) lastVersionKeyRef.current = newKey
+        connRef.current = 'ok'
+        setConnState('ok')
+        if (wasDown) {
+          const nextAsset = await fetchIndexAssetName()
+          const versionChanged = prevKey !== '' && newKey !== '' && prevKey !== newKey
+          const assetChanged = nextAsset !== '' && nextAsset !== currentAssetName()
+          if (versionChanged || assetChanged) {
+            const guardKey = reloadGuardKey(newKey || prevKey, nextAsset || currentAssetName())
+            if (!alreadyReloadedFor(guardKey)) {
+              markReloaded(guardKey)
+              pageReloader.reload()
+              return
+            }
+          }
+        }
         if (manual || runtimes.length === 0) {
           const rts = await api.runtimes()
           if (seq !== refreshSeq.current || !aliveRef.current) return
@@ -117,6 +205,14 @@ export default function App() {
           }
         })
       } catch (err) {
+        // A rejected fetch without an HTTP status means the backend is
+        // unreachable (upgrade restart, network loss) — flag the
+        // reconnect state. ApiError means the server answered, so the
+        // connection itself is fine even if the call failed.
+        if (!(err instanceof ApiError)) {
+          connRef.current = 'down'
+          setConnState('down')
+        }
         if (manual && seq === refreshSeq.current) {
           toast(err instanceof Error ? err.message : '刷新失败', 'err')
         }
@@ -219,19 +315,24 @@ export default function App() {
           setAuthState('login')
           return
         }
-        const [ov, rts, ags, chs, thsPage, papsPage] = await Promise.all([
+        const [ov, rts, ags, chs, thsPage, papsPage, upd, nds] = await Promise.all([
           api.overview(),
           api.runtimes(),
           api.agents(),
           api.channels(),
           api.threads({ limit: 100 }),
           api.approvals({ status: 'pending', limit: 500 }),
+          api.updateStatus().catch(() => null),
+          api.nodes().catch(() => [] as NodeInfo[]),
         ])
         setOverview(ov)
         setRuntimes(rts)
         setAgents(ags)
         setChannels(chs)
         setPendingApprovals(papsPage.items)
+        setUpdateStatus(upd)
+        setNodes(nds)
+        lastVersionKeyRef.current = versionKey(upd)
         setThreadsPage({ items: thsPage.items, nextCursor: thsPage.nextCursor, hasMore: thsPage.hasMore, loadingMore: false })
         syncHashRoute()
         setAuthState('authed')
@@ -261,6 +362,36 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisible)
     }
   }, [authState, refreshAll])
+
+  // P2-2: while the backend is down, probe health every 2s and run a
+  // full refresh the moment it answers — recovery does not wait for the
+  // next 10s tick.
+  useEffect(() => {
+    if (authState !== 'authed' || connState !== 'down') return
+    const timer = setInterval(() => {
+      void (async () => {
+        try {
+          await api.health()
+          await refreshAll(false)
+        } catch {
+          // still unreachable — the banner stays up
+        }
+      })()
+    }, 2000)
+    return () => clearInterval(timer)
+  }, [authState, connState, refreshAll])
+
+  // P2-2: persist the view (tab/thread/sub-tab/filter) to
+  // sessionStorage so an upgrade restart restores the same screen.
+  // Composer drafts live in WorkbenchView keyed by thread id.
+  useEffect(() => {
+    saveViewState({
+      tab,
+      threadId: selectedThreadId,
+      subTab: workbenchSubTab,
+      filter: threadFilter,
+    })
+  }, [tab, selectedThreadId, workbenchSubTab, threadFilter])
 
   async function handleLoggedIn() {
     await refreshAll(true)
@@ -347,8 +478,9 @@ export default function App() {
                 title={updateStatus?.pending ? `新版本 ${updateStatus.pending.version} 已就绪，等待空闲安装` : '查看版本与更新'}
                 className="mt-1 inline-flex items-center gap-1.5 text-[10px] font-mono text-[#697386] dark:text-slate-500 hover:text-[#635BFF] dark:hover:text-[#A5A0FF] cursor-pointer transition-colors"
               >
-                <span className={`h-1.5 w-1.5 rounded-full ${versionTone}`} />
+                <span className={`h-1.5 w-1.5 rounded-full ${versionTone} ${updateInProgress(updateStatus, nodes) ? 'animate-pulse' : ''}`} />
                 {versionLabel}
+                {updateInProgress(updateStatus, nodes) && <span className="text-[#635BFF] dark:text-[#A5A0FF]">更新中</span>}
                 {updateStatus?.pending && <span className="text-amber-500">→ {fmtVer(updateStatus.pending.version)}</span>}
               </button>
             )}
@@ -582,6 +714,12 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 min-w-0 min-h-0 flex flex-col">
+        <UpdateBanner
+          status={updateStatus}
+          nodes={nodes}
+          conn={connState}
+          upgradeLikely={upgradeRestartLikely(updateStatus)}
+        />
         {tab === 'workbench' && (
           <WorkbenchView
             threads={threads}
@@ -626,6 +764,8 @@ export default function App() {
           <SettingsView
             runtimes={runtimes}
             overview={overview}
+            updateStatus={updateStatus}
+            nodes={nodes}
             onRefresh={() => refreshAll(false)}
             toast={toast}
           />

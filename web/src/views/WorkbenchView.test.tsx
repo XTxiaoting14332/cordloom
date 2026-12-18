@@ -717,3 +717,68 @@ describe('WorkbenchView execution visualization', () => {
     expect(screen.queryByTestId('graph-svg-g1')).toBeNull()
   })
 })
+
+describe('composer drafts (P2-2)', () => {
+  beforeEach(() => {
+    sessionStorage.clear()
+    mockApi.threadMessages.mockResolvedValue(emptyPage<ThreadMessage>())
+    mockApi.sendThreadMessage.mockResolvedValue({ ok: true })
+  })
+
+  it('restores the saved draft for the selected thread on mount', async () => {
+    sessionStorage.setItem('cordloom:draft:th-a', 'unsent draft A')
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    const input = await screen.findByPlaceholderText(/发送消息追问/)
+    expect((input as HTMLInputElement).value).toBe('unsent draft A')
+  })
+
+  it('isolates drafts per thread across switches', async () => {
+    const { rerender } = render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    const input = await screen.findByPlaceholderText(/发送消息追问/)
+    fireEvent.change(input, { target: { value: 'draft for A' } })
+    expect(sessionStorage.getItem('cordloom:draft:th-a')).toBe('draft for A')
+
+    // Switch to th-b: its (empty) draft loads, A's text stays stored.
+    rerender(renderView({ threads, selectedThreadId: 'th-b', activeSubTab: 'messages' }))
+    await act(async () => {})
+    const inputB = screen.getByPlaceholderText(/发送消息追问/) as HTMLInputElement
+    expect(inputB.value).toBe('')
+    expect(sessionStorage.getItem('cordloom:draft:th-a')).toBe('draft for A')
+
+    fireEvent.change(inputB, { target: { value: 'draft for B' } })
+    expect(sessionStorage.getItem('cordloom:draft:th-b')).toBe('draft for B')
+
+    // Back to th-a restores ITS draft, not B's.
+    rerender(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    await act(async () => {})
+    expect((screen.getByPlaceholderText(/发送消息追问/) as HTMLInputElement).value).toBe('draft for A')
+    expect(sessionStorage.getItem('cordloom:draft:th-b')).toBe('draft for B')
+  })
+
+  it('clears the draft after a successful send', async () => {
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    const input = await screen.findByPlaceholderText(/发送消息追问/)
+    fireEvent.change(input, { target: { value: 'send me' } })
+    expect(sessionStorage.getItem('cordloom:draft:th-a')).toBe('send me')
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    })
+    expect(mockApi.sendThreadMessage).toHaveBeenCalledWith('th-a', 'send me')
+    expect((screen.getByPlaceholderText(/发送消息追问/) as HTMLInputElement).value).toBe('')
+    expect(sessionStorage.getItem('cordloom:draft:th-a')).toBeNull()
+  })
+
+  it('keeps the draft when the send fails', async () => {
+    mockApi.sendThreadMessage.mockRejectedValue(new Error('network down'))
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    const input = await screen.findByPlaceholderText(/发送消息追问/)
+    fireEvent.change(input, { target: { value: 'keep me' } })
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    })
+    expect((screen.getByPlaceholderText(/发送消息追问/) as HTMLInputElement).value).toBe('keep me')
+    expect(sessionStorage.getItem('cordloom:draft:th-a')).toBe('keep me')
+  })
+})
