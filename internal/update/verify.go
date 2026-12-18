@@ -74,14 +74,21 @@ func VerifyAssetSHA256(sums map[string]string, name string, fileBytes []byte) er
 
 // VerifyManifestSignature checks that sigBytes is a valid ed25519 signature
 // over the raw SHA256SUMS.txt manifest bytes. sigBytes may be raw 64-byte
-// or base64-encoded.
+// (optionally surrounded by whitespace) or base64-encoded; the raw form is
+// tried first so a 64-byte signature is never misrouted through base64.
 func VerifyManifestSignature(pub ed25519.PublicKey, manifest, sigBytes []byte) error {
 	if len(pub) != ed25519.PublicKeySize {
 		return fmt.Errorf("bad public key size")
 	}
 	sig := sigBytes
-	if trimmed := strings.TrimSpace(string(sigBytes)); len(trimmed) != ed25519.SignatureSize {
-		if decoded, err := base64.StdEncoding.DecodeString(trimmed); err == nil {
+	trimmed := []byte(strings.TrimSpace(string(sigBytes)))
+	switch {
+	case len(sigBytes) == ed25519.SignatureSize:
+		// raw signature, exact length
+	case len(trimmed) == ed25519.SignatureSize:
+		sig = trimmed // raw signature with surrounding whitespace
+	default:
+		if decoded, err := base64.StdEncoding.DecodeString(string(trimmed)); err == nil {
 			sig = decoded
 		}
 	}

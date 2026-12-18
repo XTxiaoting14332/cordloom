@@ -305,14 +305,31 @@ export default function App() {
   ] as const
 
   const fmtVer = (v: string) => (v.startsWith('v') ? v : `v${v}`)
+  // isNewerVer compares stable "vX.Y.Z" tags numerically; anything unparseable
+  // or equal counts as not-newer (mirrors the backend's fail-closed rule).
+  const isNewerVer = (candidate: string, current: string) => {
+    const parse = (v: string) => v.replace(/^v/, '').split(/[.+-]/)[0].split('.').map(Number)
+    const a = parse(candidate)
+    const b = parse(current)
+    if (a.length !== 3 || b.length !== 3 || [...a, ...b].some((n) => !Number.isFinite(n))) return false
+    for (let i = 0; i < 3; i++) {
+      if (a[i] !== b[i]) return a[i] > b[i]
+    }
+    return false
+  }
   const versionLabel = updateStatus
     ? updateStatus.is_dev
       ? 'dev'
       : fmtVer(updateStatus.current_version)
     : ''
+  const updateAvailable =
+    !!updateStatus?.pending ||
+    (!!updateStatus?.latest &&
+      !updateStatus.latest.unsigned &&
+      isNewerVer(updateStatus.latest.version, updateStatus.current_version))
   const versionTone = !updateStatus
     ? 'bg-slate-300 dark:bg-slate-600'
-    : updateStatus.pending || (updateStatus.latest && !updateStatus.latest.unsigned && updateStatus.latest.version !== updateStatus.current_version)
+    : updateAvailable
       ? 'bg-amber-400'
       : updateStatus.is_dev
         ? 'bg-slate-300 dark:bg-slate-600'

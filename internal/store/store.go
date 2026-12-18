@@ -693,9 +693,15 @@ type UpdateEvent struct {
 // AddUpdateEvent appends one audit row. kind is a short machine token
 // (check|download|verified|installed|failed|cancelled|rolled_back|skipped).
 func (s *Store) AddUpdateEvent(ctx context.Context, kind, version, detail string) error {
-	_, err := s.db.ExecContext(ctx,
+	if _, err := s.db.ExecContext(ctx,
 		"INSERT INTO update_events(ts, kind, version, detail) VALUES(?, ?, ?, ?)",
-		time.Now().Unix(), kind, version, detail)
+		time.Now().Unix(), kind, version, detail); err != nil {
+		return err
+	}
+	// Bound the audit log: the periodic check loop would otherwise append a
+	// row every interval forever. Keep the newest 200.
+	_, err := s.db.ExecContext(ctx,
+		"DELETE FROM update_events WHERE id NOT IN (SELECT id FROM update_events ORDER BY id DESC LIMIT 200)")
 	return err
 }
 

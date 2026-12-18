@@ -808,3 +808,29 @@ func TestReserveThreadTurnAtomic(t *testing.T) {
 		t.Fatalf("unlimited reserve: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestUpdateEventsBounded(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+	for i := 0; i < 250; i++ {
+		if err := st.AddUpdateEvent(ctx, "ok", "", "tick"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var n int
+	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM update_events").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n > 200 {
+		t.Fatalf("update_events not bounded: %d rows", n)
+	}
+	if n == 0 {
+		t.Fatal("update_events empty after inserts")
+	}
+	// Newest rows retained.
+	evs, err := st.ListUpdateEvents(ctx, 5)
+	if err != nil || len(evs) == 0 {
+		t.Fatalf("list events: %v %v", evs, err)
+	}
+}

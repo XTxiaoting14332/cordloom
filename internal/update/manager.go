@@ -110,6 +110,7 @@ type Manager struct {
 	checking    bool
 	downloading bool
 	cancelDl    context.CancelFunc
+	dlCancelReq bool // user asked to cancel while a download is in flight
 	timer       *time.Timer
 	changed     chan struct{}
 	stopCh      chan struct{}
@@ -246,6 +247,12 @@ func (m *Manager) timerCh() <-chan time.Time {
 }
 
 func (m *Manager) firstDelay() time.Duration {
+	// Honor a persisted schedule: if the daemon restarted before the stored
+	// NextCheckAt, wait for it instead of hammering the API every boot.
+	now := m.opts.Now()
+	if m.state.NextCheckAt > now.Unix() {
+		return time.Duration(m.state.NextCheckAt-now.Unix()) * time.Second
+	}
 	d := m.Interval()
 	if d > time.Minute {
 		return time.Minute
@@ -307,9 +314,17 @@ func (m *Manager) CheckNow() {
 }
 
 // CancelPending drops a downloaded-but-not-installed update and its files.
+// If a download is still in flight it is aborted and the pending payload is
+// never resurrected once the aborted transfer unwinds.
 func (m *Manager) CancelPending() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.downloading {
+		m.dlCancelReq = true
+		if m.cancelDl != nil {
+			m.cancelDl()
+		}
+	}
 	if m.state.Pending != nil {
 		_ = os.RemoveAll(filepath.Dir(m.state.Pending.Path))
 		m.state.Pending = nil
@@ -434,9 +449,22 @@ func (m *Manager) check(ctx context.Context, manual bool) {
 		if errors.As(err, &ve) {
 			return // already recorded with its own backoff semantics
 		}
+		if m.consumeDlCancel() || errors.Is(err, context.Canceled) {
+			m.finishCheck("cancelled", rel.TagName, "download cancelled")
+			return
+		}
 		m.failCheck(err.Error())
 		return
 	}
+}
+
+// consumeDlCancel reports and clears a pending user cancel request.
+func (m *Manager) consumeDlCancel() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.dlCancelReq
+	m.dlCancelReq = false
+	return c
 }
 
 // verifyError marks failures that downloadAndVerify already persisted
@@ -454,6 +482,7 @@ func (m *Manager) downloadAndVerify(ctx context.Context, rel *ReleaseInfo, ra *R
 
 	m.mu.Lock()
 	m.downloading = true
+	m.dlCancelReq = false
 	dlCtx, cancel := context.WithCancel(ctx)
 	m.cancelDl = cancel
 	m.mu.Unlock()
@@ -502,12 +531,17 @@ func (m *Manager) downloadAndVerify(ctx context.Context, rel *ReleaseInfo, ra *R
 		return m.rejectSigned(rel, fmt.Sprintf("bad manifest: %v", err))
 	}
 
-	// 2. Binary.
+	// 2. Binary. The signed manifest MUST cover this exact asset — a missing
+	// entry is a refusal, not a skip (fail-closed).
 	sum, err := m.opts.Client.DownloadAsset(dlCtx, ra, binPath)
 	if err != nil {
 		return fmt.Errorf("download %s: %w", ra.Name, err)
 	}
-	if want := sums[ra.Name]; want != "" && sum != want {
+	want, ok := sums[ra.Name]
+	if !ok {
+		return m.rejectSigned(rel, fmt.Sprintf("%s missing from signed SHA256SUMS", ra.Name))
+	}
+	if sum != want {
 		return m.rejectSigned(rel, fmt.Sprintf("%s sha256 mismatch", ra.Name))
 	}
 	fi, err := os.Stat(binPath)
@@ -517,8 +551,18 @@ func (m *Manager) downloadAndVerify(ctx context.Context, rel *ReleaseInfo, ra *R
 	// Payloads are executables; make the staged binary runnable for P1.
 	_ = os.Chmod(binPath, 0o755)
 
-	// 3. Mark pending — P0 never installs.
+	// 3. Mark pending — but never resurrect a payload the user cancelled
+	// while the last bytes were in flight.
 	m.mu.Lock()
+	if m.dlCancelReq {
+		m.dlCancelReq = false
+		m.mu.Unlock()
+		_ = os.RemoveAll(dir)
+		m.state.LastResult = "cancelled"
+		m.saveState()
+		m.record("cancelled", rel.TagName, "download cancelled before install")
+		return &verifyError{msg: "download cancelled"}
+	}
 	defer m.mu.Unlock()
 	m.state.Pending = &PendingInfo{
 		Version: rel.TagName,
@@ -570,9 +614,11 @@ func (m *Manager) rejectSigned(rel *ReleaseInfo, why string) error {
 	}
 	m.state.LastError = why
 	m.state.LastResult = "verify_failed"
-	m.state.LastCheckAt = m.opts.Now().Unix()
-	m.state.NextCheckAt = m.opts.Now().Add(m.Interval() * 2).Unix()
 	m.state.FailCount++
+	m.state.LastCheckAt = m.opts.Now().Unix()
+	m.state.NextCheckAt = m.opts.Now().Add(m.nextDelay()).Unix()
+	// Drop the partially staged payload directory for this tag.
+	_ = os.RemoveAll(filepath.Join(m.opts.Dir, "v"+strings.TrimPrefix(rel.TagName, "v")))
 	m.saveState()
 	m.record("failed", rel.TagName, why)
 	return &verifyError{msg: why}

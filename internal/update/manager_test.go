@@ -373,6 +373,123 @@ func TestManagerCancelPending(t *testing.T) {
 	}
 }
 
+func TestManagerMissingManifestEntryRefused(t *testing.T) {
+	setReleaseVersion(t, "v0.3.0")
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	// Manifest signed correctly but does NOT list the binary asset.
+	rel, files := signedRelease(t, "v0.4.0", priv, func(m map[string][]byte) {
+		manifest := "0000000000000000000000000000000000000000000000000000000000000000  SHA256SUMS.txt.sig\n"
+		m["SHA256SUMS.txt"] = []byte(manifest)
+		m["SHA256SUMS.txt.sig"] = SignManifest(priv, []byte(manifest))
+	})
+	fg := newFakeGitHub(t, rel, files)
+	m := newTestManager(t, fg, t.TempDir(), pub)
+
+	m.check(context.Background(), false)
+	st := m.Status()
+	if st.Pending != nil {
+		t.Fatal("asset missing from signed manifest must never become pending")
+	}
+	if st.LastResult != "verify_failed" {
+		t.Fatalf("LastResult=%q want verify_failed (err=%q)", st.LastResult, st.LastError)
+	}
+	// Staged directory for the failed tag must be cleaned up.
+	if _, err := os.Stat(filepath.Join(m.opts.Dir, "v0.4.0")); !os.IsNotExist(err) {
+		t.Fatal("failed-version payload directory was not cleaned")
+	}
+}
+
+func TestManagerCancelDuringDownload(t *testing.T) {
+	setReleaseVersion(t, "v0.3.0")
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	rel, files := signedRelease(t, "v0.4.0", priv, nil)
+
+	// Slow binary endpoint: block until the test releases it, guaranteeing
+	// the cancel lands while the download is in flight.
+	release := make(chan struct{})
+	fg := newFakeGitHub(t, rel, files)
+	// Wrap: replace /dl handler behavior by serving through a gate for the bin.
+	binName := version.AssetName()
+	fg.srv.Close()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/o/r/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		fg.requests.Add(1)
+		cp := *rel
+		cp.Assets = append([]ReleaseAsset(nil), rel.Assets...)
+		for i := range cp.Assets {
+			cp.Assets[i].BrowserDownloadURL = fg.srv.URL + "/dl/" + cp.Assets[i].Name
+		}
+		_ = json.NewEncoder(w).Encode(cp)
+	})
+	mux.HandleFunc("/dl/", func(w http.ResponseWriter, r *http.Request) {
+		fg.dlHits.Add(1)
+		name := strings.TrimPrefix(r.URL.Path, "/dl/")
+		if name == binName {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		b, ok := files[name]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprint(len(b)))
+		_, _ = w.Write(b)
+	})
+	fg.srv = httptest.NewServer(mux)
+	defer fg.srv.Close()
+
+	m := newTestManager(t, fg, t.TempDir(), pub)
+	done := make(chan struct{})
+	go func() { m.check(context.Background(), false); close(done) }()
+
+	// Wait until the binary download is actually in flight.
+	deadline := time.Now().Add(5 * time.Second)
+	for m.Status().Downloading != true && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !m.Status().Downloading {
+		t.Fatal("download never started")
+	}
+	m.CancelPending()
+	close(release)
+	<-done
+
+	st := m.Status()
+	if st.Pending != nil {
+		t.Fatal("cancelled download must not leave a pending payload")
+	}
+	if st.LastResult != "cancelled" {
+		t.Fatalf("LastResult=%q want cancelled (err=%q)", st.LastResult, st.LastError)
+	}
+}
+
+func TestManagerFirstDelayHonorsPersistedNextCheck(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	fg := newFakeGitHub(t, &ReleaseInfo{TagName: "v0.3.0"}, nil)
+	m := newTestManager(t, fg, t.TempDir(), pub)
+
+	future := time.Now().Add(2 * time.Hour).Unix()
+	m.mu.Lock()
+	m.state.NextCheckAt = future
+	m.mu.Unlock()
+	d := m.firstDelay()
+	if d < 110*time.Minute || d > 130*time.Minute {
+		t.Fatalf("firstDelay=%v want ~2h honoring persisted NextCheckAt", d)
+	}
+
+	// Past NextCheckAt → fall back to the short first-check delay.
+	m.mu.Lock()
+	m.state.NextCheckAt = time.Now().Add(-time.Hour).Unix()
+	m.mu.Unlock()
+	if d := m.firstDelay(); d > time.Minute {
+		t.Fatalf("firstDelay=%v want <=1m for elapsed schedule", d)
+	}
+}
+
 func TestManagerConcurrentCheckGuarded(t *testing.T) {
 	setReleaseVersion(t, "v0.3.0")
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
