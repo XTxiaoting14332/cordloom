@@ -19,7 +19,7 @@ import (
 // releasePublicKeyHex is the ed25519 public key whose private half lives
 // only in the CI secret CORDLOOM_UPDATE_SIGNING_KEY. It is safe to commit:
 // it can verify but never produce signatures.
-const releasePublicKeyHex = "d89961e9edb54a2eb8c946465b39493b6bec6340da94460eab18e8243c6f0157"
+const releasePublicKeyHex = "4bb412e6955ae9fe38230e53341198d8f81160e3ae4d598e6caba41c18be21cd"
 
 // ReleasePublicKey decodes the embedded release signing public key.
 func ReleasePublicKey() (ed25519.PublicKey, error) {
