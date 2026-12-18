@@ -308,10 +308,14 @@ export default function App() {
   // isNewerVer compares stable "vX.Y.Z" tags numerically; anything unparseable
   // or equal counts as not-newer (mirrors the backend's fail-closed rule).
   const isNewerVer = (candidate: string, current: string) => {
-    const parse = (v: string) => v.replace(/^v/, '').split(/[.+-]/)[0].split('.').map(Number)
+    const parse = (v: string) => {
+      const core = v.replace(/^v/, '')
+      if (core.includes('-')) return null // pre-releases never count as newer
+      return core.split('+')[0].split('.').map(Number)
+    }
     const a = parse(candidate)
     const b = parse(current)
-    if (a.length !== 3 || b.length !== 3 || [...a, ...b].some((n) => !Number.isFinite(n))) return false
+    if (!a || !b || a.length !== 3 || b.length !== 3 || [...a, ...b].some((n) => !Number.isFinite(n))) return false
     for (let i = 0; i < 3; i++) {
       if (a[i] !== b[i]) return a[i] > b[i]
     }
