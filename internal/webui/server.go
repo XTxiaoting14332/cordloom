@@ -1888,15 +1888,16 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if validated[roleSyncSettingKey] == "1" {
 		s.triggerRoleSync()
 	}
-	// Update settings take effect without restart: wake the check loop.
+	// Update settings take effect without restart: persist a fresh
+	// NextCheckAt and wake the check loop.
 	if _, ok := validated["update_enabled"]; ok {
 		if s.updateMgr != nil {
-			s.updateMgr.NotifyChanged()
+			s.updateMgr.NotifySettingsChanged()
 		}
 	}
 	if _, ok := validated["update_interval_min"]; ok {
 		if s.updateMgr != nil {
-			s.updateMgr.NotifyChanged()
+			s.updateMgr.NotifySettingsChanged()
 		}
 	}
 

@@ -131,3 +131,22 @@ export function approvalStatusMeta(status: string): { label: string; tone: 'emer
 export function isAPIRuntime(rtId: string): boolean {
   return rtId === 'openai' || rtId === 'anthropic' || rtId === 'gemini'
 }
+
+// isNewerVersion compares stable "vX.Y.Z" release tags numerically.
+// Anything unparseable, equal, a downgrade, or a pre-release candidate
+// counts as not-newer — mirroring the backend's fail-closed rule.
+export function isNewerVersion(candidate: string, current: string): boolean {
+  const parse = (v: string): number[] | null => {
+    const core = v.trim().replace(/^v/, '')
+    if (core.includes('-')) return null // pre-releases never count as newer
+    const parts = core.split('+')[0].split('.').map(Number)
+    return parts.length === 3 && parts.every((n) => Number.isFinite(n)) ? parts : null
+  }
+  const a = parse(candidate)
+  const b = parse(current)
+  if (!a || !b) return false
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i]
+  }
+  return false
+}

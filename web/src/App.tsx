@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertTriangle, AtSign, Bot, FolderGit2, Layers, LogOut, Moon, RefreshCw, Settings, Sun } from 'lucide-react'
 import { api, setOnUnauthorized } from './api'
+import { isNewerVersion } from './utils'
 import { Badge, ToastContainer } from './components/ui'
 import type { Agent, Approval, Channel, OverviewResponse, RuntimeInfo, Thread, ToastItem, ToastType, UpdateStatus } from './types'
 import { AgentsView } from './views/AgentsView'
@@ -305,22 +306,6 @@ export default function App() {
   ] as const
 
   const fmtVer = (v: string) => (v.startsWith('v') ? v : `v${v}`)
-  // isNewerVer compares stable "vX.Y.Z" tags numerically; anything unparseable
-  // or equal counts as not-newer (mirrors the backend's fail-closed rule).
-  const isNewerVer = (candidate: string, current: string) => {
-    const parse = (v: string) => {
-      const core = v.replace(/^v/, '')
-      if (core.includes('-')) return null // pre-releases never count as newer
-      return core.split('+')[0].split('.').map(Number)
-    }
-    const a = parse(candidate)
-    const b = parse(current)
-    if (!a || !b || a.length !== 3 || b.length !== 3 || [...a, ...b].some((n) => !Number.isFinite(n))) return false
-    for (let i = 0; i < 3; i++) {
-      if (a[i] !== b[i]) return a[i] > b[i]
-    }
-    return false
-  }
   const versionLabel = updateStatus
     ? updateStatus.is_dev
       ? 'dev'
@@ -330,7 +315,7 @@ export default function App() {
     !!updateStatus?.pending ||
     (!!updateStatus?.latest &&
       !updateStatus.latest.unsigned &&
-      isNewerVer(updateStatus.latest.version, updateStatus.current_version))
+      isNewerVersion(updateStatus.latest.version, updateStatus.current_version))
   const versionTone = !updateStatus
     ? 'bg-slate-300 dark:bg-slate-600'
     : updateAvailable

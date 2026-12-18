@@ -545,3 +545,105 @@ func TestManagerStatusShape(t *testing.T) {
 		t.Fatal("run mode not reported")
 	}
 }
+
+func TestOnTimerReschedulesFromPostCheckState(t *testing.T) {
+	setReleaseVersion(t, "v0.3.0")
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+
+	// Failing release endpoint → check error → FailCount=1 → nextDelay=60m.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failSrv.Close()
+	dbPath := filepath.Join(t.TempDir(), "cordloom.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.CheckpointAndClose() }()
+	m, err := NewManager(Options{
+		Store: st, Dir: t.TempDir(), VerifyKey: pub,
+		Client:         &ReleaseClient{BaseURL: failSrv.URL, Repo: "o/r"},
+		DefaultEnabled: true, DefaultIntervalMin: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m.onTimer(context.Background())
+	status := m.Status()
+	if status.FailCount != 1 {
+		t.Fatalf("FailCount=%d want 1", status.FailCount)
+	}
+	// Timer must be re-armed from the POST-check state: ~60m out, not the
+	// pre-check 30m that the old tick() would have scheduled.
+	want := time.Now().Add(60 * time.Minute).Unix()
+	if status.NextCheckAt <= 0 || status.NextCheckAt < want-90 || status.NextCheckAt > want+90 {
+		t.Fatalf("NextCheckAt=%d want ~%d (60m backoff)", status.NextCheckAt, want)
+	}
+	m.mu.Lock()
+	armed := m.timer != nil
+	m.mu.Unlock()
+	if !armed {
+		t.Fatal("timer not re-armed after onTimer")
+	}
+}
+
+func TestNotifySettingsChangedPersistsNextCheck(t *testing.T) {
+	setReleaseVersion(t, "v0.3.0")
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	fg := newFakeGitHub(t, &ReleaseInfo{TagName: "v0.3.0"}, nil)
+	m := newTestManager(t, fg, t.TempDir(), pub)
+	ctx := context.Background()
+
+	m.NotifySettingsChanged()
+	raw, ok := m.opts.Store.GetSetting(ctx, settingState)
+	if !ok {
+		t.Fatal("update_state not persisted")
+	}
+	var p persisted
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		t.Fatal(err)
+	}
+	want := time.Now().Add(30 * time.Minute).Unix()
+	if p.NextCheckAt < want-60 || p.NextCheckAt > want+60 {
+		t.Fatalf("persisted NextCheckAt=%d want ~%d", p.NextCheckAt, want)
+	}
+
+	// Interval edit → next schedule follows the new interval.
+	_ = m.opts.Store.SetSetting(ctx, settingIntervalMin, "60")
+	m.NotifySettingsChanged()
+	raw, _ = m.opts.Store.GetSetting(ctx, settingState)
+	_ = json.Unmarshal([]byte(raw), &p)
+	want = time.Now().Add(60 * time.Minute).Unix()
+	if p.NextCheckAt < want-60 || p.NextCheckAt > want+60 {
+		t.Fatalf("after interval change NextCheckAt=%d want ~%d", p.NextCheckAt, want)
+	}
+}
+
+func TestManagerCancelInCompletionWindow(t *testing.T) {
+	setReleaseVersion(t, "v0.3.0")
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	rel, files := signedRelease(t, "v0.4.0", priv, nil)
+	fg := newFakeGitHub(t, rel, files)
+	m := newTestManager(t, fg, t.TempDir(), pub)
+
+	// Land the cancel after verification but before the pending mark.
+	dlAlmostDone = func() { m.CancelPending() }
+	defer func() { dlAlmostDone = nil }()
+
+	m.check(context.Background(), false)
+	st := m.Status()
+	if st.Pending != nil {
+		t.Fatal("cancel in completion window must not leave pending")
+	}
+	if st.LastResult != "cancelled" {
+		t.Fatalf("LastResult=%q want cancelled (err=%q)", st.LastResult, st.LastError)
+	}
+	if _, err := os.Stat(filepath.Join(m.opts.Dir, "v0.4.0")); !os.IsNotExist(err) {
+		t.Fatal("cancelled payload directory was not removed")
+	}
+	if st.FailCount != 0 {
+		t.Fatalf("user cancel must not count as failure, FailCount=%d", st.FailCount)
+	}
+}

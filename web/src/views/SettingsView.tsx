@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { AlertTriangle, Cpu, Download, RefreshCw, Save, Terminal } from 'lucide-react'
 import { api } from '../api'
 import { Badge, SelectField, type BadgeTone, type SelectOptionItem } from '../components/ui'
 import type { NodeInfo, NodeLoad, OverviewResponse, RuntimeInfo, SettingsMap, ToastType, UpdateStatus } from '../types'
+import { isNewerVersion } from '../utils'
 
 interface SettingsViewProps {
   runtimes: RuntimeInfo[]
@@ -101,6 +102,9 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
   const [updBusy, setUpdBusy] = useState<string | null>(null)
   const [updEnabled, setUpdEnabled] = useState<boolean | null>(null)
   const [updInterval, setUpdInterval] = useState('')
+  // While the user is editing the update prefs, the 30s status poll must
+  // not clobber the in-progress values.
+  const updPrefsDirty = useRef(false)
 
   useEffect(() => {
     setLoading(true)
@@ -206,8 +210,10 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
     try {
       const s = await api.updateStatus()
       setUpd(s)
-      setUpdEnabled(s.enabled)
-      setUpdInterval(String(s.interval_min))
+      if (!updPrefsDirty.current) {
+        setUpdEnabled(s.enabled)
+        setUpdInterval(String(s.interval_min))
+      }
     } catch {
       // update manager unavailable (e.g. older daemon); leave section hidden
     }
@@ -254,6 +260,7 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
     setUpdBusy('prefs')
     try {
       await api.saveSettings({ update_enabled: updEnabled ? '1' : '0', update_interval_min: String(n) })
+      updPrefsDirty.current = false
       toast('更新设置已保存', 'ok')
       await loadUpdate()
     } catch (err) {
@@ -405,14 +412,14 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
                   <RefreshCw className={`w-3.5 h-3.5 ${upd.checking ? 'animate-spin' : ''}`} />
                   {upd.checking ? '检查中...' : '立即检查'}
                 </button>
-                {upd.pending && (
+                {(upd.pending || upd.downloading) && (
                   <button
                     type="button"
                     onClick={() => void handleUpdateCancel()}
                     disabled={updBusy !== null}
                     className="h-8 px-3 rounded-lg border border-rose-200 dark:border-rose-500/30 bg-white dark:bg-slate-800 text-xs font-medium text-rose-600 dark:text-rose-300 inline-flex items-center gap-1.5 cursor-pointer hover:bg-rose-50 dark:hover:bg-rose-500/10 disabled:opacity-40 transition-colors"
                   >
-                    取消待更新
+                    {upd.downloading && !upd.pending ? '取消下载' : '取消待更新'}
                   </button>
                 )}
               </div>
@@ -478,14 +485,17 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
                       <div className="font-medium">最近一次检查失败（累计 {upd.fail_count} 次）</div>
                       <div className="font-mono text-[11px] break-all">{upd.last_error}</div>
                     </>
-                  ) : upd.latest ? (
+                  ) : upd.latest && isNewerVersion(upd.latest.version, upd.current_version) ? (
                     <div>
                       发现新版本 <span className="font-mono font-semibold">{fmtVer(upd.latest.version)}</span>
+                      {upd.latest.unsigned ? '（无可信签名，不会自动安装）' : ''}
                       {upd.latest.name ? ` — ${upd.latest.name}` : ''}
                       {upd.latest.published_at ? `（发布于 ${upd.latest.published_at.slice(0, 10)}）` : ''}
                     </div>
-                  ) : (
+                  ) : upd.last_check_at > 0 ? (
                     <div>当前已是最新版本{upd.is_dev ? '（开发构建不会自动更新）' : ''}。</div>
+                  ) : (
+                    <div>尚未检查新版本{upd.is_dev ? '（开发构建不会自动更新）' : ''}。</div>
                   )}
                 </div>
               </div>
@@ -508,7 +518,10 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
                   <input
                     type="checkbox"
                     checked={updEnabled ?? upd.enabled}
-                    onChange={(e) => setUpdEnabled(e.target.checked)}
+                    onChange={(e) => {
+                      updPrefsDirty.current = true
+                      setUpdEnabled(e.target.checked)
+                    }}
                     className="h-4 w-4 rounded accent-[#635BFF] cursor-pointer"
                   />
                   <span className="text-xs font-medium text-[#425466] dark:text-slate-300">自动更新（检测到新版本后自动下载并在空闲时安装）</span>
@@ -520,7 +533,10 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
                     min={5}
                     max={1440}
                     value={updInterval}
-                    onChange={(e) => setUpdInterval(e.target.value)}
+                    onChange={(e) => {
+                      updPrefsDirty.current = true
+                      setUpdInterval(e.target.value)
+                    }}
                     className="w-24 h-9 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 tabular-nums transition-all"
                   />
                   <span className="text-xs text-[#697386] dark:text-slate-400">分钟（5–1440）</span>

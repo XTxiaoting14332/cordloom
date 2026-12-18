@@ -218,6 +218,17 @@ func (m *Manager) NotifyChanged() {
 	}
 }
 
+// NotifySettingsChanged persists a fresh NextCheckAt derived from the new
+// settings, then wakes the loop. Keeps the in-memory timer, the persisted
+// schedule and the WebUI display in agreement.
+func (m *Manager) NotifySettingsChanged() {
+	m.mu.Lock()
+	m.state.NextCheckAt = m.opts.Now().Add(m.nextDelay()).Unix()
+	m.saveState()
+	m.mu.Unlock()
+	m.NotifyChanged()
+}
+
 // Run is the background loop: first check shortly after boot, then on the
 // configured interval until ctx is cancelled.
 func (m *Manager) Run(ctx context.Context) {
@@ -230,7 +241,7 @@ func (m *Manager) Run(ctx context.Context) {
 		case <-m.changed:
 			m.reschedule(ctx)
 		case <-m.timerCh():
-			m.tick(ctx)
+			m.onTimer(ctx)
 		}
 	}
 }
@@ -288,28 +299,33 @@ func (m *Manager) nextDelay() time.Duration {
 	return d
 }
 
-// tick performs one automatic check cycle and reschedules.
-func (m *Manager) tick(ctx context.Context) {
+// onTimer handles a fired automatic check. The next timer is armed only
+// AFTER the check completes, so failure backoff and interval edits are
+// reflected in both the real timer and the persisted NextCheckAt.
+func (m *Manager) onTimer(ctx context.Context) {
 	m.mu.Lock()
 	if m.timer != nil {
 		m.timer.Stop()
 	}
-	m.timer = time.NewTimer(m.nextDelay())
+	m.timer = nil
 	m.mu.Unlock()
 
-	if !m.Enabled() {
-		return
+	if m.Enabled() {
+		m.check(ctx, false)
 	}
-	m.check(ctx, false)
+	m.reschedule(ctx)
 }
 
 // CheckNow triggers an immediate check (manual "check now" button). It is
-// asynchronous: callers get the current Status right away.
+// asynchronous: callers get the current Status right away. When it finishes
+// it re-plans the automatic schedule so a manual failure backoff or a fresh
+// NextCheckAt is honored by the timer too.
 func (m *Manager) CheckNow() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
 		m.check(ctx, true)
+		m.NotifyChanged()
 	}()
 }
 
@@ -473,6 +489,11 @@ type verifyError struct{ msg string }
 
 func (e *verifyError) Error() string { return e.msg }
 
+// dlAlmostDone is a test-only hook fired after the binary verifies and
+// before the pending mark, letting tests land a cancel inside the
+// completion window. Always nil in production.
+var dlAlmostDone func()
+
 // downloadAndVerify fetches manifest+signature+binary, verifies both, and
 // records the payload as pending. Caller holds no locks.
 func (m *Manager) downloadAndVerify(ctx context.Context, rel *ReleaseInfo, ra *ReleaseAsset) error {
@@ -552,14 +573,17 @@ func (m *Manager) downloadAndVerify(ctx context.Context, rel *ReleaseInfo, ra *R
 	_ = os.Chmod(binPath, 0o755)
 
 	// 3. Mark pending — but never resurrect a payload the user cancelled
-	// while the last bytes were in flight.
+	// while the last bytes were in flight. State writes stay under m.mu.
+	if dlAlmostDone != nil {
+		dlAlmostDone()
+	}
 	m.mu.Lock()
 	if m.dlCancelReq {
 		m.dlCancelReq = false
-		m.mu.Unlock()
-		_ = os.RemoveAll(dir)
 		m.state.LastResult = "cancelled"
 		m.saveState()
+		m.mu.Unlock()
+		_ = os.RemoveAll(dir)
 		m.record("cancelled", rel.TagName, "download cancelled before install")
 		return &verifyError{msg: "download cancelled"}
 	}
