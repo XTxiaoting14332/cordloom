@@ -192,15 +192,24 @@ func (c *Client) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreat
 	activity.Touch()
 	ctx := context.Background()
 
-	// Final switch freeze: take the persist-only fast path. Downloads,
-	// Discord thread creation and workspace preparation are skipped so the
-	// message is stored (and deduplicated on discord_msg_id) well before
-	// the process is replaced; the post-restart resume scan re-drives it.
+	// Final switch freeze: take the persist-only fast path. The message is
+	// staged durably (independent of the DB so a backup restore cannot
+	// lose it) and, for existing threads, also persisted through the
+	// scheduler for immediate dedup; the post-commit drain replays the
+	// staged record through this same pipeline.
 	if c.sched != nil && c.sched.WritesFrozen() {
 		c.handleFrozenInbound(s, m, ctx)
 		return
 	}
 
+	c.processInbound(s, m, ctx)
+}
+
+// processInbound is the full inbound pipeline shared by live gateway
+// messages and frozen-record replays: existing-thread routing, bound
+// channel handling, control commands, Discord thread creation, workspace
+// preparation and scheduler admission.
+func (c *Client) processInbound(s *discordgo.Session, m *discordgo.MessageCreate, ctx context.Context) {
 	// 1. Is this inside an existing registered thread?
 	if th, err := c.store.GetThreadByDiscordID(ctx, m.ChannelID); err == nil {
 		nodeID := strings.TrimSpace(th.NodeID)
@@ -296,28 +305,35 @@ func (c *Client) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreat
 	}
 }
 
-// handleFrozenInbound persists a human message received while the final
-// switch freeze is engaged. For an existing thread the message goes straight
-// to the scheduler — HandleHumanMessage stores it, deduplicates on
-// discord_msg_id, notifies the user and defers the turn until after the
-// upgrade. Attachments are NOT downloaded during the freeze (they can take
-// seconds to minutes); an explicit note tells the user to resend if needed.
-// A message opening a NEW thread cannot be persisted cheaply (it needs a
-// Discord thread, workspace and thread row), so the user is told to retry
-// after the restart — the freeze window is seconds and this is the only
-// path that cannot guarantee persistence.
+// handleFrozenInbound stages a human message received while the final
+// switch freeze is engaged. EVERY record goes to the durable JSONL staging
+// file first — independent of the database, so a pre-upgrade backup
+// restore cannot lose it — then, for messages inside an existing thread,
+// also through the scheduler (persisted + deduplicated on discord_msg_id;
+// the drain's HumanMessageExists check makes the overlap harmless).
+// New-channel messages cannot cheaply create their Discord thread/workspace
+// during the freeze, so staging + post-commit replay is their only path —
+// the user is told it will be handled automatically, never asked to resend.
 func (c *Client) handleFrozenInbound(s *discordgo.Session, m *discordgo.MessageCreate, ctx context.Context) {
+	if err := c.stageFrozen(m); err != nil {
+		c.logger.Error("stage frozen inbound failed", "channel", m.ChannelID, "msg", m.ID, "err", err)
+		if s != nil {
+			_, _ = s.ChannelMessageSend(m.ChannelID, "⚠️ 系统正在升级且暂存失败，请在重启完成后重新发送本条消息。")
+		}
+		return
+	}
 	content := m.Content
 	if len(m.Attachments) > 0 {
-		content += fmt.Sprintf("\n[系统附注: 系统正在升级，%d 个附件未下载；如需附件请在升级完成后重新发送]", len(m.Attachments))
+		content += fmt.Sprintf("\n[系统附注: 系统正在升级，%d 个附件将在重启后随暂存记录自动下载处理]", len(m.Attachments))
 	}
 	if th, err := c.store.GetThreadByDiscordID(ctx, m.ChannelID); err == nil {
 		if err := c.sched.HandleHumanMessage(ctx, th.ID, content, m.ID); err != nil {
 			c.logger.Error("handle frozen inbound message", "thread_id", th.ID, "err", err)
 		}
-		return
 	}
-	_, _ = s.ChannelMessageSend(m.ChannelID, "🔄 系统正在升级并即将重启，本条消息未被记录；请在重启完成后重新发送。")
+	if s != nil {
+		_, _ = s.ChannelMessageSend(m.ChannelID, "🔄 系统正在升级并即将重启，本条消息已暂存，将在重启完成后自动处理，无需重发。")
+	}
 }
 
 func (c *Client) onReactionAdd(_ *discordgo.Session, r *discordgo.MessageReactionAdd) {

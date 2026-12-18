@@ -558,7 +558,8 @@ func TestOnMessageCreateCountsInboundDuringAttachmentDownload(t *testing.T) {
 // post-restart resume scan re-drives them.
 func TestFrozenInboundPersistsWithoutDownloads(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(filepath.Join(t.TempDir(), "db", "test.db"))
+	dbPath := filepath.Join(t.TempDir(), "db", "test.db")
+	st, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -566,7 +567,7 @@ func TestFrozenInboundPersistsWithoutDownloads(t *testing.T) {
 
 	cfg := &config.Config{
 		Discord:  config.DiscordConfig{HumanUserID: "human-1"},
-		Server:   config.ServerConfig{MaxAttachmentMB: 20},
+		Server:   config.ServerConfig{MaxAttachmentMB: 20, DBPath: dbPath},
 		Defaults: config.Defaults{MaxConcurrentRuns: 1, TurnBudget: 12},
 		SeedChannels: []config.SeedChannel{
 			{DiscordChannelID: "dc-1", Name: "dev"},
@@ -636,8 +637,18 @@ func TestFrozenInboundPersistsWithoutDownloads(t *testing.T) {
 	if human == nil {
 		t.Fatal("frozen inbound message was not persisted")
 	}
-	if !strings.Contains(human.Content, "附件未下载") {
-		t.Fatalf("persisted content missing attachment note: %q", human.Content)
+	if !strings.Contains(human.Content, "附件将在重启后随暂存记录自动下载处理") {
+		t.Fatalf("persisted content missing staged-attachment note: %q", human.Content)
+	}
+	// The message must ALSO be staged in the DB-independent JSONL file —
+	// that is what survives a pre-upgrade backup restore.
+	staged, err := readFrozenRecords(filepath.Join(filepath.Dir(dbPath), "frozen-inbound.jsonl"))
+	if err != nil || len(staged) != 1 {
+		t.Fatalf("frozen staging records = %v err=%v", staged, err)
+	}
+	if staged[0].MessageID != "m-frz-1" || staged[0].ChannelID != "dc-1" ||
+		len(staged[0].Attachments) != 1 || staged[0].Attachments[0].Filename != "a.txt" {
+		t.Fatalf("staged record wrong: %+v", staged[0])
 	}
 	if human.DiscordMsgID != "m-frz-1" {
 		t.Fatalf("discord_msg_id=%q want m-frz-1 (dedup boundary)", human.DiscordMsgID)

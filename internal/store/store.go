@@ -311,6 +311,34 @@ func Open(dbPath string) (*Store, error) {
 	return &Store{db: &touchDB{DB: db}, dbPath: dbPath, addedThreadNodeID: addedNodeID}, nil
 }
 
+// QuickCheck runs PRAGMA quick_check — a fast integrity scan used by the
+// upgrade path to decide whether the live database is compatible enough
+// to keep or must be replaced by the verified backup.
+func (s *Store) QuickCheck(ctx context.Context) error {
+	var res string
+	if err := s.db.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&res); err != nil {
+		return err
+	}
+	if strings.TrimSpace(res) != "ok" {
+		return fmt.Errorf("sqlite quick_check: %s", res)
+	}
+	return nil
+}
+
+// HumanMessageExists reports whether a human message with this Discord
+// message ID is already persisted — the dedup check for staged frozen
+// inbound records replayed after an upgrade or backup restore.
+func (s *Store) HumanMessageExists(ctx context.Context, discordMsgID string) (bool, error) {
+	if discordMsgID == "" {
+		return false, nil
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(1) FROM messages WHERE discord_msg_id = ? AND author_type = 'human'",
+		discordMsgID).Scan(&n)
+	return n > 0, err
+}
+
 // CheckpointAndClose flushes WAL to the main DB file and closes SQLite.
 func (s *Store) CheckpointAndClose() error {
 	if s == nil || s.db == nil {
