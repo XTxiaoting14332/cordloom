@@ -125,30 +125,50 @@ func runWithArgs(args []string) int {
 	case bootOutcome == update.BootRollback:
 		logger.Warn("upgrade target failed health checks; rolling back",
 			"component", "update", "to", bootRec.To, "prev", bootRec.PrevVer, "boots", bootRec.Boots)
-		rolledBack := false
-		if bootRec.PrevBin != "" {
-			if rbErr := updInstaller.RollbackTo(bootRec.PrevBin, bootRec.PrevVer, ""); rbErr != nil {
-				logger.Error("upgrade rollback link swap failed", "component", "update", "err", rbErr)
+		// RollbackUpgrade is the single reliable path: it suppresses the
+		// failed version FIRST, restores the launch entry, and only then
+		// closes the journal. A RollbackTo failure keeps the journal so
+		// the next boot — or the supervisor's budget check — retries;
+		// failing this boot lets the service manager respawn and retry
+		// instead of faking success or losing the recovery record.
+		if rbErr := update.RollbackUpgrade(updInstaller, bootRec); rbErr != nil {
+			logger.Error("upgrade rollback failed; journal kept for retry", "component", "update", "err", rbErr)
+			return 1
+		}
+		managed := upgradeService.Kind == update.ServiceSystemdSystem ||
+			upgradeService.Kind == update.ServiceSystemdUser ||
+			upgradeService.Kind == update.ServiceLaunchd ||
+			upgradeService.Kind == update.ServiceWindowsTask
+		restarted := false
+		if managed {
+			if err := upgradeService.Restart(ctx); err == nil {
+				restarted = true
 			} else {
-				rolledBack = true
+				logger.Warn("service restart for rollback failed", "component", "update", "err", err)
 			}
 		}
-		upgradeSuppression.Suppress(bootRec.To, time.Now())
-		_ = upgradeSuppression.Save()
-		_ = upgradeJournal.MarkRolledBack(bootRec)
-		if rolledBack {
-			restarted := false
-			switch upgradeService.Kind {
-			case update.ServiceSystemdSystem, update.ServiceSystemdUser, update.ServiceLaunchd, update.ServiceWindowsTask:
-				if err := upgradeService.Restart(ctx); err == nil {
-					restarted = true
-				} else {
-					logger.Warn("service restart for rollback failed", "component", "update", "err", err)
-				}
-			}
-			if !restarted {
+		if !restarted {
+			switch {
+			case update.IsSupervised():
+				// The respawn supervisor re-resolves the (now restored)
+				// launch entry on its next spawn — exiting IS the handoff.
+				requestSelfStop()
+			case managed && upgradeService.WillRespawnOnExit(ctx):
+				// Restart=always: a clean exit respawns into the restored
+				// version without any systemctl privilege.
+				requestSelfStop()
+			case managed:
+				// Legacy unit that will not respawn on a clean exit:
+				// fail this boot so on-failure-style policies retry the
+				// (already journal-verified) restore instead of going
+				// silently offline.
+				logger.Error("rollback restart unconfirmed; exiting non-zero for manager retry",
+					"component", "update", "unit", upgradeService.Unit)
+				return 1
+			default:
 				if err := update.EnsureSupervisor(updInstaller, launchSpec, upgradeService); err != nil {
 					logger.Error("rollback supervisor spawn failed", "component", "update", "err", err)
+					return 1
 				}
 				requestSelfStop()
 			}
@@ -414,49 +434,15 @@ func runWithArgs(args []string) int {
 	sched.SetMessenger(dc)
 
 	// A boot inside an upgrade health window holds ALL new business writes
-	// (update draining) until the deadline timer commits the transaction —
-	// install success is only confirmed after the new version stays healthy.
+	// (update draining) until the commit resolves the transaction —
+	// install success is only confirmed after the new version stays
+	// healthy. The commit timer itself is armed later, only after real
+	// readiness is proven (store open+migrations, scheduler, Discord and
+	// the HTTP listener) — see the post-Listen block below. A boot that
+	// never reaches readiness cannot commit; the independent supervisor
+	// owns the timeout-and-rollback decision.
 	if upgradeHold != nil {
 		sched.SetUpdateDraining(true)
-		go func(rec *update.UpgradeRecord) {
-			j := &update.Journal{Root: installRoot}
-			delay := time.Until(time.Unix(rec.DeadlineAt, 0))
-			if delay < 0 {
-				delay = 0
-			}
-			timer := time.NewTimer(delay)
-			defer timer.Stop()
-			<-timer.C
-			// Commit retry loop: a failed commit must NEVER release
-			// business writes — the upgrade stays unconfirmed and the
-			// daemon keeps draining until the journal resolves (this
-			// process, a later retry, or the supervisor committing on
-			// our behalf past its grace window).
-			for {
-				fresh, err := j.Load()
-				switch {
-				case err != nil:
-					logger.Error("upgrade journal reload failed; writes stay frozen", "component", "update", "err", err)
-				case fresh == nil:
-					// Resolved externally — committed by the supervisor
-					// or cleared by a rollback.
-					goto resolved
-				default:
-					if err := j.Commit(fresh); err != nil {
-						logger.Error("upgrade commit failed; writes stay frozen, retrying", "component", "update", "err", err)
-						time.Sleep(15 * time.Second)
-						continue
-					}
-					logger.Info("upgrade committed", "component", "update", "to", fresh.To)
-					goto resolved
-				}
-				time.Sleep(15 * time.Second)
-			}
-		resolved:
-			sched.SetUpdateDraining(false)
-			sched.ResumeUnconsumedHumanWork(context.Background())
-			sched.ResumePendingChains()
-		}(upgradeHold)
 	}
 
 	if err := dc.Start(); err != nil {
@@ -615,6 +601,14 @@ func runWithArgs(args []string) int {
 			if err := update.WriteReadyFile(rf, version.Version); err != nil {
 				logger.Warn("publish upgrade readiness failed", "component", "update", "err", err)
 			}
+		}
+		// Readiness proven (store, scheduler, Discord, HTTP listener):
+		// arm the upgrade commit timer NOW. The deadline is absolute, so
+		// a slow-but-successful boot commits immediately; a boot that
+		// never got here cannot commit at all — the supervisor's
+		// startup-timeout + crash budget owns that decision.
+		if upgradeHold != nil {
+			go runUpgradeCommitTimer(upgradeHold, &update.Journal{Root: installRoot}, sched, logger)
 		}
 		// Kick off the startup role reconciliation only after the listener is
 		// bound: a port conflict must not trigger Discord role mutations. The

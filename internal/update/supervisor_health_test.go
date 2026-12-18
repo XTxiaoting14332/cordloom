@@ -234,6 +234,72 @@ func TestSupervisorCommitsOnBehalfAfterDeadline(t *testing.T) {
 	}
 }
 
+// End-to-end: with WaitPID set, the supervisor's FIRST spawn must wait
+// for the replaced process to exit — never overlap its port/DB holds.
+func TestSupervisorWaitsForReplacedPID(t *testing.T) {
+	root := t.TempDir()
+	inst := &Installer{Root: root}
+	marker := filepath.Join(t.TempDir(), "spawned")
+	bin := filepath.Join(root, "versions", "v2.0.0", "cordloom")
+	writeScript(t, bin, "echo spawned >> "+marker+"\nexit 0\n")
+	if err := inst.swapLink(bin); err != nil {
+		t.Fatal(err)
+	}
+
+	// A live "old process" the supervisor must wait for.
+	old := exec.Command(os.Args[0], "-test.run=^TestWaitPIDGoneHelperProcess$")
+	old.Env = append(os.Environ(), "CORDLOOM_TEST_HELPER=1", "CORDLOOM_TEST_HELPER_SLEEP=30s")
+	if err := old.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = old.Process.Kill()
+		_ = old.Wait()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSupervisor(ctx, inst, StandaloneSpec{
+			InstallRoot:    root,
+			Args:           []string{},
+			Env:            []string{},
+			Dir:            root,
+			WaitPID:        old.Process.Pid,
+			StartupTimeout: 5 * time.Second,
+		}, func(string, ...any) {})
+	}()
+
+	// While the replaced pid lives, nothing may spawn.
+	time.Sleep(600 * time.Millisecond)
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("supervisor spawned while the replaced pid was still alive")
+	}
+
+	// Old process exits → the spawn proceeds promptly.
+	if err := old.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = old.Wait()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no spawn after the replaced pid exited")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("supervisor did not stop")
+	}
+}
+
 func TestHeartbeatFresh(t *testing.T) {
 	root := t.TempDir()
 	if heartbeatFresh(root, time.Second) {

@@ -101,6 +101,50 @@ func requestSelfStop() {
 	time.AfterFunc(20*time.Second, func() { os.Exit(0) })
 }
 
+// runUpgradeCommitTimer waits out the health-window deadline, then commits
+// the upgrade journal — releasing business writes only after the journal
+// resolves. It is launched ONLY after the daemon proved real readiness
+// (store, scheduler, Discord, HTTP listener), so a boot that never gets
+// there cannot commit; the independent supervisor owns that failure path.
+//
+// Commit retry loop: a failed commit must NEVER release business writes —
+// the upgrade stays unconfirmed and the daemon keeps draining until the
+// journal resolves (this process, a later retry, or the supervisor
+// committing on our behalf past its grace window).
+func runUpgradeCommitTimer(rec *update.UpgradeRecord, j *update.Journal, sched *scheduler.Scheduler, log *slog.Logger) {
+	delay := time.Until(time.Unix(rec.DeadlineAt, 0))
+	if delay < 0 {
+		delay = 0
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	<-timer.C
+	for {
+		fresh, err := j.Load()
+		switch {
+		case err != nil:
+			log.Error("upgrade journal reload failed; writes stay frozen", "component", "update", "err", err)
+		case fresh == nil:
+			// Resolved externally — committed by the supervisor
+			// or cleared by a rollback.
+			goto resolved
+		default:
+			if err := j.Commit(fresh); err != nil {
+				log.Error("upgrade commit failed; writes stay frozen, retrying", "component", "update", "err", err)
+				time.Sleep(15 * time.Second)
+				continue
+			}
+			log.Info("upgrade committed", "component", "update", "to", fresh.To)
+			goto resolved
+		}
+		time.Sleep(15 * time.Second)
+	}
+resolved:
+	sched.SetUpdateDraining(false)
+	sched.ResumeUnconsumedHumanWork(context.Background())
+	sched.ResumePendingChains()
+}
+
 func probeBusy(counts map[string]int) bool {
 	for _, n := range counts {
 		if n > 0 {

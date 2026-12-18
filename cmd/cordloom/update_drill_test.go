@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -415,6 +416,81 @@ func TestSwitchDrillSupervisorConfirmedExits(t *testing.T) {
 	}
 }
 
+// installFakeSystemctl puts a stub `systemctl` first in PATH. restartRC
+// is the exit code for `systemctl [--user] restart`; restartPolicy is
+// what `--property=Restart` reports ("always"/"on-failure"). Unit
+// LoadState queries report "loaded" so detection-style probes pass.
+func installFakeSystemctl(t *testing.T, restartRC int, restartPolicy string) {
+	t.Helper()
+	binDir := t.TempDir()
+	policy := restartPolicy
+	if policy == "" {
+		policy = "always"
+	}
+	fake := "#!/bin/sh\n" +
+		"case \" $* \" in\n" +
+		"  *\" restart \"*) exit " + strconv.Itoa(restartRC) + ";;\n" +
+		"  *\"--property=Restart\"*) echo " + policy + "; exit 0;;\n" +
+		"  *\"--property=LoadState\"*) echo loaded; exit 0;;\n" +
+		"esac\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(binDir, "systemctl"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// A managed systemd unit whose `systemctl restart` is DENIED — the
+// non-privileged service-account case — still completes the switch when
+// the unit policy respawns on clean exit (Restart=always, as shipped):
+// the process exits and systemd brings the new version up. No sudo.
+func TestSwitchDrillSystemdRestartDeniedRespawnAlways(t *testing.T) {
+	f := newUpgradeDrill(t)
+	f.seedV1(t)
+	pend := f.writePayload(t, "v2.0.0", "v2")
+	f.mgr.SetPendingForTest(pend)
+	installFakeSystemctl(t, 1, "always")
+	f.deps.svc = update.Service{Kind: update.ServiceSystemdSystem, Unit: "cordloom.service"}
+	f.deps.restartFn = nil // exercise the REAL service path
+
+	if err := switchVersion(context.Background(), pend, f.deps); err != nil {
+		t.Fatalf("switchVersion: %v", err)
+	}
+	if !f.exited {
+		t.Fatal("process did not exit for the respawn handoff")
+	}
+	bin, _ := f.inst.BinPath()
+	if bin != f.inst.VersionBinaryForTest("v2.0.0") {
+		t.Fatalf("entry not on v2: %q", bin)
+	}
+}
+
+// Same denied restart but the unit does NOT respawn on clean exit
+// (legacy on-failure unit): nobody can take over → the switch aborts,
+// entry restored, writes unfrozen, this process keeps running.
+func TestSwitchDrillSystemdRestartDeniedNoRespawnAborts(t *testing.T) {
+	f := newUpgradeDrill(t)
+	f.seedV1(t)
+	pend := f.writePayload(t, "v2.0.0", "v2")
+	f.mgr.SetPendingForTest(pend)
+	installFakeSystemctl(t, 1, "on-failure")
+	f.deps.svc = update.Service{Kind: update.ServiceSystemdSystem, Unit: "cordloom.service"}
+	f.deps.restartFn = nil
+
+	if err := switchVersion(context.Background(), pend, f.deps); err == nil {
+		t.Fatal("switch succeeded with no possible takeover")
+	}
+	if f.exited {
+		t.Fatal("exited without a confirmed takeover")
+	}
+	bin, _ := f.inst.BinPath()
+	if bin != f.inst.VersionBinaryForTest("v1.0.0") {
+		t.Fatalf("entry not restored to v1: %q", bin)
+	}
+	if f.sched.WritesFrozen() {
+		t.Fatal("writesFrozen not released on handoff abort")
+	}
+}
+
 // The pending payload identity is re-verified immediately before install:
 // a cancel/re-download during the window aborts before any binary write.
 func TestSwitchDrillPendingChangedAborts(t *testing.T) {
@@ -435,5 +511,67 @@ func TestSwitchDrillPendingChangedAborts(t *testing.T) {
 	bin, _ := f.inst.BinPath()
 	if bin != f.inst.VersionBinaryForTest("v1.0.0") {
 		t.Fatalf("entry moved: %q", bin)
+	}
+}
+
+// The commit timer is armed only after readiness; once armed it waits
+// out the deadline, commits the journal and releases business writes.
+func TestUpgradeCommitTimerCommitsAndReleases(t *testing.T) {
+	f := newUpgradeDrill(t)
+	f.sched.SetUpdateDraining(true)
+	j := &update.Journal{Root: f.root}
+	rec := &update.UpgradeRecord{
+		ID: "v2.0.0", From: "v1.0.0", To: "v2.0.0",
+		State: update.UpgradeHealthPending, Boots: 1,
+		DeadlineAt: time.Now().Add(-time.Second).Unix(), // already due
+		Created:    time.Now().Unix(),
+	}
+	if err := j.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		runUpgradeCommitTimer(rec, j, f.sched, slog.Default())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("commit timer never resolved")
+	}
+	if l, _ := j.Load(); l != nil {
+		t.Fatal("journal not committed after deadline")
+	}
+	if f.sched.UpdateDraining() {
+		t.Fatal("business writes still draining after commit")
+	}
+}
+
+// A journal resolved externally (supervisor commit-on-behalf or a
+// rollback) releases writes WITHOUT this process committing.
+func TestUpgradeCommitTimerExternalResolutionReleases(t *testing.T) {
+	f := newUpgradeDrill(t)
+	f.sched.SetUpdateDraining(true)
+	j := &update.Journal{Root: f.root} // empty — already resolved
+	rec := &update.UpgradeRecord{
+		ID: "v2.0.0", From: "v1.0.0", To: "v2.0.0",
+		State: update.UpgradeHealthPending, Boots: 1,
+		DeadlineAt: time.Now().Add(-time.Second).Unix(),
+		Created:    time.Now().Unix(),
+	}
+
+	done := make(chan struct{})
+	go func() {
+		runUpgradeCommitTimer(rec, j, f.sched, slog.Default())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("commit timer stuck on resolved journal")
+	}
+	if f.sched.UpdateDraining() {
+		t.Fatal("writes still draining after external resolution")
 	}
 }

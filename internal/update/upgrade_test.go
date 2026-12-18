@@ -2,6 +2,7 @@ package update
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -157,6 +158,59 @@ func TestJournalCorruptFileFailsClosed(t *testing.T) {
 	}
 	if _, err := j.Load(); err == nil {
 		t.Fatal("corrupt journal must surface an error, not silently pass")
+	}
+}
+
+// A failed link restore must NOT clear the journal: the record is the
+// only recovery basis, so it stays for the next boot/supervisor retry.
+// The failed version is still suppressed — it is bad regardless.
+func TestRollbackUpgradeKeepsJournalOnLinkFailure(t *testing.T) {
+	root := t.TempDir()
+	inst := &Installer{Root: root}
+	j := &Journal{Root: root}
+	rec, err := j.Begin("up-rb1", "v1.0.0", "v2.0.0", "", "", filepath.Join(root, "missing-prev-bin"), "v1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RollbackUpgrade(inst, rec); err == nil {
+		t.Fatal("rollback with missing previous binary should fail")
+	}
+	if l, _ := j.Load(); l == nil {
+		t.Fatal("journal cleared despite failed rollback — recovery basis lost")
+	}
+	supp, err := LoadSuppression(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !supp.IsSuppressed("v2.0.0", time.Now(), 0) {
+		t.Fatal("failed version not suppressed")
+	}
+}
+
+func TestRollbackUpgradeSuccessClosesJournal(t *testing.T) {
+	root := t.TempDir()
+	inst := &Installer{Root: root}
+	j := &Journal{Root: root}
+	prevBin := filepath.Join(root, "versions", "v1.0.0", "cordloom")
+	if err := os.MkdirAll(filepath.Dir(prevBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prevBin, []byte("v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := j.Begin("up-rb2", "v1.0.0", "v2.0.0", "", "", prevBin, "v1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RollbackUpgrade(inst, rec); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := j.Load(); l != nil {
+		t.Fatal("journal still active after successful rollback")
+	}
+	bin, err := inst.BinPath()
+	if err != nil || bin != prevBin {
+		t.Fatalf("entry not restored: %q err=%v", bin, err)
 	}
 }
 
