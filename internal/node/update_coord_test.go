@@ -277,3 +277,96 @@ func TestWorkerSharedBusyCountsAllConnections(t *testing.T) {
 		t.Fatalf("w2 InFlightWork = %d, want 4", n)
 	}
 }
+
+// The process-wide shared hold rejects new work on EVERY connection —
+// including ones registered after the gate engaged — which is what lets
+// a worker drain all of its hubs before a coordinated install.
+func TestSharedHoldRejectsNewWork(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.CheckpointAndClose() })
+	local := NewLocalNode(workspace.NewManager(t.TempDir()), map[string]runtime.Runtime{
+		"mock": runtime.NewMockRuntime(nil),
+	})
+	mgr := NewManager(local, approval.NewCoordinator(st, nil), "tok", nil)
+	srv := httptest.NewServer(http.HandlerFunc(mgr.HandleWorkerWS))
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	defer mgr.Shutdown()
+
+	shared := NewWorkerSharedState()
+	w, err := NewWorker(WorkerConfig{
+		HubURL: wsURL, Token: "tok", NodeID: "w1",
+		WorkspaceRoot: t.TempDir(),
+		Runtimes:      map[string]runtime.Runtime{"mock": runtime.NewMockRuntime(nil)},
+		Version:       "1.0.0",
+		Shared:        shared,
+		Updater:       &stubUpdater{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Shutdown()
+	go func() { _ = w.Run(ctx) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := mgr.Get("w1"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker did not register")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Engage the process hold BEFORE any coord frame: every connection
+	// must reject new work, and idle_status must report it.
+	shared.SetHold(true)
+	defer shared.SetHold(false)
+
+	exec, err := mgr.Get("w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn := exec.(*RemoteNode)
+	st2, ok := mgr.NodeIdleStatus(ctx, "w1")
+	if !ok {
+		t.Fatal("idle_status unanswered")
+	}
+	if !st2.UpdateHold {
+		t.Fatal("idle_status did not report the shared process hold")
+	}
+
+	// A work request must be rejected while the shared hold is engaged.
+	var resp any
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		err := rn.call(ctx, methodWorkspaceInspect, inspectReq{RepoPath: t.TempDir()}, &resp)
+		if err != nil && strings.Contains(err.Error(), "held for a coordinated upgrade") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("work admitted under shared hold, last err=%v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Lifting the shared hold restores service without any coord frame.
+	shared.SetHold(false)
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		if err := rn.call(ctx, methodWorkspaceInspect, inspectReq{RepoPath: t.TempDir()}, &resp); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("shared hold release did not restore service")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

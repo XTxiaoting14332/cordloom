@@ -40,16 +40,40 @@ type workerFleet struct {
 	journal *update.Journal
 	gate    workerWriteGate
 	log     *slog.Logger
+	deps    upgradeDeps
 
 	mu          sync.Mutex
 	workers     []*node.Worker
-	coordState  string // coord-driven override: "", checking, deferred
+	ctx         context.Context
+	coordState  string // coord-driven override: "", checking, deferred, switching
 	coordDetail string
 	coordTarget string
+	auth        *installAuth // Hub-granted install authorization
 
 	upgrading atomic.Bool
 	armed     atomic.Bool
 	holdRec   *update.UpgradeRecord
+
+	// Timing knobs — zero means production defaults; drills shrink them.
+	idleWindow time.Duration // continuous idle required before install (60s)
+	idlePoll   time.Duration // busy-sample cadence (5s)
+	coordPoll  time.Duration // pending-payload poll inside OnCoord (2s)
+}
+
+// installAuth is the Hub's coordinated install authorization: granted by
+// a "check" frame after the worker staged the exact target payload, it
+// permits ONE install attempt — bound to the attempt id, the target
+// version, the coordinating connection's lifetime and a deadline. It is
+// the ONLY path by which this process installs: the update manager runs
+// detect-only (no Switch hook), so autonomous checks/downloads/verify
+// happen freely while installation strictly requires coordination.
+type installAuth struct {
+	attemptID  string
+	version    string // normalized, no "v" prefix
+	display    string // version as the Hub sent it
+	deadline   time.Time
+	connDone   <-chan struct{}
+	installing bool
 }
 
 // workerWriteGate fans write protection out to every node.Worker in
@@ -60,6 +84,10 @@ type workerWriteGate struct {
 }
 
 func (g workerWriteGate) setHold(on bool) {
+	// The shared flag covers Worker objects registered AFTER the gate
+	// engaged (boot health window starts before any hub connects);
+	// per-worker flags keep already-live connections explicit.
+	g.fleet.shared.SetHold(on)
 	g.fleet.mu.Lock()
 	workers := append([]*node.Worker(nil), g.fleet.workers...)
 	g.fleet.mu.Unlock()
@@ -100,23 +128,30 @@ func (f *workerFleet) Status() node.NodeUpdateInfo {
 	info.Enabled = f.mgr.Enabled()
 	f.mu.Lock()
 	state, detail, target := f.coordState, f.coordDetail, f.coordTarget
+	auth := f.auth
 	f.mu.Unlock()
 	if state == "" {
-		st := f.mgr.Status()
-		switch {
-		case st.Switching || st.Draining:
-			state = node.UpdatePhaseSwitching
-		case st.Downloading:
-			state = node.UpdatePhaseDownloading
-		case st.Checking:
-			state = node.UpdatePhaseChecking
-		case st.Pending != nil:
+		// A live authorization IS the upgrade-in-progress signal other
+		// Hubs must defer on: the payload is staged and install is
+		// imminent once the process goes idle. A merely-downloaded
+		// pending payload reports nothing — it is not upgrade-active
+		// until a Hub coordinates it.
+		if auth != nil && time.Now().Before(auth.deadline) {
 			state = node.UpdatePhaseReady
-			target = st.Pending.Version
-		}
-		if state == "" && st.LastResult == "switch_failed" {
-			state = node.UpdatePhaseFailed
-			detail = st.LastError
+			target = auth.display
+			detail = "verified payload staged; awaiting coordinated install"
+		} else {
+			st := f.mgr.Status()
+			switch {
+			case st.Downloading:
+				state = node.UpdatePhaseDownloading
+			case st.Checking:
+				state = node.UpdatePhaseChecking
+			}
+			if state == "" && st.LastResult == "switch_failed" {
+				state = node.UpdatePhaseFailed
+				detail = st.LastError
+			}
 		}
 	}
 	info.State, info.Detail, info.Target = state, detail, target
@@ -132,6 +167,17 @@ func (f *workerFleet) setCoord(state, detail, target string) {
 // OnCoord handles Hub -> Worker update_coord frames that need the host
 // process. hold/release are handled inside the node package; only
 // "check" lands here. It runs on a per-connection goroutine.
+//
+// "check" does NOT install anything: it asks the local manager to
+// re-run its own configured, signature-verified release pipeline and,
+// once a payload matching the Hub's target is staged, grants a bounded
+// install authorization (attempt id + version + connection lifetime +
+// deadline). The actual install fires from installWhenAuthorized only
+// after the WHOLE process — every hub connection — stays idle, and is
+// re-validated against the live authorization immediately beforehand.
+// With no authorization the manager's detect-only mode can never
+// install: autonomous checks/downloads/verify are free, installation
+// is always coordinated.
 func (f *workerFleet) OnCoord(ctx context.Context, coord node.UpdateCoordPayload, report func(phase, detail string)) {
 	target := strings.TrimPrefix(strings.TrimSpace(coord.Version), "v")
 	if f.mgr == nil {
@@ -163,7 +209,10 @@ func (f *workerFleet) OnCoord(ctx context.Context, coord node.UpdateCoordPayload
 		if p != nil {
 			pv := strings.TrimPrefix(p.Version, "v")
 			if pv == target {
-				break
+				f.grantAuth(ctx, coord, target, *p)
+				f.setCoord("", "", "")
+				report(node.UpdatePhaseReady, "verified payload staged; awaiting coordinated install")
+				return
 			}
 			f.setCoord(node.UpdatePhaseDeferred,
 				fmt.Sprintf("verified release is %s, hub targets %s", p.Version, coord.Version), target)
@@ -180,22 +229,235 @@ func (f *workerFleet) OnCoord(ctx context.Context, coord node.UpdateCoordPayload
 		case <-ctx.Done():
 			f.setCoord("", "", "")
 			return
-		case <-time.After(2 * time.Second):
+		case <-time.After(f.coordPollDur()):
+		}
+	}
+}
+
+func (f *workerFleet) coordPollDur() time.Duration {
+	if f.coordPoll > 0 {
+		return f.coordPoll
+	}
+	return 2 * time.Second
+}
+
+// authTTL resolves the authorization lifetime: the Hub's deadline wins,
+// clamped to [1m, 2h]; absent one (old Hub) a conservative default applies
+// — long enough for the idle window plus install, short enough that a
+// dead Hub cannot park this worker in "ready" forever.
+func authTTL(coord node.UpdateCoordPayload) time.Duration {
+	const (
+		defaultTTL = 30 * time.Minute
+		maxTTL     = 2 * time.Hour
+		minTTL     = time.Minute
+	)
+	if coord.DeadlineUnix <= 0 {
+		return defaultTTL
+	}
+	d := time.Until(time.Unix(coord.DeadlineUnix, 0))
+	if d < minTTL {
+		return minTTL
+	}
+	if d > maxTTL {
+		return maxTTL
+	}
+	return d
+}
+
+// grantAuth registers the install authorization and engages the
+// process-wide hold: EVERY hub connection — the coordinating one and
+// every sibling served by this process — now rejects new work, so all
+// Hubs observe the drain through the worker's own busy accounting.
+// Other Hubs additionally see Update.State=ready via the broadcast and
+// defer their own rolls (multi-Hub dedup).
+func (f *workerFleet) grantAuth(ctx context.Context, coord node.UpdateCoordPayload, target string, pend update.PendingInfo) {
+	ttl := authTTL(coord)
+	a := &installAuth{
+		attemptID: coord.AttemptID,
+		version:   target,
+		display:   coord.Version,
+		deadline:  time.Now().Add(ttl),
+		connDone:  ctx.Done(),
+	}
+	f.mu.Lock()
+	f.auth = a
+	f.mu.Unlock()
+	f.gate.setHold(true)
+	f.broadcast(node.UpdateEventPayload{
+		AttemptID: coord.AttemptID, Phase: node.UpdatePhaseReady, Version: coord.Version,
+		Detail: "verified payload staged; awaiting coordinated install",
+	})
+	// Release paths: the coordinating connection dies, the deadline
+	// passes, or the Hub sends "release" (CoordReleased). Each clears
+	// the authorization and the process hold unless an install already
+	// owns the gate.
+	go func() {
+		<-a.connDone
+		f.clearAuth(a.attemptID, "coordinating connection lost")
+	}()
+	time.AfterFunc(ttl, func() {
+		f.clearAuth(a.attemptID, "install authorization expired")
+	})
+	go f.installWhenAuthorized(a, pend)
+}
+
+// authCurrent reports whether a is still THE live authorization and
+// unexpired. The connDone channel is checked too — the watcher goroutine
+// may not have run yet.
+func (f *workerFleet) authCurrent(a *installAuth) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.auth != a || !time.Now().Before(a.deadline) {
+		return false
+	}
+	select {
+	case <-a.connDone:
+		return false
+	default:
+		return true
+	}
+}
+
+// clearAuth drops the authorization for attemptID and releases the
+// process hold — unless the install already started, in which case the
+// switch path owns the gate (its failure path unfreezes).
+func (f *workerFleet) clearAuth(attemptID, why string) {
+	f.mu.Lock()
+	a := f.auth
+	if a == nil || a.attemptID != attemptID {
+		f.mu.Unlock()
+		return
+	}
+	installing := a.installing
+	f.auth = nil
+	f.mu.Unlock()
+	if installing {
+		return
+	}
+	f.gate.setHold(false)
+	f.setCoord("", "", "")
+	f.broadcast(node.UpdateEventPayload{
+		AttemptID: attemptID, Phase: node.UpdatePhaseReleased, Detail: why,
+	})
+}
+
+// CoordReleased implements node.WorkerCoordReleaser: the Hub aborted
+// the roll, so this attempt's authorization dies with it.
+func (f *workerFleet) CoordReleased(attemptID string) {
+	f.clearAuth(attemptID, "hub released coordination")
+}
+
+// installWhenAuthorized waits for a continuous whole-process idle
+// window, re-validates the authorization and pending payload identity,
+// then runs the SAME verified switch pipeline the Hub uses. Every
+// earlier exit leaves the process untouched and the hold released.
+func (f *workerFleet) installWhenAuthorized(a *installAuth, pend update.PendingInfo) {
+	idleWindow := f.idleWindow
+	if idleWindow <= 0 {
+		idleWindow = 60 * time.Second
+	}
+	idlePoll := f.idlePoll
+	if idlePoll <= 0 {
+		idlePoll = 5 * time.Second
+	}
+	f.mu.Lock()
+	fctx := f.ctx
+	f.mu.Unlock()
+	if fctx == nil {
+		fctx = context.Background()
+	}
+	var idleSince time.Time
+	for {
+		if !f.authCurrent(a) {
+			return
+		}
+		turns, execs, approvals, reqs := f.shared.Busy()
+		now := time.Now()
+		if turns+execs+approvals+reqs > 0 {
+			idleSince = time.Time{}
+		} else if idleSince.IsZero() {
+			idleSince = now
+		}
+		if !idleSince.IsZero() && now.Sub(idleSince) >= idleWindow {
+			break
+		}
+		select {
+		case <-fctx.Done():
+			return
+		case <-a.connDone:
+			return
+		case <-time.After(idlePoll):
 		}
 	}
 
-	// Verified payload staged for exactly the target version. Clear the
-	// coord override so Status() derives live phases (ready → switching)
-	// from the manager, then let the manager's own idle gate drive the
-	// switch: its ActivityProbe covers every hub connection's in-flight
-	// work, so the switch fires only once the whole process is idle.
-	f.setCoord("", "", "")
-	report(node.UpdatePhaseReady, "verified payload staged; waiting for idle window")
+	// Final gate: authorization still live, local enablement still on,
+	// and the pending payload is still EXACTLY what was authorized —
+	// a cancel/re-download since staging aborts before any disk write.
+	if !f.authCurrent(a) {
+		return
+	}
+	en, err := f.mgr.EnabledStrict()
+	if err != nil || !en {
+		f.clearAuth(a.attemptID, "auto-update disabled before install")
+		return
+	}
+	cur := f.mgr.PendingSnapshot()
+	if cur == nil || strings.TrimPrefix(cur.Version, "v") != a.version ||
+		cur.SHA256 != pend.SHA256 || cur.Path != pend.Path {
+		f.clearAuth(a.attemptID, "pending update changed or was cancelled")
+		return
+	}
+
+	f.mu.Lock()
+	if f.auth != a || a.installing {
+		f.mu.Unlock()
+		return
+	}
+	a.installing = true
+	f.mu.Unlock()
+
+	f.setCoord(node.UpdatePhaseSwitching, "verified payload authorized; installing", a.display)
+	f.broadcast(node.UpdateEventPayload{
+		AttemptID: a.attemptID, Phase: node.UpdatePhaseSwitching, Version: a.display,
+		Detail: "verified payload authorized; installing",
+	})
+	err = switchVersion(fctx, pend, f.deps)
+	if err != nil {
+		f.broadcast(node.UpdateEventPayload{
+			AttemptID: a.attemptID, Phase: node.UpdatePhaseFailed, Version: a.display,
+			Detail: err.Error(),
+		})
+		// The switch already released the process hold on its failure
+		// path; just drop the authorization record and coord override.
+		f.mu.Lock()
+		if f.auth == a {
+			f.auth = nil
+		}
+		f.mu.Unlock()
+		f.setCoord("", "", "")
+		return
+	}
+	// Success hands off to the respawn path and this process exits;
+	// a surviving process keeps writes frozen until the journal
+	// resolves, mirroring the Hub.
 }
 
-// OnWorkerConnected arms the upgrade commit timer after a real hub
-// handshake — the worker-side mirror of "commit only after readiness".
+// OnWorkerConnected runs on EVERY completed hub handshake. Two duties:
+//
+//  1. Publish the upgrade readiness proof. While a journal upgrade is in
+//     flight the respawn supervisor only trusts this process after
+//     ready.json carries the target version + this PID — without it the
+//     supervisor would kill a perfectly healthy reconnected worker and
+//     roll the upgrade back. Written on every handshake: idempotent,
+//     and a post-switch reconnect is exactly when it matters.
+//  2. Arm the upgrade commit timer once per process — the worker-side
+//     mirror of "commit only after readiness".
 func (f *workerFleet) OnWorkerConnected() {
+	if rf := os.Getenv(update.ReadyFileEnv); rf != "" {
+		if err := update.WriteReadyFile(rf, version.Version); err != nil {
+			f.log.Warn("publish worker upgrade readiness failed", "component", "update", "err", err)
+		}
+	}
 	if f.holdRec == nil || !f.armed.CompareAndSwap(false, true) {
 		return
 	}
@@ -351,52 +613,37 @@ func setupWorkerFleet(ctx context.Context, daemonArgs []string, specs []config.W
 		Logger:             logger,
 		ActivityProbe:      probe,
 		Suppression:        suppression,
-		Switch: &update.SwitchHooks{
-			BeginDrain: func(context.Context) error {
-				fleet.gate.FreezeWrites()
-				return nil
-			},
-			EndDrain: func() {
-				fleet.gate.UnfreezeWrites()
-				fleet.broadcast(node.UpdateEventPayload{Phase: node.UpdatePhaseReleased})
-			},
-			Switch: func(sctx context.Context, p update.PendingInfo) error {
-				fleet.broadcast(node.UpdateEventPayload{
-					Phase: node.UpdatePhaseSwitching, Version: p.Version,
-					Detail: "verified payload installed; restarting",
-				})
-				err := switchVersion(sctx, p, upgradeDeps{
-					mgr:            mgr,
-					inst:           updInstaller,
-					journal:        journal,
-					svc:            svc,
-					spec:           spec,
-					gate:           fleet.gate,
-					st:             st,
-					probe:          probe,
-					currentVersion: version.Version,
-					log:            logger,
-				})
-				if err != nil {
-					fleet.broadcast(node.UpdateEventPayload{
-						Phase: node.UpdatePhaseFailed, Version: p.Version,
-						Detail: err.Error(),
-					})
-				}
-				return err
-			},
-		},
+		// NO Switch hook: the manager stays detect-only. It checks,
+		// downloads and verifies releases autonomously, but installation
+		// is exclusively driven by a Hub's coordinated authorization
+		// (installWhenAuthorized) — an unmanaged worker can never
+		// self-install outside a rolling upgrade.
 	})
 	if mgrErr != nil {
 		logger.Warn("worker auto-update disabled: init failed", "component", "update", "err", mgrErr)
 		return fleet, -1
 	}
 	fleet.mgr = mgr
+	fleet.deps = upgradeDeps{
+		mgr:            mgr,
+		inst:           updInstaller,
+		journal:        journal,
+		svc:            svc,
+		spec:           spec,
+		gate:           fleet.gate,
+		st:             st,
+		probe:          probe,
+		currentVersion: version.Version,
+		log:            logger,
+	}
 	return fleet, -1
 }
 
 // runWorkerFleet starts the manager loop and returns its shutdown.
 func (f *workerFleet) run(ctx context.Context) {
+	f.mu.Lock()
+	f.ctx = ctx
+	f.mu.Unlock()
 	if f.mgr != nil {
 		go f.mgr.Run(ctx)
 	}

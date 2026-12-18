@@ -569,6 +569,15 @@ func runWithArgs(args []string) int {
 				if rollErr != nil {
 					return fmt.Errorf("worker rolling upgrade: %w", rollErr)
 				}
+				// The roll can take minutes; a disable flipped mid-roll
+				// must still stop THIS hub's own switch. Workers that
+				// already upgraded are safe — the additive node protocol
+				// keeps old-Hub/new-worker fleets working, and any
+				// still-pending worker authorization re-checks
+				// EnabledStrict before installing.
+				if en, enErr := updMgr.EnabledStrict(); enErr != nil || !en {
+					return fmt.Errorf("auto-update disabled during worker roll")
+				}
 				return switchVersion(sctx, p, upgradeDeps{
 					mgr:            updMgr,
 					inst:           updInstaller,

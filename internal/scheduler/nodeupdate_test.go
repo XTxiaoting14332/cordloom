@@ -347,3 +347,250 @@ func TestAcquireSlotWaitsWhileNodePaused(t *testing.T) {
 	}
 	sched.releaseSlot("node-x")
 }
+
+// A paused node that drops its connection BEFORE the drain is proven
+// and the install trigger accepted must STILL get the full
+// outcome_unknown protection — pause alone is not a restart exemption.
+func TestPausedNodeUnexpectedDisconnectStillProtects(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	wb := f.spawn("w1", "1.0.0", nil)
+	defer f.stop(wb)
+
+	// Seed a running DAG task claimed by w1.
+	seedDagGraph(t, f.st, "th-1", "g-prot", "planner",
+		dagTask("t-run", "planner", "Planner", "write", "do work"))
+	if err := f.st.MarkDagTaskReady(ctx, "g-prot", "t-run"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ClaimDagTaskNode(ctx, "g-prot", "t-run", "w1", "test", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.StartDagTask(ctx, "g-prot", "t-run", "run-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	f.sched.PauseNode("w1", "upgrade in progress")
+	// Pause WITHOUT the expected-restart mark: this disconnect is
+	// unexpected (crash/network) and must freeze the running task.
+	f.sched.handleNodeOffline("w1", "conn-dead")
+
+	g, tasks, err := f.st.GetTaskGraphWithTasks(ctx, "g-prot")
+	_ = g
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range tasks {
+		if task.ID == "t-run" && task.Status != "outcome_unknown" {
+			t.Fatalf("running task status = %q, want outcome_unknown", task.Status)
+		}
+	}
+	th, err := f.st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread status = %q, want outcome_unknown", th.Status)
+	}
+}
+
+// The marked planned restart — drain proven + install accepted + matching
+// connection generation — IS exempt: the running-task protection is
+// skipped because the drain already proved zero in-flight work.
+func TestMarkedRestartDisconnectSkipsProtection(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	wb := f.spawn("w1", "1.0.0", nil)
+	defer f.stop(wb)
+
+	seedDagGraph(t, f.st, "th-1", "g-plan", "planner",
+		dagTask("t-run", "planner", "Planner", "write", "do work"))
+	if err := f.st.MarkDagTaskReady(ctx, "g-plan", "t-run"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ClaimDagTaskNode(ctx, "g-plan", "t-run", "w1", "test", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.StartDagTask(ctx, "g-plan", "t-run", "run-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Live connID for the exemption check.
+	exec, err := f.mgr.Get("w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connID := exec.Info().ConnID
+	if connID == "" {
+		t.Fatal("worker conn id missing")
+	}
+
+	f.sched.PauseNode("w1", "upgrade")
+	f.sched.markNodeSwitching("w1", connID)
+	// A DIFFERENT generation disconnecting is NOT the planned restart.
+	f.sched.handleNodeOffline("w1", "conn-other")
+	// (protection ran — reset for the real assertion below is complex;
+	// the task is already outcome_unknown, so use a fresh graph instead)
+
+	// Fresh graph for the matching-generation case.
+	seedDagGraph(t, f.st, "th-1", "g-plan2", "planner",
+		dagTask("t-run2", "planner", "Planner", "write", "do work"))
+	if err := f.st.MarkDagTaskReady(ctx, "g-plan2", "t-run2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ClaimDagTaskNode(ctx, "g-plan2", "t-run2", "w1", "test", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.StartDagTask(ctx, "g-plan2", "t-run2", "run-2"); err != nil {
+		t.Fatal(err)
+	}
+	// th-1 was frozen by the first disconnect; reopen it so the second
+	// protection path could freeze it again if it ran.
+	if err := f.st.UpdateThreadStatus(ctx, "th-1", "open"); err != nil {
+		t.Fatal(err)
+	}
+
+	f.sched.handleNodeOffline("w1", connID)
+
+	_, tasks2, err := f.st.GetTaskGraphWithTasks(ctx, "g-plan2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range tasks2 {
+		if task.ID == "t-run2" && task.Status == "outcome_unknown" {
+			t.Fatal("planned restart disconnect froze the task — exemption failed")
+		}
+	}
+	th, err := f.st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status == "outcome_unknown" {
+		t.Fatal("planned restart disconnect froze the thread — exemption failed")
+	}
+}
+
+// markNodeSwitching only records the exemption while the node is paused,
+// and UnpauseNode clears it — a stale mark must never exempt a later
+// unrelated disconnect.
+func TestExpectedRestartLifecycle(t *testing.T) {
+	f := newRollFixture(t)
+	f.sched.PauseNode("w1", "x")
+	f.sched.markNodeSwitching("w1", "conn-1")
+	if !f.sched.nodeExpectedRestart("w1", "conn-1") {
+		t.Fatal("expected restart not recorded")
+	}
+	if f.sched.nodeExpectedRestart("w1", "conn-2") {
+		t.Fatal("wrong conn generation exempted")
+	}
+	f.sched.UnpauseNode("w1")
+	if f.sched.nodeExpectedRestart("w1", "conn-1") {
+		t.Fatal("stale mark survived unpause")
+	}
+	// markNodeSwitching on an unpaused node records nothing.
+	f.sched.markNodeSwitching("w2", "conn-9")
+	if f.sched.nodeExpectedRestart("w2", "conn-9") {
+		t.Fatal("mark recorded without pause")
+	}
+}
+
+// A failed DAG-activity query must be treated as "cannot confirm idle" —
+// the drain defers instead of risking an upgrade over hidden work.
+func TestRollNodeUpgradeDAGCountFailureDefers(t *testing.T) {
+	f := newRollFixture(t)
+	ctx := context.Background()
+	old := f.spawn("w1", "1.0.0", &rollStubUpdater{status: node.NodeUpdateInfo{Enabled: true}})
+	defer f.stop(old)
+
+	// Close the scheduler's store handle in place: every DAG count now
+	// errors, simulating a persistence fault mid-roll. Closing (rather
+	// than swapping the field) keeps s.store race-free — concurrent
+	// readers just observe query errors.
+	_ = f.st.CheckpointAndClose()
+
+	opts := f.rollOpts()
+	opts.IdleTimeout = 600 * time.Millisecond
+	opts.PollInterval = 50 * time.Millisecond
+	opts.UpgradeTimeout = 2 * time.Second
+
+	reports, err := f.sched.RollNodeUpgrade(ctx, opts)
+	if err != nil {
+		t.Fatalf("roll errored: %v", err)
+	}
+	if len(reports) != 1 || reports[0].Outcome != "deferred" {
+		t.Fatalf("reports = %+v, want deferred", reports)
+	}
+}
+
+// A worker reporting an upgrade-in-progress phase (e.g. coordinated by
+// ANOTHER hub) must be avoided by DAG assignment and slot acquisition
+// even though this hub never paused it.
+func TestUpdateInProgressDefersAssignment(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+
+	// Worker hello advertises Update.State=ready — only possible while a
+	// live install authorization exists (worker-side invariant).
+	up := &rollStubUpdater{status: node.NodeUpdateInfo{Enabled: true, State: node.UpdatePhaseReady, Target: "v2.0.0"}}
+	wb := f.spawn("w1", "1.0.0", up)
+	defer f.stop(wb)
+
+	th, err := f.st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := f.st.GetAgent(ctx, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit pin defers like a pause.
+	if _, err := f.sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t1", Access: "read", NodeHint: "w1"}, agent, false); !errors.Is(err, errNodePaused) {
+		t.Fatalf("in-progress pin err = %v, want errNodePaused", err)
+	}
+	// Auto selection must not pick the in-progress node either — local
+	// (bound) wins while it is capable.
+	a, err := f.sched.assignDagTaskNode(ctx, th, store.DagTask{ID: "t2", Access: "read"}, agent, false)
+	if err != nil {
+		t.Fatalf("auto assign while w1 upgrading: %v", err)
+	}
+	if a.nodeID == "w1" {
+		t.Fatal("auto selection picked upgrade-in-progress node")
+	}
+	// acquireSlot on the in-progress node waits.
+	tc := &threadCtrl{}
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.sched.acquireSlot(ctx, tc, "th-1", "ag-1", "w1")
+		done <- err
+	}()
+	select {
+	case <-done:
+		t.Fatal("acquireSlot returned while node upgrade in progress")
+	case <-time.After(300 * time.Millisecond):
+	}
+	f.sched.notifySlots() // wake; state still in-progress → re-waits
+	select {
+	case <-done:
+		t.Fatal("acquireSlot returned while node upgrade in progress")
+	case <-time.After(200 * time.Millisecond):
+	}
+	// Recovery: a real release frame makes the worker emit an
+	// update_event the hub folds into NodeInfo — the predicate clears
+	// and the waiter is woken via AddOnUpdateEvent → notifySlots.
+	if err := f.mgr.SendUpdateCoord("w1", node.UpdateCoordPayload{
+		AttemptID: "att-x", Action: node.UpdateCoordRelease,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("acquireSlot after release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("acquireSlot still blocked after worker reported released")
+	}
+	f.sched.releaseSlot("w1")
+	_ = up
+}

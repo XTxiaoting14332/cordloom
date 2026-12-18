@@ -125,7 +125,7 @@ func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t st
 		// "auto": write-dependency tasks collapse to the workspace node —
 		// no other node can prove it holds the same result SHAs.
 		if hasWriteDeps {
-			if _, paused := s.nodePausedReason(bound); paused {
+			if _, held := s.nodeSchedulingHeld(bound); held {
 				return dagAssignment{}, fmt.Errorf("%w: %s", errNodePaused, bound)
 			}
 			return pick(bound, "auto:write_deps_workspace:"+bound)
@@ -243,14 +243,15 @@ func dagSnapshotConnID(snapshot string) string {
 // Terminal tasks are untouched (guarded updates). Live engines are
 // woken so dependency re-evaluation observes the new statuses.
 func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
-	// A node paused for a coordinated upgrade is EXPECTED to drop its
-	// connection mid-roll — the drain already proved zero in-flight
-	// work, so there is nothing to freeze. Treating the switch
-	// disconnect as node loss would park healthy threads in
-	// outcome_unknown.
-	if reason, paused := s.nodePausedReason(nodeID); paused {
-		s.logger.Info("node disconnect ignored: paused for upgrade",
-			"component", "scheduler", "node_id", nodeID, "conn_id", connID, "reason", reason)
+	// Only the MARKED planned restart is exempt: the roll confirmed the
+	// drain (zero in-flight on every signal) and the worker accepted the
+	// install trigger before this connection generation was recorded.
+	// A paused node that drops ANY OTHER way — crash, network failure,
+	// an unexpected second connection — still runs the full
+	// outcome_unknown protection below.
+	if s.nodeExpectedRestart(nodeID, connID) {
+		s.logger.Info("node disconnect ignored: planned upgrade restart",
+			"component", "scheduler", "node_id", nodeID, "conn_id", connID)
 		return
 	}
 	ctx := context.Background()
@@ -452,6 +453,12 @@ func (s *Scheduler) dagNodeCandidates(ctx context.Context) ([]nodeCandidate, err
 			continue
 		}
 		_, paused := s.nodePausedReason(info.ID)
+		if !paused {
+			// A worker mid-roll under ANOTHER hub's coordination
+			// reports its phase; treat it like a pause so this hub's
+			// DAG work also steers away until it recovers.
+			paused = inProgressUpdateStates[info.Update.State]
+		}
 		c := nodeCandidate{info: info, activeSlot: slots[info.ID], paused: paused}
 		if n, err := s.store.CountActiveDagTasksForNode(ctx, info.ID); err == nil {
 			c.activeDag = n

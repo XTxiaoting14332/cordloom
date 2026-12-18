@@ -72,10 +72,13 @@ type NodeUpgradeReport struct {
 	Detail  string `json:"detail"`
 }
 
-// inProgressUpdateStates are worker update phases that mean ANOTHER
-// coordinator is already driving this node — this Hub must defer
-// rather than issue a second concurrent upgrade attempt.
+// inProgressUpdateStates are worker update phases that mean an upgrade
+// is actively coordinated — by THIS hub's roll or another hub sharing
+// the worker. Hubs must defer new assignments and further rolls rather
+// than issue a second concurrent upgrade attempt. "ready" counts: the
+// worker only reports it while a live install authorization exists.
 var inProgressUpdateStates = map[string]bool{
+	node.UpdatePhaseHeld:        true,
 	node.UpdatePhaseChecking:    true,
 	node.UpdatePhaseDownloading: true,
 	node.UpdatePhaseReady:       true,
@@ -181,7 +184,8 @@ func (s *Scheduler) rollOneNode(ctx context.Context, nm *node.Manager, info node
 		return rep
 	}
 
-	// --- drain: every busy signal must reach zero ---
+	// --- drain: every busy signal must reach zero AND the worker must
+	// confirm it actually holds this connection ---
 	if !s.waitNodeDrained(ctx, nm, id, opts.IdleTimeout, opts.PollInterval) {
 		_ = nm.SendUpdateCoord(id, node.UpdateCoordPayload{AttemptID: attemptID, Action: node.UpdateCoordRelease})
 		if ctx.Err() != nil {
@@ -192,14 +196,21 @@ func (s *Scheduler) rollOneNode(ctx context.Context, nm *node.Manager, info node
 		return rep
 	}
 
-	// --- trigger the worker's own verified pipeline ---
+	// --- trigger the worker's own verified pipeline. The deadline bounds
+	// the install authorization the worker grants: past it the worker
+	// must not install even if this Hub dies mid-roll. ---
 	if err := nm.SendUpdateCoord(id, node.UpdateCoordPayload{
 		AttemptID: attemptID, Action: node.UpdateCoordCheck, Version: target,
+		DeadlineUnix: time.Now().Add(opts.UpgradeTimeout + 5*time.Minute).Unix(),
 	}); err != nil {
 		_ = nm.SendUpdateCoord(id, node.UpdateCoordPayload{AttemptID: attemptID, Action: node.UpdateCoordRelease})
 		rep.Outcome, rep.Detail = "deferred", "check trigger failed: "+err.Error()
 		return rep
 	}
+	// The drain is proven and the install trigger accepted: THIS
+	// connection generation's disconnect is now the planned restart.
+	// markNodeSwitching only records it while the node stays paused.
+	s.markNodeSwitching(id, info.ConnID)
 
 	// --- verify: reconnect must hello the TARGET version ---
 	outcome, detail := s.waitNodeUpgraded(ctx, nm, id, target, opts.UpgradeTimeout, opts.PollInterval)
@@ -215,12 +226,13 @@ func (s *Scheduler) rollOneNode(ctx context.Context, nm *node.Manager, info node
 }
 
 // waitNodeDrained polls until the node shows zero in-flight work on
-// every signal the Hub can observe. Returns false on timeout/cancel.
+// every signal the Hub can observe AND the worker confirms the hold is
+// engaged. Returns false on timeout/cancel.
 func (s *Scheduler) waitNodeDrained(ctx context.Context, nm *node.Manager, nodeID string, timeout, poll time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for {
-		busy, online := s.nodeBusy(ctx, nm, nodeID)
-		if !busy && online {
+		st := s.nodeBusy(ctx, nm, nodeID)
+		if !st.busy && st.online && st.held {
 			return true
 		}
 		if time.Now().After(deadline) {
@@ -234,44 +246,57 @@ func (s *Scheduler) waitNodeDrained(ctx context.Context, nm *node.Manager, nodeI
 	}
 }
 
-// nodeBusy aggregates every Hub-observable busy signal for one node:
-// pending RPC envelopes + active turns (hub side), scheduler execution
-// slots, active DAG tasks, and the worker's own process-wide
-// idle_status (which covers sibling hub connections too). online=false
-// means the node is currently disconnected — treated as not-drained
-// here because the hold cannot be confirmed.
-func (s *Scheduler) nodeBusy(ctx context.Context, nm *node.Manager, nodeID string) (busy bool, online bool) {
+// nodeDrainState aggregates every Hub-observable drain signal for one
+// node: pending RPC envelopes + active turns (hub side), scheduler
+// execution slots, active DAG tasks, the worker's own process-wide
+// idle_status (which covers sibling hub connections too), and whether
+// the worker confirmed the hold is engaged. online=false means the node
+// is currently disconnected — treated as not-drained here because the
+// hold cannot be confirmed.
+type nodeDrainState struct {
+	busy, online, held bool
+}
+
+func (s *Scheduler) nodeBusy(ctx context.Context, nm *node.Manager, nodeID string) nodeDrainState {
+	var st nodeDrainState
 	for _, info := range nm.ListNodes() {
 		if info.ID == nodeID {
-			online = info.Online
+			st.online = info.Online
 			break
 		}
 	}
-	if !online {
-		return true, false
+	if !st.online {
+		st.busy = true
+		return st
 	}
 	if n, ok := nm.RemoteInFlight(nodeID); ok && n > 0 {
-		return true, true
+		st.busy = true
+		return st
 	}
 	s.semMu.Lock()
 	slots := s.activeSlotsByNode[nodeID]
 	s.semMu.Unlock()
 	if slots > 0 {
-		return true, true
+		st.busy = true
+		return st
 	}
-	if n, err := s.store.CountActiveDagTasksForNode(ctx, nodeID); err == nil && n > 0 {
-		return true, true
+	// A failed DAG count means idle CANNOT be confirmed — fail closed,
+	// never treat an unverifiable node as drained.
+	n, err := s.store.CountActiveDagTasksForNode(ctx, nodeID)
+	if err != nil || n > 0 {
+		st.busy = true
+		return st
 	}
-	if st, ok := nm.NodeIdleStatus(ctx, nodeID); ok {
-		if st.Busy {
-			return true, true
+	if resp, ok := nm.NodeIdleStatus(ctx, nodeID); ok {
+		st.held = resp.Held || resp.UpdateHold
+		if resp.Busy {
+			st.busy = true
 		}
-		// A worker that cannot answer idle_status while online is
-		// ambiguous — fail closed and keep waiting for the deadline.
-		return false, true
+		return st
 	}
-	// Online but idle_status unanswered: cannot confirm drain.
-	return true, true
+	// Online but idle_status unanswered: cannot confirm drain OR hold.
+	st.busy = true
+	return st
 }
 
 // waitNodeUpgraded polls until the worker reconnects hello-ing the
@@ -292,7 +317,12 @@ func (s *Scheduler) waitNodeUpgraded(ctx context.Context, nm *node.Manager, node
 			// Version strings carry the release "v" prefix while the
 			// roll target is normalized — compare by semver precedence.
 			if cmp, cerr := update.CompareSemver(info.Version, target); cerr == nil && cmp == 0 {
-				return "upgraded", fmt.Sprintf("%s → %s verified on reconnect", nodeID, target)
+				// Version match alone is not enough: the new
+				// connection must also ANSWER rpc — a hello-only
+				// zombie would resume scheduling onto a dead node.
+				if _, ok := nm.NodeIdleStatus(ctx, nodeID); ok {
+					return "upgraded", fmt.Sprintf("%s → %s verified on reconnect", nodeID, target)
+				}
 			}
 			switch info.Update.State {
 			case node.UpdatePhaseFailed:

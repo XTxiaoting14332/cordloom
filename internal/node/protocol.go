@@ -247,6 +247,11 @@ type UpdateCoordPayload struct {
 	AttemptID string `json:"attempt_id"`
 	Action    string `json:"action"`
 	Version   string `json:"version,omitempty"`
+	// DeadlineUnix bounds the install authorization granted by a "check"
+	// frame (unix seconds). The worker must not install after it — a
+	// vanished Hub cannot leave a worker holding an upgrade forever.
+	// Zero means the worker applies its own default TTL.
+	DeadlineUnix int64 `json:"deadline_unix,omitempty"`
 }
 
 // UpdateCoordAction values for UpdateCoordPayload.Action.

@@ -108,6 +108,12 @@ type Scheduler struct {
 	// assignment (coordinated rolling upgrades). In-flight work is
 	// untouched; waiters re-check on every semNotify broadcast.
 	pausedNodes map[string]string
+	// expectedRestartConn records, per paused node, the connection
+	// generation whose disconnect is the PLANNED version-switch drop —
+	// marked only after the drain is confirmed and the worker accepted
+	// the install trigger. Any other disconnect (crash, network) keeps
+	// the normal outcome_unknown protection even while paused.
+	expectedRestartConn map[string]string
 	// assignMu serializes DAG node selection + claim so concurrent
 	// frontier tasks observe each other's persisted assignment when
 	// load-balancing — without it two tasks could pick the same
@@ -131,18 +137,19 @@ type Scheduler struct {
 
 func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordinator, msg Messenger, logDir string) *Scheduler {
 	s := &Scheduler{
-		store:             st,
-		runtimes:          rts,
-		coord:             coord,
-		messenger:         msg,
-		logDir:            logDir,
-		logger:            slog.Default(),
-		threads:           make(map[string]*threadCtrl),
-		authErrors:        make(map[string]string),
-		activeSlotsByNode: make(map[string]int),
-		semNotify:         make(chan struct{}),
-		pausedNodes:       make(map[string]string),
-		dagEngines:        make(map[string]*dagEngine),
+		store:               st,
+		runtimes:            rts,
+		coord:               coord,
+		messenger:           msg,
+		logDir:              logDir,
+		logger:              slog.Default(),
+		threads:             make(map[string]*threadCtrl),
+		authErrors:          make(map[string]string),
+		activeSlotsByNode:   make(map[string]int),
+		semNotify:           make(chan struct{}),
+		pausedNodes:         make(map[string]string),
+		expectedRestartConn: make(map[string]string),
+		dagEngines:          make(map[string]*dagEngine),
 	}
 	s.workflow = workflow.New(st, s.workflowNodeExec, nil)
 	s.workflow.SetBatchDoneHandler(s.onWorkflowBatchDone)
@@ -207,6 +214,12 @@ func (s *Scheduler) SetNodeManager(m *node.Manager) {
 		// pending and are re-driven once the node is reachable again.
 		m.AddOnNodeOnline(func(nodeID string) {
 			s.ResumeUnconsumedHumanWork(context.Background())
+		})
+		// Worker-reported update phases change assignment eligibility
+		// (a node mid-roll must not receive new work from ANY hub) —
+		// wake every slot waiter and let DAG candidates re-read state.
+		m.AddOnUpdateEvent(func(nodeID string) {
+			s.notifySlots()
 		})
 	}
 }
@@ -1160,6 +1173,15 @@ func (s *Scheduler) dispatchableAgents(nodeID string, enabled []store.Agent) []s
 	return available
 }
 
+// notifySlots wakes every acquireSlot waiter so paused/update-state
+// changes are re-evaluated immediately.
+func (s *Scheduler) notifySlots() {
+	s.semMu.Lock()
+	close(s.semNotify)
+	s.semNotify = make(chan struct{})
+	s.semMu.Unlock()
+}
+
 // PauseNode/UnpauseNode bracket a coordinated node upgrade: while a
 // node is paused, serial turns bound to it wait in acquireSlot and DAG
 // assignment steers away from it (explicit pins defer instead of
@@ -1169,18 +1191,17 @@ func (s *Scheduler) PauseNode(nodeID, reason string) {
 	nodeID = node.NormalizeNodeID(nodeID)
 	s.semMu.Lock()
 	s.pausedNodes[nodeID] = reason
-	close(s.semNotify)
-	s.semNotify = make(chan struct{})
 	s.semMu.Unlock()
+	s.notifySlots()
 }
 
 func (s *Scheduler) UnpauseNode(nodeID string) {
 	nodeID = node.NormalizeNodeID(nodeID)
 	s.semMu.Lock()
 	delete(s.pausedNodes, nodeID)
-	close(s.semNotify)
-	s.semNotify = make(chan struct{})
+	delete(s.expectedRestartConn, nodeID)
 	s.semMu.Unlock()
+	s.notifySlots()
 }
 
 // nodePausedReason reports whether NEW assignments to nodeID are paused.
@@ -1190,6 +1211,60 @@ func (s *Scheduler) nodePausedReason(nodeID string) (string, bool) {
 	defer s.semMu.Unlock()
 	r, ok := s.pausedNodes[nodeID]
 	return r, ok
+}
+
+// markNodeSwitching records that nodeID's NEXT disconnect on connID is
+// the planned version-switch drop. Called only after the drain proved
+// zero in-flight work and the worker accepted the install trigger —
+// handleNodeOffline trusts the exemption solely for this generation.
+func (s *Scheduler) markNodeSwitching(nodeID, connID string) {
+	nodeID = node.NormalizeNodeID(nodeID)
+	s.semMu.Lock()
+	defer s.semMu.Unlock()
+	if _, paused := s.pausedNodes[nodeID]; paused {
+		s.expectedRestartConn[nodeID] = connID
+	}
+}
+
+// nodeExpectedRestart reports whether connID's disconnect on nodeID is
+// the marked planned restart.
+func (s *Scheduler) nodeExpectedRestart(nodeID, connID string) bool {
+	nodeID = node.NormalizeNodeID(nodeID)
+	s.semMu.Lock()
+	defer s.semMu.Unlock()
+	return s.expectedRestartConn[nodeID] == connID && connID != ""
+}
+
+// nodeUpdateInProgress reports whether the worker's last reported
+// update phase means an upgrade is actively coordinated somewhere —
+// this Hub pauses explicitly, but OTHER hubs sharing the worker learn
+// only through the broadcast state and must defer new assignments the
+// same way.
+func (s *Scheduler) nodeUpdateInProgress(nodeID string) bool {
+	nm := s.getNodeMgr()
+	if nm == nil {
+		return false
+	}
+	nodeID = node.NormalizeNodeID(nodeID)
+	for _, info := range nm.ListNodes() {
+		if info.ID == nodeID {
+			return inProgressUpdateStates[info.Update.State]
+		}
+	}
+	return false
+}
+
+// nodeSchedulingHeld combines every reason NEW work must not be
+// assigned to nodeID right now: an explicit pause (this Hub's roll)
+// or a worker-reported upgrade in progress (another Hub's roll).
+func (s *Scheduler) nodeSchedulingHeld(nodeID string) (string, bool) {
+	if r, ok := s.nodePausedReason(nodeID); ok {
+		return r, true
+	}
+	if s.nodeUpdateInProgress(nodeID) {
+		return "worker update in progress", true
+	}
+	return "", false
 }
 
 // acquireSlot blocks until an execution slot is free and returns how long the
@@ -1211,8 +1286,15 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 		if nodeCap > 0 && nodeCap < maxConc {
 			maxConc = nodeCap
 		}
+		// Worker-reported upgrade state is read BEFORE semMu: ListNodes
+		// takes the node manager lock and must not nest inside it. The
+		// pausedNodes map itself stays the authoritative check inside.
+		updateHeld := s.nodeUpdateInProgress(nid)
 		s.semMu.Lock()
-		if reason, paused := s.pausedNodes[nid]; paused {
+		if reason, paused := s.pausedNodes[nid]; paused || updateHeld {
+			if !paused {
+				reason = "worker update in progress"
+			}
 			ch := s.semNotify
 			s.semMu.Unlock()
 			s.mu.Lock()

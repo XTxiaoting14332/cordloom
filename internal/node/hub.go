@@ -52,6 +52,7 @@ type Manager struct {
 	known         map[string]NodeInfo
 	onNodeOnline  []func(nodeID string)
 	onNodeOffline []func(nodeID, connID string)
+	onUpdateEvent []func(nodeID string)
 }
 
 // NewManager creates a Hub node manager with the local node pre-registered and a shared worker token.
@@ -100,6 +101,16 @@ func (m *Manager) AddOnNodeOnline(fn func(nodeID string)) {
 func (m *Manager) AddOnNodeOffline(fn func(nodeID, connID string)) {
 	m.mu.Lock()
 	m.onNodeOffline = append(m.onNodeOffline, fn)
+	m.mu.Unlock()
+}
+
+// AddOnUpdateEvent registers a callback invoked when a worker reports an
+// update_coord/update_event phase change. The scheduler uses it to wake
+// slot waiters and DAG assignment the moment a node enters or leaves an
+// upgrade-in-progress state.
+func (m *Manager) AddOnUpdateEvent(fn func(nodeID string)) {
+	m.mu.Lock()
+	m.onUpdateEvent = append(m.onUpdateEvent, fn)
 	m.mu.Unlock()
 }
 
@@ -537,12 +548,23 @@ func (rn *RemoteNode) Info() NodeInfo {
 // phases clear the transient target so a later roll starts clean.
 func (rn *RemoteNode) applyUpdateEvent(ep UpdateEventPayload) {
 	rn.mu.Lock()
-	defer rn.mu.Unlock()
 	rn.info.Update.State = ep.Phase
 	rn.info.Update.Detail = ep.Detail
 	if ep.Version != "" {
 		rn.info.Update.Target = ep.Version
 	}
+	nodeID := rn.info.ID
+	rn.mu.Unlock()
+	for _, fn := range rn.mgr.onUpdateEventSnapshot() {
+		go fn(nodeID)
+	}
+}
+
+// onUpdateEventSnapshot returns the registered listeners.
+func (m *Manager) onUpdateEventSnapshot() []func(string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]func(string){}, m.onUpdateEvent...)
 }
 
 func (rn *RemoteNode) touch() {

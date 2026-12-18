@@ -75,12 +75,20 @@ type WorkerUpdater interface {
 	OnCoord(ctx context.Context, coord UpdateCoordPayload, report func(phase, detail string))
 }
 
+// WorkerCoordReleaser is optionally implemented by a WorkerUpdater to
+// learn that the Hub released a coordination attempt — the worker must
+// drop any install authorization it granted for that attemptID.
+type WorkerCoordReleaser interface {
+	CoordReleased(attemptID string)
+}
+
 // WorkerSharedState links every node.Worker of one OS process so the
 // update path can compute process-wide in-flight work. A worker process
 // may serve several Hubs; upgrading it drops every connection at once.
 type WorkerSharedState struct {
 	mu      sync.Mutex
 	workers []*Worker
+	hold    atomic.Bool
 }
 
 // NewWorkerSharedState creates the shared registry for a worker process.
@@ -93,6 +101,13 @@ func (s *WorkerSharedState) add(w *Worker) {
 	s.workers = append(s.workers, w)
 	s.mu.Unlock()
 }
+
+// hold is the PROCESS-wide admission gate: while set, every connection —
+// present and future — rejects new work. Unlike per-worker updateHold it
+// also covers Worker objects registered after the gate engaged (e.g. a
+// boot-time health window that started before any hub connected).
+func (s *WorkerSharedState) SetHold(on bool) { s.hold.Store(on) }
+func (s *WorkerSharedState) Held() bool      { return s.hold.Load() }
 
 // busy sums in-flight work across every registered worker's live
 // connections. Counts are (turns, execs, approvals, requests).
@@ -686,7 +701,10 @@ func (wc *workerConn) threadBypass(threadID string) bool {
 // held reports whether this connection currently rejects new work —
 // either an explicit Hub "hold" or the process-wide switch gate.
 func (wc *workerConn) held() bool {
-	return wc.hold.Load() || wc.w.updateHold.Load()
+	if wc.hold.Load() || wc.w.updateHold.Load() {
+		return true
+	}
+	return wc.w.cfg.Shared != nil && wc.w.cfg.Shared.Held()
 }
 
 // updateCoordAllowedMethod lists request methods admitted while held:
@@ -727,6 +745,11 @@ func (wc *workerConn) handleUpdateCoord(p UpdateCoordPayload) {
 		wc.emitUpdateEvent(UpdateEventPayload{
 			AttemptID: p.AttemptID, Phase: UpdatePhaseReleased, Version: p.Version,
 		})
+		// A release also cancels any install authorization the "check"
+		// frame granted — the Hub aborted the roll.
+		if l, ok := wc.w.cfg.Updater.(WorkerCoordReleaser); ok {
+			l.CoordReleased(p.AttemptID)
+		}
 	case UpdateCoordCheck:
 		if wc.w.cfg.Updater == nil {
 			wc.emitUpdateEvent(UpdateEventPayload{
@@ -1275,8 +1298,8 @@ func (wc *workerConn) handleReq(env Envelope) {
 			Execs:      execs,
 			Approvals:  approvals,
 			Requests:   reqs,
-			Held:       wc.hold.Load(),
-			UpdateHold: w.updateHold.Load(),
+			Held:       wc.held(),
+			UpdateHold: w.updateHold.Load() || (w.cfg.Shared != nil && w.cfg.Shared.Held()),
 		})
 
 	case methodRuntimeModels:
