@@ -254,6 +254,23 @@ Semantics:
 - **Control:** `!stop`/`!reset`/shutdown cancel the whole graph and its in-flight turns; on daemon restart, orphaned graphs are cancelled (running tasks are not blindly replayed). Human messages sent during execution are recorded and handled by the coordinator after aggregation — commands still work immediately.
 - **Visibility:** graphs, per-task status/deps/timing/results are persisted in SQLite and shown in **WebUI → thread → 任务图**; each task also records a normal run entry.
 
+## Auto-update
+
+Cordloom can watch the official GitHub **Stable Releases** for newer builds. Configure it under **WebUI → Settings → Version & Update** (左侧边栏也常驻显示当前版本):
+
+- **Enabled**: on by default; disabling stops automatic checks *and* any automatic install of already-downloaded builds. Manual "Check now" still works.
+- **Check interval**: default 30 minutes, configurable 5–1440 minutes, persisted in the database and applied without restart.
+- **Verification**: every candidate must match this platform's asset name, carry a valid `SHA256SUMS.txt` entry, and have a manifest signed by the project's ed25519 release key. Releases without a trusted signature are reported but never installed; downgrades and pre-releases are refused.
+- **Downloads** happen in the background with timeout, size cap, and failure backoff; the verified payload is staged under `<db_dir>/updates/` until the idle-window installer picks it up.
+- `cordloom --version` prints the injected release version, commit, platform, and build date; plain `go build` binaries identify as `dev` and never auto-update.
+
+```toml
+[update]
+enabled = true              # default; WebUI can override at runtime
+check_interval_min = 30     # clamped to 5–1440
+channel = "stable"          # only "stable" is supported
+```
+
 ## Operations
 
 - **Logging**: Configured under `[log]` (`format`: `text`/`json`/`logfmt`, `level`: `debug`/`info`/`warn`/`error`). Common credentials are redacted in daemon logs. Per-run logs are stored in `log_dir/<run_id>.log` (`GET /api/runs/{id}/log?tail=N`).

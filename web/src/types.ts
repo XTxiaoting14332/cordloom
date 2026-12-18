@@ -418,6 +418,52 @@ export interface RemoteRoleInfo {
   position: number
 }
 
+export interface UpdateLatestInfo {
+  version: string
+  name: string
+  notes: string
+  published_at: string
+  asset_name?: string
+  unsigned?: boolean
+}
+
+export interface UpdatePendingInfo {
+  version: string
+  path: string
+  size: number
+  notes: string
+  reason: string
+}
+
+export interface UpdateEventItem {
+  id: number
+  ts: number
+  kind: string
+  version: string
+  detail: string
+}
+
+export interface UpdateStatus {
+  current_version: string
+  commit: string
+  build_date: string
+  platform: string
+  run_mode: string
+  is_dev: boolean
+  enabled: boolean
+  interval_min: number
+  last_check_at: number
+  next_check_at: number
+  latest?: UpdateLatestInfo
+  pending?: UpdatePendingInfo
+  checking: boolean
+  downloading: boolean
+  last_error: string
+  fail_count: number
+  last_result: string
+  events?: UpdateEventItem[]
+}
+
 export type ToastType = 'ok' | 'err'
 
 export interface ToastItem {

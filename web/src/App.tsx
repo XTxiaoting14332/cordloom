@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertTriangle, AtSign, Bot, FolderGit2, Layers, LogOut, Moon, RefreshCw, Settings, Sun } from 'lucide-react'
 import { api, setOnUnauthorized } from './api'
 import { Badge, ToastContainer } from './components/ui'
-import type { Agent, Approval, Channel, OverviewResponse, RuntimeInfo, Thread, ToastItem, ToastType } from './types'
+import type { Agent, Approval, Channel, OverviewResponse, RuntimeInfo, Thread, ToastItem, ToastType, UpdateStatus } from './types'
 import { AgentsView } from './views/AgentsView'
 import { ChannelsView } from './views/ChannelsView'
 import { DiscordRolesView } from './views/DiscordRolesView'
@@ -35,6 +35,7 @@ export default function App() {
   })
   const threads = threadsPage.items
   const [pendingApprovals, setPendingApprovals] = useState<Approval[]>([])
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null)
   const [refreshing, setRefreshing] = useState(false)
 
   const [toasts, setToasts] = useState<ToastItem[]>([])
@@ -83,9 +84,11 @@ export default function App() {
           api.channels(),
           api.threads({ limit: 100 }),
           api.approvals({ status: 'pending', limit: 500 }),
+          api.updateStatus(),
         ] as const
-        const [ov, ags, chs, thsPage, papsPage] = await Promise.all(requests)
+        const [ov, ags, chs, thsPage, papsPage, upd] = await Promise.all(requests)
         if (seq !== refreshSeq.current || !aliveRef.current) return
+        setUpdateStatus(upd)
         if (manual || runtimes.length === 0) {
           const rts = await api.runtimes()
           if (seq !== refreshSeq.current || !aliveRef.current) return
@@ -301,6 +304,20 @@ export default function App() {
     { id: 'settings', label: '系统设置', icon: Settings, badge: authErrorCount },
   ] as const
 
+  const fmtVer = (v: string) => (v.startsWith('v') ? v : `v${v}`)
+  const versionLabel = updateStatus
+    ? updateStatus.is_dev
+      ? 'dev'
+      : fmtVer(updateStatus.current_version)
+    : ''
+  const versionTone = !updateStatus
+    ? 'bg-slate-300 dark:bg-slate-600'
+    : updateStatus.pending || (updateStatus.latest && !updateStatus.latest.unsigned && updateStatus.latest.version !== updateStatus.current_version)
+      ? 'bg-amber-400'
+      : updateStatus.is_dev
+        ? 'bg-slate-300 dark:bg-slate-600'
+        : 'bg-emerald-400'
+
   return (
     <div className="h-screen flex flex-col lg:flex-row bg-[#F6F9FC] dark:bg-[#0B1120] text-[#0A2540] dark:text-slate-100">
       {/* Desktop Left Sidebar (Stripe SaaS Navigation) */}
@@ -317,6 +334,18 @@ export default function App() {
               cordloom
             </div>
             <div className="text-[11px] text-[#697386] dark:text-slate-400">Agents Console</div>
+            {versionLabel && (
+              <button
+                type="button"
+                onClick={() => setTab('settings')}
+                title={updateStatus?.pending ? `新版本 ${updateStatus.pending.version} 已就绪，等待空闲安装` : '查看版本与更新'}
+                className="mt-1 inline-flex items-center gap-1.5 text-[10px] font-mono text-[#697386] dark:text-slate-500 hover:text-[#635BFF] dark:hover:text-[#A5A0FF] cursor-pointer transition-colors"
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${versionTone}`} />
+                {versionLabel}
+                {updateStatus?.pending && <span className="text-amber-500">→ {fmtVer(updateStatus.pending.version)}</span>}
+              </button>
+            )}
           </div>
         </div>
 
@@ -472,6 +501,9 @@ export default function App() {
             <span className="text-sm font-semibold tracking-tight text-[#0A2540] dark:text-white truncate">
               cordloom
             </span>
+            {versionLabel && (
+              <span className="text-[10px] font-mono text-[#8792A2] dark:text-slate-500 shrink-0">{versionLabel}</span>
+            )}
             <Badge tone={activeSlots > 0 ? 'indigo' : 'neutral'} dot pulse={activeSlots > 0}>
               <span className="inline-flex items-baseline gap-1">
                 <span>槽位</span>

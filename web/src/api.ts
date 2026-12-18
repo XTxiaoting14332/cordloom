@@ -21,6 +21,7 @@ import type {
   ThreadDiffResponse,
   ThreadMessage,
   TaskGraph,
+  UpdateStatus,
   WorkflowRun,
   WorkspaceInspectResult,
 } from './types'
@@ -280,6 +281,10 @@ export const api = {
   },
   saveSettings: (body: SettingsMap) =>
     request<SettingsMap>('/api/settings', { method: 'PUT', body: JSON.stringify(body) }),
+
+  updateStatus: () => request<UpdateStatus>('/api/update'),
+  updateCheck: () => request<UpdateStatus>('/api/update/check', { method: 'POST' }),
+  updateCancel: () => request<UpdateStatus>('/api/update/cancel', { method: 'POST' }),
 
   discordRoles: () => request<DiscordRolesOverview>('/api/discord/roles'),
   guildRoles: (guildId: string) =>

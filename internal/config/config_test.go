@@ -380,3 +380,58 @@ verify_max_concurrent = -1
 		}
 	}
 }
+
+func TestLoadUpdateConfig(t *testing.T) {
+	// Defaults: enabled (nil→true), interval 30, channel stable.
+	cfg, err := Load(writeConfig(t, validBase), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Update.AutoEnabled() {
+		t.Fatal("update should default to enabled")
+	}
+	if cfg.Update.CheckIntervalMin != 30 {
+		t.Fatalf("default interval=%d want 30", cfg.Update.CheckIntervalMin)
+	}
+	if cfg.Update.Channel != "stable" {
+		t.Fatalf("default channel=%q want stable", cfg.Update.Channel)
+	}
+
+	// Explicit values honored.
+	cfg, err = Load(writeConfig(t, validBase+`
+[update]
+enabled = false
+check_interval_min = 5
+channel = "stable"
+`), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Update.AutoEnabled() {
+		t.Fatal("explicit enabled=false should disable")
+	}
+	if cfg.Update.CheckIntervalMin != 5 {
+		t.Fatalf("interval=%d want 5", cfg.Update.CheckIntervalMin)
+	}
+
+	// Interval clamped into [5,1440].
+	cfg, err = Load(writeConfig(t, validBase+"\n[update]\ncheck_interval_min = 1\n"), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Update.CheckIntervalMin != 5 {
+		t.Fatalf("low clamp interval=%d want 5", cfg.Update.CheckIntervalMin)
+	}
+	cfg, err = Load(writeConfig(t, validBase+"\n[update]\ncheck_interval_min = 9999\n"), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Update.CheckIntervalMin != 1440 {
+		t.Fatalf("high clamp interval=%d want 1440", cfg.Update.CheckIntervalMin)
+	}
+
+	// Unknown channel rejected.
+	if _, err := Load(writeConfig(t, validBase+"\n[update]\nchannel = \"nightly\"\n"), slog.Default()); err == nil {
+		t.Fatal("unknown update channel should fail validation")
+	}
+}

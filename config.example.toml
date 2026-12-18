@@ -120,3 +120,12 @@ turn_budget = 0                         # 0 uses global default
 # no_reuse = true           # optional: fresh connection per turn for stateful servers
 # scope = "agent"           # "agent" (default): pool per agent+workspace+mode;
                            # "global": share one connection — only for stateless servers
+
+# Auto-update: check GitHub Stable Releases and install verified builds.
+# Managed primarily from WebUI → 系统设置 → 版本与更新; these are cold-start
+# defaults. enabled defaults to true; interval is clamped to 5–1440 minutes.
+#
+# [update]
+# enabled = true
+# check_interval_min = 30
+# channel = "stable"        # only "stable" is supported today

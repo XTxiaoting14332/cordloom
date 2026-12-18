@@ -247,6 +247,15 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_thread ON workflow_runs(thread_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_version ON workflow_runs(thread_id, workspace_version, task_name);
+
+CREATE TABLE IF NOT EXISTS update_events (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts      INTEGER NOT NULL,
+    kind    TEXT NOT NULL,
+    version TEXT NOT NULL DEFAULT '',
+    detail  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_update_events_ts ON update_events(ts DESC, id DESC);
 `
 
 type Store struct {
@@ -612,6 +621,15 @@ func (s *Store) GetAllSettings(ctx context.Context) (map[string]string, error) {
 	return out, rows.Err()
 }
 
+// GetSetting returns the raw string value for key.
+func (s *Store) GetSetting(ctx context.Context, key string) (string, bool) {
+	var val string
+	if err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = ?", key).Scan(&val); err != nil {
+		return "", false
+	}
+	return val, true
+}
+
 func (s *Store) GetSettingInt(ctx context.Context, key string, fallback int) int {
 	var val string
 	if err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = ?", key).Scan(&val); err != nil {
@@ -659,6 +677,48 @@ func (s *Store) SetSettings(ctx context.Context, kv map[string]string) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// --- Update events ---
+
+// UpdateEvent is one row of the auto-update audit log.
+type UpdateEvent struct {
+	ID      int64  `json:"id"`
+	TS      int64  `json:"ts"`
+	Kind    string `json:"kind"`
+	Version string `json:"version"`
+	Detail  string `json:"detail"`
+}
+
+// AddUpdateEvent appends one audit row. kind is a short machine token
+// (check|download|verified|installed|failed|cancelled|rolled_back|skipped).
+func (s *Store) AddUpdateEvent(ctx context.Context, kind, version, detail string) error {
+	_, err := s.db.ExecContext(ctx,
+		"INSERT INTO update_events(ts, kind, version, detail) VALUES(?, ?, ?, ?)",
+		time.Now().Unix(), kind, version, detail)
+	return err
+}
+
+// ListUpdateEvents returns the most recent events, newest first.
+func (s *Store) ListUpdateEvents(ctx context.Context, limit int) ([]UpdateEvent, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT id, ts, kind, version, detail FROM update_events ORDER BY ts DESC, id DESC LIMIT ?", limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UpdateEvent
+	for rows.Next() {
+		var e UpdateEvent
+		if err := rows.Scan(&e.ID, &e.TS, &e.Kind, &e.Version, &e.Detail); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 // --- Agents ---

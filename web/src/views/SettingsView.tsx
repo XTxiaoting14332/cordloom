@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
-import { AlertTriangle, Cpu, RefreshCw, Save, Terminal } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { AlertTriangle, Cpu, Download, RefreshCw, Save, Terminal } from 'lucide-react'
 import { api } from '../api'
 import { Badge, SelectField, type BadgeTone, type SelectOptionItem } from '../components/ui'
-import type { NodeInfo, NodeLoad, OverviewResponse, RuntimeInfo, SettingsMap, ToastType } from '../types'
+import type { NodeInfo, NodeLoad, OverviewResponse, RuntimeInfo, SettingsMap, ToastType, UpdateStatus } from '../types'
 
 interface SettingsViewProps {
   runtimes: RuntimeInfo[]
@@ -56,6 +56,36 @@ const SETTING_FIELDS = [
   },
 ] as const
 
+const UPDATE_KIND_LABEL: Record<string, string> = {
+  ok: '检查通过',
+  check: '检查',
+  download: '下载',
+  downloaded: '已下载',
+  pending: '待安装',
+  install: '安装',
+  error: '失败',
+  failed: '失败',
+  unsigned: '未签名',
+  verify_failed: '验签失败',
+  skipped: '跳过',
+  cancelled: '已取消',
+  up_to_date: '最新',
+}
+
+function fmtTs(ts: number): string {
+  return ts > 0 ? new Date(ts * 1000).toLocaleString() : '—'
+}
+
+function fmtSize(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`
+  if (n > 0) return `${Math.ceil(n / 1024)} KB`
+  return '—'
+}
+
+function fmtVer(v: string): string {
+  return v.startsWith('v') ? v : `v${v}`
+}
+
 export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsViewProps) {
   const [values, setValues] = useState<SettingsMap>({})
   const [initial, setInitial] = useState<SettingsMap>({})
@@ -67,6 +97,10 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
   const [nodeRuntimes, setNodeRuntimes] = useState<RuntimeInfo[] | null>(null)
   const [probes, setProbes] = useState<Record<string, ProbeState>>({})
   const [probingAll, setProbingAll] = useState(false)
+  const [upd, setUpd] = useState<UpdateStatus | null>(null)
+  const [updBusy, setUpdBusy] = useState<string | null>(null)
+  const [updEnabled, setUpdEnabled] = useState<boolean | null>(null)
+  const [updInterval, setUpdInterval] = useState('')
 
   useEffect(() => {
     setLoading(true)
@@ -167,6 +201,67 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
     if (!m.has('local')) m.set('local', '本机 (Hub)')
     return m
   }, [nodes])
+
+  const loadUpdate = useCallback(async () => {
+    try {
+      const s = await api.updateStatus()
+      setUpd(s)
+      setUpdEnabled(s.enabled)
+      setUpdInterval(String(s.interval_min))
+    } catch {
+      // update manager unavailable (e.g. older daemon); leave section hidden
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadUpdate()
+    const t = setInterval(() => void loadUpdate(), 30000)
+    return () => clearInterval(t)
+  }, [loadUpdate])
+
+  async function handleUpdateCheck() {
+    setUpdBusy('check')
+    try {
+      setUpd(await api.updateCheck())
+      toast('已触发版本检查', 'ok')
+      window.setTimeout(() => void loadUpdate(), 5000)
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '检查失败', 'err')
+    } finally {
+      setUpdBusy(null)
+    }
+  }
+
+  async function handleUpdateCancel() {
+    setUpdBusy('cancel')
+    try {
+      setUpd(await api.updateCancel())
+      toast('已取消待安装更新', 'ok')
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '取消失败', 'err')
+    } finally {
+      setUpdBusy(null)
+    }
+  }
+
+  async function handleUpdatePrefsSave() {
+    if (updEnabled === null) return
+    const n = Number.parseInt(updInterval, 10)
+    if (!Number.isFinite(n) || n < 5 || n > 1440) {
+      toast('检查间隔需在 5–1440 分钟之间', 'err')
+      return
+    }
+    setUpdBusy('prefs')
+    try {
+      await api.saveSettings({ update_enabled: updEnabled ? '1' : '0', update_interval_min: String(n) })
+      toast('更新设置已保存', 'ok')
+      await loadUpdate()
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '保存失败', 'err')
+    } finally {
+      setUpdBusy(null)
+    }
+  }
 
   const probeKey = (rtId: string) => `${selectedNodeId}:${rtId}`
 
@@ -288,6 +383,181 @@ export function SettingsView({ runtimes, overview, onRefresh, toast }: SettingsV
               ))}
             </div>
           </div>
+        )}
+
+        {/* Version & auto-update */}
+        {upd && (
+          <section className="stripe-card overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#E3E8EE] dark:border-slate-800 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5">
+                <span className="h-7 w-7 rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                  <Download className="w-4 h-4" />
+                </span>
+                <h2 className="text-sm font-semibold text-[#0A2540] dark:text-white">版本与更新</h2>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleUpdateCheck()}
+                  disabled={updBusy !== null || upd.checking || upd.downloading}
+                  className="h-8 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-[#425466] dark:text-slate-300 inline-flex items-center gap-1.5 cursor-pointer hover:border-[#635BFF] disabled:opacity-40 transition-colors"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${upd.checking ? 'animate-spin' : ''}`} />
+                  {upd.checking ? '检查中...' : '立即检查'}
+                </button>
+                {upd.pending && (
+                  <button
+                    type="button"
+                    onClick={() => void handleUpdateCancel()}
+                    disabled={updBusy !== null}
+                    className="h-8 px-3 rounded-lg border border-rose-200 dark:border-rose-500/30 bg-white dark:bg-slate-800 text-xs font-medium text-rose-600 dark:text-rose-300 inline-flex items-center gap-1.5 cursor-pointer hover:bg-rose-50 dark:hover:bg-rose-500/10 disabled:opacity-40 transition-colors"
+                  >
+                    取消待更新
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="p-6 space-y-5">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                <div>
+                  <div className="text-[11px] text-[#697386] dark:text-slate-400 mb-1">当前版本</div>
+                  <div className="text-sm font-mono font-semibold text-[#0A2540] dark:text-white">
+                    {upd.is_dev ? 'dev' : fmtVer(upd.current_version)}
+                  </div>
+                  <div className="text-[10px] font-mono text-[#8792A2] dark:text-slate-500 mt-0.5 truncate" title={upd.commit}>
+                    {upd.commit ? upd.commit.slice(0, 8) : ''} · {upd.build_date || '—'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-[#697386] dark:text-slate-400 mb-1">最新版本</div>
+                  <div className="text-sm font-mono font-semibold text-[#0A2540] dark:text-white">
+                    {upd.checking ? '检查中…' : upd.latest ? fmtVer(upd.latest.version) : '已是最新'}
+                  </div>
+                  {upd.latest?.unsigned && (
+                    <div className="text-[10px] text-amber-600 dark:text-amber-400 mt-0.5">无可信签名，不会自动安装</div>
+                  )}
+                </div>
+                <div>
+                  <div className="text-[11px] text-[#697386] dark:text-slate-400 mb-1">运行平台 / 方式</div>
+                  <div className="text-sm font-medium text-[#0A2540] dark:text-white">{upd.platform || '—'}</div>
+                  <div className="text-[10px] text-[#8792A2] dark:text-slate-500 mt-0.5">{upd.run_mode || '—'}</div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-[#697386] dark:text-slate-400 mb-1">上次 / 下次检查</div>
+                  <div className="text-xs text-[#425466] dark:text-slate-300">{fmtTs(upd.last_check_at)}</div>
+                  <div className="text-[10px] text-[#8792A2] dark:text-slate-500 mt-0.5">{fmtTs(upd.next_check_at)}</div>
+                </div>
+              </div>
+
+              {/* Status banner */}
+              <div
+                className={`rounded-xl border px-4 py-3 text-xs flex items-start gap-2 ${
+                  upd.pending
+                    ? 'border-amber-200 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                    : upd.last_error
+                      ? 'border-rose-200 dark:border-rose-500/30 bg-rose-50/80 dark:bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      : 'border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/70 dark:bg-slate-900/40 text-[#425466] dark:text-slate-300'
+                }`}
+              >
+                <AlertTriangle className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${upd.pending || upd.last_error ? '' : 'invisible'}`} />
+                <div className="space-y-1 min-w-0">
+                  {upd.pending ? (
+                    <>
+                      <div className="font-medium">
+                        新版本 {fmtVer(upd.pending.version)} 已就绪（{fmtSize(upd.pending.size)}），{upd.downloading ? '下载中…' : '等待系统空闲后自动安装'}
+                      </div>
+                      <div className="text-[11px] opacity-80">原因：{upd.pending.reason || 'idle'} · 校验 SHA256 与发布签名后方可安装</div>
+                    </>
+                  ) : upd.downloading ? (
+                    <div className="font-medium">正在下载新版本…</div>
+                  ) : upd.checking ? (
+                    <div className="font-medium">正在检查 GitHub Stable Release…</div>
+                  ) : upd.last_error ? (
+                    <>
+                      <div className="font-medium">最近一次检查失败（累计 {upd.fail_count} 次）</div>
+                      <div className="font-mono text-[11px] break-all">{upd.last_error}</div>
+                    </>
+                  ) : upd.latest ? (
+                    <div>
+                      发现新版本 <span className="font-mono font-semibold">{fmtVer(upd.latest.version)}</span>
+                      {upd.latest.name ? ` — ${upd.latest.name}` : ''}
+                      {upd.latest.published_at ? `（发布于 ${upd.latest.published_at.slice(0, 10)}）` : ''}
+                    </div>
+                  ) : (
+                    <div>当前已是最新版本{upd.is_dev ? '（开发构建不会自动更新）' : ''}。</div>
+                  )}
+                </div>
+              </div>
+
+              {/* Release notes */}
+              {(upd.pending?.notes || upd.latest?.notes) && (
+                <details className="rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/60 dark:bg-slate-900/40">
+                  <summary className="px-4 py-2.5 text-xs font-medium text-[#425466] dark:text-slate-300 cursor-pointer select-none">
+                    更新日志{upd.pending ? ` — ${fmtVer(upd.pending.version)}` : upd.latest ? ` — ${fmtVer(upd.latest.version)}` : ''}
+                  </summary>
+                  <pre className="px-4 pb-4 pt-1 text-[11px] leading-relaxed font-sans whitespace-pre-wrap text-[#425466] dark:text-slate-400 max-h-56 overflow-y-auto">
+                    {upd.pending?.notes || upd.latest?.notes}
+                  </pre>
+                </details>
+              )}
+
+              {/* Preferences */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+                <label className="flex items-center gap-3 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={updEnabled ?? upd.enabled}
+                    onChange={(e) => setUpdEnabled(e.target.checked)}
+                    className="h-4 w-4 rounded accent-[#635BFF] cursor-pointer"
+                  />
+                  <span className="text-xs font-medium text-[#425466] dark:text-slate-300">自动更新（检测到新版本后自动下载并在空闲时安装）</span>
+                </label>
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xs text-[#697386] dark:text-slate-400 shrink-0">检查间隔</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    value={updInterval}
+                    onChange={(e) => setUpdInterval(e.target.value)}
+                    className="w-24 h-9 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 tabular-nums transition-all"
+                  />
+                  <span className="text-xs text-[#697386] dark:text-slate-400">分钟（5–1440）</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleUpdatePrefsSave()}
+                    disabled={updBusy !== null || updEnabled === null}
+                    className="h-9 px-3.5 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {updBusy === 'prefs' ? '保存中...' : '保存'}
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-[#697386] dark:text-slate-400 -mt-2">
+                关闭自动更新后仍可手动检查；已下载的待安装版本会被取消，不会自动安装。仅安装官方 GitHub Stable Release，SHA256 与发布签名验证失败时拒绝安装。
+              </p>
+
+              {/* Recent events */}
+              {upd.events && upd.events.length > 0 && (
+                <div>
+                  <div className="text-[11px] font-medium text-[#697386] dark:text-slate-400 mb-2">最近更新事件</div>
+                  <div className="space-y-1">
+                    {upd.events.slice(0, 8).map((ev) => (
+                      <div key={ev.id} className="flex items-baseline gap-3 text-[11px] font-mono text-[#697386] dark:text-slate-400">
+                        <span className="shrink-0">{fmtTs(ev.ts)}</span>
+                        <Badge tone={ev.kind === 'error' ? 'red' : ev.kind === 'pending' || ev.kind === 'install' ? 'amber' : 'neutral'}>
+                          {UPDATE_KIND_LABEL[ev.kind] || ev.kind}
+                        </Badge>
+                        <span className="truncate">{ev.version ? `${fmtVer(ev.version)} ` : ''}{ev.detail}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
         )}
 
         {/* Scheduler settings form */}

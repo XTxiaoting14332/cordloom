@@ -22,7 +22,27 @@ type Config struct {
 	Defaults     Defaults        `toml:"defaults"`
 	Providers    ProvidersConfig `toml:"providers"`
 	MCP          MCPConfig       `toml:"mcp"`
+	Update       UpdateConfig    `toml:"update"`
 	SeedChannels []SeedChannel   `toml:"seed_channels"`
+}
+
+// UpdateConfig controls the built-in auto-updater. The WebUI settings page
+// can override enabled/interval at runtime via DB settings; these values
+// are the cold-start defaults.
+type UpdateConfig struct {
+	// Enabled defaults to true when unset (nil). Explicit false disables
+	// automatic checks AND auto-install; manual checks still work.
+	Enabled *bool `toml:"enabled"`
+	// CheckIntervalMin is the automatic check cadence, clamped to
+	// [5, 1440] minutes. Zero/unset → 30.
+	CheckIntervalMin int `toml:"check_interval_min"`
+	// Channel selects the release channel; only "stable" exists today.
+	Channel string `toml:"channel"`
+}
+
+// AutoEnabled resolves the effective default: unset → true.
+func (u UpdateConfig) AutoEnabled() bool {
+	return u.Enabled == nil || *u.Enabled
 }
 
 // EffectiveWorkers returns all configured standalone worker entries, supporting
@@ -332,6 +352,19 @@ func (c *Config) applyDefaults() {
 	if c.Log.Color == "" {
 		c.Log.Color = "auto"
 	}
+	if c.Update.CheckIntervalMin <= 0 {
+		c.Update.CheckIntervalMin = 30
+	}
+	if c.Update.CheckIntervalMin < 5 {
+		c.Update.CheckIntervalMin = 5
+	}
+	if c.Update.CheckIntervalMin > 1440 {
+		c.Update.CheckIntervalMin = 1440
+	}
+	c.Update.Channel = strings.ToLower(strings.TrimSpace(c.Update.Channel))
+	if c.Update.Channel == "" {
+		c.Update.Channel = "stable"
+	}
 }
 
 func (c *Config) validate() error {
@@ -358,6 +391,11 @@ func (c *Config) validate() error {
 	case "auto", "always", "never":
 	default:
 		return fmt.Errorf("log.color must be one of auto|always|never, got %q", c.Log.Color)
+	}
+	switch c.Update.Channel {
+	case "stable":
+	default:
+		return fmt.Errorf("update.channel must be stable, got %q", c.Update.Channel)
 	}
 	if err := c.validateWorkerTokens(); err != nil {
 		return err

@@ -31,6 +31,7 @@ import (
 	"cordloom/internal/runtime"
 	"cordloom/internal/scheduler"
 	"cordloom/internal/store"
+	"cordloom/internal/update"
 	"cordloom/internal/workspace"
 )
 
@@ -56,6 +57,8 @@ type Server struct {
 	getAllSettingsFn func(ctx context.Context) (map[string]string, error)
 	// roleMgr syncs Discord mention roles; nil when no bot token is configured.
 	roleMgr discordRoleManager
+	// updateMgr drives the auto-updater; nil disables the /api/update routes.
+	updateMgr *update.Manager
 
 	httpSrv *http.Server
 	handler http.Handler
@@ -67,6 +70,10 @@ func (s *Server) SetWorkspaceManager(m *workspace.Manager) {
 
 func (s *Server) SetNodeManager(m *node.Manager) {
 	s.nodeMgr = m
+}
+
+func (s *Server) SetUpdateManager(m *update.Manager) {
+	s.updateMgr = m
 }
 
 func (s *Server) SetModelDiscoverer(d *runtime.ModelDiscoverer) {
@@ -259,6 +266,10 @@ func (s *Server) routes() http.Handler {
 
 	mux.Handle("GET /api/settings", s.requireAuth(http.HandlerFunc(s.handleGetSettings)))
 	mux.Handle("PUT /api/settings", s.requireAuth(http.HandlerFunc(s.handlePutSettings)))
+
+	mux.Handle("GET /api/update", s.requireAuth(http.HandlerFunc(s.handleGetUpdate)))
+	mux.Handle("POST /api/update/check", s.requireAuth(http.HandlerFunc(s.handleUpdateCheck)))
+	mux.Handle("POST /api/update/cancel", s.requireAuth(http.HandlerFunc(s.handleUpdateCancel)))
 
 	sub, _ := fs.Sub(staticFS, "static")
 	fileServer := http.FileServer(http.FS(sub))
@@ -1827,10 +1838,20 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	allowedBool := map[string]bool{
 		roleSyncSettingKey: true,
+		"update_enabled":   true,
 	}
 	validated := make(map[string]string, len(body))
 	var unknown []string
 	for k, v := range body {
+		if k == "update_interval_min" {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil || n < 5 || n > 1440 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "update_interval_min must be an integer in [5, 1440]"})
+				return
+			}
+			validated[k] = strconv.Itoa(n)
+			continue
+		}
 		if allowedBool[k] {
 			switch strings.ToLower(strings.TrimSpace(v)) {
 			case "1", "true", "on", "yes":
@@ -1867,6 +1888,17 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if validated[roleSyncSettingKey] == "1" {
 		s.triggerRoleSync()
 	}
+	// Update settings take effect without restart: wake the check loop.
+	if _, ok := validated["update_enabled"]; ok {
+		if s.updateMgr != nil {
+			s.updateMgr.NotifyChanged()
+		}
+	}
+	if _, ok := validated["update_interval_min"]; ok {
+		if s.updateMgr != nil {
+			s.updateMgr.NotifyChanged()
+		}
+	}
 
 	m, err := s.getAllSettingsFn(r.Context())
 	if err != nil {
@@ -1874,6 +1906,34 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, sanitizeSettingsMap(m))
+}
+
+// --- Auto-update ---
+
+func (s *Server) handleGetUpdate(w http.ResponseWriter, r *http.Request) {
+	if s.updateMgr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "update manager unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.updateMgr.Status())
+}
+
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if s.updateMgr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "update manager unavailable"})
+		return
+	}
+	s.updateMgr.CheckNow()
+	writeJSON(w, http.StatusOK, s.updateMgr.Status())
+}
+
+func (s *Server) handleUpdateCancel(w http.ResponseWriter, r *http.Request) {
+	if s.updateMgr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "update manager unavailable"})
+		return
+	}
+	s.updateMgr.CancelPending()
+	writeJSON(w, http.StatusOK, s.updateMgr.Status())
 }
 
 const maxAvatarBytes = 4 * 1024 * 1024

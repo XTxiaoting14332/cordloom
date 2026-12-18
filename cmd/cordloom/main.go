@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,6 +21,8 @@ import (
 	"cordloom/internal/runtime"
 	"cordloom/internal/scheduler"
 	"cordloom/internal/store"
+	"cordloom/internal/update"
+	"cordloom/internal/version"
 	"cordloom/internal/webui"
 	"cordloom/internal/workspace"
 )
@@ -43,6 +47,10 @@ func run() int {
 }
 
 func runWithArgs(args []string) int {
+	if len(args) > 0 && (args[0] == "--version" || args[0] == "-version" || args[0] == "version") {
+		fmt.Println(version.String())
+		return 0
+	}
 	if len(args) > 0 && args[0] == "worker" {
 		return runWorker(args[1:])
 	}
@@ -325,6 +333,24 @@ func runWithArgs(args []string) int {
 		webSrv.SetRoleManager(roleMgr)
 	}
 
+	// Auto-update manager (P0): periodic release checks + verified downloads.
+	// Staged payloads are never executed until the P1 idle-window installer.
+	updMgr, updErr := update.NewManager(update.Options{
+		Store:              st,
+		Dir:                filepath.Join(filepath.Dir(cfg.Server.DBPath), "updates"),
+		DefaultEnabled:     cfg.Update.AutoEnabled(),
+		DefaultIntervalMin: cfg.Update.CheckIntervalMin,
+		Logger:             logger,
+	})
+	updCtx, updCancel := context.WithCancel(context.Background())
+	defer updCancel()
+	if updErr != nil {
+		logger.Warn("auto-update disabled: init failed", "component", "update", "err", updErr)
+	} else {
+		go updMgr.Run(updCtx)
+		webSrv.SetUpdateManager(updMgr)
+	}
+
 	// Listen binds synchronously: "daemon ready" is only emitted after the
 	// socket is confirmed bound, so a port conflict reports failure instead
 	// of a premature ready line. Listen/Serve failures propagate to a
@@ -371,6 +397,9 @@ func runWithArgs(args []string) int {
 	defer cancel()
 
 	// Shut down every subsystem; a single failure must not skip the rest.
+	if updErr == nil {
+		updMgr.Shutdown()
+	}
 	sched.Shutdown(shutCtx)
 	nodeMgr.Shutdown()
 	acpRT.Shutdown()

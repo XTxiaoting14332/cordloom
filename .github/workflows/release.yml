@@ -87,9 +87,16 @@ jobs:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
         run: |
           mkdir -p release-artifacts
-          go build -buildvcs=false -trimpath -ldflags='-s -w' -o "release-artifacts/${{ matrix.output }}" ./cmd/cordloom
+          go build -buildvcs=false -trimpath \
+            -ldflags="-s -w \
+              -X cordloom/internal/version.Version=${VERSION} \
+              -X cordloom/internal/version.Commit=${COMMIT:0:8} \
+              -X cordloom/internal/version.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -o "release-artifacts/${{ matrix.output }}" ./cmd/cordloom
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -114,6 +121,21 @@ jobs:
           sha256sum cordloom-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Setup Go (manifest signing)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Sign release manifest
+        env:
+          CORDLOOM_UPDATE_SIGNING_KEY: ${{ secrets.CORDLOOM_UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$CORDLOOM_UPDATE_SIGNING_KEY" ]; then
+            echo "::warning::CORDLOOM_UPDATE_SIGNING_KEY secret is not set — release ships unsigned and auto-update will refuse to install it."
+          else
+            go run ./deploy/signmanifest dist-release/SHA256SUMS.txt
+          fi
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -122,3 +144,4 @@ jobs:
           files: |
             dist-release/cordloom-*
             dist-release/SHA256SUMS.txt
+            dist-release/SHA256SUMS.txt.sig

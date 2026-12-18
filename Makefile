@@ -3,13 +3,21 @@
 # Disable VCS stamping automatically when building outside a git worktree.
 BUILD_FLAGS := $(shell git rev-parse --is-inside-work-tree >/dev/null 2>&1 || echo -buildvcs=false)
 
+# Release identity injected via -ldflags. Local builds stay "dev" unless the
+# checkout sits exactly on a release tag; override with `make VERSION=vX.Y.Z`.
+VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+LDFLAGS := -X cordloom/internal/version.Version=$(VERSION) \
+	-X cordloom/internal/version.Commit=$(COMMIT) \
+	-X cordloom/internal/version.Date=$(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+
 all: build
 
 build-web:
 	npm --prefix web run build
 
 build-go:
-	go build $(BUILD_FLAGS) -o bin/cordloom ./cmd/cordloom
+	go build $(BUILD_FLAGS) -ldflags '$(LDFLAGS)' -o bin/cordloom ./cmd/cordloom
 
 build: build-web build-go
 

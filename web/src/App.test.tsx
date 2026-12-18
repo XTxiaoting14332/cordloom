@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Page } from './api'
-import type { OverviewResponse, Run, Thread } from './types'
+import type { OverviewResponse, Run, Thread, UpdateStatus } from './types'
 import App from './App'
 
 vi.mock('./api', () => ({
@@ -46,6 +46,9 @@ vi.mock('./api', () => ({
     decideApproval: vi.fn(),
     settings: vi.fn(),
     saveSettings: vi.fn(),
+    updateStatus: vi.fn(),
+    updateCheck: vi.fn(),
+    updateCancel: vi.fn(),
   },
   setOnUnauthorized: vi.fn(),
 }))
@@ -66,6 +69,24 @@ function deferred<T>() {
 }
 
 const OVERVIEW: OverviewResponse = { queue: { active_slots: 0, max_concurrent: 2, threads: [] }, auth_health: {} }
+
+const UPDATE_STATUS: UpdateStatus = {
+  current_version: 'v0.3.0',
+  commit: '561f8b0',
+  build_date: '2026-01-01T00:00:00Z',
+  platform: 'linux/amd64',
+  run_mode: 'process',
+  is_dev: false,
+  enabled: true,
+  interval_min: 30,
+  last_check_at: 0,
+  next_check_at: 0,
+  checking: false,
+  downloading: false,
+  last_error: '',
+  fail_count: 0,
+  last_result: '',
+}
 
 function makeThread(id: string, title: string): Thread {
   return {
@@ -125,6 +146,7 @@ beforeEach(() => {
   mockApi.runLog.mockResolvedValue({ log: '' })
   mockApi.nodes.mockResolvedValue([])
   mockApi.cleanups.mockResolvedValue([])
+  mockApi.updateStatus.mockResolvedValue(UPDATE_STATUS)
 })
 
 afterEach(() => {
