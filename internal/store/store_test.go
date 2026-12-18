@@ -834,3 +834,98 @@ func TestUpdateEventsBounded(t *testing.T) {
 		t.Fatalf("list events: %v %v", evs, err)
 	}
 }
+
+func TestActivityCountsAndUnconsumedListing(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-act")
+
+	// Empty store: everything zero.
+	c, err := st.ActivityCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Busy() {
+		t.Fatalf("empty store reported busy: %+v", c)
+	}
+
+	// Unconsumed human message -> busy via UnconsumedThreads.
+	if _, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-act", AuthorType: "human", AuthorID: "u", Kind: "speech", Content: "hi",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c, err = st.ActivityCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.UnconsumedThreads != 1 || !c.Busy() {
+		t.Fatalf("unconsumed message not counted: %+v", c)
+	}
+	threads, err := st.ListThreadsWithUnconsumedHuman(ctx)
+	if err != nil || len(threads) != 1 || threads[0].ID != "th-act" {
+		t.Fatalf("unconsumed listing = %+v err=%v", threads, err)
+	}
+
+	// A run consuming that message clears the unconsumed signal but adds a
+	// running run -> still busy.
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-act", ThreadID: "th-act", AgentID: "planner",
+		TriggerMsgID: 1, Status: "running",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c, err = st.ActivityCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Runs != 1 || c.UnconsumedThreads != 0 {
+		t.Fatalf("counts after consuming run: %+v", c)
+	}
+
+	// Pending approval + active DAG graph + queued workflow run all count.
+	if err := st.CreateApproval(ctx, Approval{
+		ID: "app-act", RunID: "run-act", ThreadID: "th-act",
+		ActionDesc: "push", RiskLevel: "high", Status: "pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	g, tasks := dagTestGraph("g-act", "th-act",
+		DagTask{ID: "t1", Goal: "g", AgentID: "executor", AgentName: "执行者", Access: "write", Deps: "[]", Status: "ready"})
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateWorkflowRun(ctx, WorkflowRun{
+		ID: "wf-act", ThreadID: "th-act", TaskName: "verify", Status: "queued",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c, err = st.ActivityCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.PendingApprovals != 1 || c.TaskGraphs != 1 || c.DagTasks != 1 || c.WorkflowRuns != 1 {
+		t.Fatalf("counts after adding work: %+v", c)
+	}
+
+	// Terminal states stop counting.
+	if err := st.UpdateRunStatus(ctx, "run-act", "done", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, "UPDATE approvals SET status='approved' WHERE id='app-act'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, "UPDATE task_graphs SET status='done' WHERE id='g-act'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, "UPDATE workflow_runs SET status='success' WHERE id='wf-act'"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = st.ActivityCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Busy() {
+		t.Fatalf("terminal work still counted busy: %+v", c)
+	}
+}

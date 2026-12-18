@@ -254,6 +254,26 @@ func (m *Manager) SyncThreadBypass(threadID string, on bool, seq uint64) {
 	}
 }
 
+// InFlightWork reports in-flight remote RPC envelopes plus active remote
+// turns across all connected workers. Non-zero means remote work is still
+// draining — the update idle probe treats it as busy. Idle worker
+// connections and pooled sessions hold no work and are not counted.
+func (m *Manager) InFlightWork() int {
+	m.mu.RLock()
+	nodes := make([]*RemoteNode, 0, len(m.remote))
+	for _, rn := range m.remote {
+		nodes = append(nodes, rn)
+	}
+	m.mu.RUnlock()
+	n := 0
+	for _, rn := range nodes {
+		rn.mu.Lock()
+		n += len(rn.pending) + len(rn.turns)
+		rn.mu.Unlock()
+	}
+	return n
+}
+
 // Shutdown closes all active remote worker WebSocket connections.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()

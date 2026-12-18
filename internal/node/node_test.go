@@ -762,3 +762,51 @@ func TestWorkerExecCancelTombstone(t *testing.T) {
 		t.Fatal("tombstone map grew past its cap")
 	}
 }
+
+// TestManagerInFlightWork verifies the update idle-probe signal: pending
+// RPC envelopes and active remote turns count as in-flight work; an idle
+// manager reports zero.
+func TestManagerInFlightWork(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "inflight.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.CheckpointAndClose()
+	coord := approval.NewCoordinator(st, nil)
+	local := NewLocalNode(workspace.NewManager(t.TempDir()), nil)
+	mgr := NewManager(local, coord, "tok", nil)
+	// rn has no real websocket; detach it before Shutdown so close() does
+	// not dereference the nil conn.
+	defer func() {
+		mgr.mu.Lock()
+		delete(mgr.remote, "w1")
+		mgr.mu.Unlock()
+		mgr.Shutdown()
+	}()
+
+	if n := mgr.InFlightWork(); n != 0 {
+		t.Fatalf("empty manager InFlightWork=%d want 0", n)
+	}
+
+	rn := newRemoteNode(mgr, nil, "conn-1", NodeInfo{ID: "w1", Name: "worker"})
+	mgr.mu.Lock()
+	mgr.remote["w1"] = rn
+	mgr.mu.Unlock()
+
+	rn.mu.Lock()
+	rn.pending["req-1"] = make(chan Envelope)
+	rn.turns["turn-1"] = &activeRemoteTurn{}
+	rn.mu.Unlock()
+
+	if n := mgr.InFlightWork(); n != 2 {
+		t.Fatalf("InFlightWork=%d want 2 (1 pending + 1 turn)", n)
+	}
+
+	rn.mu.Lock()
+	delete(rn.pending, "req-1")
+	delete(rn.turns, "turn-1")
+	rn.mu.Unlock()
+	if n := mgr.InFlightWork(); n != 0 {
+		t.Fatalf("InFlightWork=%d want 0 after drain", n)
+	}
+}

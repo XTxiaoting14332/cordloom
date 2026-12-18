@@ -58,6 +58,26 @@ type outboundQueue struct {
 	cancel       context.CancelFunc
 }
 
+// depth reports queued plus in-flight sends across all lanes — the update
+// idle probe treats a non-zero depth as busy outbound work. Lane pointers
+// are snapshotted under q.mu first because tryRetire takes lane.mu before
+// q.mu; holding both in the opposite order would deadlock.
+func (q *outboundQueue) depth() int {
+	q.mu.Lock()
+	lanes := make([]*outboundLane, 0, len(q.lanes))
+	for _, l := range q.lanes {
+		lanes = append(lanes, l)
+	}
+	q.mu.Unlock()
+	n := 0
+	for _, l := range lanes {
+		l.mu.Lock()
+		n += len(l.ch) + l.pending
+		l.mu.Unlock()
+	}
+	return n
+}
+
 func newOutboundQueue(logger *slog.Logger, queueSize int, drainTimeout time.Duration) *outboundQueue {
 	if logger == nil {
 		logger = slog.Default()

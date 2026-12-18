@@ -575,31 +575,99 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	}
 
 	// Find open threads where the latest human message after reset_seq has no corresponding or subsequent run.
-	tRows, err := s.db.QueryContext(ctx, `
-		SELECT t.id, t.channel_id, t.discord_thread_id, t.title, t.workspace_path, t.workspace_type,
-		       t.branch_name, t.base_ref, t.node_id, t.status, t.turn_budget, t.turns_used, t.reset_seq, t.created_at, t.updated_at
-		FROM threads t
-		WHERE t.status = 'open'
-		  AND EXISTS (
-			SELECT 1 FROM messages m
-			WHERE m.thread_id = t.id
-			  AND m.author_type = 'human'
-			  AND m.id > t.reset_seq
-			  AND m.id > COALESCE((SELECT MAX(r.trigger_msg_id) FROM runs r WHERE r.thread_id = t.id), 0)
-		  )
-	`)
+	unconsumed, err := s.listThreadsWithUnconsumedHuman(ctx, s.db)
 	if err != nil {
 		return res, err
 	}
+	res.UnconsumedThreads = unconsumed
+	return res, nil
+}
+
+// unconsumedHumanThreadsQuery selects open threads whose latest human
+// message (after reset_seq) has no run consuming it. Shared by startup
+// recovery and the update drain-resume path.
+const unconsumedHumanThreadsQuery = `
+	SELECT t.id, t.channel_id, t.discord_thread_id, t.title, t.workspace_path, t.workspace_type,
+	       t.branch_name, t.base_ref, t.node_id, t.status, t.turn_budget, t.turns_used, t.reset_seq, t.created_at, t.updated_at
+	FROM threads t
+	WHERE t.status = 'open'
+	  AND EXISTS (
+		SELECT 1 FROM messages m
+		WHERE m.thread_id = t.id
+		  AND m.author_type = 'human'
+		  AND m.id > t.reset_seq
+		  AND m.id > COALESCE((SELECT MAX(r.trigger_msg_id) FROM runs r WHERE r.thread_id = t.id), 0)
+	  )
+`
+
+type queryRower interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func (s *Store) listThreadsWithUnconsumedHuman(ctx context.Context, q queryRower) ([]Thread, error) {
+	tRows, err := q.QueryContext(ctx, unconsumedHumanThreadsQuery)
+	if err != nil {
+		return nil, err
+	}
 	defer tRows.Close()
+	var out []Thread
 	for tRows.Next() {
 		var t Thread
 		if err := scanThread(tRows, &t); err != nil {
-			return res, err
+			return nil, err
 		}
-		res.UnconsumedThreads = append(res.UnconsumedThreads, t)
+		out = append(out, t)
 	}
-	return res, tRows.Err()
+	return out, tRows.Err()
+}
+
+// ListThreadsWithUnconsumedHuman returns open threads whose latest human
+// message was persisted but never consumed by a run — candidates for
+// resume after a restart or an aborted update drain.
+func (s *Store) ListThreadsWithUnconsumedHuman(ctx context.Context) ([]Thread, error) {
+	return s.listThreadsWithUnconsumedHuman(ctx, s.db)
+}
+
+// ActivityCounts summarizes persisted in-flight work for the auto-update
+// idle probe. Any non-zero field means the daemon is busy and a version
+// switch must wait. Warm runtimes/MCP connections are deliberately absent:
+// they hold no work.
+type ActivityCounts struct {
+	Runs              int // runs queued/running/waiting_approval
+	TaskGraphs        int // task_graphs status='active'
+	DagTasks          int // dag_tasks pending/ready/assigned/running under active graphs
+	WorkflowRuns      int // workflow_runs queued/running
+	PendingApprovals  int // approvals status='pending'
+	UnconsumedThreads int // open threads with an unconsumed human message
+}
+
+// Busy reports whether any tracked work is in flight.
+func (c ActivityCounts) Busy() bool {
+	return c.Runs+c.TaskGraphs+c.DagTasks+c.WorkflowRuns+c.PendingApprovals+c.UnconsumedThreads > 0
+}
+
+// ActivityCounts samples every persisted busy signal in one round trip.
+func (s *Store) ActivityCounts(ctx context.Context) (ActivityCounts, error) {
+	var c ActivityCounts
+	err := s.db.QueryRowContext(ctx, `
+		SELECT
+		  (SELECT COUNT(*) FROM runs WHERE status IN ('queued','running','waiting_approval')),
+		  (SELECT COUNT(*) FROM task_graphs WHERE status = 'active'),
+		  (SELECT COUNT(*) FROM dag_tasks
+		     WHERE status IN ('pending','ready','assigned','running')
+		       AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')),
+		  (SELECT COUNT(*) FROM workflow_runs WHERE status IN ('queued','running')),
+		  (SELECT COUNT(*) FROM approvals WHERE status = 'pending'),
+		  (SELECT COUNT(*) FROM threads t
+		     WHERE t.status = 'open' AND EXISTS (
+		       SELECT 1 FROM messages m
+		       WHERE m.thread_id = t.id
+		         AND m.author_type = 'human'
+		         AND m.id > t.reset_seq
+		         AND m.id > COALESCE((SELECT MAX(r.trigger_msg_id) FROM runs r WHERE r.thread_id = t.id), 0)
+		     ))
+	`).Scan(&c.Runs, &c.TaskGraphs, &c.DagTasks, &c.WorkflowRuns, &c.PendingApprovals, &c.UnconsumedThreads)
+	return c, err
 }
 
 // --- Settings ---

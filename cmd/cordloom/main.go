@@ -319,8 +319,14 @@ func runWithArgs(args []string) int {
 		_ = dc.UpdateApprovalPrompt(ctx, app.ThreadID, app.DiscordMsgID, app.ActionDesc, "cancelled")
 	}
 	for _, th := range rec.UnconsumedThreads {
-		_ = dc.SendSystemMessage(ctx, th, "daemon 已重启恢复：检测到重启前存在尚未处理的人类消息，如需继续请重新发送指令。")
+		_ = dc.SendSystemMessage(ctx, th, "daemon 已重启恢复：检测到重启前存在尚未处理的人类消息，正在尝试自动续接；若长时间无响应请重新发送指令。")
 	}
+	// Re-drive persisted-but-unconsumed human messages instead of making the
+	// user resend them — covers crashes and version-switch restarts alike.
+	// Each candidate goes through the normal follow-up path, so routing and
+	// mention semantics match a live message; discord_msg_id dedup makes
+	// gateway redelivery harmless.
+	sched.ResumeUnconsumedHumanWork(ctx)
 
 	webSrv := webui.NewServer(cfg.Server.WebUIAddr, cfg.Server.WebUIToken, cfg.Server.LogDir, st, sched, coord, logger)
 	webSrv.SetWorkspaceManager(wsMgr)
@@ -333,14 +339,63 @@ func runWithArgs(args []string) int {
 		webSrv.SetRoleManager(roleMgr)
 	}
 
-	// Auto-update manager (P0): periodic release checks + verified downloads.
-	// Staged payloads are never executed until the P1 idle-window installer.
+	// Auto-update manager: periodic release checks + verified downloads,
+	// then the P1-1 idle gate. The gate only reports readiness — the actual
+	// version switch stays disabled until the P1-2 installer lands. The
+	// activity probe aggregates every busy signal: scheduler turns/queues/
+	// pending chains/DAG engines, persisted runs/DAG/workflow/approvals/
+	// unconsumed messages, Discord outbound sends and remote RPCs. Warm
+	// runtimes and MCP connections hold no work and are not counted.
+	updProbe := update.CombineProbes(
+		func(context.Context) (map[string]int, error) { return sched.InFlightCounts(), nil },
+		func(pctx context.Context) (map[string]int, error) {
+			c, err := st.ActivityCounts(pctx)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]int{
+				"runs":               c.Runs,
+				"task_graphs":        c.TaskGraphs,
+				"dag_tasks":          c.DagTasks,
+				"workflow_runs":      c.WorkflowRuns,
+				"pending_approvals":  c.PendingApprovals,
+				"unconsumed_threads": c.UnconsumedThreads,
+			}, nil
+		},
+		func(context.Context) (map[string]int, error) {
+			if n := dc.PendingOutbound(); n > 0 {
+				return map[string]int{"discord_outbound": n}, nil
+			}
+			return nil, nil
+		},
+		func(context.Context) (map[string]int, error) {
+			if n := nodeMgr.InFlightWork(); n > 0 {
+				return map[string]int{"remote_rpc": n}, nil
+			}
+			return nil, nil
+		},
+	)
 	updMgr, updErr := update.NewManager(update.Options{
 		Store:              st,
 		Dir:                filepath.Join(filepath.Dir(cfg.Server.DBPath), "updates"),
 		DefaultEnabled:     cfg.Update.AutoEnabled(),
 		DefaultIntervalMin: cfg.Update.CheckIntervalMin,
 		Logger:             logger,
+		ActivityProbe:      updProbe,
+		Switch: &update.SwitchHooks{
+			BeginDrain: func(context.Context) error {
+				sched.SetUpdateDraining(true)
+				return nil
+			},
+			EndDrain: func() {
+				sched.SetUpdateDraining(false)
+				// Work persisted/queued while draining was never admitted;
+				// resume it through the normal follow-up paths.
+				sched.ResumeUnconsumedHumanWork(context.Background())
+				sched.ResumePendingChains()
+			},
+			// Switch stays nil until P1-2 lands the verified installer.
+		},
 	})
 	updCtx, updCancel := context.WithCancel(context.Background())
 	defer updCancel()

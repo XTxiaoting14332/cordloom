@@ -58,6 +58,13 @@ func (c *Client) queue() *outboundQueue {
 	return c.outq
 }
 
+// PendingOutbound reports queued plus in-flight outbound Discord sends.
+// Non-zero means outbound work is still draining — the update idle probe
+// treats it as busy.
+func (c *Client) PendingOutbound() int {
+	return c.queue().depth()
+}
+
 // outboundLaneKey picks the FIFO domain for a thread's outbound messages.
 func outboundLaneKey(th store.Thread) string {
 	if id := strings.TrimSpace(th.DiscordThreadID); id != "" {

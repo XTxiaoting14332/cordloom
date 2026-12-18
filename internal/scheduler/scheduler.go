@@ -89,10 +89,11 @@ type Scheduler struct {
 	// turnTimeout overrides the configured per-turn timeout when > 0 (tests).
 	turnTimeout time.Duration
 
-	mu           sync.Mutex
-	threads      map[string]*threadCtrl
-	shuttingDown bool
-	authErrors   map[string]string
+	mu             sync.Mutex
+	threads        map[string]*threadCtrl
+	shuttingDown   bool
+	updateDraining bool
+	authErrors     map[string]string
 
 	semMu             sync.Mutex
 	activeSlotsByNode map[string]int
@@ -264,6 +265,111 @@ func (s *Scheduler) QueueStatus(ctx context.Context) QueueSnapshot {
 	}
 }
 
+// SetUpdateDraining engages or releases update entry protection. While
+// draining, inbound human messages are still persisted (and deduplicated
+// on discord_msg_id) but no new turn, retry or follow-up chain is admitted;
+// control commands (!stop/!reset/!confirm/!bypass) keep working.
+func (s *Scheduler) SetUpdateDraining(on bool) {
+	s.mu.Lock()
+	s.updateDraining = on
+	s.mu.Unlock()
+}
+
+// UpdateDraining reports whether update entry protection is engaged.
+func (s *Scheduler) UpdateDraining() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.updateDraining
+}
+
+// InFlightCounts reports live in-memory scheduler work for the update idle
+// probe: running turns (including slot and approval waits), queued human
+// follow-ups, pending chain triggers, in-flight resets and live DAG
+// engines. Warm ACP/MCP processes hold no work and are intentionally not
+// counted. Any non-zero value means the scheduler is busy.
+func (s *Scheduler) InFlightCounts() map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	counts := make(map[string]int)
+	var running, approvalWait, humanPending, pendingChain, resetting int
+	for _, tc := range s.threads {
+		if tc.running {
+			running++
+			if tc.waitingApproval {
+				approvalWait++
+			}
+		}
+		if tc.humanPending {
+			humanPending++
+		}
+		if tc.pendingChain != nil {
+			pendingChain++
+		}
+		if tc.resetting {
+			resetting++
+		}
+	}
+	if running > 0 {
+		counts["running_turns"] = running
+	}
+	if approvalWait > 0 {
+		counts["waiting_approvals"] = approvalWait
+	}
+	if humanPending > 0 {
+		counts["human_pending"] = humanPending
+	}
+	if pendingChain > 0 {
+		counts["pending_chains"] = pendingChain
+	}
+	if resetting > 0 {
+		counts["resetting"] = resetting
+	}
+	if len(s.dagEngines) > 0 {
+		counts["dag_engines"] = len(s.dagEngines)
+	}
+	return counts
+}
+
+// ResumeUnconsumedHumanWork re-drives every open thread whose latest human
+// message was persisted but never consumed — after a crash restart or an
+// aborted update drain. Each candidate goes through the normal follow-up
+// path, so routing, batching and mention semantics match a live message.
+func (s *Scheduler) ResumeUnconsumedHumanWork(ctx context.Context) {
+	threads, err := s.store.ListThreadsWithUnconsumedHuman(ctx)
+	if err != nil {
+		s.logger.Warn("list unconsumed human threads failed",
+			"component", "scheduler", "err", logging.Redact(err.Error()))
+		return
+	}
+	for _, th := range threads {
+		s.startPendingHumanFollowup(th.ID, 0)
+	}
+}
+
+// ResumePendingChains fires chain continuations deferred while update
+// draining was engaged (e.g. a DAG aggregation trigger queued inside the
+// switch window). Only idle threads fire; running threads keep their
+// queue for the normal runChain defer path.
+func (s *Scheduler) ResumePendingChains() {
+	type pending struct {
+		threadID string
+		agentID  string
+		msgID    int64
+	}
+	s.mu.Lock()
+	var out []pending
+	for tid, tc := range s.threads {
+		if tc.pendingChain != nil && !tc.running {
+			out = append(out, pending{tid, tc.pendingChain.agentID, tc.pendingChain.msgID})
+			tc.pendingChain = nil
+		}
+	}
+	s.mu.Unlock()
+	for _, p := range out {
+		s.triggerChainForMessage(p.threadID, p.agentID, p.msgID)
+	}
+}
+
 // HandleHumanMessage processes an incoming human message (command or task/interruption) inside a thread.
 func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, discordMsgID string) error {
 	trimmed := strings.TrimSpace(content)
@@ -292,6 +398,16 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 		return err
 	}
 	if !inserted {
+		return nil
+	}
+
+	// Update drain: the message is already persisted (and deduplicated on
+	// discord_msg_id), so admitting nothing new loses nothing — the post-
+	// restart recovery scan re-drives it. Control commands still work.
+	if s.UpdateDraining() {
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, "系统正在升级，您的消息已记录，将在升级完成后自动处理。")
+		}
 		return nil
 	}
 
@@ -643,6 +759,10 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 	if s.shuttingDown {
 		s.mu.Unlock()
 		return errors.New("scheduler is shutting down")
+	}
+	if s.updateDraining {
+		s.mu.Unlock()
+		return errors.New("system is updating; retry after the update completes")
 	}
 	tc := s.getOrCreateThreadLocked(threadID)
 	if tc.running {
@@ -1015,6 +1135,11 @@ func (s *Scheduler) startPendingHumanFollowup(threadID string, seenID int64) {
 	if err != nil || th.Status == "outcome_unknown" || strings.TrimSpace(th.NodeID) == "" {
 		return
 	}
+	// A live DAG engine owns the thread's turn stream; the persisted
+	// message reaches the coordinator via the session cursor instead.
+	if s.dagEngineFor(threadID) != nil {
+		return
+	}
 	ch, err := s.store.GetChannel(ctx, th.ChannelID)
 	if err != nil {
 		return
@@ -1031,6 +1156,10 @@ func (s *Scheduler) startPendingHumanFollowup(threadID string, seenID int64) {
 
 	s.mu.Lock()
 	if s.shuttingDown {
+		s.mu.Unlock()
+		return
+	}
+	if s.updateDraining {
 		s.mu.Unlock()
 		return
 	}

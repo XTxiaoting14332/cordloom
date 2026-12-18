@@ -1,0 +1,228 @@
+package scheduler
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"cordloom/internal/runtime"
+	"cordloom/internal/store"
+)
+
+func idleMockHandler(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+	return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+}
+
+func TestInFlightCountsReflectsSchedulerState(t *testing.T) {
+	_, sched, _, _ := setupSchedulerTest(t, idleMockHandler)
+
+	if counts := sched.InFlightCounts(); len(counts) != 0 {
+		t.Fatalf("empty scheduler must report no in-flight work: %+v", counts)
+	}
+
+	sched.mu.Lock()
+	tc := sched.getOrCreateThreadLocked("th-1")
+	tc.running = true
+	tc.humanPending = true
+	tc.pendingChain = &pendingChainTrigger{agentID: "executor", msgID: 7}
+	tc.resetting = true
+	dagCtx, dagCancel := context.WithCancel(context.Background())
+	sched.dagEngines["th-1"] = &dagEngine{ctx: dagCtx, cancel: dagCancel}
+	sched.mu.Unlock()
+
+	counts := sched.InFlightCounts()
+	want := map[string]int{
+		"running_turns":  1,
+		"human_pending":  1,
+		"pending_chains": 1,
+		"resetting":      1,
+		"dag_engines":    1,
+	}
+	for k, v := range want {
+		if counts[k] != v {
+			t.Fatalf("InFlightCounts[%q]=%d want %d (all: %+v)", k, counts[k], v, counts)
+		}
+	}
+	if len(counts) != len(want) {
+		t.Fatalf("unexpected extra counts: %+v", counts)
+	}
+}
+
+// While update draining is engaged a human message must still be persisted
+// (deduplicated on discord_msg_id) but must not admit a new turn; releasing
+// the drain plus ResumeUnconsumedHumanWork then drives it normally.
+func TestUpdateDrainingPersistsMessageWithoutAdmittingWork(t *testing.T) {
+	ctx := context.Background()
+	st, sched, fm, _ := setupSchedulerTest(t, idleMockHandler)
+
+	sched.SetUpdateDraining(true)
+	if !sched.UpdateDraining() {
+		t.Fatal("UpdateDraining did not report engaged state")
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "实现一个功能", "m-drain-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Persisted exactly once.
+	msgs, err := st.ListThreadMessages(ctx, "th-1", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	human := 0
+	for _, m := range msgs {
+		if m.AuthorType == "human" {
+			human++
+		}
+	}
+	if human != 1 {
+		t.Fatalf("human messages=%d want 1 (must persist during drain)", human)
+	}
+	// Duplicate delivery dedups before the drain check.
+	if err := sched.HandleHumanMessage(ctx, "th-1", "实现一个功能", "m-drain-1"); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ = st.ListThreadMessages(ctx, "th-1", 50)
+	human = 0
+	for _, m := range msgs {
+		if m.AuthorType == "human" {
+			human++
+		}
+	}
+	if human != 1 {
+		t.Fatalf("duplicate delivery inserted again: human=%d", human)
+	}
+
+	// No turn admitted, no runs created.
+	sched.mu.Lock()
+	tc := sched.threads["th-1"]
+	running := tc != nil && tc.running
+	sched.mu.Unlock()
+	if running {
+		t.Fatal("turn admitted while draining")
+	}
+	if runs, _ := st.ListRuns(ctx, "th-1", 10); len(runs) != 0 {
+		t.Fatalf("runs created during drain: %d", len(runs))
+	}
+	if !fm.hasSystem("正在升级") {
+		t.Fatal("user not notified that the message was recorded during upgrade")
+	}
+
+	// Release drain: the persisted message is picked up by the resume scan.
+	sched.SetUpdateDraining(false)
+	sched.ResumeUnconsumedHumanWork(ctx)
+	waitIdle(t, sched, "th-1")
+
+	runs, _ := st.ListRuns(ctx, "th-1", 10)
+	if len(runs) == 0 {
+		t.Fatal("unconsumed message was not resumed after drain release")
+	}
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "done" {
+		t.Fatalf("thread status=%q want done after resumed turn", th.Status)
+	}
+}
+
+// Commands that only mutate control state keep working during drain; work-
+// starting commands are refused.
+func TestUpdateDrainingBlocksRetryButNotConfirm(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, idleMockHandler)
+
+	// Build an outcome_unknown thread: one consumed trigger message plus an
+	// unknown-outcome run.
+	if err := sched.HandleHumanMessage(ctx, "th-1", "做一件事", "m-u1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	if err := st.UpdateThreadStatus(ctx, "th-1", "outcome_unknown"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, store.Run{
+		ID:           "run-unknown-1",
+		ThreadID:     "th-1",
+		AgentID:      "executor",
+		TriggerMsgID: 1,
+		Status:       "outcome_unknown",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sched.SetUpdateDraining(true)
+	defer sched.SetUpdateDraining(false)
+
+	if err := sched.RetryUnknownThread(ctx, "th-1"); err == nil ||
+		!strings.Contains(err.Error(), "updating") {
+		t.Fatalf("retry during drain: err=%v want updating refusal", err)
+	}
+	// !confirm-equivalent is bookkeeping only and must still work.
+	if err := sched.ResolveUnknownThread(ctx, "th-1"); err != nil {
+		t.Fatalf("resolve during drain should be allowed: %v", err)
+	}
+}
+
+// ResumeUnconsumedHumanWork must not replay already-consumed messages on
+// idle threads.
+func TestResumeUnconsumedSkipsConsumedThreads(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, idleMockHandler)
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "做一件事", "m-c1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	runsBefore, _ := st.ListRuns(ctx, "th-1", 20)
+
+	sched.ResumeUnconsumedHumanWork(ctx)
+	// Give any spurious chain a moment to start, then assert nothing ran.
+	time.Sleep(100 * time.Millisecond)
+	sched.mu.Lock()
+	tc := sched.threads["th-1"]
+	running := tc != nil && tc.running
+	sched.mu.Unlock()
+	if running {
+		t.Fatal("resume replayed an already-consumed thread")
+	}
+	runsAfter, _ := st.ListRuns(ctx, "th-1", 20)
+	if len(runsAfter) != len(runsBefore) {
+		t.Fatalf("resume created runs on a consumed thread: %d -> %d", len(runsBefore), len(runsAfter))
+	}
+}
+
+// A chain continuation triggered inside the drain window (e.g. a DAG
+// aggregation resume) must be deferred, not admitted; releasing the drain
+// fires it via ResumePendingChains.
+func TestTriggerChainDefersDuringDrainAndResumes(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, idleMockHandler)
+
+	msg, _, err := st.InsertMessage(ctx, store.Message{
+		ThreadID: "th-1", AuthorType: "system", AuthorID: "system",
+		Kind: "speech", Content: "aggregation",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sched.SetUpdateDraining(true)
+	sched.triggerChainForMessage("th-1", "planner", msg.ID)
+
+	sched.mu.Lock()
+	tc := sched.threads["th-1"]
+	deferred := tc != nil && tc.pendingChain != nil && !tc.running
+	sched.mu.Unlock()
+	if !deferred {
+		t.Fatal("chain continuation was not deferred during drain")
+	}
+	if runs, _ := st.ListRuns(ctx, "th-1", 10); len(runs) != 0 {
+		t.Fatalf("runs created during drain: %d", len(runs))
+	}
+
+	sched.SetUpdateDraining(false)
+	sched.ResumePendingChains()
+	waitIdle(t, sched, "th-1")
+	runs, _ := st.ListRuns(ctx, "th-1", 10)
+	if len(runs) == 0 {
+		t.Fatal("deferred chain continuation was not resumed")
+	}
+}

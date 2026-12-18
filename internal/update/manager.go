@@ -18,10 +18,11 @@ import (
 	"cordloom/internal/version"
 )
 
-// manager.go — the auto-update engine (P0 scope): periodic GitHub release
-// checks, verified background downloads, persisted state and an audit log.
-// Installation/idle-detection/rollback arrive in P1; until then a verified
-// download is only marked "pending" and is NEVER executed.
+// manager.go — the auto-update engine: periodic GitHub release checks,
+// verified background downloads, persisted state, an audit log, and the
+// P1-1 idle gate that detects a safe version-switch window (idle.go).
+// Installation and rollback arrive in P1-2/P1-3; a verified download is
+// marked "pending" and is NEVER executed by this package alone.
 
 const (
 	settingEnabled      = "update_enabled"
@@ -45,6 +46,16 @@ type Options struct {
 	DefaultIntervalMin int
 	// VerifyKey overrides the embedded release public key (tests only).
 	VerifyKey ed25519.PublicKey
+	// ActivityProbe samples in-flight daemon work for the idle gate (P1-1).
+	// nil means idle can never be confirmed — fail closed, never switch.
+	ActivityProbe ProbeFunc
+	// Switch hooks engage entry protection and perform the version switch
+	// (P1-2). nil or nil Switch leaves the manager in detect-only mode.
+	Switch *SwitchHooks
+	// IdleWindow is the continuous idle time required before a switch
+	// attempt (default 60s). IdlePoll is the probe cadence (default 5s).
+	IdleWindow time.Duration
+	IdlePoll   time.Duration
 }
 
 // PendingInfo describes a downloaded, signature-verified release awaiting
@@ -71,24 +82,31 @@ type LatestInfo struct {
 
 // Status is the API-facing snapshot.
 type Status struct {
-	CurrentVersion string              `json:"current_version"`
-	Commit         string              `json:"commit"`
-	BuildDate      string              `json:"build_date"`
-	Platform       string              `json:"platform"`
-	RunMode        string              `json:"run_mode"`
-	IsDev          bool                `json:"is_dev"`
-	Enabled        bool                `json:"enabled"`
-	IntervalMin    int                 `json:"interval_min"`
-	LastCheckAt    int64               `json:"last_check_at"`
-	NextCheckAt    int64               `json:"next_check_at"`
-	Latest         *LatestInfo         `json:"latest,omitempty"`
-	Pending        *PendingInfo        `json:"pending,omitempty"`
-	Checking       bool                `json:"checking"`
-	Downloading    bool                `json:"downloading"`
-	LastError      string              `json:"last_error"`
-	FailCount      int                 `json:"fail_count"`
-	LastResult     string              `json:"last_result"`
-	Events         []store.UpdateEvent `json:"events,omitempty"`
+	CurrentVersion string       `json:"current_version"`
+	Commit         string       `json:"commit"`
+	BuildDate      string       `json:"build_date"`
+	Platform       string       `json:"platform"`
+	RunMode        string       `json:"run_mode"`
+	IsDev          bool         `json:"is_dev"`
+	Enabled        bool         `json:"enabled"`
+	IntervalMin    int          `json:"interval_min"`
+	LastCheckAt    int64        `json:"last_check_at"`
+	NextCheckAt    int64        `json:"next_check_at"`
+	Latest         *LatestInfo  `json:"latest,omitempty"`
+	Pending        *PendingInfo `json:"pending,omitempty"`
+	Checking       bool         `json:"checking"`
+	Downloading    bool         `json:"downloading"`
+	LastError      string       `json:"last_error"`
+	FailCount      int          `json:"fail_count"`
+	LastResult     string       `json:"last_result"`
+	// P1-1 idle-gate snapshot: continuous idle time while a payload is
+	// pending, the last probe sample, and switch/drain state.
+	IdleForSec    int64               `json:"idle_for_sec"`
+	ReadyToSwitch bool                `json:"ready_to_switch"`
+	Switching     bool                `json:"switching"`
+	Draining      bool                `json:"draining"`
+	Activity      map[string]int      `json:"activity,omitempty"`
+	Events        []store.UpdateEvent `json:"events,omitempty"`
 }
 
 // persisted is the JSON blob stored under settings["update_state"].
@@ -115,6 +133,13 @@ type Manager struct {
 	changed     chan struct{}
 	stopCh      chan struct{}
 	stopOnce    sync.Once
+	// P1-1 idle-gate state (all under mu).
+	idleSince     time.Time
+	idleFor       time.Duration
+	lastActivity  map[string]int
+	switching     bool
+	draining      bool
+	readyNotified bool
 }
 
 // NewManager builds a Manager and loads persisted state.
@@ -230,8 +255,10 @@ func (m *Manager) NotifySettingsChanged() {
 }
 
 // Run is the background loop: first check shortly after boot, then on the
-// configured interval until ctx is cancelled.
+// configured interval until ctx is cancelled. It also drives the P1-1 idle
+// gate that watches for a safe version-switch window.
 func (m *Manager) Run(ctx context.Context) {
+	go m.idleLoop(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -344,6 +371,9 @@ func (m *Manager) CancelPending() {
 	if m.state.Pending != nil {
 		_ = os.RemoveAll(filepath.Dir(m.state.Pending.Path))
 		m.state.Pending = nil
+		m.idleSince = time.Time{}
+		m.idleFor = 0
+		m.readyNotified = false
 		m.saveState()
 		m.record("cancelled", "", "pending update discarded")
 	}
@@ -384,6 +414,16 @@ func (m *Manager) Status() Status {
 		LastError:      m.state.LastError,
 		FailCount:      m.state.FailCount,
 		LastResult:     m.state.LastResult,
+		IdleForSec:     int64(m.idleFor / time.Second),
+		ReadyToSwitch:  m.readyNotified,
+		Switching:      m.switching,
+		Draining:       m.draining,
+	}
+	if m.lastActivity != nil {
+		st.Activity = make(map[string]int, len(m.lastActivity))
+		for k, v := range m.lastActivity {
+			st.Activity[k] = v
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -593,8 +633,11 @@ func (m *Manager) downloadAndVerify(ctx context.Context, rel *ReleaseInfo, ra *R
 		Path:    binPath,
 		Size:    fi.Size(),
 		Notes:   truncate(rel.Body, 4000),
-		Reason:  "downloaded and verified; automatic install activates with the idle-window updater",
+		Reason:  "downloaded and verified; installs automatically after the idle window",
 	}
+	m.idleSince = time.Time{}
+	m.idleFor = 0
+	m.readyNotified = false
 	m.state.Latest = &LatestInfo{
 		Version: rel.TagName, Name: rel.Name, Notes: truncate(rel.Body, 4000),
 		PublishedAt: rel.PublishedAt, AssetName: ra.Name,
@@ -635,6 +678,9 @@ func (m *Manager) rejectSigned(rel *ReleaseInfo, why string) error {
 	// Remove any partially staged payload.
 	if m.state.Pending != nil && m.state.Pending.Version == rel.TagName {
 		m.state.Pending = nil
+		m.idleSince = time.Time{}
+		m.idleFor = 0
+		m.readyNotified = false
 	}
 	m.state.LastError = why
 	m.state.LastResult = "verify_failed"

@@ -740,3 +740,60 @@ func TestOutboundQueue_RetiresAfterCancelledSubmit(t *testing.T) {
 		t.Fatal("lane did not retire after the cancelled submit drained")
 	}
 }
+
+// TestOutboundQueueDepth verifies the idle-probe signal: queued channel
+// items plus in-flight senders are counted, and the count returns to zero
+// once lanes drain and retire.
+func TestOutboundQueueDepth(t *testing.T) {
+	ctx := context.Background()
+	q := newOutboundQueue(nil, 1, 5*time.Second)
+	defer q.close()
+
+	if d := q.depth(); d != 0 {
+		t.Fatalf("empty queue depth=%d want 0", d)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	errCh := make(chan error, 3)
+	noop := func(context.Context) error { return nil }
+	// Blocker occupies the lane worker.
+	go func() {
+		errCh <- q.submit(ctx, "k", outboundItem{
+			desc: "block",
+			run: func(ctx context.Context) error {
+				close(started)
+				<-release
+				return nil
+			},
+		})
+	}()
+	<-started
+	// q1 lands in the lane channel; q2's sender parks holding pending=1.
+	go func() { errCh <- q.submit(ctx, "k", outboundItem{desc: "q1", run: noop}) }()
+	go func() { errCh <- q.submit(ctx, "k", outboundItem{desc: "q2", run: noop}) }()
+
+	deadline := time.After(2 * time.Second)
+	for q.depth() < 2 {
+		select {
+		case <-deadline:
+			t.Fatalf("depth never reached 2: %d", q.depth())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	close(release)
+	for i := 0; i < 3; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("submit %d: %v", i, err)
+		}
+	}
+	deadline = time.After(2 * time.Second)
+	for q.depth() != 0 {
+		select {
+		case <-deadline:
+			t.Fatalf("depth did not drain: %d", q.depth())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}

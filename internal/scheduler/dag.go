@@ -1178,11 +1178,13 @@ func (s *Scheduler) triggerChainForMessage(threadID, agentID string, msgID int64
 		return
 	}
 	tc := s.getOrCreateThreadLocked(threadID)
-	if tc.running {
-		// The chain is mid-turn: queue an explicit continuation instead of
-		// humanPending — the followup path only scans human messages and
-		// would drop this system-triggered resume. runChain's defer
-		// consumes pendingChain exactly once when the chain ends.
+	if tc.running || s.updateDraining {
+		// The chain is mid-turn — or update entry protection is engaged —
+		// so queue an explicit continuation instead of humanPending: the
+		// followup path only scans human messages and would drop this
+		// system-triggered resume. runChain's defer consumes pendingChain
+		// exactly once when the chain ends; ResumePendingChains fires
+		// drain-deferred triggers after an aborted switch.
 		tc.pendingChain = &pendingChainTrigger{agentID: agentID, msgID: msgID}
 		s.mu.Unlock()
 		return
