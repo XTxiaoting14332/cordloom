@@ -10,6 +10,7 @@ vi.mock('../api', () => ({
     threadMessages: vi.fn(),
     runs: vi.fn(),
     threadBatches: vi.fn(),
+    threadTaskGraphs: vi.fn(),
     threadWorkflowRuns: vi.fn(),
     approvals: vi.fn(),
     threadDiff: vi.fn(),
@@ -184,6 +185,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   mockApi.runs.mockResolvedValue(emptyPage<Run>())
   mockApi.threadBatches.mockResolvedValue([])
+  mockApi.threadTaskGraphs.mockResolvedValue([])
   mockApi.threadWorkflowRuns.mockResolvedValue([])
   mockApi.approvals.mockResolvedValue(emptyPage<import('../types').Approval>())
   mockApi.nodes.mockResolvedValue([])
@@ -534,7 +536,7 @@ describe('WorkbenchView slow-request loading states', () => {
         : Promise.resolve({ items: [makeRun2('run-9')], hasMore: false, nextCursor: '' })
     })
 
-    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+    const { container } = render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0)
     })
@@ -549,8 +551,8 @@ describe('WorkbenchView slow-request loading states', () => {
     await act(async () => {
       slow.resolve({ items: [makeRun2('run-1')], hasMore: false, nextCursor: '' })
     })
-    // Stale page must not add a second run card.
-    expect(screen.getAllByText('executor')).toHaveLength(1)
+    // Stale page must not add a second run card (the viz row is not a card).
+    expect(container.querySelectorAll('[data-testid^="run-card-"]')).toHaveLength(1)
   })
 
   it('clears run-log loading when the live tail supersedes the initial fetch', async () => {
@@ -655,5 +657,63 @@ describe('WorkbenchView workflow runs', () => {
     // Wait for the runs tab to finish loading, then the section must stay hidden.
     expect(await screen.findByText('该 Thread 暂无执行记录')).toBeTruthy()
     expect(screen.queryByText('自动化验证')).toBeNull()
+  })
+})
+
+describe('WorkbenchView execution visualization', () => {
+  function makeDagTask(id: string, runId: string, status: string) {
+    return {
+      graph_id: 'g1', id, thread_id: 'th-a', goal: `goal-${id}`, agent_id: 'executor',
+      agent_name: '', access: 'read', deps: '', dep_ids: [] as string[], status,
+      result: '', run_id: runId, error: '', node_hint: '', assigned_node: 'node-1',
+      assign_reason: '', node_snapshot: '', assigned_at: 0, lease_owner: '',
+      lease_expires_at: 0, migrate_attempts: 0, base_sha: '', task_branch: '',
+      workspace_path: '', result_sha: '', change_summary: '', integration_status: '',
+      created_at: 0, started_at: 0, finished_at: 0, duration_s: 3,
+    }
+  }
+  function makeGraph() {
+    return [{
+      id: 'g1', thread_id: 'th-a', coordinator_agent_id: 'planner', status: 'active',
+      summary: '', created_at: 0, updated_at: 0, aggregated_at: 0,
+      tasks: [makeDagTask('t1', 'run-dag', 'running'), makeDagTask('t2', '', 'ready')],
+    }]
+  }
+
+  it('shows the collapsible visualization panel on the runs tab', async () => {
+    mockApi.runs.mockResolvedValue({ items: [makeRun2('run-viz')], hasMore: false, nextCursor: '' })
+    mockApi.threadTaskGraphs.mockResolvedValue(makeGraph())
+
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+    const panel = await screen.findByTestId('execution-viz')
+    expect(panel.textContent).toContain('执行可视化')
+    // Waterfall is the default view and contains the run row.
+    expect(screen.getByTestId('waterfall-view')).toBeTruthy()
+    expect(screen.getByTestId('wf-row-run-viz')).toBeTruthy()
+
+    // Collapse hides the body but keeps the header.
+    fireEvent.click(screen.getByRole('button', { name: '折叠执行可视化' }))
+    expect(screen.queryByTestId('waterfall-view')).toBeNull()
+    expect(screen.getByTestId('execution-viz')).toBeTruthy()
+  })
+
+  it('switches to the assignment tree and renders DAG nodes without stale data', async () => {
+    mockApi.runs.mockResolvedValue({ items: [makeRun2('run-viz')], hasMore: false, nextCursor: '' })
+    mockApi.threadTaskGraphs.mockImplementation((id: string) =>
+      Promise.resolve(id === 'th-a' ? makeGraph() : []),
+    )
+
+    const { rerender } = render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+    await screen.findByTestId('wf-row-run-viz')
+    // Switch to tree view.
+    fireEvent.click(screen.getByRole('button', { name: '分配树' }))
+    expect(screen.getByTestId('tree-view')).toBeTruthy()
+    expect(screen.getByTestId('tree-node-t1')).toBeTruthy()
+    expect(screen.getByTestId('tree-node-t2')).toBeTruthy()
+
+    // Switching threads clears graphs — th-b has none.
+    rerender(renderView({ threads, selectedThreadId: 'th-b', activeSubTab: 'runs' }))
+    await screen.findByText(/暂无任务图/)
+    expect(screen.queryByTestId('graph-svg-g1')).toBeNull()
   })
 })

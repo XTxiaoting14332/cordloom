@@ -21,6 +21,7 @@ import {
 } from 'lucide-react'
 import { api } from '../api'
 import { DiffViewer } from '../components/DiffViewer'
+import { ExecutionViz } from '../components/ExecutionViz'
 import { Badge, ConfirmDialog, type BadgeTone } from '../components/ui'
 import { emptyPage, mergeById, mergeFirstPage, mergeNextPage, type PageState } from './pageState'
 import type {
@@ -764,6 +765,7 @@ export function WorkbenchView({
     setRunsLoading(false)
     setBatches([])
     setWfRuns([])
+    setTaskGraphs([])
     setThreadAppr(emptyPage())
     if (!selectedThread) return
     void loadThreadMessages(selectedThread.id)
@@ -1590,6 +1592,17 @@ export function WorkbenchView({
             {/* Runs tab */}
             <Tabs.Content value="runs" className="flex-1 overflow-y-auto p-6 focus:outline-none">
               <div className="max-w-5xl mx-auto w-full space-y-3.5">
+                <ExecutionViz
+                  runs={threadRuns}
+                  batches={batches}
+                  graphs={taskGraphs}
+                  agents={agents}
+                  nodeLabel={nodeLabel}
+                  onOpenRunLog={(id) => void openRunLog(id)}
+                  hasMoreRuns={runsPage.hasMore}
+                  loading={runsLoading}
+                  resetKey={selectedThread?.id}
+                />
                 {wfRuns.length > 0 && (
                   <div className="space-y-2">
                     <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8792A2] dark:text-slate-500">
@@ -1659,7 +1672,7 @@ export function WorkbenchView({
                     const isLogOpen = openLogRunId === run.id
                     const isLive = run.status === 'running' || run.status === 'waiting_approval'
                     return (
-                      <div key={run.id} className="stripe-card overflow-hidden">
+                      <div key={run.id} className="stripe-card overflow-hidden" data-testid={`run-card-${run.id}`}>
                         <div className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2.5 min-w-0">
                             <Badge tone={st.tone} dot pulse={isLive}>
