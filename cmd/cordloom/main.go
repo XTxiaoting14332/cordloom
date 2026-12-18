@@ -560,6 +560,33 @@ func runWithArgs(args []string) int {
 			Switch: func(sctx context.Context, p update.PendingInfo) error {
 				reports, rollErr := sched.RollNodeUpgrade(sctx, scheduler.NodeUpgradeOptions{
 					TargetVersion: p.Version,
+					// The roll can wait many minutes across nodes; a
+					// disable flip, pending cancel/replace or newly
+					// arrived human work must stop coordinating
+					// FURTHER nodes and release the current one's
+					// authorization so normal scheduling resumes.
+					// Nodes already past the install handoff finish
+					// safely on their own.
+					Abort: func(actx context.Context) string {
+						en, err := updMgr.EnabledStrict()
+						if err != nil || !en {
+							return "auto-update disabled"
+						}
+						cur := updMgr.PendingSnapshot()
+						if cur == nil {
+							return "pending update cancelled"
+						}
+						if cur.Version != p.Version || cur.SHA256 != p.SHA256 || cur.Path != p.Path {
+							return "pending update changed"
+						}
+						// UnconsumedThreads is zero at roll start (the
+						// idle gate required full quiet) — any positive
+						// count is human work that arrived mid-roll.
+						if c, err := st.ActivityCounts(actx); err == nil && c.UnconsumedThreads > 0 {
+							return "new human work arrived"
+						}
+						return ""
+					},
 				})
 				for _, r := range reports {
 					logger.Info("worker roll outcome",

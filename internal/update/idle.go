@@ -28,6 +28,14 @@ const (
 	probeTimeout      = 10 * time.Second
 )
 
+// ErrUpgradeAborted marks a Switch-hook failure that is a deliberate
+// cancellation — auto-update disabled mid-roll, the pending payload
+// cancelled or replaced, or new human work arriving — not a broken
+// upgrade. attemptSwitch records it as "deferred" instead of
+// "switch_failed" so the version is neither suppressed nor reported as
+// a failure, and the normal idle window simply retries later.
+var ErrUpgradeAborted = errors.New("upgrade aborted")
+
 // ProbeFunc samples in-flight work across the daemon. The returned map keys
 // are subsystem names and values are in-flight counts; any value > 0 means
 // busy. An error means idle cannot be confirmed and the switch defers.
@@ -329,6 +337,13 @@ func (m *Manager) attemptSwitch(ctx context.Context) {
 
 	m.record("switching", want, "idle window reached; entry protection engaged")
 	if err := hooks.Switch(ctx, pend); err != nil {
+		if errors.Is(err, ErrUpgradeAborted) {
+			// Deliberate cancellation (disabled / pending changed / new
+			// human work): not a failure — no switch_failed state, the
+			// payload stays pending and a later idle window retries.
+			m.record("deferred", want, fmt.Sprintf("upgrade aborted: %v", err))
+			return
+		}
 		m.mu.Lock()
 		m.state.LastError = fmt.Sprintf("switch failed: %v", err)
 		m.state.LastResult = "switch_failed"

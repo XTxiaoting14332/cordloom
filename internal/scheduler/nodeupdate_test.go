@@ -8,12 +8,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"cordloom/internal/node"
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
+	"cordloom/internal/update"
 )
 
 // rollStubUpdater is a test node.WorkerUpdater for roll drills: it
@@ -86,6 +88,13 @@ func newRollFixture(t *testing.T) *rollFixture {
 }
 
 func (f *rollFixture) spawn(id, version string, upd node.WorkerUpdater) *rollWorker {
+	return f.spawnShared(id, version, upd, nil)
+}
+
+// spawnShared is spawn with an explicit process-wide shared state —
+// tests use it to simulate a worker still inside its post-upgrade
+// health window (shared hold engaged from birth).
+func (f *rollFixture) spawnShared(id, version string, upd node.WorkerUpdater, shared *node.WorkerSharedState) *rollWorker {
 	f.t.Helper()
 	w, err := node.NewWorker(node.WorkerConfig{
 		HubURL:          f.wsURL,
@@ -95,6 +104,7 @@ func (f *rollFixture) spawn(id, version string, upd node.WorkerUpdater) *rollWor
 		Runtimes:        map[string]runtime.Runtime{"mock": runtime.NewMockRuntime(nil)},
 		Version:         version,
 		Updater:         upd,
+		Shared:          shared,
 		ApprovalTimeout: time.Minute,
 	})
 	if err != nil {
@@ -593,4 +603,263 @@ func TestUpdateInProgressDefersAssignment(t *testing.T) {
 	}
 	f.sched.releaseSlot("w1")
 	_ = up
+}
+
+// A worker that reconnects at the target version but is STILL HELD —
+// e.g. inside its post-upgrade health window, answering idle_status
+// while rejecting business RPCs — must NOT be declared upgraded. The
+// roll only completes once the hold is actually released, and only then
+// is a business RPC proven to work.
+func TestRollNodeUpgradeWaitsForHoldRelease(t *testing.T) {
+	f := newRollFixture(t)
+	ctx := context.Background()
+
+	// The replacement worker is born with its process hold engaged —
+	// exactly what a post-upgrade health window looks like to the hub.
+	shared := node.NewWorkerSharedState()
+	shared.SetHealthHold(true)
+
+	var old *rollWorker
+	var once sync.Once
+	upA := &rollStubUpdater{status: node.NodeUpdateInfo{Enabled: true}}
+	upA.onCheck = func() {
+		once.Do(func() {
+			go func() {
+				if old != nil {
+					f.stop(old)
+				}
+				f.spawnShared("w1", "2.0.0", &rollStubUpdater{
+					status: node.NodeUpdateInfo{Enabled: true},
+				}, shared)
+			}()
+		})
+	}
+	old = f.spawn("w1", "1.0.0", upA)
+
+	type rollResult struct {
+		reports []NodeUpgradeReport
+		err     error
+	}
+	resCh := make(chan rollResult, 1)
+	go func() {
+		reps, err := f.sched.RollNodeUpgrade(ctx, f.rollOpts())
+		resCh <- rollResult{reps, err}
+	}()
+
+	// Wait until the NEW conn is online at target version AND reporting
+	// held — the exact state that used to false-positive "upgraded".
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		resp, ok := f.mgr.NodeIdleStatus(ctx, "w1")
+		if ok && resp.Held {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replacement worker never reported held idle_status")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	select {
+	case r := <-resCh:
+		t.Fatalf("roll declared done while worker still held: %+v err=%v", r.reports, r.err)
+	case <-time.After(400 * time.Millisecond):
+	}
+
+	// Health commits: hold released → broadcast/state clears → the roll
+	// may now verify and complete.
+	shared.SetHealthHold(false)
+	var res rollResult
+	select {
+	case res = <-resCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("roll did not complete after hold release")
+	}
+	if res.err != nil {
+		t.Fatalf("roll errored: %v", res.err)
+	}
+	if len(res.reports) != 1 || res.reports[0].Outcome != "upgraded" {
+		t.Fatalf("reports = %+v, want upgraded", res.reports)
+	}
+
+	// And the resumed node really serves business RPCs, not just
+	// idle_status.
+	exec, err := f.mgr.Get("w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn, ok := exec.(*node.RemoteNode)
+	if !ok {
+		t.Fatalf("executor is %T", exec)
+	}
+	if _, err := rn.InspectLocalPath(ctx, t.TempDir()); err != nil {
+		t.Fatalf("business RPC after upgrade: %v", err)
+	}
+}
+
+// Abort between nodes: once the predicate fires, remaining workers are
+// never paused, held or checked — and the roll reports ErrUpgradeAborted.
+func TestRollNodeUpgradeAbortBetweenNodes(t *testing.T) {
+	f := newRollFixture(t)
+	ctx := context.Background()
+
+	var w1 *rollWorker
+	w1up := &rollStubUpdater{
+		status: node.NodeUpdateInfo{Enabled: true},
+		onCheck: func() {
+			// Simulate the swap so w1 completes upgraded.
+			go func() {
+				f.stop(w1)
+				f.spawn("w1", "2.0.0", &rollStubUpdater{status: node.NodeUpdateInfo{Enabled: true}})
+			}()
+		},
+	}
+	w1 = f.spawn("w1", "1.0.0", w1up)
+	w2up := &rollStubUpdater{status: node.NodeUpdateInfo{Enabled: true}}
+	w2 := f.spawn("w2", "1.0.0", w2up)
+	defer f.stop(w2)
+
+	var abort atomic.Bool
+	abort.Store(false)
+	opts := f.rollOpts()
+	opts.Abort = func(context.Context) string {
+		if abort.Load() {
+			return "new human work arrived"
+		}
+		return ""
+	}
+	// Flip abort once w1 is upgraded — w2 (sorted after w1) must be
+	// skipped entirely.
+	go func() {
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, info := range f.mgr.ListNodes() {
+				if info.ID == "w1" && info.Version == "2.0.0" && info.Online {
+					abort.Store(true)
+					return
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+
+	reports, err := f.sched.RollNodeUpgrade(ctx, opts)
+	if !errors.Is(err, update.ErrUpgradeAborted) {
+		t.Fatalf("roll err = %v, want ErrUpgradeAborted", err)
+	}
+	byNode := map[string]string{}
+	for _, r := range reports {
+		byNode[r.NodeID] = r.Outcome
+	}
+	if byNode["w1"] != "upgraded" {
+		t.Fatalf("w1 outcome = %q, want upgraded", byNode["w1"])
+	}
+	if byNode["w2"] != "aborted" {
+		t.Fatalf("w2 outcome = %q, want aborted", byNode["w2"])
+	}
+	// w2 was never coordinated: no coords reached its updater and it is
+	// not paused.
+	if w2up.coordCount() != 0 {
+		t.Fatalf("aborted node received %d coords", w2up.coordCount())
+	}
+	if _, paused := f.sched.nodePausedReason("w2"); paused {
+		t.Fatal("aborted node left paused")
+	}
+	// And it still serves work — the release path restored scheduling.
+	resp, ok := f.mgr.NodeIdleStatus(ctx, "w2")
+	if !ok || resp.Held || resp.UpdateHold {
+		t.Fatalf("w2 idle_status = %+v ok=%v, want unheld", resp, ok)
+	}
+}
+
+// Abort during the drain wait: the in-flight node's hold is released
+// and the roll stops — the worker authorization never gets created.
+func TestRollNodeUpgradeAbortDuringDrain(t *testing.T) {
+	f := newRollFixture(t)
+	ctx := context.Background()
+
+	w1 := f.spawn("w1", "1.0.0", &rollStubUpdater{status: node.NodeUpdateInfo{Enabled: true}})
+	defer f.stop(w1)
+
+	// Fake one in-flight slot so the drain can never complete; the
+	// Abort predicate then ends the wait deterministically.
+	f.sched.semMu.Lock()
+	f.sched.activeSlotsByNode["w1"] = 1
+	f.sched.semMu.Unlock()
+	defer func() {
+		f.sched.semMu.Lock()
+		delete(f.sched.activeSlotsByNode, "w1")
+		f.sched.semMu.Unlock()
+	}()
+
+	var fired atomic.Bool
+	opts := f.rollOpts()
+	opts.IdleTimeout = 30 * time.Second // long: only Abort can end this
+	opts.Abort = func(context.Context) string {
+		if fired.CompareAndSwap(false, true) {
+			return "auto-update disabled"
+		}
+		return ""
+	}
+
+	reports, err := f.sched.RollNodeUpgrade(ctx, opts)
+	if !errors.Is(err, update.ErrUpgradeAborted) {
+		t.Fatalf("roll err = %v, want ErrUpgradeAborted", err)
+	}
+	if len(reports) != 1 || reports[0].Outcome != "aborted" {
+		t.Fatalf("reports = %+v, want one aborted", reports)
+	}
+	// Hold was released: idle_status reports no hold on the still-old
+	// connection, and the node is unpaused for normal scheduling.
+	resp, ok := f.mgr.NodeIdleStatus(ctx, "w1")
+	if !ok || resp.Held || resp.UpdateHold {
+		t.Fatalf("post-abort idle_status = %+v ok=%v, want unheld", resp, ok)
+	}
+	if _, paused := f.sched.nodePausedReason("w1"); paused {
+		t.Fatal("node still paused after abort")
+	}
+}
+
+// Abort while waiting for the worker to come back at the target
+// version: the roll sends release (killing any not-yet-started
+// authorization worker-side) and reports aborted — the worker stays on
+// its old version and keeps serving.
+func TestRollNodeUpgradeAbortDuringUpgradeWait(t *testing.T) {
+	f := newRollFixture(t)
+	ctx := context.Background()
+
+	// Worker accepts "check" but never swaps — the upgrade wait would
+	// run to timeout unless Abort fires.
+	var checked atomic.Bool
+	up := &rollStubUpdater{
+		status:  node.NodeUpdateInfo{Enabled: true},
+		onCheck: func() { checked.Store(true) },
+	}
+	w1 := f.spawn("w1", "1.0.0", up)
+	defer f.stop(w1)
+
+	opts := f.rollOpts()
+	opts.UpgradeTimeout = 30 * time.Second
+	opts.Abort = func(context.Context) string {
+		// Fire only once the check was delivered, so the abort lands
+		// inside waitNodeUpgraded, not before the attempt.
+		if checked.Load() {
+			return "new human work arrived"
+		}
+		return ""
+	}
+
+	reports, err := f.sched.RollNodeUpgrade(ctx, opts)
+	if !errors.Is(err, update.ErrUpgradeAborted) {
+		t.Fatalf("roll err = %v, want ErrUpgradeAborted", err)
+	}
+	if len(reports) != 1 || reports[0].Outcome != "aborted" {
+		t.Fatalf("reports = %+v, want one aborted", reports)
+	}
+	resp, ok := f.mgr.NodeIdleStatus(ctx, "w1")
+	if !ok || resp.Held || resp.UpdateHold {
+		t.Fatalf("post-abort idle_status = %+v ok=%v, want unheld", resp, ok)
+	}
+	if _, paused := f.sched.nodePausedReason("w1"); paused {
+		t.Fatal("node still paused after abort")
+	}
 }

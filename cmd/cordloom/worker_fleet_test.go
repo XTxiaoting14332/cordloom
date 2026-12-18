@@ -447,8 +447,8 @@ func TestAuthTTLClamps(t *testing.T) {
 		t.Fatalf("default ttl = %v", got)
 	}
 	past := authTTL(node.UpdateCoordPayload{DeadlineUnix: time.Now().Add(-time.Hour).Unix()})
-	if past != time.Minute {
-		t.Fatalf("past deadline ttl = %v, want 1m floor", past)
+	if past != 0 {
+		t.Fatalf("past deadline ttl = %v, want 0 (refused, never extended)", past)
 	}
 	far := authTTL(node.UpdateCoordPayload{DeadlineUnix: time.Now().Add(48 * time.Hour).Unix()})
 	if far != 2*time.Hour {
@@ -626,5 +626,173 @@ func TestWorkerFleetConcurrentCoordsLatestWins(t *testing.T) {
 	time.Sleep(400 * time.Millisecond)
 	if d.restartedNow() || d.exitedNow() {
 		t.Fatal("install ran after live authorization released")
+	}
+}
+
+// A release that lands while the worker is still inside the
+// check→download→grant window must win over the late grant: the
+// tombstone blocks grantAuth even after the verified payload finishes
+// staging. No hold, no auth, no install — the attempt is dead. The
+// release is issued synchronously after OnCoord launches, so it always
+// precedes the first pending-poll grant.
+func TestWorkerFleetReleaseDuringDownloadBlocksGrant(t *testing.T) {
+	d := newWorkerFleetDrill(t, "v2.0.0", "v2-payload")
+
+	var mu sync.Mutex
+	var phases []string
+	done := make(chan struct{})
+	go func() {
+		d.fleet.OnCoord(d.ctx, node.UpdateCoordPayload{
+			AttemptID: "att-dl", Action: node.UpdateCoordCheck, Version: "v2.0.0",
+			DeadlineUnix: time.Now().Add(10 * time.Minute).Unix(),
+		}, coordReport(&phases, &mu))
+		close(done)
+	}()
+	// Cancel while check/download is still in flight — the tombstone is
+	// recorded before any poll iteration can grant.
+	d.fleet.CoordReleased("att-dl")
+
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("OnCoord did not return after release during download")
+	}
+
+	// The payload may still stage (detect-only download is allowed) —
+	// but the authorization must never appear.
+	d.stagePending(t, "v2.0.0")
+	time.Sleep(400 * time.Millisecond)
+	if d.fleet.shared.Held() {
+		t.Fatal("process hold engaged for a released attempt")
+	}
+	if d.restartedNow() || d.exitedNow() {
+		t.Fatal("install ran for a released attempt")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range phases {
+		if strings.HasPrefix(p, node.UpdatePhaseReady) {
+			t.Fatalf("released attempt reported ready: %v", phases)
+		}
+	}
+	foundDeferred := false
+	for _, p := range phases {
+		if strings.HasPrefix(p, node.UpdatePhaseDeferred) {
+			foundDeferred = true
+		}
+	}
+	if !foundDeferred {
+		t.Fatalf("released attempt never reported deferred: %v", phases)
+	}
+}
+
+// A release recorded BEFORE the check even runs is a tombstone: the
+// attempt can never be granted, no matter how ready the payload is.
+func TestWorkerFleetReleaseBeforeCheckBlocksGrant(t *testing.T) {
+	d := newWorkerFleetDrill(t, "v2.0.0", "v2-payload")
+	d.stagePending(t, "v2.0.0")
+
+	d.fleet.CoordReleased("att-dead")
+	var mu sync.Mutex
+	var phases []string
+	d.fleet.OnCoord(d.ctx, node.UpdateCoordPayload{
+		AttemptID: "att-dead", Action: node.UpdateCoordCheck, Version: "v2.0.0",
+		DeadlineUnix: time.Now().Add(10 * time.Minute).Unix(),
+	}, coordReport(&phases, &mu))
+
+	if d.fleet.shared.Held() {
+		t.Fatal("hold engaged for tombstoned attempt")
+	}
+	if st := d.fleet.Status(); st.State == node.UpdatePhaseReady {
+		t.Fatal("tombstoned attempt reports ready")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range phases {
+		if strings.HasPrefix(p, node.UpdatePhaseReady) {
+			t.Fatalf("tombstoned attempt reported ready: %v", phases)
+		}
+	}
+}
+
+// An already-past DeadlineUnix authorizes nothing — it is a hard bound,
+// never extended to a minimum TTL.
+func TestWorkerFleetExpiredDeadlineRefused(t *testing.T) {
+	d := newWorkerFleetDrill(t, "v2.0.0", "v2-payload")
+	d.stagePending(t, "v2.0.0")
+
+	var mu sync.Mutex
+	var phases []string
+	d.fleet.OnCoord(d.ctx, node.UpdateCoordPayload{
+		AttemptID: "att-old", Action: node.UpdateCoordCheck, Version: "v2.0.0",
+		DeadlineUnix: time.Now().Add(-time.Minute).Unix(),
+	}, coordReport(&phases, &mu))
+
+	if d.fleet.shared.Held() {
+		t.Fatal("hold engaged for expired deadline")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	found := false
+	for _, p := range phases {
+		if strings.HasPrefix(p, node.UpdatePhaseDeferred) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expired deadline not deferred: %v", phases)
+	}
+}
+
+// authTTL honours the Hub deadline as a hard bound: past → refused,
+// near → used as-is (never rounded UP to a minute), far → capped.
+func TestAuthTTLHardBound(t *testing.T) {
+	past := authTTL(node.UpdateCoordPayload{DeadlineUnix: time.Now().Add(-time.Second).Unix()})
+	if past != 0 {
+		t.Fatalf("past deadline ttl = %v, want 0 (refused)", past)
+	}
+	near := authTTL(node.UpdateCoordPayload{DeadlineUnix: time.Now().Add(30 * time.Second).Unix()})
+	if near <= 0 || near > 30*time.Second {
+		t.Fatalf("30s deadline ttl = %v, want (0,30s] — no minimum extension", near)
+	}
+	far := authTTL(node.UpdateCoordPayload{DeadlineUnix: time.Now().Add(48 * time.Hour).Unix()})
+	if far != 2*time.Hour {
+		t.Fatalf("far deadline ttl = %v, want 2h cap", far)
+	}
+	def := authTTL(node.UpdateCoordPayload{})
+	if def != 30*time.Minute {
+		t.Fatalf("absent deadline ttl = %v, want 30m default", def)
+	}
+}
+
+// The health-window hold is visible to every hub as "held" and lifts
+// cleanly on commit — while a coordination hold engaged at the same
+// time is NOT cleared by the health release (separate gates).
+func TestWorkerFleetHealthHoldVisibility(t *testing.T) {
+	d := newWorkerFleetDrill(t, "v2.0.0", "v2-payload")
+
+	// Engage BOTH gates: health window + a coordination hold.
+	d.fleet.gate.SetUpdateDraining(true)
+	d.fleet.gate.FreezeWrites()
+	if !d.fleet.shared.Held() {
+		t.Fatal("shared hold not engaged")
+	}
+	if st := d.fleet.Status(); st.State != node.UpdatePhaseHeld {
+		t.Fatalf("health window status = %q, want held", st.State)
+	}
+
+	// Health commit releases ONLY the health gate — admission hold stays.
+	d.fleet.gate.SetUpdateDraining(false)
+	if !d.fleet.shared.Held() {
+		t.Fatal("health release cleared the coordination hold too")
+	}
+	if st := d.fleet.Status(); st.State == node.UpdatePhaseHeld {
+		t.Fatal("status still reports health-held after commit")
+	}
+
+	// Full release restores service.
+	d.fleet.gate.UnfreezeWrites()
+	if d.fleet.shared.Held() {
+		t.Fatal("hold still engaged after full release")
 	}
 }

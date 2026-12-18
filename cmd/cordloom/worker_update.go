@@ -49,10 +49,15 @@ type workerFleet struct {
 	coordDetail string
 	coordTarget string
 	auth        *installAuth // Hub-granted install authorization
+	// released tombstones attemptIDs the Hub released (or that died with
+	// their connection) BEFORE an authorization could be granted — a
+	// late "check" completion must never resurrect a cancelled attempt.
+	released map[string]time.Time
 
-	upgrading atomic.Bool
-	armed     atomic.Bool
-	holdRec   *update.UpgradeRecord
+	upgrading  atomic.Bool
+	armed      atomic.Bool
+	holdRec    *update.UpgradeRecord
+	healthHold atomic.Bool // post-upgrade journal health window engaged
 
 	// Timing knobs — zero means production defaults; drills shrink them.
 	idleWindow time.Duration // continuous idle required before install (60s)
@@ -96,12 +101,35 @@ func (g workerWriteGate) setHold(on bool) {
 	}
 }
 
-func (g workerWriteGate) FreezeWrites()             { g.setHold(true) }
-func (g workerWriteGate) UnfreezeWrites()           { g.setHold(false) }
-func (g workerWriteGate) SetUpdateDraining(on bool) { g.setHold(on) }
+func (g workerWriteGate) FreezeWrites() { g.setHold(true) }
+func (g workerWriteGate) UnfreezeWrites() {
+	g.setHold(false)
+}
+
+// SetUpdateDraining drives the HEALTH window (post-upgrade journal
+// commit), not the coordination hold: it maps to the shared health gate
+// so a coordination release can never clear an uncommitted upgrade
+// early, and the health release broadcasts availability to every hub.
+func (g workerWriteGate) SetUpdateDraining(on bool) { g.fleet.setHealthHold(on) }
 func (g workerWriteGate) ResumeUnconsumedHumanWork(context.Context) {
 }
 func (g workerWriteGate) ResumePendingChains() {}
+
+// setHealthHold engages/releases the post-upgrade health-window gate.
+// The false->true edge is silent (workers report the state through
+// hello/Status); the true->false edge means the journal committed and
+// the new version proved itself — every connected hub is told the node
+// is usable again instead of waiting for the next hello.
+func (f *workerFleet) setHealthHold(on bool) {
+	prev := f.healthHold.Swap(on)
+	f.shared.SetHealthHold(on)
+	if prev && !on {
+		f.broadcast(node.UpdateEventPayload{
+			Phase:  "",
+			Detail: "post-upgrade health check passed; worker available",
+		})
+	}
+}
 
 func (f *workerFleet) addWorker(w *node.Worker) {
 	f.mu.Lock()
@@ -131,12 +159,18 @@ func (f *workerFleet) Status() node.NodeUpdateInfo {
 	auth := f.auth
 	f.mu.Unlock()
 	if state == "" {
-		// A live authorization IS the upgrade-in-progress signal other
-		// Hubs must defer on: the payload is staged and install is
-		// imminent once the process goes idle. A merely-downloaded
-		// pending payload reports nothing — it is not upgrade-active
-		// until a Hub coordinates it.
-		if auth != nil && time.Now().Before(auth.deadline) {
+		// A post-upgrade health window rejects business RPCs while still
+		// answering idle_status — report it as held so EVERY hub defers
+		// assignment and further rolls until the journal commits. This
+		// must outrank a stale authorization: the new version has not
+		// proven itself yet.
+		if f.healthHold.Load() {
+			state = node.UpdatePhaseHeld
+			detail = "post-upgrade health check in progress"
+			if f.holdRec != nil {
+				target = f.holdRec.To
+			}
+		} else if auth != nil && time.Now().Before(auth.deadline) {
 			state = node.UpdatePhaseReady
 			target = auth.display
 			detail = "verified payload staged; awaiting coordinated install"
@@ -184,6 +218,12 @@ func (f *workerFleet) OnCoord(ctx context.Context, coord node.UpdateCoordPayload
 		report(node.UpdatePhaseDeferred, "worker update manager unavailable")
 		return
 	}
+	// A deadline already in the past authorizes NOTHING — it is a hard
+	// bound, never extended to a minimum TTL.
+	if coord.DeadlineUnix > 0 && time.Now().Unix() >= coord.DeadlineUnix {
+		report(node.UpdatePhaseDeferred, "authorization deadline already passed")
+		return
+	}
 	if !f.upgrading.CompareAndSwap(false, true) {
 		report(node.UpdatePhaseDeferred, "another upgrade attempt is already running")
 		return
@@ -205,11 +245,32 @@ func (f *workerFleet) OnCoord(ctx context.Context, coord node.UpdateCoordPayload
 	f.mgr.CheckNow()
 	deadline := time.Now().Add(12 * time.Minute)
 	for {
+		// A release that landed while we were checking/downloading must
+		// win over a late grant — the tombstone is the only record left
+		// once clearAuth found no live authorization to drop.
+		if f.attemptReleased(coord.AttemptID) {
+			f.setCoord("", "", "")
+			report(node.UpdatePhaseDeferred, "coordination released before install authorization")
+			return
+		}
+		// The Hub's deadline is a hard bound across the WHOLE wait —
+		// staging that finishes after it authorizes nothing.
+		if coord.DeadlineUnix > 0 && time.Now().Unix() >= coord.DeadlineUnix {
+			f.setCoord(node.UpdatePhaseDeferred, "authorization deadline passed while staging", target)
+			report(node.UpdatePhaseDeferred, "authorization deadline passed while staging")
+			return
+		}
 		p := f.mgr.PendingSnapshot()
 		if p != nil {
 			pv := strings.TrimPrefix(p.Version, "v")
 			if pv == target {
-				f.grantAuth(ctx, coord, target, *p)
+				if !f.grantAuth(ctx, coord, target, *p) {
+					// Released (or deadline-expired) between the poll
+					// check and the grant — never resurrect it.
+					f.setCoord("", "", "")
+					report(node.UpdatePhaseDeferred, "install authorization refused: attempt already released")
+					return
+				}
 				f.setCoord("", "", "")
 				report(node.UpdatePhaseReady, "verified payload staged; awaiting coordinated install")
 				return
@@ -241,27 +302,61 @@ func (f *workerFleet) coordPollDur() time.Duration {
 	return 2 * time.Second
 }
 
-// authTTL resolves the authorization lifetime: the Hub's deadline wins,
-// clamped to [1m, 2h]; absent one (old Hub) a conservative default applies
-// — long enough for the idle window plus install, short enough that a
-// dead Hub cannot park this worker in "ready" forever.
+// authTTL resolves the authorization lifetime: the Hub's deadline wins
+// and is a HARD bound — it is never extended, not even to a minimum.
+// Past deadlines yield 0 (refused); absent one (old Hub) a conservative
+// default applies — long enough for the idle window plus install,
+// short enough that a dead Hub cannot park this worker in "ready"
+// forever.
 func authTTL(coord node.UpdateCoordPayload) time.Duration {
 	const (
 		defaultTTL = 30 * time.Minute
 		maxTTL     = 2 * time.Hour
-		minTTL     = time.Minute
 	)
 	if coord.DeadlineUnix <= 0 {
 		return defaultTTL
 	}
 	d := time.Until(time.Unix(coord.DeadlineUnix, 0))
-	if d < minTTL {
-		return minTTL
+	if d <= 0 {
+		return 0
 	}
 	if d > maxTTL {
 		return maxTTL
 	}
 	return d
+}
+
+// attemptReleased reports whether attemptID was released before an
+// authorization could be granted. Tombstones are swept after 24h —
+// attempt ids are unique per roll, so expiry only bounds memory.
+func (f *workerFleet) attemptReleased(attemptID string) bool {
+	if attemptID == "" {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.released[attemptID]
+	return ok
+}
+
+// tombstoneRelease records a release/cancel for attemptID so a "check"
+// still staging its payload cannot grant an authorization afterwards.
+func (f *workerFleet) tombstoneRelease(attemptID string) {
+	if attemptID == "" {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.released == nil {
+		f.released = make(map[string]time.Time)
+	}
+	cutoff := time.Now().Add(-24 * time.Hour)
+	for id, ts := range f.released {
+		if ts.Before(cutoff) {
+			delete(f.released, id)
+		}
+	}
+	f.released[attemptID] = time.Now()
 }
 
 // grantAuth registers the install authorization and engages the
@@ -270,8 +365,11 @@ func authTTL(coord node.UpdateCoordPayload) time.Duration {
 // Hubs observe the drain through the worker's own busy accounting.
 // Other Hubs additionally see Update.State=ready via the broadcast and
 // defer their own rolls (multi-Hub dedup).
-func (f *workerFleet) grantAuth(ctx context.Context, coord node.UpdateCoordPayload, target string, pend update.PendingInfo) {
+func (f *workerFleet) grantAuth(ctx context.Context, coord node.UpdateCoordPayload, target string, pend update.PendingInfo) bool {
 	ttl := authTTL(coord)
+	if ttl <= 0 {
+		return false
+	}
 	a := &installAuth{
 		attemptID: coord.AttemptID,
 		version:   target,
@@ -280,6 +378,13 @@ func (f *workerFleet) grantAuth(ctx context.Context, coord node.UpdateCoordPaylo
 		connDone:  ctx.Done(),
 	}
 	f.mu.Lock()
+	// The release may have landed between the caller's poll check and
+	// this lock — the tombstone and the auth slot are checked together
+	// so a cancelled attempt can never be granted.
+	if _, dead := f.released[a.attemptID]; dead {
+		f.mu.Unlock()
+		return false
+	}
 	f.auth = a
 	f.mu.Unlock()
 	f.gate.setHold(true)
@@ -299,6 +404,7 @@ func (f *workerFleet) grantAuth(ctx context.Context, coord node.UpdateCoordPaylo
 		f.clearAuth(a.attemptID, "install authorization expired")
 	})
 	go f.installWhenAuthorized(a, pend)
+	return true
 }
 
 // authCurrent reports whether a is still THE live authorization and
@@ -342,8 +448,11 @@ func (f *workerFleet) clearAuth(attemptID, why string) {
 }
 
 // CoordReleased implements node.WorkerCoordReleaser: the Hub aborted
-// the roll, so this attempt's authorization dies with it.
+// the roll, so this attempt's authorization dies with it. The release
+// is tombstoned FIRST: a "check" still waiting on its payload must not
+// grant an authorization for an attempt the Hub already abandoned.
 func (f *workerFleet) CoordReleased(attemptID string) {
+	f.tombstoneRelease(attemptID)
 	f.clearAuth(attemptID, "hub released coordination")
 }
 
@@ -390,10 +499,15 @@ func (f *workerFleet) installWhenAuthorized(a *installAuth, pend update.PendingI
 		}
 	}
 
-	// Final gate: authorization still live, local enablement still on,
+	// Final gate: authorization still live, the post-upgrade health
+	// window is not holding this process, local enablement still on,
 	// and the pending payload is still EXACTLY what was authorized —
 	// a cancel/re-download since staging aborts before any disk write.
 	if !f.authCurrent(a) {
+		return
+	}
+	if f.healthHold.Load() {
+		f.clearAuth(a.attemptID, "post-upgrade health window still active")
 		return
 	}
 	en, err := f.mgr.EnabledStrict()

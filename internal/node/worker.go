@@ -88,7 +88,15 @@ type WorkerCoordReleaser interface {
 type WorkerSharedState struct {
 	mu      sync.Mutex
 	workers []*Worker
-	hold    atomic.Bool
+	// hold is the admission gate: while set, every connection — present
+	// and future — rejects new work. Unlike per-worker updateHold it
+	// also covers Worker objects registered after the gate engaged.
+	hold atomic.Bool
+	// health is the post-upgrade health-window gate: set while the
+	// upgrade journal is uncommitted. It rejects business RPCs exactly
+	// like hold, but reports separately so the fleet can tell
+	// "coordinated upgrade hold" from "still proving the new version".
+	health atomic.Bool
 }
 
 // NewWorkerSharedState creates the shared registry for a worker process.
@@ -107,7 +115,20 @@ func (s *WorkerSharedState) add(w *Worker) {
 // also covers Worker objects registered after the gate engaged (e.g. a
 // boot-time health window that started before any hub connected).
 func (s *WorkerSharedState) SetHold(on bool) { s.hold.Store(on) }
-func (s *WorkerSharedState) Held() bool      { return s.hold.Load() }
+
+// SetHealthHold engages the post-upgrade health-window gate: business
+// RPCs are rejected until the journal commits, exactly like SetHold, but
+// tracked separately so a coordinated-upgrade release can never clear
+// the health window early (and vice versa).
+func (s *WorkerSharedState) SetHealthHold(on bool) { s.health.Store(on) }
+
+// Held reports whether EITHER process-wide gate is engaged.
+func (s *WorkerSharedState) Held() bool {
+	return s.hold.Load() || s.health.Load()
+}
+
+// HealthHeld reports only the health-window gate.
+func (s *WorkerSharedState) HealthHeld() bool { return s.health.Load() }
 
 // busy sums in-flight work across every registered worker's live
 // connections. Counts are (turns, execs, approvals, requests).

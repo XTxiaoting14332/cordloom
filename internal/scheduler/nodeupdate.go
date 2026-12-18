@@ -51,6 +51,12 @@ type NodeUpgradeOptions struct {
 	UpgradeTimeout time.Duration
 	// PollInterval is the observation cadence.
 	PollInterval time.Duration
+	// Abort, when non-nil, is polled before every node and inside every
+	// wait. A non-empty reason cancels the roll: the in-flight node is
+	// released (its worker authorization dies pre-install; an install
+	// already past the point of no return completes safely), remaining
+	// nodes are never touched, and the caller sees ErrUpgradeAborted.
+	Abort func(ctx context.Context) string
 }
 
 func (o *NodeUpgradeOptions) withDefaults() {
@@ -103,17 +109,45 @@ func (s *Scheduler) RollNodeUpgrade(ctx context.Context, opts NodeUpgradeOptions
 
 	infos := remoteNodeInfos(nm)
 	reports := make([]NodeUpgradeReport, 0, len(infos))
-	for _, info := range infos {
+	for i, info := range infos {
+		if reason := opts.abortReason(ctx); reason != "" {
+			reports = append(reports, NodeUpgradeReport{
+				NodeID: info.ID, Outcome: "aborted", Detail: reason,
+			})
+			for _, rest := range infos[i+1:] {
+				reports = append(reports, NodeUpgradeReport{
+					NodeID: rest.ID, Outcome: "aborted", Detail: "roll cancelled before this node",
+				})
+			}
+			return reports, fmt.Errorf("%w: %s", update.ErrUpgradeAborted, reason)
+		}
 		rep := s.rollOneNode(ctx, nm, info, target, &opts)
 		reports = append(reports, rep)
 		if rep.Outcome == "failed" {
 			return reports, fmt.Errorf("worker %s upgrade failed: %s", rep.NodeID, rep.Detail)
+		}
+		if rep.Outcome == "aborted" {
+			for _, rest := range infos[i+1:] {
+				reports = append(reports, NodeUpgradeReport{
+					NodeID: rest.ID, Outcome: "aborted", Detail: "roll cancelled before this node",
+				})
+			}
+			return reports, fmt.Errorf("%w: %s", update.ErrUpgradeAborted, rep.Detail)
 		}
 		if ctx.Err() != nil {
 			return reports, ctx.Err()
 		}
 	}
 	return reports, nil
+}
+
+// abortReason evaluates the caller's cancel predicate; empty means go
+// on. A nil Abort never cancels.
+func (o *NodeUpgradeOptions) abortReason(ctx context.Context) string {
+	if o.Abort == nil {
+		return ""
+	}
+	return o.Abort(ctx)
 }
 
 // remoteNodeInfos lists remote (non-local) nodes sorted by id.
@@ -186,8 +220,13 @@ func (s *Scheduler) rollOneNode(ctx context.Context, nm *node.Manager, info node
 
 	// --- drain: every busy signal must reach zero AND the worker must
 	// confirm it actually holds this connection ---
-	if !s.waitNodeDrained(ctx, nm, id, opts.IdleTimeout, opts.PollInterval) {
+	drained, abortWhy := s.waitNodeDrained(ctx, nm, id, opts.IdleTimeout, opts.PollInterval, opts.abortReason)
+	if !drained {
 		_ = nm.SendUpdateCoord(id, node.UpdateCoordPayload{AttemptID: attemptID, Action: node.UpdateCoordRelease})
+		if abortWhy != "" {
+			rep.Outcome, rep.Detail = "aborted", abortWhy
+			return rep
+		}
 		if ctx.Err() != nil {
 			rep.Outcome, rep.Detail = "deferred", "drain aborted: "+ctx.Err().Error()
 			return rep
@@ -212,8 +251,9 @@ func (s *Scheduler) rollOneNode(ctx context.Context, nm *node.Manager, info node
 	// markNodeSwitching only records it while the node stays paused.
 	s.markNodeSwitching(id, info.ConnID)
 
-	// --- verify: reconnect must hello the TARGET version ---
-	outcome, detail := s.waitNodeUpgraded(ctx, nm, id, target, opts.UpgradeTimeout, opts.PollInterval)
+	// --- verify: reconnect must hello the TARGET version, prove the
+	// health window committed (no hold left) and answer RPCs ---
+	outcome, detail := s.waitNodeUpgraded(ctx, nm, id, target, opts.UpgradeTimeout, opts.PollInterval, opts.abortReason)
 	if outcome != "upgraded" {
 		// The worker may still be connected on the old version with its
 		// hold flag set — release it so scheduling can resume. On a
@@ -227,20 +267,26 @@ func (s *Scheduler) rollOneNode(ctx context.Context, nm *node.Manager, info node
 
 // waitNodeDrained polls until the node shows zero in-flight work on
 // every signal the Hub can observe AND the worker confirms the hold is
-// engaged. Returns false on timeout/cancel.
-func (s *Scheduler) waitNodeDrained(ctx context.Context, nm *node.Manager, nodeID string, timeout, poll time.Duration) bool {
+// engaged. drained=true means proceed; drained=false with a non-empty
+// abortReason means the caller's Abort predicate fired — timeout and
+// context cancellation return an empty reason so the caller reports
+// them as ordinary deferrals.
+func (s *Scheduler) waitNodeDrained(ctx context.Context, nm *node.Manager, nodeID string, timeout, poll time.Duration, abort func(context.Context) string) (drained bool, abortReason string) {
 	deadline := time.Now().Add(timeout)
 	for {
 		st := s.nodeBusy(ctx, nm, nodeID)
 		if !st.busy && st.online && st.held {
-			return true
+			return true, ""
+		}
+		if reason := abort(ctx); reason != "" {
+			return false, reason
 		}
 		if time.Now().After(deadline) {
-			return false
+			return false, ""
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return false, ""
 		case <-time.After(poll):
 		}
 	}
@@ -300,9 +346,13 @@ func (s *Scheduler) nodeBusy(ctx context.Context, nm *node.Manager, nodeID strin
 }
 
 // waitNodeUpgraded polls until the worker reconnects hello-ing the
-// target version. Worker-reported failure/deferred phases end the wait
-// early with the matching outcome.
-func (s *Scheduler) waitNodeUpgraded(ctx context.Context, nm *node.Manager, nodeID, target string, timeout, poll time.Duration) (outcome, detail string) {
+// target version AND proves it can actually serve work: the new
+// connection must answer idle_status with NO hold left — a worker still
+// inside its post-upgrade health window answers RPCs but rejects
+// business traffic, so version+RPC alone is not readiness. Worker-
+// reported failure/deferred phases end the wait early; the Abort
+// predicate ends it as "aborted".
+func (s *Scheduler) waitNodeUpgraded(ctx context.Context, nm *node.Manager, nodeID, target string, timeout, poll time.Duration, abort func(context.Context) string) (outcome, detail string) {
 	deadline := time.Now().Add(timeout)
 	for {
 		var info *node.NodeInfo
@@ -317,10 +367,11 @@ func (s *Scheduler) waitNodeUpgraded(ctx context.Context, nm *node.Manager, node
 			// Version strings carry the release "v" prefix while the
 			// roll target is normalized — compare by semver precedence.
 			if cmp, cerr := update.CompareSemver(info.Version, target); cerr == nil && cmp == 0 {
-				// Version match alone is not enough: the new
-				// connection must also ANSWER rpc — a hello-only
-				// zombie would resume scheduling onto a dead node.
-				if _, ok := nm.NodeIdleStatus(ctx, nodeID); ok {
+				// Readiness = answers RPC AND no hold of any kind is
+				// still engaged (coord hold, per-worker update hold or
+				// the post-upgrade health window). A held worker would
+				// hand every new assignment a node_held rejection.
+				if resp, ok := nm.NodeIdleStatus(ctx, nodeID); ok && !resp.Held && !resp.UpdateHold {
 					return "upgraded", fmt.Sprintf("%s → %s verified on reconnect", nodeID, target)
 				}
 			}
@@ -330,6 +381,9 @@ func (s *Scheduler) waitNodeUpgraded(ctx context.Context, nm *node.Manager, node
 			case node.UpdatePhaseDeferred:
 				return "deferred", info.Update.Detail
 			}
+		}
+		if reason := abort(ctx); reason != "" {
+			return "aborted", reason
 		}
 		if time.Now().After(deadline) {
 			return "failed", fmt.Sprintf("no reconnect at version %s within %s", target, timeout)
