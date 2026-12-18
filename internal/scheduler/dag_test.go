@@ -397,8 +397,7 @@ func TestDagEngineFailureSkipsDependents(t *testing.T) {
 		dagTask("c", "planner", "规划者", "read", "独立任务"),
 	)
 	sched.launchTaskGraph(ctx, "th-1", "g-fail")
-	g := waitDagTerminal(t, st, "g-fail")
-	waitIdle(t, sched, "th-1")
+	g := waitDagSettled(t, sched, st, "th-1", "g-fail")
 	if g.Status != "failed" {
 		t.Fatalf("graph = %q", g.Status)
 	}
@@ -819,18 +818,28 @@ func TestDispatchActionWriteAgentClassifiedMutuallyExclusive(t *testing.T) {
 // makes overlap measurable rather than timing-noise.
 func TestDagEngineParallelSpeedup(t *testing.T) {
 	ctx := context.Background()
-	const taskSleep = 120 * time.Millisecond
-	handler := func(ctx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
-		select {
-		case <-time.After(taskSleep):
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-		return "ok\n```action\n{\"action\":\"report\"}\n```", nil
-	}
+	const taskSleep = 150 * time.Millisecond
 
-	run := func(t *testing.T, slots string, graphID string) time.Duration {
+	run := func(t *testing.T, slots string, graphID string) (time.Duration, int32) {
 		t.Helper()
+		var active atomic.Int32
+		var maxConc atomic.Int32
+		handler := func(ctx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+			cur := active.Add(1)
+			for {
+				prev := maxConc.Load()
+				if cur <= prev || maxConc.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer active.Add(-1)
+			select {
+			case <-time.After(taskSleep):
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+			return "ok\n```action\n{\"action\":\"report\"}\n```", nil
+		}
 		rt := newRecRuntime(handler)
 		st, sched, _ := setupContextLayerTest(t, rt)
 		if err := st.SetSetting(ctx, "max_concurrent_runs", slots); err != nil {
@@ -848,15 +857,22 @@ func TestDagEngineParallelSpeedup(t *testing.T) {
 		if g.Status != "done" {
 			t.Fatalf("graph %s = %q", graphID, g.Status)
 		}
-		return time.Since(start)
+		return time.Since(start), maxConc.Load()
 	}
 
-	serial := run(t, "1", "g-serial")
-	parallel := run(t, "4", "g-parallel")
-	t.Logf("DAGBENCH serial=%v parallel=%v speedup=%.1fx", serial, parallel, float64(serial)/float64(parallel))
-	// 4 tasks x 120ms: serial ~= 480ms+, parallel ~= 120-250ms. Require a
-	// comfortable margin so CI jitter cannot flake the assertion.
-	if parallel*2 >= serial {
+	serial, serialConc := run(t, "1", "g-serial")
+	parallel, parallelConc := run(t, "4", "g-parallel")
+	t.Logf("DAGBENCH serial=%v (conc=%d) parallel=%v (conc=%d) speedup=%.1fx",
+		serial, serialConc, parallel, parallelConc, float64(serial)/float64(parallel))
+	if serialConc != 1 {
+		t.Fatalf("expected serial concurrency=1, got %d", serialConc)
+	}
+	if parallelConc < 2 {
+		t.Fatalf("expected parallel concurrency>=2, got %d", parallelConc)
+	}
+	// 4 tasks x 150ms: require deterministic concurrency + >=1.5x speedup so CI
+	// runner jitter under -race cannot flake the timing assertion.
+	if parallel*3 >= serial*2 {
 		t.Fatalf("parallel (%v) not meaningfully faster than serial (%v)", parallel, serial)
 	}
 }
@@ -1533,32 +1549,41 @@ func TestDagEngineParallelWriteSpeedup(t *testing.T) {
 	// The sleep must dominate per-task git worktree overhead or the
 	// speedup ratio collapses under -race instrumentation (worktree
 	// add/commit on one repo serializes regardless of task parallelism).
-	const taskSleep = 200 * time.Millisecond
+	const taskSleep = 400 * time.Millisecond
 
-	handler := func(ctx context.Context, agent store.Agent, th store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
-		// Extract task marker from the goal and write a distinct file.
-		var name string
-		for _, c := range []string{"w1", "w2", "w3", "w4"} {
-			if strings.Contains(prompt, "文件"+c) {
-				name = c + ".txt"
-			}
-		}
-		if name == "" {
-			name = "out.txt"
-		}
-		if err := os.WriteFile(filepath.Join(th.WorkspacePath, name), []byte("x\n"), 0o644); err != nil {
-			return "", err
-		}
-		select {
-		case <-time.After(taskSleep):
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-		return "done\n```action\n{\"action\":\"report\"}\n```", nil
-	}
-
-	run := func(t *testing.T, slots, threadID, graphID string) time.Duration {
+	run := func(t *testing.T, slots, threadID, graphID string) (time.Duration, int32) {
 		t.Helper()
+		var active atomic.Int32
+		var maxConc atomic.Int32
+		handler := func(ctx context.Context, agent store.Agent, th store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+			cur := active.Add(1)
+			for {
+				prev := maxConc.Load()
+				if cur <= prev || maxConc.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer active.Add(-1)
+			// Extract task marker from the goal and write a distinct file.
+			var name string
+			for _, c := range []string{"w1", "w2", "w3", "w4"} {
+				if strings.Contains(prompt, "文件"+c) {
+					name = c + ".txt"
+				}
+			}
+			if name == "" {
+				name = "out.txt"
+			}
+			if err := os.WriteFile(filepath.Join(th.WorkspacePath, name), []byte("x\n"), 0o644); err != nil {
+				return "", err
+			}
+			select {
+			case <-time.After(taskSleep):
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+			return "done\n```action\n{\"action\":\"report\"}\n```", nil
+		}
 		repo, _ := gitRepoForDagTest(t)
 		rt := newRecRuntime(handler)
 		st, sched, _ := setupContextLayerTest(t, rt)
@@ -1589,13 +1614,20 @@ func TestDagEngineParallelWriteSpeedup(t *testing.T) {
 			}
 			t.Fatalf("graph = %q", g.Status)
 		}
-		return time.Since(start)
+		return time.Since(start), maxConc.Load()
 	}
 
-	serial := run(t, "1", "th-ws", "g-ws-serial")
-	parallel := run(t, "4", "th-wp", "g-ws-parallel")
-	t.Logf("WRITEBENCH serial=%v parallel=%v speedup=%.1fx", serial, parallel, float64(serial)/float64(parallel))
-	if parallel*2 >= serial {
+	serial, serialConc := run(t, "1", "th-ws", "g-ws-serial")
+	parallel, parallelConc := run(t, "4", "th-wp", "g-ws-parallel")
+	t.Logf("WRITEBENCH serial=%v (conc=%d) parallel=%v (conc=%d) speedup=%.1fx",
+		serial, serialConc, parallel, parallelConc, float64(serial)/float64(parallel))
+	if serialConc != 1 {
+		t.Fatalf("expected serial write concurrency=1, got %d", serialConc)
+	}
+	if parallelConc < 2 {
+		t.Fatalf("expected parallel write concurrency>=2, got %d", parallelConc)
+	}
+	if parallel*3 >= serial*2 {
 		t.Fatalf("parallel writes (%v) not meaningfully faster than serial (%v)", parallel, serial)
 	}
 }

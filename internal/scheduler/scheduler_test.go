@@ -153,34 +153,43 @@ func setupSchedulerTest(t *testing.T, handler runtime.MockHandler) (*store.Store
 
 func waitIdle(t *testing.T, sched *Scheduler, threadID string) {
 	t.Helper()
-	for i := 0; i < 200; i++ {
+	isBusy := func() bool {
 		sched.mu.Lock()
+		defer sched.mu.Unlock()
 		tc := sched.threads[threadID]
-		running := tc != nil && tc.running
-		sched.mu.Unlock()
-		if !running {
-			break
+		return tc != nil && (tc.running || tc.humanPending || tc.pendingChain != nil)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		for isBusy() {
+			if !time.Now().Before(deadline) {
+				t.Fatalf("thread %s did not become idle in time", threadID)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		// Progress cleanup runs asynchronously on send loops tracked by
+		// progressWG; wait for it so messenger event assertions stay deterministic.
+		progressDone := make(chan struct{})
+		go func() {
+			sched.progressWG.Wait()
+			close(progressDone)
+		}()
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			rem = time.Millisecond
+		}
+		select {
+		case <-progressDone:
+		case <-time.After(rem):
+			t.Fatal("progress cleanup did not finish in time")
+		}
+		if !isBusy() {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("thread %s did not become idle in time", threadID)
 		}
 		time.Sleep(15 * time.Millisecond)
-	}
-	// Progress cleanup runs asynchronously on send loops tracked by
-	// progressWG; wait for it so messenger event assertions stay deterministic.
-	progressDone := make(chan struct{})
-	go func() {
-		sched.progressWG.Wait()
-		close(progressDone)
-	}()
-	select {
-	case <-progressDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("progress cleanup did not finish in time")
-	}
-	sched.mu.Lock()
-	tc := sched.threads[threadID]
-	running := tc != nil && tc.running
-	sched.mu.Unlock()
-	if running {
-		t.Fatalf("thread %s did not become idle in time", threadID)
 	}
 }
 
