@@ -64,7 +64,11 @@ type PendingInfo struct {
 	Version string `json:"version"`
 	Path    string `json:"path"`
 	Size    int64  `json:"size"`
-	Notes   string `json:"notes"`
+	// SHA256 is the manifest-verified payload digest recorded at download
+	// time. The installer re-hashes the on-disk payload and refuses to
+	// install when it is absent (unverified persisted state) or mismatched.
+	SHA256 string `json:"sha256,omitempty"`
+	Notes  string `json:"notes"`
 	// Reason explains why it has not been installed yet. In P0 this is
 	// always the honest "installer not yet enabled" note.
 	Reason string `json:"reason"`
@@ -634,6 +638,7 @@ func (m *Manager) downloadAndVerify(ctx context.Context, rel *ReleaseInfo, ra *R
 		Version: rel.TagName,
 		Path:    binPath,
 		Size:    fi.Size(),
+		SHA256:  want,
 		Notes:   truncate(rel.Body, 4000),
 		Reason:  "downloaded and verified; installs automatically after the idle window",
 	}
