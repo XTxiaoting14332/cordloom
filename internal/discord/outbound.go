@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"sync"
 	"time"
+
+	"cordloom/internal/activity"
 )
 
 const (
@@ -243,6 +245,8 @@ func (q *outboundQueue) tryRetire(key string, lane *outboundLane) bool {
 }
 
 func (q *outboundQueue) exec(item outboundItem) {
+	activity.Touch()
+	defer activity.Touch()
 	err := item.run(q.ctx)
 	if item.result != nil {
 		item.result <- err

@@ -282,7 +282,7 @@ func runWithArgs(args []string) int {
 
 	localNode := node.NewLocalNode(wsMgr, runtimes)
 	nodeMgr := node.NewManagerWithAuth(localNode, coord, sharedWorkerTok, cfg.Server.WorkerTokens, logger)
-	nodeMgr.SetOnNodeOnline(func(nodeID string) {
+	nodeMgr.AddOnNodeOnline(func(nodeID string) {
 		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		nodeMgr.FlushPendingCleanups(cctx, st, nodeID)
@@ -365,6 +365,18 @@ func runWithArgs(args []string) int {
 		func(context.Context) (map[string]int, error) {
 			if n := dc.PendingOutbound(); n > 0 {
 				return map[string]int{"discord_outbound": n}, nil
+			}
+			return nil, nil
+		},
+		func(context.Context) (map[string]int, error) {
+			if n := dc.PendingInbound(); n > 0 {
+				return map[string]int{"discord_inbound": n}, nil
+			}
+			return nil, nil
+		},
+		func(context.Context) (map[string]int, error) {
+			if n := wsMgr.InFlight(); n > 0 {
+				return map[string]int{"workspace_ops": n}, nil
 			}
 			return nil, nil
 		},

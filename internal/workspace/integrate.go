@@ -60,6 +60,7 @@ func integrationBranch(graphID string) string {
 // worktree at BaseSHA and merges Branches in order. On conflict the
 // merge is aborted and everything is preserved.
 func (m *Manager) IntegrateTaskGraph(ctx context.Context, req IntegrationRequest) (*IntegrationResult, error) {
+	defer m.track()()
 	res := &IntegrationResult{BaseSHA: req.BaseSHA}
 	parentWS := strings.TrimSpace(req.ParentWS)
 	if parentWS == "" || strings.TrimSpace(req.GraphID) == "" || strings.TrimSpace(req.BaseSHA) == "" {
@@ -168,6 +169,7 @@ func (m *Manager) IntegrateTaskGraph(ctx context.Context, req IntegrationRequest
 // still equals expectedHEAD. Any drift or dirt stops the update; the
 // caller keeps the integration worktree for humans.
 func (m *Manager) UpdateParentWorkspace(ctx context.Context, parentWS, expectedHEAD, targetSHA string) error {
+	defer m.track()()
 	dirty, detail, err := CheckDirty(ctx, parentWS)
 	if err != nil {
 		return fmt.Errorf("check parent workspace: %w", err)
@@ -193,6 +195,7 @@ func (m *Manager) UpdateParentWorkspace(ctx context.Context, parentWS, expectedH
 // audit. Dirty/conflicted workspaces are kept by the caller — this only
 // removes what `git worktree remove` itself accepts.
 func (m *Manager) ReleaseIntegrationWorktree(ctx context.Context, res *IntegrationResult) error {
+	defer m.track()()
 	if res == nil || res.Path == "" || !m.isManagedPath(res.Path) {
 		return nil
 	}

@@ -226,3 +226,158 @@ func TestTriggerChainDefersDuringDrainAndResumes(t *testing.T) {
 		t.Fatal("deferred chain continuation was not resumed")
 	}
 }
+
+// The admission lock must re-check updateDraining: a message that passed
+// the early check must still be persisted-but-deferred when draining
+// engages during routing/preemption prep.
+func TestHandleHumanMessageAdmissionRecheckUnderLock(t *testing.T) {
+	ctx := context.Background()
+	st, sched, fm, _ := setupSchedulerTest(t, idleMockHandler)
+
+	sched.preAdmitHook = func() { sched.SetUpdateDraining(true) }
+	defer func() {
+		sched.preAdmitHook = nil
+		sched.SetUpdateDraining(false)
+	}()
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "竞态消息", "m-race-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Persisted but never admitted.
+	msgs, err := st.ListThreadMessages(ctx, "th-1", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	human := 0
+	for _, m := range msgs {
+		if m.AuthorType == "human" {
+			human++
+		}
+	}
+	if human != 1 {
+		t.Fatalf("human messages=%d want 1 (must persist through the race)", human)
+	}
+	if runs, _ := st.ListRuns(ctx, "th-1", 10); len(runs) != 0 {
+		t.Fatalf("turn admitted despite drain engaging before the lock: %d runs", len(runs))
+	}
+	if !fm.hasSystem("正在升级") {
+		t.Fatal("user not notified that the raced message was deferred")
+	}
+
+	// After release the deferred message resumes normally.
+	sched.SetUpdateDraining(false)
+	sched.ResumeUnconsumedHumanWork(ctx)
+	waitIdle(t, sched, "th-1")
+	if runs, _ := st.ListRuns(ctx, "th-1", 10); len(runs) == 0 {
+		t.Fatal("raced message was not resumed after drain release")
+	}
+}
+
+// Messages deferred onto non-open threads (done/stopped/waiting_human/
+// paused) during a drain must still resume; outcome_unknown stays frozen.
+func TestResumeUnconsumedCoversNonOpenThreads(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, idleMockHandler)
+
+	mkThread := func(id, status string) {
+		t.Helper()
+		if err := st.CreateThread(ctx, store.Thread{
+			ID: id, ChannelID: "ch-1", DiscordThreadID: "dth-" + id,
+			Title: id, WorkspacePath: t.TempDir(), WorkspaceType: "empty",
+			Status: status, TurnBudget: 12,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.InsertMessage(ctx, store.Message{
+			ThreadID: id, AuthorType: "human", AuthorID: "human",
+			Kind: "speech", Content: " drain 期间的消息",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkThread("th-done", "done")
+	mkThread("th-stopped", "stopped")
+	mkThread("th-paused", "paused")
+	mkThread("th-unknown", "outcome_unknown")
+
+	sched.ResumeUnconsumedHumanWork(ctx)
+	for _, id := range []string{"th-done", "th-stopped", "th-paused"} {
+		waitIdle(t, sched, id)
+		runs, err := st.ListRuns(ctx, id, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) == 0 {
+			t.Fatalf("%s: unconsumed message on %s-status thread was not resumed", id, "non-open")
+		}
+	}
+	// outcome_unknown must remain frozen for human verification.
+	time.Sleep(150 * time.Millisecond)
+	if runs, _ := st.ListRuns(ctx, "th-unknown", 10); len(runs) != 0 {
+		t.Fatalf("outcome_unknown thread replayed %d runs", len(runs))
+	}
+}
+
+// The resume boundary must exclude already-consumed messages: an old
+// @mention consumed by an earlier turn must not hijack agent selection
+// for a newer unconsumed plain message.
+func TestResumeUnconsumedSkipsStaleMentions(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, idleMockHandler)
+
+	// Consumed turn explicitly targeting reviewer.
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@reviewer 旧任务", "m-old-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+	runs, _ := st.ListRuns(ctx, "th-1", 10)
+	if len(runs) == 0 || runs[0].AgentID != "reviewer" {
+		t.Fatalf("setup: expected reviewer run, got %+v", runs)
+	}
+
+	// A newer plain message persisted but never consumed (drain window).
+	if _, _, err := st.InsertMessage(ctx, store.Message{
+		ThreadID: "th-1", AuthorType: "human", AuthorID: "human",
+		Kind: "speech", Content: "新的普通消息",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sched.ResumeUnconsumedHumanWork(ctx)
+	waitIdle(t, sched, "th-1")
+	runs, _ = st.ListRuns(ctx, "th-1", 10)
+	if len(runs) < 2 {
+		t.Fatalf("resume did not start a turn: %+v", runs)
+	}
+	// ListRuns is newest-first: runs[0] is the resumed turn.
+	if runs[0].AgentID != "planner" {
+		t.Fatalf("stale mention polluted resume: agent=%q want channel default planner", runs[0].AgentID)
+	}
+}
+
+// Repeated resume scans (startup + every node reconnect + drain abort)
+// must be idempotent: a consumed message is never re-driven.
+func TestResumeUnconsumedDedupAcrossRepeatScans(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, idleMockHandler)
+
+	sched.SetUpdateDraining(true)
+	if err := sched.HandleHumanMessage(ctx, "th-1", "只处理一次", "m-dedup-1"); err != nil {
+		t.Fatal(err)
+	}
+	sched.SetUpdateDraining(false)
+
+	sched.ResumeUnconsumedHumanWork(ctx)
+	waitIdle(t, sched, "th-1")
+	runs1, _ := st.ListRuns(ctx, "th-1", 20)
+
+	// Second and third scans must find nothing left to drive.
+	sched.ResumeUnconsumedHumanWork(ctx)
+	sched.ResumeUnconsumedHumanWork(ctx)
+	time.Sleep(150 * time.Millisecond)
+	runs2, _ := st.ListRuns(ctx, "th-1", 20)
+	if len(runs2) != len(runs1) {
+		t.Fatalf("repeat resume re-drove consumed work: %d -> %d runs", len(runs1), len(runs2))
+	}
+}

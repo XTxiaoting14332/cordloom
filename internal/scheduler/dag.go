@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"cordloom/internal/activity"
 	"cordloom/internal/dag"
 	"cordloom/internal/logging"
 	"cordloom/internal/node"
@@ -143,6 +144,7 @@ func (s *Scheduler) launchTaskGraph(ctx context.Context, threadID, graphID strin
 	}
 	s.dagEngines[threadID] = e
 	s.mu.Unlock()
+	activity.Touch()
 
 	s.wg.Add(1)
 	go func() {
@@ -157,6 +159,7 @@ func (s *Scheduler) unregisterDagEngine(threadID string, e *dagEngine) {
 		delete(s.dagEngines, threadID)
 	}
 	s.mu.Unlock()
+	activity.Touch()
 }
 
 // dagEngineFor returns the live engine of a thread, if any.
@@ -284,10 +287,12 @@ func (e *dagEngine) run() {
 // bookkeeping and signals the loop, even on failure.
 func (e *dagEngine) runTask(t store.DagTask) {
 	defer e.tasksWg.Done()
+	activity.Touch()
 	defer func() {
 		e.mu.Lock()
 		delete(e.active, t.ID)
 		e.mu.Unlock()
+		activity.Touch()
 		select {
 		case e.finished <- struct{}{}:
 		default:

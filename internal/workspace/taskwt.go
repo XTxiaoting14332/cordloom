@@ -138,6 +138,7 @@ func repoCommonDir(ctx context.Context, wsPath string) (string, error) {
 // checkout). The branch name and path are generated — callers cannot
 // inject arbitrary paths.
 func (m *Manager) PrepareTaskWorktree(ctx context.Context, req TaskWorktreeRequest) (*TaskWorktree, error) {
+	defer m.track()()
 	parentWS := strings.TrimSpace(req.ParentWS)
 	if parentWS == "" || strings.TrimSpace(req.GraphID) == "" || strings.TrimSpace(req.TaskID) == "" {
 		return nil, fmt.Errorf("%w: incomplete task worktree request", ErrTaskWorktreeUnsupported)
@@ -282,6 +283,7 @@ func (m *Manager) TaskWorktreeState(ctx context.Context, tw TaskWorktree) (head 
 // the result has a definite SHA and authorship trail. Returns the new
 // HEAD. An already-clean tree is a no-op success.
 func (m *Manager) CommitTaskWorktree(ctx context.Context, tw TaskWorktree, message string) (string, error) {
+	defer m.track()()
 	head, dirty, _, err := m.TaskWorktreeState(ctx, tw)
 	if err != nil {
 		return "", err
@@ -363,6 +365,7 @@ func isUTF8Boundary(s string) bool {
 // worktrees with commits beyond base are KEPT and reported, never
 // force-removed.
 func (m *Manager) ReleaseTaskWorktree(ctx context.Context, tw TaskWorktree) (TaskWorktreeRelease, error) {
+	defer m.track()()
 	rel := TaskWorktreeRelease{}
 	if tw.Path == "" || !m.isManagedPath(tw.Path) {
 		rel.Kept = true
@@ -404,6 +407,7 @@ func (m *Manager) ReleaseTaskWorktree(ctx context.Context, tw TaskWorktree) (Tas
 // conflicts, and anything unreadable are KEPT — un-preserved artifacts
 // are never force-removed. Returns (removed, kept).
 func (m *Manager) SweepTaskWorktrees(ctx context.Context) (removed, kept int) {
+	defer m.track()()
 	for _, base := range []string{
 		filepath.Join(m.root, "_dag"),
 		filepath.Join(m.root, "_dag-merge"),

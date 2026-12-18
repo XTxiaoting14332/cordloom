@@ -206,7 +206,7 @@ func (s *Store) GetDagTask(ctx context.Context, graphID, taskID string) (DagTask
 // `args`; they bind before the graph/task/from parameters because the SET
 // clause precedes WHERE. It returns false when the guard rejected the
 // transition (already moved or terminal).
-func guardedDagTaskUpdate(ctx context.Context, tx *sql.Tx, graphID, taskID string, from []string, set string, args ...any) (bool, error) {
+func guardedDagTaskUpdate(ctx context.Context, tx sqlTx, graphID, taskID string, from []string, set string, args ...any) (bool, error) {
 	if len(from) == 0 {
 		return false, errors.New("dag: empty transition guard")
 	}
@@ -229,7 +229,7 @@ func guardedDagTaskUpdate(ctx context.Context, tx *sql.Tx, graphID, taskID strin
 	return n == 1, nil
 }
 
-func (s *Store) dagTaskTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+func (s *Store) dagTaskTx(ctx context.Context, fn func(tx sqlTx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -244,7 +244,7 @@ func (s *Store) dagTaskTx(ctx context.Context, fn func(tx *sql.Tx) error) error 
 // MarkDagTaskReady transitions pending -> ready once dependencies are
 // satisfied. Returns ErrConflict when the task already moved on.
 func (s *Store) MarkDagTaskReady(ctx context.Context, graphID, taskID string) error {
-	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
 			[]string{"pending"}, "status = 'ready'")
 		if err != nil {
@@ -263,7 +263,7 @@ func (s *Store) MarkDagTaskReady(ctx context.Context, graphID, taskID string) er
 // atomic claim that prevents two nodes ever running the same task.
 func (s *Store) StartDagTask(ctx context.Context, graphID, taskID, runID string) error {
 	now := time.Now().Unix()
-	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
 			[]string{"ready", "assigned"},
 			"status = 'running', run_id = ?, started_at = ?, lease_expires_at = ?",
@@ -290,7 +290,7 @@ const dagLeaseTTLSeconds int64 = 7200
 // the single-claim guarantee.
 func (s *Store) ClaimDagTaskNode(ctx context.Context, graphID, taskID, nodeID, reason, snapshot string) error {
 	now := time.Now().Unix()
-	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
 			[]string{"ready"},
 			`status = 'assigned', assigned_node = ?, assign_reason = ?,
@@ -313,7 +313,7 @@ func (s *Store) ClaimDagTaskNode(ctx context.Context, graphID, taskID, nodeID, r
 // are never overwritten.
 func (s *Store) FinishDagTask(ctx context.Context, graphID, taskID, status, result, errMsg string) error {
 	now := time.Now().Unix()
-	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
 			[]string{"ready", "assigned", "running"},
 			`status = ?, result = ?, error = ?, finished_at = ?,
@@ -340,7 +340,7 @@ func (s *Store) SetDagTaskNodeOutcome(ctx context.Context, graphID, taskID, stat
 		return errors.New("dag: invalid node-outcome status " + status)
 	}
 	now := time.Now().Unix()
-	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
 			[]string{"assigned", "running"},
 			`status = ?, error = ?, finished_at = ?,
@@ -362,7 +362,7 @@ func (s *Store) SetDagTaskNodeOutcome(ctx context.Context, graphID, taskID, stat
 // attempt counter is bumped; callers enforce the migration cap.
 // assigned_node is kept for audit; the next claim overwrites it.
 func (s *Store) RequeueDagTaskNode(ctx context.Context, graphID, taskID string) error {
-	return s.dagTaskTx(ctx, func(tx *sql.Tx) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
 			[]string{"assigned"},
 			`status = 'pending', migrate_attempts = migrate_attempts + 1,

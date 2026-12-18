@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"cordloom/internal/activity"
 	"cordloom/internal/approval"
 	"cordloom/internal/logging"
 	"cordloom/internal/node"
@@ -88,6 +89,10 @@ type Scheduler struct {
 	logger         *slog.Logger
 	// turnTimeout overrides the configured per-turn timeout when > 0 (tests).
 	turnTimeout time.Duration
+	// preAdmitHook, when set (tests only), runs inside HandleHumanMessage
+	// right before the admission lock — it lets a test flip updateDraining
+	// in the exact window between the early check and the locked recheck.
+	preAdmitHook func()
 
 	mu             sync.Mutex
 	threads        map[string]*threadCtrl
@@ -188,8 +193,14 @@ func (s *Scheduler) SetNodeManager(m *node.Manager) {
 	s.nodeMgr = m
 	s.mu.Unlock()
 	if m != nil {
-		m.SetOnNodeOffline(func(nodeID, connID string) {
+		m.AddOnNodeOffline(func(nodeID, connID string) {
 			s.handleNodeOffline(nodeID, connID)
+		})
+		// A worker that was offline at startup resume time gets another
+		// chance here: unconsumed human messages bound to it were left
+		// pending and are re-driven once the node is reachable again.
+		m.AddOnNodeOnline(func(nodeID string) {
+			s.ResumeUnconsumedHumanWork(context.Background())
 		})
 	}
 }
@@ -330,10 +341,14 @@ func (s *Scheduler) InFlightCounts() map[string]int {
 	return counts
 }
 
-// ResumeUnconsumedHumanWork re-drives every open thread whose latest human
+// ResumeUnconsumedHumanWork re-drives every thread whose latest human
 // message was persisted but never consumed — after a crash restart or an
 // aborted update drain. Each candidate goes through the normal follow-up
-// path, so routing, batching and mention semantics match a live message.
+// path with its durable consumption boundary, so routing, batching and
+// mention semantics match a live message and already-consumed mentions
+// can never pick the wrong agent. Threads bound to an offline remote node
+// keep their pending state; the node-online hook re-runs this scan once
+// the worker reconnects.
 func (s *Scheduler) ResumeUnconsumedHumanWork(ctx context.Context) {
 	threads, err := s.store.ListThreadsWithUnconsumedHuman(ctx)
 	if err != nil {
@@ -342,8 +357,33 @@ func (s *Scheduler) ResumeUnconsumedHumanWork(ctx context.Context) {
 		return
 	}
 	for _, th := range threads {
-		s.startPendingHumanFollowup(th.ID, 0)
+		if !s.resumeNodeAvailable(th.NodeID) {
+			continue
+		}
+		boundary, err := s.store.HumanConsumptionBoundary(ctx, th.ID)
+		if err != nil {
+			s.logger.Warn("read consumption boundary failed",
+				"component", "scheduler", "thread_id", th.ID, "err", logging.Redact(err.Error()))
+			continue
+		}
+		s.startPendingHumanFollowup(th.ID, boundary)
 	}
+}
+
+// resumeNodeAvailable reports whether the thread's execution node can take
+// work right now. Local threads always qualify; remote threads wait for
+// their worker — firing early would burn the trigger into a failed run and
+// strand the persisted message.
+func (s *Scheduler) resumeNodeAvailable(nodeID string) bool {
+	if node.NormalizeNodeID(nodeID) == node.LocalNodeID {
+		return true
+	}
+	nm := s.getNodeMgr()
+	if nm == nil {
+		return true
+	}
+	_, err := nm.Get(nodeID)
+	return err == nil
 }
 
 // ResumePendingChains fires chain continuations deferred while update
@@ -462,9 +502,23 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 		return nil
 	}
 
+	if s.preAdmitHook != nil {
+		s.preAdmitHook()
+	}
 	s.mu.Lock()
 	if s.shuttingDown {
 		s.mu.Unlock()
+		return nil
+	}
+	// Re-check under the admission lock: draining may have engaged while
+	// routing/preemption prep ran above. The message is already persisted
+	// and deduplicated, so deferring admission loses nothing — the
+	// post-restart recovery scan re-drives it.
+	if s.updateDraining {
+		s.mu.Unlock()
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, "系统正在升级，您的消息已记录，将在升级完成后自动处理。")
+		}
 		return nil
 	}
 	tc := s.getOrCreateThreadLocked(threadID)
@@ -1192,6 +1246,8 @@ func (s *Scheduler) startPendingHumanFollowup(threadID string, seenID int64) {
 }
 
 func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, triggerMsgID int64) {
+	activity.Touch()
+	defer activity.Touch()
 	defer func() {
 		followup := false
 		var seenID int64

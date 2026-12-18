@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"cordloom/internal/activity"
 )
 
 // idle.go — P1-1: global idle detection and atomic entry protection.
@@ -156,21 +158,32 @@ func (m *Manager) idleTick(ctx context.Context) {
 	}
 
 	counts, err := m.probeActivity(ctx)
-	busy := err != nil || activityBusy(counts)
 	now := m.opts.Now()
 
 	m.mu.Lock()
 	if counts != nil {
 		m.lastActivity = counts
 	}
-	if busy {
+	if err != nil || activityBusy(counts) {
 		m.idleSince = time.Time{}
 		m.idleFor = 0
 		m.mu.Unlock()
 		return
 	}
-	if m.idleSince.IsZero() {
-		m.idleSince = now
+	// The continuous idle window is anchored at the last business activity,
+	// not at the last zero probe: probes sample every few seconds and can
+	// miss work that starts and finishes between ticks, while every
+	// business boundary Touch()es the activity clock. Re-anchoring here
+	// also covers probe-busy work whose end-of-work touch lands between
+	// samples.
+	lastAct := activity.Last()
+	if lastAct.IsZero() {
+		// No activity recorded yet (fresh process): anchor the window at
+		// this first idle observation rather than the zero Time.
+		lastAct = now
+	}
+	if m.idleSince.IsZero() || lastAct.After(m.idleSince) {
+		m.idleSince = lastAct
 	}
 	m.idleFor = now.Sub(m.idleSince)
 	// Detect-only mode reports readiness once per pending payload; without
@@ -261,6 +274,12 @@ func (m *Manager) attemptSwitch(ctx context.Context) {
 	}
 	if counts, err := m.probeActivity(ctx); err != nil || activityBusy(counts) {
 		m.record("deferred", want, "activity detected after drain engaged")
+		return
+	}
+	// Work finishing while the drain was engaged touched the activity
+	// clock; the continuous idle window must still hold at switch time.
+	if d := m.opts.Now().Sub(activity.Last()); d < m.idleWindow() {
+		m.record("deferred", want, "activity during drain restarted the idle window")
 		return
 	}
 

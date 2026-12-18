@@ -259,7 +259,7 @@ CREATE INDEX IF NOT EXISTS idx_update_events_ts ON update_events(ts DESC, id DES
 `
 
 type Store struct {
-	db                *sql.DB
+	db                *touchDB
 	dbPath            string
 	addedThreadNodeID bool
 }
@@ -307,7 +307,7 @@ func Open(dbPath string) (*Store, error) {
 		_ = os.Chmod(dbPath, 0o600)
 	}
 
-	return &Store{db: db, dbPath: dbPath, addedThreadNodeID: addedNodeID}, nil
+	return &Store{db: &touchDB{DB: db}, dbPath: dbPath, addedThreadNodeID: addedNodeID}, nil
 }
 
 // CheckpointAndClose flushes WAL to the main DB file and closes SQLite.
@@ -583,20 +583,39 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	return res, nil
 }
 
-// unconsumedHumanThreadsQuery selects open threads whose latest human
-// message (after reset_seq) has no run consuming it. Shared by startup
+// consumptionBoundarySQL computes the newest message ID definitely consumed
+// by execution on a thread: run triggers cover messages that started turns
+// (including failed ones, whose triggers must never auto-replay), while
+// sessions.last_seen_msg_id additionally covers messages absorbed as
+// in-turn context by COMPLETED turns — without it those would look
+// unconsumed and be replayed on resume. Anything above the boundary was
+// persisted but never executed and is safe to re-drive.
+const consumptionBoundarySQL = `COALESCE((
+	SELECT MAX(b) FROM (
+		SELECT MAX(r.trigger_msg_id) AS b FROM runs r WHERE r.thread_id = t.id
+		UNION ALL
+		SELECT MAX(s.last_seen_msg_id) AS b FROM sessions s WHERE s.thread_id = t.id
+	)
+), 0)`
+
+// unconsumedHumanThreadsQuery selects threads whose latest human message
+// (after reset_seq and the consumption boundary) was never executed. All
+// statuses except outcome_unknown qualify: InsertMessage does not change
+// thread status, so messages deferred during an update drain onto done/
+// waiting_human/stopped/paused threads must still be resumable, while
+// outcome_unknown stays frozen for human verification. Shared by startup
 // recovery and the update drain-resume path.
 const unconsumedHumanThreadsQuery = `
 	SELECT t.id, t.channel_id, t.discord_thread_id, t.title, t.workspace_path, t.workspace_type,
 	       t.branch_name, t.base_ref, t.node_id, t.status, t.turn_budget, t.turns_used, t.reset_seq, t.created_at, t.updated_at
 	FROM threads t
-	WHERE t.status = 'open'
+	WHERE t.status != 'outcome_unknown'
 	  AND EXISTS (
 		SELECT 1 FROM messages m
 		WHERE m.thread_id = t.id
 		  AND m.author_type = 'human'
 		  AND m.id > t.reset_seq
-		  AND m.id > COALESCE((SELECT MAX(r.trigger_msg_id) FROM runs r WHERE r.thread_id = t.id), 0)
+		  AND m.id > ` + consumptionBoundarySQL + `
 	  )
 `
 
@@ -621,11 +640,24 @@ func (s *Store) listThreadsWithUnconsumedHuman(ctx context.Context, q queryRower
 	return out, tRows.Err()
 }
 
-// ListThreadsWithUnconsumedHuman returns open threads whose latest human
-// message was persisted but never consumed by a run — candidates for
+// ListThreadsWithUnconsumedHuman returns threads whose latest human
+// message was persisted but never consumed by execution — candidates for
 // resume after a restart or an aborted update drain.
 func (s *Store) ListThreadsWithUnconsumedHuman(ctx context.Context) ([]Thread, error) {
 	return s.listThreadsWithUnconsumedHuman(ctx, s.db)
+}
+
+// HumanConsumptionBoundary returns the newest message ID definitely consumed
+// on this thread — the resume cursor for unconsumed human work. checkHuman-
+// Preemption-style scans must start strictly above it so already-consumed
+// mentions can never pick the wrong agent and completed turns are never
+// replayed.
+func (s *Store) HumanConsumptionBoundary(ctx context.Context, threadID string) (int64, error) {
+	var b int64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT `+consumptionBoundarySQL+` FROM threads t WHERE t.id = ?
+	`, threadID).Scan(&b)
+	return b, err
 }
 
 // ActivityCounts summarizes persisted in-flight work for the auto-update
@@ -638,7 +670,7 @@ type ActivityCounts struct {
 	DagTasks          int // dag_tasks pending/ready/assigned/running under active graphs
 	WorkflowRuns      int // workflow_runs queued/running
 	PendingApprovals  int // approvals status='pending'
-	UnconsumedThreads int // open threads with an unconsumed human message
+	UnconsumedThreads int // threads with an unconsumed human message
 }
 
 // Busy reports whether any tracked work is in flight.
@@ -659,12 +691,12 @@ func (s *Store) ActivityCounts(ctx context.Context) (ActivityCounts, error) {
 		  (SELECT COUNT(*) FROM workflow_runs WHERE status IN ('queued','running')),
 		  (SELECT COUNT(*) FROM approvals WHERE status = 'pending'),
 		  (SELECT COUNT(*) FROM threads t
-		     WHERE t.status = 'open' AND EXISTS (
+		     WHERE t.status != 'outcome_unknown' AND EXISTS (
 		       SELECT 1 FROM messages m
 		       WHERE m.thread_id = t.id
 		         AND m.author_type = 'human'
 		         AND m.id > t.reset_seq
-		         AND m.id > COALESCE((SELECT MAX(r.trigger_msg_id) FROM runs r WHERE r.thread_id = t.id), 0)
+		         AND m.id > `+consumptionBoundarySQL+`
 		     ))
 	`).Scan(&c.Runs, &c.TaskGraphs, &c.DagTasks, &c.WorkflowRuns, &c.PendingApprovals, &c.UnconsumedThreads)
 	return c, err

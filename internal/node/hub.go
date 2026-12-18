@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"cordloom/internal/activity"
 	"cordloom/internal/approval"
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
@@ -49,8 +50,8 @@ type Manager struct {
 	mu            sync.RWMutex
 	remote        map[string]*RemoteNode
 	known         map[string]NodeInfo
-	onNodeOnline  func(nodeID string)
-	onNodeOffline func(nodeID, connID string)
+	onNodeOnline  []func(nodeID string)
+	onNodeOffline []func(nodeID, connID string)
 }
 
 // NewManager creates a Hub node manager with the local node pre-registered and a shared worker token.
@@ -82,22 +83,23 @@ func NewManagerWithAuth(local *LocalNode, coord *approval.Coordinator, workerTok
 	}
 }
 
-// SetOnNodeOnline registers a callback invoked asynchronously when a remote worker completes registration.
-func (m *Manager) SetOnNodeOnline(fn func(nodeID string)) {
+// AddOnNodeOnline registers a callback invoked asynchronously when a remote worker completes registration.
+// Multiple subscribers are supported; each fires on every (re)connect.
+func (m *Manager) AddOnNodeOnline(fn func(nodeID string)) {
 	m.mu.Lock()
-	m.onNodeOnline = fn
+	m.onNodeOnline = append(m.onNodeOnline, fn)
 	m.mu.Unlock()
 }
 
-// SetOnNodeOffline registers a callback invoked asynchronously when a
+// AddOnNodeOffline registers a callback invoked asynchronously when a
 // remote worker's connection is fully torn down (not on reconnect
 // replacement). connID identifies the dead connection generation so the
 // scheduler can prove which claims belonged to it — a late callback must
 // never freeze tasks claimed on a newer connection. The scheduler uses
 // it to freeze tasks that may have in-flight side effects on the lost node.
-func (m *Manager) SetOnNodeOffline(fn func(nodeID, connID string)) {
+func (m *Manager) AddOnNodeOffline(fn func(nodeID, connID string)) {
 	m.mu.Lock()
-	m.onNodeOffline = fn
+	m.onNodeOffline = append(m.onNodeOffline, fn)
 	m.mu.Unlock()
 }
 
@@ -409,8 +411,8 @@ func (m *Manager) HandleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		"runtimes", strings.Join(info.Runtimes, ","),
 	)
 
-	if onOnline != nil {
-		go onOnline(info.ID)
+	for _, fn := range onOnline {
+		go fn(info.ID)
 	}
 
 	rn.run()
@@ -424,8 +426,8 @@ func (m *Manager) HandleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		offline := m.onNodeOffline
 		m.mu.Unlock()
 		m.logger.Info("worker disconnected", "component", "node", "node_id", info.ID, "conn_id", connID)
-		if offline != nil {
-			go offline(info.ID, connID)
+		for _, fn := range offline {
+			go fn(info.ID, connID)
 		}
 		return
 	}
@@ -920,10 +922,12 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 		ctx:            ctx,
 	}
 	r.node.mu.Unlock()
+	activity.Touch()
 	defer func() {
 		r.node.mu.Lock()
 		delete(r.node.turns, runID)
 		r.node.mu.Unlock()
+		activity.Touch()
 	}()
 
 	var resp runTurnResp

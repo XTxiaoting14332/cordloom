@@ -929,3 +929,112 @@ func TestActivityCountsAndUnconsumedListing(t *testing.T) {
 		t.Fatalf("terminal work still counted busy: %+v", c)
 	}
 }
+
+// The unconsumed-human scan must cover every workable thread status (not
+// just open) and must use the durable consumption boundary — run triggers
+// plus completed-turn session cursors — so messages already absorbed as
+// in-turn context are never flagged for replay.
+func TestUnconsumedHumanBoundaryAndStatuses(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	cfg := &config.Config{
+		Defaults:     config.Defaults{MaxConcurrentRuns: 1, TurnBudget: 12},
+		SeedChannels: []config.SeedChannel{{DiscordChannelID: "dc-1", Name: "dev"}},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+
+	mkThread := func(id, status string) {
+		t.Helper()
+		if err := st.CreateThread(ctx, Thread{
+			ID: id, ChannelID: "ch-1", DiscordThreadID: "dth-" + id,
+			Title: id, WorkspacePath: t.TempDir(), WorkspaceType: "empty",
+			Status: status, TurnBudget: 12,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertHuman := func(threadID, content string) int64 {
+		t.Helper()
+		m, _, err := st.InsertMessage(ctx, Message{
+			ThreadID: threadID, AuthorType: "human", AuthorID: "u",
+			Kind: "speech", Content: content,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.ID
+	}
+
+	// th-ctx: msg q triggered a run; msg p arrived during that turn and was
+	// absorbed as context — the completed session cursor covers it, so the
+	// thread must NOT look unconsumed.
+	mkThread("th-ctx", "done")
+	q := insertHuman("th-ctx", "第一条")
+	p := insertHuman("th-ctx", "回合中到达的第二条")
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-ctx", ThreadID: "th-ctx", AgentID: "planner",
+		TriggerMsgID: q, Status: "done", StartedAt: 1, EndedAt: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSession(ctx, Session{
+		AgentID: "planner", ThreadID: "th-ctx",
+		RuntimeSessionID: "sess-1", LastSeenMsgID: p,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// th-new: one consumed trigger plus a genuinely newer unconsumed msg.
+	mkThread("th-new", "stopped")
+	n1 := insertHuman("th-new", "已消费")
+	_ = insertHuman("th-new", "未消费的新消息")
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-new", ThreadID: "th-new", AgentID: "planner",
+		TriggerMsgID: n1, Status: "done", StartedAt: 1, EndedAt: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// th-unknown: outcome_unknown stays frozen even with unconsumed msgs.
+	mkThread("th-unknown", "outcome_unknown")
+	insertHuman("th-unknown", "冻结中的消息")
+
+	threads, err := st.ListThreadsWithUnconsumedHuman(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, th := range threads {
+		got[th.ID] = true
+	}
+	if got["th-ctx"] {
+		t.Fatal("th-ctx flagged: context-consumed message would be replayed")
+	}
+	if !got["th-new"] {
+		t.Fatal("th-new not flagged: unconsumed message on stopped thread missed")
+	}
+	if got["th-unknown"] {
+		t.Fatal("th-unknown flagged: outcome_unknown must stay frozen")
+	}
+
+	// Boundary for th-new is the consumed trigger n1 — preemption scans
+	// strictly above it and sees only n2.
+	b, err := st.HumanConsumptionBoundary(ctx, "th-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b != n1 {
+		t.Fatalf("boundary=%d want %d (consumed trigger)", b, n1)
+	}
+	// th-ctx boundary reaches the session cursor p.
+	b2, err := st.HumanConsumptionBoundary(ctx, "th-ctx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b2 != p {
+		t.Fatalf("th-ctx boundary=%d want %d (session cursor)", b2, p)
+	}
+}

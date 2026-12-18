@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,7 +14,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"cordloom/internal/approval"
+	"cordloom/internal/config"
+	"cordloom/internal/runtime"
+	"cordloom/internal/scheduler"
 	"cordloom/internal/store"
+	"cordloom/internal/workspace"
 	"github.com/bwmarrin/discordgo"
 )
 
@@ -412,5 +418,136 @@ func TestSendAgentSpeech_UnpairedBacktickDoesNotHang(t *testing.T) {
 	}
 	if !strings.Contains(contents[len(contents)-1], "只是示例说明") {
 		t.Fatalf("expected speech content delivered, got:\n%s", contents[len(contents)-1])
+	}
+}
+
+type noopSchedulerMessenger struct{}
+
+func (noopSchedulerMessenger) SendProgress(_ context.Context, _ store.Thread, _ store.Agent, _ string) (string, error) {
+	return "", nil
+}
+func (noopSchedulerMessenger) EditProgress(_ context.Context, _ store.Thread, _ store.Agent, _, _ string) error {
+	return nil
+}
+func (noopSchedulerMessenger) DeleteProgress(_ context.Context, _ store.Thread, _ string) error {
+	return nil
+}
+func (noopSchedulerMessenger) SendAgentSpeech(_ context.Context, _ store.Thread, _ store.Agent, _, _ string) (string, error) {
+	return "", nil
+}
+func (noopSchedulerMessenger) SendSystemMessage(_ context.Context, _ store.Thread, _ string) error {
+	return nil
+}
+
+// Inbound message handling — attachment download included — must register
+// as in-flight work for the update idle probe, so a switch cannot slip
+// through while a download is mid-flight between samples.
+func TestOnMessageCreateCountsInboundDuringAttachmentDownload(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	cfg := &config.Config{
+		Discord:  config.DiscordConfig{HumanUserID: "human-1"},
+		Server:   config.ServerConfig{MaxAttachmentMB: 20},
+		Defaults: config.Defaults{MaxConcurrentRuns: 1, TurnBudget: 12},
+		SeedChannels: []config.SeedChannel{
+			{DiscordChannelID: "dc-1", Name: "dev"},
+		},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	wsPath := t.TempDir()
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: "th-1", ChannelID: "ch-1", DiscordThreadID: "dc-1", Title: "task",
+		WorkspacePath: wsPath, WorkspaceType: "empty", NodeID: "local",
+		Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	release := make(chan struct{})
+	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		<-release
+		_, _ = w.Write([]byte("attachment-bytes"))
+	}))
+	defer fileSrv.Close()
+
+	mockRT := runtime.NewMockRuntime(func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		return "done\n```action\n{\"action\":\"report\",\"summary\":\"ok\"}\n```", nil
+	})
+	coord := approval.NewCoordinator(st, nil)
+	sched := scheduler.New(st, map[string]runtime.Runtime{"mock": mockRT}, coord, noopSchedulerMessenger{}, t.TempDir())
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sched.Shutdown(c)
+	})
+
+	c := &Client{
+		cfg:        cfg,
+		store:      st,
+		sched:      sched,
+		wsMgr:      workspace.NewManager(t.TempDir()),
+		httpClient: fileSrv.Client(),
+		logger:     slog.Default(),
+	}
+
+	msg := &discordgo.MessageCreate{Message: &discordgo.Message{
+		ID:        "m-att-1",
+		ChannelID: "dc-1",
+		Content:   "看看这个附件",
+		Author:    &discordgo.User{ID: "human-1"},
+		Attachments: []*discordgo.MessageAttachment{
+			{ID: "att-1", Filename: "a.txt", URL: fileSrv.URL + "/a.txt", Size: 10},
+		},
+	}}
+
+	handled := make(chan struct{})
+	go func() {
+		defer close(handled)
+		c.onMessageCreate(nil, msg)
+	}()
+
+	// While the download is blocked the inbound counter must be non-zero.
+	deadline := time.Now().Add(3 * time.Second)
+	for c.PendingInbound() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := c.PendingInbound(); got != 1 {
+		t.Fatalf("PendingInbound=%d want 1 during attachment download", got)
+	}
+
+	close(release)
+	select {
+	case <-handled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("onMessageCreate did not finish")
+	}
+	if got := c.PendingInbound(); got != 0 {
+		t.Fatalf("PendingInbound=%d want 0 after handling", got)
+	}
+
+	// The message was persisted and the attachment landed in the inbox.
+	msgs, err := st.ListThreadMessages(ctx, "th-1", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range msgs {
+		if m.AuthorType == "human" && strings.Contains(m.Content, "附带了文件") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("attachment note missing from persisted message")
+	}
+	matches, _ := filepath.Glob(filepath.Join(wsPath, workspace.InboxDirName, "*a.txt"))
+	if len(matches) == 0 {
+		t.Fatal("attachment file not written to workspace inbox")
 	}
 }

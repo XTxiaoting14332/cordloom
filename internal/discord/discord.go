@@ -13,9 +13,11 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
+	"cordloom/internal/activity"
 	"cordloom/internal/approval"
 	"cordloom/internal/config"
 	"cordloom/internal/node"
@@ -45,6 +47,8 @@ type Client struct {
 	outq      *outboundQueue
 	outqSize  int           // test override; 0 = outboundLaneQueueSize
 	outqDrain time.Duration // test override; 0 = outboundDrainTimeout
+
+	inflight atomic.Int64 // inbound message handling in flight (update idle probe)
 }
 
 // queue returns the lazily-created outbound send queue. All Messenger sends
@@ -63,6 +67,15 @@ func (c *Client) queue() *outboundQueue {
 // treats it as busy.
 func (c *Client) PendingOutbound() int {
 	return c.queue().depth()
+}
+
+// PendingInbound reports human-message handling currently in flight —
+// attachment downloads, thread creation and workspace preparation all
+// happen before the scheduler sees the message, so they are counted here
+// to keep the update idle probe honest. Read-only Discord traffic is not
+// counted.
+func (c *Client) PendingInbound() int {
+	return int(c.inflight.Load())
 }
 
 // outboundLaneKey picks the FIFO domain for a thread's outbound messages.
@@ -171,6 +184,12 @@ func (c *Client) onMessageCreate(s *discordgo.Session, m *discordgo.MessageCreat
 	if !IsAllowedHumanMessage(m, c.cfg.Discord.HumanUserID) {
 		return
 	}
+	// Count the whole inbound pipeline — attachment downloads, thread
+	// creation and workspace preparation all run before the scheduler
+	// admission check, so a switch must wait for them to settle.
+	c.inflight.Add(1)
+	defer c.inflight.Add(-1)
+	activity.Touch()
 	ctx := context.Background()
 
 	// 1. Is this inside an existing registered thread?

@@ -248,3 +248,43 @@ func TestWebUIDeleteThreadDefersCleanupWhenNodeOffline(t *testing.T) {
 		t.Fatal("thread should be deleted")
 	}
 }
+
+// While an update drain is engaged, workspace-mutating and thread-
+// lifecycle endpoints must refuse new work; read-only queries, message
+// posting (persisted for post-restart recovery) and stop stay reachable.
+func TestDrainGuardBlocksMutationsKeepsReads(t *testing.T) {
+	_, sched, h, _ := setupNodeHardeningServer(t)
+	sched.SetUpdateDraining(true)
+	defer sched.SetUpdateDraining(false)
+
+	blocked := []struct{ method, path string }{
+		{http.MethodPost, "/api/threads/th-1/reset"},
+		{http.MethodDelete, "/api/threads/th-1"},
+		{http.MethodPut, "/api/threads/th-1/node"},
+		{http.MethodPost, "/api/cleanups/cln-1/retry"},
+		{http.MethodDelete, "/api/cleanups/cln-1"},
+		{http.MethodPut, "/api/channels/ch-1/memory"},
+	}
+	for _, tc := range blocked {
+		rec := doReq(t, h, tc.method, tc.path, `{}`)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("%s %s during drain: got %d want 409", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	allowed := []struct {
+		method, path, body string
+		want               int
+	}{
+		{http.MethodGet, "/api/threads/th-1/messages", "", http.StatusOK},
+		{http.MethodGet, "/api/threads", "", http.StatusOK},
+		{http.MethodPost, "/api/threads/th-1/messages", `{"content":"升级期间的消息"}`, http.StatusOK},
+		{http.MethodPost, "/api/threads/th-1/stop", "", http.StatusOK},
+	}
+	for _, tc := range allowed {
+		rec := doReq(t, h, tc.method, tc.path, tc.body)
+		if rec.Code != tc.want {
+			t.Fatalf("%s %s during drain: got %d want %d (body %s)", tc.method, tc.path, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+}

@@ -8,11 +8,14 @@ import (
 	"testing"
 	"time"
 
+	"cordloom/internal/activity"
 	"cordloom/internal/store"
 )
 
 // newIdleTestManager builds a manager with an injected pending payload, a
-// controllable clock and a caller-supplied activity probe.
+// controllable clock and a caller-supplied activity probe. The activity
+// clock shares the same fake time so Touch() calls from store writes stay
+// deterministic; a baseline Touch anchors the idle window at test start.
 func newIdleTestManager(t *testing.T, probe ProbeFunc, hooks *SwitchHooks) (*Manager, *time.Time) {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "db", "test.db"))
@@ -21,6 +24,10 @@ func newIdleTestManager(t *testing.T, probe ProbeFunc, hooks *SwitchHooks) (*Man
 	}
 	t.Cleanup(func() { _ = st.CheckpointAndClose() })
 	now := time.Now()
+	restore := activity.SetNowFuncForTest(func() time.Time { return now })
+	t.Cleanup(restore)
+	activity.ResetForTest()
+	activity.Touch()
 	m, err := NewManager(Options{
 		Store:          st,
 		Dir:            t.TempDir(),
@@ -112,6 +119,9 @@ func TestIdleBusyProbeResetsWindow(t *testing.T) {
 	}
 
 	busy.Store(false)
+	// The finished work's end boundary Touch()es the activity clock —
+	// the window restarts from here even though no probe ever saw it.
+	activity.Touch()
 	m.idleTick(context.Background())
 	*now = now.Add(59 * time.Second)
 	m.idleTick(context.Background())
@@ -400,6 +410,41 @@ func TestAttemptSwitchBeginDrainErrorAborts(t *testing.T) {
 
 	if countKind(eventKinds(t, m), "deferred") != 1 {
 		t.Fatalf("expected deferred event, got %v", eventKinds(t, m))
+	}
+}
+
+// A task that starts and finishes entirely between probe samples must
+// still reset the continuous idle window: the activity clock — touched at
+// every business boundary — is authoritative, probes only confirm the
+// present moment is quiet.
+func TestIdleActivityTouchResetsWindowBetweenSamples(t *testing.T) {
+	m, now := newIdleTestManager(t, func(context.Context) (map[string]int, error) {
+		return map[string]int{}, nil
+	}, nil)
+
+	m.idleTick(context.Background())
+	*now = now.Add(30 * time.Second)
+	m.idleTick(context.Background())
+	if got := m.Status().IdleForSec; got != 30 {
+		t.Fatalf("idleFor=%d want 30", got)
+	}
+
+	// Short task completes between samples: probes stay zero the whole
+	// time, but the activity clock saw the work.
+	activity.Touch()
+	*now = now.Add(30 * time.Second)
+	m.idleTick(context.Background())
+	if got := m.Status().IdleForSec; got != 30 {
+		t.Fatalf("activity touch must restart the window, idleFor=%d want 30", got)
+	}
+	if m.Status().ReadyToSwitch {
+		t.Fatal("ready reported while activity is inside the window")
+	}
+
+	*now = now.Add(31 * time.Second)
+	m.idleTick(context.Background())
+	if !m.Status().ReadyToSwitch {
+		t.Fatal("ready not reported after full post-activity window")
 	}
 }
 

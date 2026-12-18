@@ -236,7 +236,7 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("DELETE /api/channels/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteChannel)))
 	mux.Handle("POST /api/channels/{id}/reset-webhook", s.requireAuth(http.HandlerFunc(s.handleResetWebhook)))
 	mux.Handle("GET /api/channels/{id}/memory", s.requireAuth(http.HandlerFunc(s.handleGetChannelMemory)))
-	mux.Handle("PUT /api/channels/{id}/memory", s.requireAuth(http.HandlerFunc(s.handlePutChannelMemory)))
+	mux.Handle("PUT /api/channels/{id}/memory", s.requireAuth(s.drainGuard(http.HandlerFunc(s.handlePutChannelMemory))))
 	mux.Handle("GET /api/workspace/inspect", s.requireAuth(http.HandlerFunc(s.handleInspectWorkspacePath)))
 
 	mux.Handle("GET /api/threads", s.requireAuth(http.HandlerFunc(s.handleListThreads)))
@@ -246,16 +246,16 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /api/threads/{id}/batches", s.requireAuth(http.HandlerFunc(s.handleListThreadBatches)))
 	mux.Handle("GET /api/threads/{id}/task-graphs", s.requireAuth(http.HandlerFunc(s.handleListThreadTaskGraphs)))
 	mux.Handle("GET /api/threads/{id}/workflow-runs", s.requireAuth(http.HandlerFunc(s.handleListThreadWorkflowRuns)))
-	mux.Handle("PUT /api/threads/{id}/node", s.requireAuth(http.HandlerFunc(s.handleUpdateThreadNode)))
+	mux.Handle("PUT /api/threads/{id}/node", s.requireAuth(s.drainGuard(http.HandlerFunc(s.handleUpdateThreadNode))))
 	mux.Handle("POST /api/threads/{id}/retry-unknown", s.requireAuth(http.HandlerFunc(s.handleRetryUnknownThread)))
 	mux.Handle("POST /api/threads/{id}/resolve-unknown", s.requireAuth(http.HandlerFunc(s.handleResolveUnknownThread)))
 	mux.Handle("POST /api/threads/{id}/stop", s.requireAuth(http.HandlerFunc(s.handleStopThread)))
-	mux.Handle("POST /api/threads/{id}/reset", s.requireAuth(http.HandlerFunc(s.handleResetThread)))
-	mux.Handle("DELETE /api/threads/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteThread)))
+	mux.Handle("POST /api/threads/{id}/reset", s.requireAuth(s.drainGuard(http.HandlerFunc(s.handleResetThread))))
+	mux.Handle("DELETE /api/threads/{id}", s.requireAuth(s.drainGuard(http.HandlerFunc(s.handleDeleteThread))))
 
 	mux.Handle("GET /api/cleanups", s.requireAuth(http.HandlerFunc(s.handleListCleanups)))
-	mux.Handle("POST /api/cleanups/{id}/retry", s.requireAuth(http.HandlerFunc(s.handleRetryCleanup)))
-	mux.Handle("DELETE /api/cleanups/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteCleanup)))
+	mux.Handle("POST /api/cleanups/{id}/retry", s.requireAuth(s.drainGuard(http.HandlerFunc(s.handleRetryCleanup))))
+	mux.Handle("DELETE /api/cleanups/{id}", s.requireAuth(s.drainGuard(http.HandlerFunc(s.handleDeleteCleanup))))
 
 	mux.Handle("GET /api/runs", s.requireAuth(http.HandlerFunc(s.handleListRuns)))
 	mux.Handle("GET /api/runs/{id}/log", s.requireAuth(http.HandlerFunc(s.handleRunLog)))
@@ -309,6 +309,21 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 		}
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 	})
+}
+
+// drainGuard rejects workspace-mutating and thread-lifecycle endpoints
+// while an update drain is engaged, so no new independent business write
+// can race the switch window. Read-only routes stay reachable, posting a
+// thread message still persists for post-restart recovery, and stop
+// remains allowed because it helps the drain converge.
+func (s *Server) drainGuard(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.sched != nil && s.sched.UpdateDraining() {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "system is updating; retry after the update completes"})
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

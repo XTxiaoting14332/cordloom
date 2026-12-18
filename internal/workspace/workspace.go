@@ -15,9 +15,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
+	"cordloom/internal/activity"
 	"cordloom/internal/store"
 )
 
@@ -125,10 +127,31 @@ type Manager struct {
 	pathLocks  sync.Map // wsPath -> *sync.Mutex: serializes check-then-create per target dir across repos
 	memMu      sync.Mutex
 	worktreeMu sync.Mutex
+	inflight   atomic.Int64 // mutating workspace ops in flight (update idle probe)
 }
 
 func NewManager(root string) *Manager {
 	return &Manager{root: root}
+}
+
+// track marks a mutating workspace operation as in-flight business work
+// for the update idle probe: it bumps the counter and the activity clock
+// on entry and again on exit, so even ops that finish between probe
+// samples reset the continuous idle window.
+func (m *Manager) track() func() {
+	m.inflight.Add(1)
+	activity.Touch()
+	return func() {
+		m.inflight.Add(-1)
+		activity.Touch()
+	}
+}
+
+// InFlight reports mutating workspace operations currently running.
+// Read-only queries (inspect, diff, memory read) are deliberately not
+// counted — they must never block an update.
+func (m *Manager) InFlight() int {
+	return int(m.inflight.Load())
 }
 
 func (m *Manager) lockRepo(key string) func() {
@@ -152,6 +175,7 @@ func (m *Manager) lockPath(key string) func() {
 
 // Prepare creates the workspace directory (empty or git worktree), syncs copy_files, and runs setup_cmd.
 func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel) (PrepareResult, error) {
+	defer m.track()()
 	if err := os.MkdirAll(m.root, 0o755); err != nil {
 		return PrepareResult{}, fmt.Errorf("create workspace root: %w", err)
 	}
@@ -676,6 +700,7 @@ func (m *Manager) ReadChannelMemory(channelID string, maxBytes int) (string, err
 }
 
 func (m *Manager) WriteChannelMemory(channelID, content string) error {
+	defer m.track()()
 	m.memMu.Lock()
 	defer m.memMu.Unlock()
 	p := m.MemoryPath(channelID)
@@ -690,6 +715,7 @@ func (m *Manager) WriteChannelMemory(channelID, content string) error {
 }
 
 func (m *Manager) AppendChannelMemory(channelID, note string, maxBytes int) error {
+	defer m.track()()
 	if maxBytes <= 0 {
 		maxBytes = DefaultMemoryMax
 	}
@@ -860,6 +886,7 @@ func PushBranch(ctx context.Context, wsPath, branchName string) error {
 // Cleanup removes a workspace cleanly using git worktree remove + prune when applicable.
 // Direct local directory workspaces ("dir") and any path outside m.root are never removed.
 func (m *Manager) Cleanup(ctx context.Context, wsPath, wsType string) error {
+	defer m.track()()
 	if wsType == "dir" || strings.TrimSpace(wsPath) == "" {
 		return nil
 	}

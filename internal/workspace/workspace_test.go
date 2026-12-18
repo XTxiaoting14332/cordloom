@@ -9,8 +9,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
+	"cordloom/internal/activity"
 	"cordloom/internal/store"
 )
 
@@ -778,5 +780,42 @@ func TestPrepareDifferentReposSameThreadPath(t *testing.T) {
 	common, err := runGit(ctx, wsPath, "rev-parse", "--git-common-dir")
 	if err != nil || !sameGitDir(strings.TrimSpace(common), filepath.Join(wantRepo, ".git")) {
 		t.Fatalf("concurrent winner worktree belongs to wrong repo: common=%q err=%v", common, err)
+	}
+}
+
+// Mutating workspace operations must register as in-flight business work
+// for the update idle probe — including ops too fast for a 5s sample —
+// while the activity clock is touched on entry and exit.
+func TestManagerInFlightTracksMutatingOps(t *testing.T) {
+	mgr := NewManager(t.TempDir())
+	ctx := context.Background()
+
+	if got := mgr.InFlight(); got != 0 {
+		t.Fatalf("InFlight=%d want 0 on idle manager", got)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Empty workspace + slow setup hook keeps Prepare in flight long
+		// enough to observe the counter deterministically.
+		_, _ = mgr.Prepare(ctx, "th-slow", store.Channel{
+			ID: "ch-slow", SetupCmd: "sleep 0.4",
+		})
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for mgr.InFlight() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := mgr.InFlight(); got != 1 {
+		t.Fatalf("InFlight=%d want 1 during Prepare", got)
+	}
+	<-done
+	if got := mgr.InFlight(); got != 0 {
+		t.Fatalf("InFlight=%d want 0 after Prepare", got)
+	}
+	if activity.Last().IsZero() || time.Since(activity.Last()) > 10*time.Second {
+		t.Fatal("workspace mutation did not touch the activity clock")
 	}
 }
