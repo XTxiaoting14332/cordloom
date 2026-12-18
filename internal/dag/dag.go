@@ -19,6 +19,7 @@ const (
 	StatusReady     Status = "ready"     // all dependencies succeeded, awaiting a slot
 	StatusAssigned  Status = "assigned"  // node claimed with lease; turn not yet started
 	StatusRunning   Status = "running"   // executing on a runtime session
+	StatusInReview  Status = "in_review" // write turn done; per-task review running
 	StatusSucceeded Status = "succeeded" // terminal success
 	StatusFailed    Status = "failed"    // terminal failure
 	StatusSkipped   Status = "skipped"   // terminal: a dependency failed/cancelled, never ran
@@ -56,7 +57,9 @@ var taskTransitions = map[Status][]Status{
 	StatusReady:   {StatusAssigned, StatusRunning, StatusFailed, StatusCancelled},
 	StatusAssigned: {StatusRunning, StatusPending, StatusFailed, StatusCancelled,
 		StatusOutcomeUnknown, StatusAwaitingHuman, StatusInterrupted},
-	StatusRunning: {StatusSucceeded, StatusFailed, StatusCancelled,
+	StatusRunning: {StatusInReview, StatusSucceeded, StatusFailed, StatusCancelled,
+		StatusOutcomeUnknown, StatusAwaitingHuman, StatusInterrupted},
+	StatusInReview: {StatusSucceeded, StatusPending, StatusFailed, StatusCancelled,
 		StatusOutcomeUnknown, StatusAwaitingHuman, StatusInterrupted},
 	StatusSucceeded:      {},
 	StatusFailed:         {},

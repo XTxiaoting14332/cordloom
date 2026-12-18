@@ -164,6 +164,16 @@ func TestParseActionDispatch(t *testing.T) {
 	if !autoOK || autoAct == nil || autoAct.Dispatch == nil || !autoAct.Dispatch.AutoReport {
 		t.Fatalf("expected dispatch auto_report=true, got %+v ok=%v", autoAct, autoOK)
 	}
+
+	poolRaw := "```action\n{\"action\":\"dispatch\",\"summary\":\"认领流水线\",\"dispatch\":{\"append\":true,\"tasks\":[{\"id\":\"t2\",\"pool\":[\"@执行A\",\"执行B\",\"@执行A\"],\"goal\":\"实现卡片\",\"review\":true,\"reviewer\":\"@审查者\",\"max_retries\":9}]}}\n```"
+	_, poolAct, _, poolOK := ParseAction(poolRaw)
+	if !poolOK || poolAct == nil || poolAct.Dispatch == nil || !poolAct.Dispatch.Append {
+		t.Fatalf("expected append=true parsed, got %+v ok=%v", poolAct, poolOK)
+	}
+	pt := poolAct.Dispatch.Tasks[0]
+	if len(pt.Pool) != 2 || pt.Pool[0] != "执行A" || pt.Pool[1] != "执行B" || !pt.Review || pt.Reviewer != "审查者" || pt.MaxRetries != 3 {
+		t.Fatalf("unexpected pool task normalization: %+v", pt)
+	}
 }
 
 func TestBuildBatchContext(t *testing.T) {

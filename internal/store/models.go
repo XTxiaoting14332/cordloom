@@ -350,12 +350,18 @@ type DagTask struct {
 	Goal      string `json:"goal"`
 	AgentID   string `json:"agent_id"`
 	AgentName string `json:"agent_name"`
-	Access    string `json:"access"` // "read"|"write"
-	Deps      string `json:"deps"`   // JSON array
+	AgentPool string `json:"agent_pool"` // JSON array of candidate agent IDs for dynamic claiming
+	Access    string `json:"access"`     // "read"|"write"
+	Deps      string `json:"deps"`       // JSON array
 	Status    string `json:"status"`
 	Result    string `json:"result"`
 	RunID     string `json:"run_id"`
 	Error     string `json:"error"`
+	// Per-task review & rework pipeline fields.
+	ReviewerAgentID string `json:"reviewer_agent_id"`
+	MaxRetries      int    `json:"max_retries"`
+	RetryCount      int    `json:"retry_count"`
+	ReviewFeedback  string `json:"review_feedback"`
 	// Worktree/artifact fields populated by P2-2 isolated writes.
 	BaseSHA           string `json:"base_sha"`
 	TaskBranch        string `json:"task_branch"`

@@ -39,18 +39,23 @@ type ActionBlock struct {
 type ActionDispatch struct {
 	Tasks      []ActionDispatchTask `json:"tasks"`
 	AutoReport bool                 `json:"auto_report,omitempty"`
+	Append     bool                 `json:"append,omitempty"`
 }
 
 // ActionDispatchTask is one node of a dispatch spec.
 type ActionDispatchTask struct {
 	ID    string   `json:"id"`
-	Agent string   `json:"agent"`
+	Agent string   `json:"agent,omitempty"`
+	Pool  []string `json:"pool,omitempty"`
 	Goal  string   `json:"goal"`
 	Deps  []string `json:"deps,omitempty"`
 	// Node optionally pins or frees the task's execution node: "" keeps
 	// the thread-bound node, "auto" lets the scheduler pick the best
 	// capable node by load, anything else is an explicit node id.
-	Node string `json:"node,omitempty"`
+	Node       string `json:"node,omitempty"`
+	Review     bool   `json:"review,omitempty"`
+	Reviewer   string `json:"reviewer,omitempty"`
+	MaxRetries int    `json:"max_retries,omitempty"`
 }
 
 var actionFenceRe = regexp.MustCompile("(?s)```action\\s*\\n(.*?)\\n?```")
@@ -616,6 +621,25 @@ func validateActionBlock(jsonBody string) (*ActionBlock, string, bool) {
 			t.ID = strings.TrimSpace(t.ID)
 			t.Agent = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(t.Agent), "@"))
 			t.Goal = strings.TrimSpace(t.Goal)
+			t.Reviewer = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(t.Reviewer), "@"))
+			if len(t.Pool) > 0 {
+				normPool := make([]string, 0, len(t.Pool))
+				seenPool := make(map[string]bool, len(t.Pool))
+				for _, p := range t.Pool {
+					p = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(p), "@"))
+					if p == "" || seenPool[p] {
+						continue
+					}
+					seenPool[p] = true
+					normPool = append(normPool, p)
+				}
+				t.Pool = normPool
+			}
+			if t.MaxRetries < 0 {
+				t.MaxRetries = 0
+			} else if t.MaxRetries > 3 {
+				t.MaxRetries = 3
+			}
 			for j := range t.Deps {
 				t.Deps[j] = strings.TrimSpace(t.Deps[j])
 			}

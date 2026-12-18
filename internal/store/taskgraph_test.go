@@ -252,3 +252,71 @@ func TestTaskGraphAutoReportRoundTrip(t *testing.T) {
 		t.Fatal("expected AutoReport=true after round trip")
 	}
 }
+
+func TestDagTaskPoolReviewAndAppendTransitions(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-pool")
+
+	g, tasks := dagTestGraph("g-pool", "th-pool",
+		DagTask{
+			ID:              "c1",
+			Goal:            "implement card",
+			AgentPool:       `["exec-a","exec-b"]`,
+			ReviewerAgentID: "reviewer",
+			MaxRetries:      2,
+			Status:          "pending",
+		},
+	)
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := st.MarkDagTaskReady(ctx, "g-pool", "c1"); err != nil {
+		t.Fatalf("ready: %v", err)
+	}
+	if err := st.ClaimDagTaskAgent(ctx, "g-pool", "c1", "exec-b", "执行B", "write"); err != nil {
+		t.Fatalf("claim agent: %v", err)
+	}
+	if err := st.ClaimDagTaskNode(ctx, "g-pool", "c1", "local", "pool", "{}"); err != nil {
+		t.Fatalf("claim node: %v", err)
+	}
+	if err := st.StartDagTask(ctx, "g-pool", "c1", "run-1"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err := st.MarkDagTaskInReview(ctx, "g-pool", "c1"); err != nil {
+		t.Fatalf("in_review: %v", err)
+	}
+	got, err := st.GetDagTask(ctx, "g-pool", "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := DagTaskAgentPool(got)
+	if err != nil || len(pool) != 2 || pool[1] != "exec-b" {
+		t.Fatalf("pool = %v err=%v", pool, err)
+	}
+	if got.Status != "in_review" || got.ReviewerAgentID != "reviewer" || got.MaxRetries != 2 {
+		t.Fatalf("unexpected task in review: %+v", got)
+	}
+
+	if err := st.RequeueDagTaskForRework(ctx, "g-pool", "c1", "missing tests"); err != nil {
+		t.Fatalf("requeue rework: %v", err)
+	}
+	reworked, err := st.GetDagTask(ctx, "g-pool", "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reworked.Status != "pending" || reworked.RetryCount != 1 || reworked.ReviewFeedback != "missing tests" {
+		t.Fatalf("unexpected reworked task: %+v", reworked)
+	}
+
+	if err := st.AppendDagTasks(ctx, "g-pool", []DagTask{
+		{ID: "c2", Goal: "follow up", AgentID: "executor", Access: "write", Deps: `["c1"]`},
+	}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if err := st.AppendDagTasks(ctx, "g-pool", []DagTask{
+		{ID: "c2", Goal: "dup", AgentID: "executor", Access: "write", Deps: `[]`},
+	}); err == nil {
+		t.Fatal("expected duplicate task id rejection on append")
+	}
+}

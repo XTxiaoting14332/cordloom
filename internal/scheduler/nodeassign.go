@@ -269,7 +269,7 @@ func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
 		}
 		reason := fmt.Sprintf("execution node %s (connection %s) disconnected", nodeID, connID)
 		switch t.Status {
-		case "running":
+		case "running", "in_review":
 			if err := s.store.SetDagTaskNodeOutcome(ctx, t.GraphID, t.ID,
 				"outcome_unknown", reason+" while task was running"); err != nil && !errors.Is(err, store.ErrConflict) {
 				s.logger.Warn("dag node-loss outcome update failed",

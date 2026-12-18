@@ -314,13 +314,8 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		e.finishTask(t, "failed", "", "node assignment: load thread: "+err.Error())
 		return
 	}
-	agent, err := e.sched.store.GetAgent(sctx, t.AgentID)
-	if err != nil {
-		e.finishTask(t, "failed", "", "node assignment: load agent: "+err.Error())
-		return
-	}
 	e.sched.assignMu.Lock()
-	assign, err := e.sched.assignDagTaskNode(sctx, th, t, agent, e.taskHasWriteDeps(t))
+	_, assign, claimedTask, err := e.claimDagTaskAgentAndNode(sctx, th, t, e.taskHasWriteDeps(t))
 	if err != nil {
 		e.sched.assignMu.Unlock()
 		if errors.Is(err, errNodePaused) {
@@ -341,12 +336,8 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		e.finishTask(t, "failed", "", "node assignment: "+err.Error())
 		return
 	}
-	claimErr := e.sched.store.ClaimDagTaskNode(sctx, e.graphID, t.ID,
-		assign.nodeID, assign.reason, assign.snapshot)
 	e.sched.assignMu.Unlock()
-	if claimErr != nil {
-		return // lost the claim — graph/task moved on
-	}
+	t = claimedTask
 	taskNode := assign.nodeID
 
 	// Claim assigned -> running with the run id before any fallible
@@ -1097,6 +1088,106 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	return clean, nil
 }
 
+// claimDagTaskAgentAndNode resolves the executing agent (picking the least-busy
+// capable candidate when the task carries an agent pool) and atomically claims
+// both agent and execution node under assignMu.
+func (e *dagEngine) claimDagTaskAgentAndNode(ctx context.Context, th store.Thread, t store.DagTask, hasWriteDeps bool) (store.Agent, dagAssignment, store.DagTask, error) {
+	pool, perr := store.DagTaskAgentPool(t)
+	if perr != nil || len(pool) == 0 {
+		agent, err := e.sched.store.GetAgent(ctx, t.AgentID)
+		if err != nil {
+			return store.Agent{}, dagAssignment{}, t, fmt.Errorf("load agent: %w", err)
+		}
+		assign, err := e.sched.assignDagTaskNode(ctx, th, t, agent, hasWriteDeps)
+		if err != nil {
+			return store.Agent{}, dagAssignment{}, t, err
+		}
+		if err := e.sched.store.ClaimDagTaskNode(ctx, e.graphID, t.ID, assign.nodeID, assign.reason, assign.snapshot); err != nil {
+			return store.Agent{}, dagAssignment{}, t, err
+		}
+		return agent, assign, t, nil
+	}
+
+	graphTasks, _ := e.sched.store.ListDagTasks(ctx, e.graphID)
+	activeByAgent := make(map[string]int, len(pool))
+	for _, gt := range graphTasks {
+		if gt.ID == t.ID || gt.AgentID == "" {
+			continue
+		}
+		switch gt.Status {
+		case "assigned", "running", "in_review":
+			activeByAgent[gt.AgentID]++
+		}
+	}
+	nodeSlots := make(map[string]int)
+	if cands, err := e.sched.dagNodeCandidates(ctx); err == nil {
+		for _, c := range cands {
+			nodeSlots[c.info.ID] = c.activeSlot
+		}
+	}
+
+	var bestAgent store.Agent
+	var bestAssign dagAssignment
+	var bestTask store.DagTask
+	bestActiveAgent := 1 << 30
+	bestNodeSlot := 1 << 30
+	found := false
+	sawPaused := false
+	var lastErr error
+
+	for _, candID := range pool {
+		candAgent, err := e.sched.store.GetAgent(ctx, candID)
+		if err != nil || !candAgent.Enabled {
+			if err != nil {
+				lastErr = err
+			}
+			continue
+		}
+		candTask := t
+		candTask.Access = "write"
+		if candAgent.Mode == "plan" {
+			candTask.Access = "read"
+		}
+		assign, aerr := e.sched.assignDagTaskNode(ctx, th, candTask, candAgent, hasWriteDeps)
+		if aerr != nil {
+			if errors.Is(aerr, errNodePaused) {
+				sawPaused = true
+			}
+			lastErr = aerr
+			continue
+		}
+		agLoad := activeByAgent[candAgent.ID]
+		ndLoad := nodeSlots[assign.nodeID]
+		if !found || agLoad < bestActiveAgent || (agLoad == bestActiveAgent && ndLoad < bestNodeSlot) {
+			bestAgent = candAgent
+			bestAssign = assign
+			bestTask = candTask
+			bestTask.AgentID = candAgent.ID
+			bestTask.AgentName = candAgent.Name
+			bestActiveAgent = agLoad
+			bestNodeSlot = ndLoad
+			found = true
+		}
+	}
+	if !found {
+		if sawPaused {
+			return store.Agent{}, dagAssignment{}, t, fmt.Errorf("%w: no unpaused pool agent", errNodePaused)
+		}
+		if lastErr != nil {
+			return store.Agent{}, dagAssignment{}, t, lastErr
+		}
+		return store.Agent{}, dagAssignment{}, t, fmt.Errorf("no enabled pool agent available")
+	}
+
+	if err := e.sched.store.ClaimDagTaskAgent(ctx, e.graphID, t.ID, bestAgent.ID, bestAgent.Name, bestTask.Access); err != nil {
+		return store.Agent{}, dagAssignment{}, t, err
+	}
+	if err := e.sched.store.ClaimDagTaskNode(ctx, e.graphID, t.ID, bestAssign.nodeID, bestAssign.reason, bestAssign.snapshot); err != nil {
+		return store.Agent{}, dagAssignment{}, t, err
+	}
+	return bestAgent, bestAssign, bestTask, nil
+}
+
 func parseTaskFailureMarker(clean string) (string, bool) {
 	lines := strings.Split(strings.TrimSpace(clean), "\n")
 	if len(lines) == 0 {
@@ -1728,10 +1819,14 @@ func buildDagSummary(tasks []store.DagTask) string {
 // by the protocol layer (P2-1C) when a dispatch action is accepted.
 func dagSpecFromDispatch(d *prompt.ActionDispatch) dag.Spec {
 	spec := dag.Spec{Tasks: make([]dag.TaskSpec, 0, len(d.Tasks))}
-	for _, t := range d.Tasks {
+	for i, t := range d.Tasks {
+		agentRef := t.Agent
+		if len(t.Pool) > 0 {
+			agentRef = fmt.Sprintf("__pool__:%d", i)
+		}
 		spec.Tasks = append(spec.Tasks, dag.TaskSpec{
 			ID:    t.ID,
-			Agent: t.Agent,
+			Agent: agentRef,
 			Goal:  t.Goal,
 			Deps:  t.Deps,
 		})
@@ -1775,15 +1870,92 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 			}
 		}
 	}
-	resolve := func(ref string) (string, string, bool, error) {
+	resolveOne := func(ref string) (store.Agent, error) {
 		ref = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ref), "@"))
 		if a := findAgentByID(ref, unionSet); a.ID != "" {
-			return a.ID, a.Name, a.Mode == "plan", nil
+			return a, nil
 		}
 		if a := findAgentByName(ref, unionSet); a.ID != "" {
-			return a.ID, a.Name, a.Mode == "plan", nil
+			return a, nil
 		}
-		return "", "", false, fmt.Errorf("agent %q is not enabled on any online node", ref)
+		return store.Agent{}, fmt.Errorf("agent %q is not enabled on any online node", ref)
+	}
+	poolsByIndex := make(map[int][]store.Agent)
+	poolsByTaskID := make(map[string][]store.Agent)
+	for i, dt := range act.Dispatch.Tasks {
+		tid := strings.TrimSpace(dt.ID)
+		if len(dt.Pool) > 0 {
+			members := make([]store.Agent, 0, len(dt.Pool))
+			seenMember := make(map[string]bool, len(dt.Pool))
+			for _, ref := range dt.Pool {
+				a, aerr := resolveOne(ref)
+				if aerr != nil {
+					return "", 0, fmt.Errorf("task %q pool: %w", tid, aerr)
+				}
+				if !seenMember[a.ID] {
+					seenMember[a.ID] = true
+					members = append(members, a)
+				}
+			}
+			if len(members) > 0 {
+				poolsByIndex[i] = members
+				poolsByTaskID[tid] = members
+			}
+		} else if strings.EqualFold(strings.TrimSpace(dt.Agent), "auto") {
+			var members []store.Agent
+			for _, a := range unionSet {
+				if a.Mode != "plan" {
+					members = append(members, a)
+				}
+			}
+			if len(members) == 0 {
+				members = append(members, unionSet...)
+			}
+			if len(members) == 0 {
+				return "", 0, fmt.Errorf("task %q auto pool has no enabled agents on online nodes", tid)
+			}
+			poolsByIndex[-1] = members
+			poolsByTaskID[tid] = members
+		}
+	}
+	resolve := func(ref string) (string, string, bool, error) {
+		ref = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ref), "@"))
+		if strings.HasPrefix(ref, "__pool__:") {
+			idxStr := strings.TrimPrefix(ref, "__pool__:")
+			var idx int
+			if _, serr := fmt.Sscanf(idxStr, "%d", &idx); serr == nil {
+				if members := poolsByIndex[idx]; len(members) > 0 {
+					allRead := true
+					for _, a := range members {
+						if a.Mode != "plan" {
+							allRead = false
+							break
+						}
+					}
+					return "", "自动认领", allRead, nil
+				}
+			}
+			return "", "", false, fmt.Errorf("pool is empty")
+		}
+		if strings.EqualFold(ref, "auto") {
+			members := poolsByIndex[-1]
+			if len(members) == 0 {
+				return "", "", false, fmt.Errorf("no enabled agents available for auto claiming")
+			}
+			allRead := true
+			for _, a := range members {
+				if a.Mode != "plan" {
+					allRead = false
+					break
+				}
+			}
+			return "", "自动认领", allRead, nil
+		}
+		a, err := resolveOne(ref)
+		if err != nil {
+			return "", "", false, err
+		}
+		return a.ID, a.Name, a.Mode == "plan", nil
 	}
 	g, err := dag.Validate(dagSpecFromDispatch(act.Dispatch), resolve, dag.Options{})
 	if err != nil {
@@ -1808,9 +1980,21 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 		if hint != "" && hint != dagAutoNodeHint && hint != bound && g.HasTransitiveWriteDep(t.ID) {
 			return "", 0, fmt.Errorf("task %s depends on write tasks whose result branches only exist on workspace node %s; pin it there or use \"auto\"", t.ID, bound)
 		}
+		poolMembers := poolsByTaskID[t.ID]
 		switch {
 		case hint == "":
-			if findAgentByID(t.AgentID, routableAgents).ID == "" {
+			if len(poolMembers) > 0 {
+				okAny := false
+				for _, pm := range poolMembers {
+					if findAgentByID(pm.ID, routableAgents).ID != "" {
+						okAny = true
+						break
+					}
+				}
+				if !okAny {
+					return "", 0, fmt.Errorf("task %s pool has no agent available on node %s", t.ID, node.NormalizeNodeID(th.NodeID))
+				}
+			} else if findAgentByID(t.AgentID, routableAgents).ID == "" {
 				return "", 0, fmt.Errorf("task %s agent %q is not available on node %s", t.ID, t.AgentName, node.NormalizeNodeID(th.NodeID))
 			}
 		case hint != dagAutoNodeHint:
@@ -1826,13 +2010,30 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 				if info == nil {
 					return "", 0, fmt.Errorf("task %s pins unknown or offline node %q", t.ID, hint)
 				}
-				agent, aerr := s.store.GetAgent(ctx, t.AgentID)
-				if aerr != nil {
-					return "", 0, aerr
-				}
-				tt := store.DagTask{ID: t.ID, Access: t.Access}
-				if cerr := checkDagNodeCapability(*info, tt, agent, node.NormalizeNodeID(th.NodeID)); cerr != nil {
-					return "", 0, fmt.Errorf("task %s: %w", t.ID, cerr)
+				if len(poolMembers) > 0 {
+					var lastCapErr error
+					okAny := false
+					for _, pm := range poolMembers {
+						tt := store.DagTask{ID: t.ID, Access: t.Access}
+						if cerr := checkDagNodeCapability(*info, tt, pm, node.NormalizeNodeID(th.NodeID)); cerr == nil {
+							okAny = true
+							break
+						} else {
+							lastCapErr = cerr
+						}
+					}
+					if !okAny {
+						return "", 0, fmt.Errorf("task %s pool: %w", t.ID, lastCapErr)
+					}
+				} else {
+					agent, aerr := s.store.GetAgent(ctx, t.AgentID)
+					if aerr != nil {
+						return "", 0, aerr
+					}
+					tt := store.DagTask{ID: t.ID, Access: t.Access}
+					if cerr := checkDagNodeCapability(*info, tt, agent, node.NormalizeNodeID(th.NodeID)); cerr != nil {
+						return "", 0, fmt.Errorf("task %s: %w", t.ID, cerr)
+					}
 				}
 			}
 		}
@@ -1866,6 +2067,10 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 	}
 	tasks := make([]store.DagTask, 0, len(g.Tasks))
 	for _, t := range g.Tasks {
+		var poolIDs []string
+		for _, pm := range poolsByTaskID[t.ID] {
+			poolIDs = append(poolIDs, pm.ID)
+		}
 		tasks = append(tasks, store.DagTask{
 			GraphID:   graphID,
 			ThreadID:  th.ID,
@@ -1873,6 +2078,7 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 			Goal:      t.Goal,
 			AgentID:   t.AgentID,
 			AgentName: t.AgentName,
+			AgentPool: marshalDeps(poolIDs),
 			Access:    t.Access,
 			Deps:      marshalDeps(t.Deps),
 			NodeHint:  nodeHints[t.ID],

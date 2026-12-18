@@ -2476,3 +2476,107 @@ func TestDagAutoReportRespectsRequiredGate(t *testing.T) {
 		t.Fatalf("thread must not become done while required verify gate fails, status=%q", th.Status)
 	}
 }
+
+func TestDagPoolClaimingDistributesAcrossIdleAgents(t *testing.T) {
+	ctx := context.Background()
+	handler := overlapHandler(2)
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAgent(ctx, store.Agent{
+		ID:         "executor-2",
+		Name:       "执行者2",
+		RolePrompt: "第二位执行者",
+		Runtime:    "mock",
+		Mode:       "accept-edits",
+		Enabled:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	planner, err := st.GetAgent(ctx, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex1, err := st.GetAgent(ctx, "executor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex2, err := st.GetAgent(ctx, "executor-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Explicit pool distributes 2 ready cards across executor and executor-2 concurrently.
+	act := &prompt.ActionBlock{
+		Action: "dispatch",
+		Dispatch: &prompt.ActionDispatch{
+			AutoReport: true,
+			Tasks: []prompt.ActionDispatchTask{
+				{ID: "card-a", Pool: []string{"executor", "executor-2"}, Goal: "任务A"},
+				{ID: "card-b", Pool: []string{"executor", "executor-2"}, Goal: "任务B"},
+			},
+		},
+	}
+	gid, _, err := sched.dispatchGraph(ctx, th, planner, []store.Agent{planner, ex1, ex2}, act)
+	if err != nil {
+		t.Fatalf("dispatch pool: %v", err)
+	}
+	g := waitDagSettled(t, sched, st, "th-1", gid)
+	if g.Status != "done" {
+		t.Fatalf("pool graph status=%q summary=%s", g.Status, g.Summary)
+	}
+	tasks := graphTasks(t, st, gid)
+	if tasks["card-a"].AgentID == "" || tasks["card-b"].AgentID == "" || tasks["card-a"].AgentID == tasks["card-b"].AgentID {
+		t.Fatalf("expected card-a and card-b claimed by distinct pool agents, got %q and %q", tasks["card-a"].AgentID, tasks["card-b"].AgentID)
+	}
+
+	// 2. "agent":"auto" builds a pool from enabled writable agents and claims cleanly.
+	rt2 := newRecRuntime(overlapHandler(2))
+	st2, sched2, _ := setupContextLayerTest(t, rt2)
+	if err := st2.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.CreateAgent(ctx, store.Agent{
+		ID:         "executor-2",
+		Name:       "执行者2",
+		RolePrompt: "第二位执行者",
+		Runtime:    "mock",
+		Mode:       "accept-edits",
+		Enabled:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	th2, _ := st2.GetThread(ctx, "th-1")
+	planner2, _ := st2.GetAgent(ctx, "planner")
+	ex2a, _ := st2.GetAgent(ctx, "executor")
+	ex2b, _ := st2.GetAgent(ctx, "executor-2")
+	actAuto := &prompt.ActionBlock{
+		Action: "dispatch",
+		Dispatch: &prompt.ActionDispatch{
+			AutoReport: true,
+			Tasks: []prompt.ActionDispatchTask{
+				{ID: "auto-a", Agent: "auto", Goal: "自动认领A"},
+				{ID: "auto-b", Agent: "auto", Goal: "自动认领B"},
+			},
+		},
+	}
+	gid2, _, err := sched2.dispatchGraph(ctx, th2, planner2, []store.Agent{planner2, ex2a, ex2b}, actAuto)
+	if err != nil {
+		t.Fatalf("dispatch auto: %v", err)
+	}
+	g2 := waitDagSettled(t, sched2, st2, "th-1", gid2)
+	if g2.Status != "done" {
+		t.Fatalf("auto graph status=%q", g2.Status)
+	}
+	tasks2 := graphTasks(t, st2, gid2)
+	if tasks2["auto-a"].AgentID == tasks2["auto-b"].AgentID {
+		t.Fatalf("expected auto tasks claimed by distinct agents, got %q and %q", tasks2["auto-a"].AgentID, tasks2["auto-b"].AgentID)
+	}
+}

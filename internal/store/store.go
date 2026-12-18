@@ -132,12 +132,17 @@ CREATE TABLE IF NOT EXISTS dag_tasks (
     goal        TEXT NOT NULL DEFAULT '',
     agent_id    TEXT NOT NULL DEFAULT '',
     agent_name  TEXT NOT NULL DEFAULT '',
+    agent_pool  TEXT NOT NULL DEFAULT '[]',
     access      TEXT NOT NULL DEFAULT 'write',
     deps        TEXT NOT NULL DEFAULT '[]',
     status      TEXT NOT NULL DEFAULT 'pending',
     result      TEXT NOT NULL DEFAULT '',
     run_id      TEXT NOT NULL DEFAULT '',
     error       TEXT NOT NULL DEFAULT '',
+    reviewer_agent_id TEXT NOT NULL DEFAULT '',
+    max_retries       INTEGER NOT NULL DEFAULT 0,
+    retry_count       INTEGER NOT NULL DEFAULT 0,
+    review_feedback   TEXT NOT NULL DEFAULT '',
     base_sha        TEXT NOT NULL DEFAULT '',
     task_branch     TEXT NOT NULL DEFAULT '',
     workspace_path  TEXT NOT NULL DEFAULT '',
@@ -551,7 +556,7 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	lostThreads := make(map[string]bool)
 	ltRows, err := tx.QueryContext(ctx, `
 		SELECT DISTINCT thread_id FROM dag_tasks
-		WHERE status = 'running'
+		WHERE status IN ('running','in_review')
 		  AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')
 	`)
 	if err != nil {
@@ -582,7 +587,7 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		    finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END,
 		    lease_owner = '', lease_expires_at = 0,
 		    error = CASE WHEN error = '' THEN 'daemon restarted while running' ELSE error END
-		WHERE status = 'running'
+		WHERE status IN ('running','in_review')
 		  AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')
 	`, now); err != nil {
 		return res, err
@@ -743,7 +748,7 @@ func (s *Store) ActivityCounts(ctx context.Context) (ActivityCounts, error) {
 		  (SELECT COUNT(*) FROM runs WHERE status IN ('queued','running','waiting_approval')),
 		  (SELECT COUNT(*) FROM task_graphs WHERE status = 'active'),
 		  (SELECT COUNT(*) FROM dag_tasks
-		     WHERE status IN ('pending','ready','assigned','running')
+		     WHERE status IN ('pending','ready','assigned','running','in_review')
 		       AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')),
 		  (SELECT COUNT(*) FROM workflow_runs WHERE status IN ('queued','running')),
 		  (SELECT COUNT(*) FROM approvals WHERE status = 'pending'),
@@ -2638,6 +2643,11 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"dag_tasks", "lease_expires_at", "ALTER TABLE dag_tasks ADD COLUMN lease_expires_at INTEGER NOT NULL DEFAULT 0"},
 		{"dag_tasks", "migrate_attempts", "ALTER TABLE dag_tasks ADD COLUMN migrate_attempts INTEGER NOT NULL DEFAULT 0"},
 		{"threads", "cancel_seq", "ALTER TABLE threads ADD COLUMN cancel_seq INTEGER NOT NULL DEFAULT 0"},
+		{"dag_tasks", "agent_pool", "ALTER TABLE dag_tasks ADD COLUMN agent_pool TEXT NOT NULL DEFAULT '[]'"},
+		{"dag_tasks", "reviewer_agent_id", "ALTER TABLE dag_tasks ADD COLUMN reviewer_agent_id TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "max_retries", "ALTER TABLE dag_tasks ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 0"},
+		{"dag_tasks", "retry_count", "ALTER TABLE dag_tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"},
+		{"dag_tasks", "review_feedback", "ALTER TABLE dag_tasks ADD COLUMN review_feedback TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))

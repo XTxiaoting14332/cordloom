@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -24,17 +25,18 @@ func scanTaskGraph(row rowScanner) (TaskGraph, error) {
 	return g, err
 }
 
-const dagTaskCols = `graph_id, id, thread_id, goal, agent_id, agent_name, access, deps,
-	status, result, run_id, error, base_sha, task_branch, workspace_path,
-	result_sha, change_summary, integration_status, node_hint, assigned_node,
-	assign_reason, node_snapshot, assigned_at, lease_owner, lease_expires_at,
-	migrate_attempts, created_at, started_at, finished_at`
+const dagTaskCols = `graph_id, id, thread_id, goal, agent_id, agent_name, agent_pool, access, deps,
+	status, result, run_id, error, reviewer_agent_id, max_retries, retry_count, review_feedback,
+	base_sha, task_branch, workspace_path, result_sha, change_summary, integration_status,
+	node_hint, assigned_node, assign_reason, node_snapshot, assigned_at, lease_owner,
+	lease_expires_at, migrate_attempts, created_at, started_at, finished_at`
 
 func scanDagTask(row rowScanner) (DagTask, error) {
 	var t DagTask
 	err := row.Scan(&t.GraphID, &t.ID, &t.ThreadID, &t.Goal, &t.AgentID,
-		&t.AgentName, &t.Access, &t.Deps, &t.Status, &t.Result, &t.RunID,
-		&t.Error, &t.BaseSHA, &t.TaskBranch, &t.WorkspacePath, &t.ResultSHA,
+		&t.AgentName, &t.AgentPool, &t.Access, &t.Deps, &t.Status, &t.Result, &t.RunID,
+		&t.Error, &t.ReviewerAgentID, &t.MaxRetries, &t.RetryCount, &t.ReviewFeedback,
+		&t.BaseSHA, &t.TaskBranch, &t.WorkspacePath, &t.ResultSHA,
 		&t.ChangeSummary, &t.IntegrationStatus, &t.NodeHint, &t.AssignedNode,
 		&t.AssignReason, &t.NodeSnapshot, &t.AssignedAt, &t.LeaseOwner,
 		&t.LeaseExpireAt, &t.MigrateTries,
@@ -67,7 +69,7 @@ func (s *Store) CreateTaskGraph(ctx context.Context, g TaskGraph, tasks []DagTas
 		// under a dead graph id.
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE dag_tasks SET status = 'cancelled', finished_at = ?, error = 'superseded'
-			WHERE thread_id = ? AND status IN ('pending','ready','assigned','running')
+			WHERE thread_id = ? AND status IN ('pending','ready','assigned','running','in_review')
 			  AND graph_id IN (SELECT id FROM task_graphs WHERE thread_id = ? AND status = 'active')
 		`, now, g.ThreadID, g.ThreadID); err != nil {
 			return err
@@ -92,14 +94,19 @@ func (s *Store) CreateTaskGraph(ctx context.Context, g TaskGraph, tasks []DagTas
 		if t.Status == "" {
 			t.Status = "pending"
 		}
+		if t.AgentPool == "" {
+			t.AgentPool = "[]"
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO dag_tasks(graph_id, id, thread_id, goal, agent_id, agent_name, access, deps,
-				status, result, run_id, error, node_hint, assigned_node, assign_reason,
+			INSERT INTO dag_tasks(graph_id, id, thread_id, goal, agent_id, agent_name, agent_pool, access, deps,
+				status, result, run_id, error, reviewer_agent_id, max_retries, retry_count, review_feedback,
+				node_hint, assigned_node, assign_reason,
 				node_snapshot, assigned_at, lease_owner, lease_expires_at, migrate_attempts,
 				created_at, started_at, finished_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, t.GraphID, t.ID, t.ThreadID, t.Goal, t.AgentID, t.AgentName, t.Access, t.Deps,
-			t.Status, t.Result, t.RunID, t.Error, t.NodeHint, t.AssignedNode, t.AssignReason,
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, t.GraphID, t.ID, t.ThreadID, t.Goal, t.AgentID, t.AgentName, t.AgentPool, t.Access, t.Deps,
+			t.Status, t.Result, t.RunID, t.Error, t.ReviewerAgentID, t.MaxRetries, t.RetryCount, t.ReviewFeedback,
+			t.NodeHint, t.AssignedNode, t.AssignReason,
 			t.NodeSnapshot, t.AssignedAt, t.LeaseOwner, t.LeaseExpireAt, t.MigrateTries,
 			t.CreatedAt, t.StartedAt, t.FinishedAt); err != nil {
 			return err
@@ -317,7 +324,7 @@ func (s *Store) FinishDagTask(ctx context.Context, graphID, taskID, status, resu
 	now := time.Now().Unix()
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"ready", "assigned", "running"},
+			[]string{"ready", "assigned", "running", "in_review"},
 			`status = ?, result = ?, error = ?, finished_at = ?,
 			 lease_owner = '', lease_expires_at = 0`,
 			status, result, errMsg, now)
@@ -328,6 +335,122 @@ func (s *Store) FinishDagTask(ctx context.Context, graphID, taskID, status, resu
 			return ErrConflict
 		}
 		return nil
+	})
+}
+
+// ClaimDagTaskAgent atomically records which pool agent claimed a ready or
+// assigned task.
+func (s *Store) ClaimDagTaskAgent(ctx context.Context, graphID, taskID, agentID, agentName, access string) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"ready", "assigned"},
+			`agent_id = ?, agent_name = ?, access = ?`,
+			agentID, agentName, access)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// MarkDagTaskInReview transitions running -> in_review once the write phase
+// completes and per-task review begins.
+func (s *Store) MarkDagTaskInReview(ctx context.Context, graphID, taskID string) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"running"},
+			`status = 'in_review'`)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// RequeueDagTaskForRework transitions in_review -> pending, incrementing
+// retry_count and persisting review feedback so the next attempt picks up on
+// the latest committed branch with full context.
+func (s *Store) RequeueDagTaskForRework(ctx context.Context, graphID, taskID, feedback string) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"in_review"},
+			`status = 'pending', retry_count = retry_count + 1, review_feedback = ?,
+			 run_id = '', error = '', assigned_node = '', assign_reason = '',
+			 node_snapshot = '', assigned_at = 0, lease_owner = '', lease_expires_at = 0`,
+			feedback)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// MaxTotalBoardTasks caps total cards in one active graph after incremental appends.
+const MaxTotalBoardTasks = 32
+
+// AppendDagTasks adds new task rows into an active task graph inside one
+// transaction, rejecting missing/inactive graphs, duplicate task IDs, or
+// graphs exceeding MaxTotalBoardTasks.
+func (s *Store) AppendDagTasks(ctx context.Context, graphID string, tasks []DagTask) error {
+	if len(tasks) == 0 {
+		return errors.New("dag: no tasks to append")
+	}
+	now := time.Now().Unix()
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
+		var status, threadID string
+		err := tx.QueryRowContext(ctx, `SELECT status, thread_id FROM task_graphs WHERE id = ?`, graphID).Scan(&status, &threadID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if status != "active" {
+			return ErrConflict
+		}
+		var existingCount int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM dag_tasks WHERE graph_id = ?`, graphID).Scan(&existingCount); err != nil {
+			return err
+		}
+		if existingCount+len(tasks) > MaxTotalBoardTasks {
+			return fmt.Errorf("dag: graph would have %d tasks (limit %d)", existingCount+len(tasks), MaxTotalBoardTasks)
+		}
+		for _, t := range tasks {
+			if t.CreatedAt == 0 {
+				t.CreatedAt = now
+			}
+			if t.Status == "" {
+				t.Status = "pending"
+			}
+			if t.AgentPool == "" {
+				t.AgentPool = "[]"
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO dag_tasks(graph_id, id, thread_id, goal, agent_id, agent_name, agent_pool, access, deps,
+					status, result, run_id, error, reviewer_agent_id, max_retries, retry_count, review_feedback,
+					node_hint, assigned_node, assign_reason,
+					node_snapshot, assigned_at, lease_owner, lease_expires_at, migrate_attempts,
+					created_at, started_at, finished_at)
+				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`, graphID, t.ID, threadID, t.Goal, t.AgentID, t.AgentName, t.AgentPool, t.Access, t.Deps,
+				t.Status, t.Result, t.RunID, t.Error, t.ReviewerAgentID, t.MaxRetries, t.RetryCount, t.ReviewFeedback,
+				t.NodeHint, t.AssignedNode, t.AssignReason,
+				t.NodeSnapshot, t.AssignedAt, t.LeaseOwner, t.LeaseExpireAt, t.MigrateTries,
+				t.CreatedAt, t.StartedAt, t.FinishedAt); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE task_graphs SET updated_at = ? WHERE id = ?`, now, graphID)
+		return err
 	})
 }
 
@@ -344,7 +467,7 @@ func (s *Store) SetDagTaskNodeOutcome(ctx context.Context, graphID, taskID, stat
 	now := time.Now().Unix()
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"assigned", "running"},
+			[]string{"assigned", "running", "in_review"},
 			`status = ?, error = ?, finished_at = ?,
 			 lease_owner = '', lease_expires_at = 0`,
 			status, errMsg, now)
@@ -453,7 +576,7 @@ func (s *Store) ThreadHasUnknownDagRuns(ctx context.Context, threadID string) (b
 func (s *Store) ListDagTasksForNode(ctx context.Context, nodeID string) ([]DagTask, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+dagTaskCols+` FROM dag_tasks
-		WHERE assigned_node = ? AND status IN ('assigned','running')
+		WHERE assigned_node = ? AND status IN ('assigned','running','in_review')
 		ORDER BY graph_id, rowid
 	`, nodeID)
 	if err != nil {
@@ -477,7 +600,7 @@ func (s *Store) CountActiveDagTasksForNode(ctx context.Context, nodeID string) (
 	var n int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM dag_tasks
-		WHERE assigned_node = ? AND status IN ('assigned','running')
+		WHERE assigned_node = ? AND status IN ('assigned','running','in_review')
 	`, nodeID).Scan(&n)
 	return n, err
 }
@@ -567,7 +690,7 @@ func (s *Store) CancelDagTasksBulk(ctx context.Context, graphID string) (int, er
 	now := time.Now().Unix()
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE dag_tasks SET status = 'cancelled', finished_at = ?, error = 'graph cancelled'
-		WHERE graph_id = ? AND status IN ('pending','ready','assigned','running')
+		WHERE graph_id = ? AND status IN ('pending','ready','assigned','running','in_review')
 	`, now, graphID)
 	if err != nil {
 		return 0, err
@@ -653,7 +776,7 @@ func (s *Store) UpdateDagTaskResult(ctx context.Context, graphID, taskID, result
 func (s *Store) ListActiveDagTasks(ctx context.Context, threadID string) ([]DagTask, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+dagTaskCols+` FROM dag_tasks
-		WHERE thread_id = ? AND status IN ('pending','ready','assigned','running')
+		WHERE thread_id = ? AND status IN ('pending','ready','assigned','running','in_review')
 		ORDER BY graph_id, rowid
 	`, threadID)
 	if err != nil {
@@ -681,4 +804,16 @@ func DagTaskDeps(t DagTask) ([]string, error) {
 		return nil, err
 	}
 	return deps, nil
+}
+
+// DagTaskAgentPool decodes the agent_pool JSON column of a task row.
+func DagTaskAgentPool(t DagTask) ([]string, error) {
+	var pool []string
+	if t.AgentPool == "" {
+		return pool, nil
+	}
+	if err := json.Unmarshal([]byte(t.AgentPool), &pool); err != nil {
+		return nil, err
+	}
+	return pool, nil
 }

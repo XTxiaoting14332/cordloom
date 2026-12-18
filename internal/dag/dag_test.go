@@ -208,6 +208,9 @@ func TestCanTransitionTable(t *testing.T) {
 		{StatusPending, StatusCancelled},
 		{StatusReady, StatusRunning},
 		{StatusReady, StatusCancelled},
+		{StatusRunning, StatusInReview},
+		{StatusInReview, StatusSucceeded},
+		{StatusInReview, StatusPending},
 		{StatusRunning, StatusSucceeded},
 		{StatusRunning, StatusFailed},
 		{StatusRunning, StatusCancelled},
@@ -242,5 +245,8 @@ func TestGraphTerminal(t *testing.T) {
 	}
 	if GraphActive.Terminal() {
 		t.Fatalf("active should not be terminal")
+	}
+	if StatusInReview.Terminal() {
+		t.Fatalf("in_review should not be terminal")
 	}
 }
