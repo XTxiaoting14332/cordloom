@@ -945,7 +945,9 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	}
 	routableAgents := s.dispatchableAgents(taskNode, enabledAgents)
 
-	sysPrompt := prompt.AssembleSystemPrompt(agent, routableAgents, ch.ChannelPrompt)
+	sysPrompt := prompt.AssembleSystemPromptWithOptions(agent, routableAgents, ch.ChannelPrompt, prompt.SystemPromptOptions{
+		MaxConcurrentRuns: s.effectiveMaxConcurrent(sctx, taskNode),
+	})
 	fingerprint := strings.Join([]string{
 		sysPrompt, agent.Runtime, taskNode, th.WorkspacePath,
 		agent.Mode, agent.Model, agent.Effort,

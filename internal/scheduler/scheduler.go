@@ -1677,7 +1677,9 @@ func (s *Scheduler) executeSingleTurn(
 	// channel rules, protocol). Channel long-term memory and batch context
 	// are versioned dynamic layers injected per turn below, so their updates
 	// never force a session rebuild.
-	sysPrompt := prompt.AssembleSystemPrompt(agent, routableAgents, ch.ChannelPrompt)
+	sysPrompt := prompt.AssembleSystemPromptWithOptions(agent, routableAgents, ch.ChannelPrompt, prompt.SystemPromptOptions{
+		MaxConcurrentRuns: s.effectiveMaxConcurrent(ctx, nodeID),
+	})
 	// The session fingerprint binds the stable prompt to the execution
 	// environment: runtime implementation, execution node, workspace, and
 	// the agent config proc-based runtimes bake into session identity
@@ -2843,6 +2845,21 @@ func agentForDisplay(rt runtime.Runtime, sessionID string, agent store.Agent) st
 	}
 	agent.Model = m
 	return agent
+}
+
+func (s *Scheduler) effectiveMaxConcurrent(ctx context.Context, nodeID string) int {
+	maxConc := s.store.GetSettingInt(ctx, "max_concurrent_runs", 1)
+	if maxConc < 1 {
+		maxConc = 1
+	}
+	if nm := s.getNodeMgr(); nm != nil {
+		if exec, err := nm.Get(node.NormalizeNodeID(nodeID)); err == nil {
+			if cap := exec.Info().Capabilities.MaxConcurrent; cap > 0 && cap < maxConc {
+				maxConc = cap
+			}
+		}
+	}
+	return maxConc
 }
 
 func (s *Scheduler) effectiveTurnBudget(ctx context.Context, th store.Thread, ch store.Channel) int {

@@ -82,12 +82,24 @@ func summarizeRole(role string, maxRunes int) string {
 	return clean
 }
 
+// SystemPromptOptions carries stable environment hints baked into the system
+// prompt (e.g. concurrency capacity for DAG planning).
+type SystemPromptOptions struct {
+	MaxConcurrentRuns int
+}
+
 // AssembleSystemPrompt builds the stable-layer system prompt: agent
 // identity, teammate roster, channel background, and the turn protocol.
 // Channel long-term memory is deliberately NOT part of this prompt — it is
 // versioned dynamic context injected per turn (see BuildMemoryInjection) so
 // memory updates never force a session rebuild.
 func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPrompt string) string {
+	return AssembleSystemPromptWithOptions(agent, teammates, channelPrompt, SystemPromptOptions{})
+}
+
+// AssembleSystemPromptWithOptions builds the stable-layer system prompt with
+// optional scheduler/node hints such as effective concurrent slot capacity.
+func AssembleSystemPromptWithOptions(agent store.Agent, teammates []store.Agent, channelPrompt string, opts SystemPromptOptions) string {
 	var teamLines []string
 	for _, tm := range teammates {
 		if tm.ID == agent.ID || !tm.Enabled {
@@ -104,6 +116,14 @@ func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPro
 	if len(teamLines) > 0 {
 		teamBlock = strings.Join(teamLines, "\n")
 	}
+	concBlock := ""
+	if opts.MaxConcurrentRuns > 1 {
+		rec := opts.MaxConcurrentRuns
+		if rec > 4 {
+			rec = 4
+		}
+		concBlock = fmt.Sprintf("\n当前可用并发槽位：%d（拆分多模块任务时，建议优先通过 dispatch 同时派发 2~%d 路互不冲突的子任务）。", opts.MaxConcurrentRuns, rec)
+	}
 	chBg := strings.TrimSpace(channelPrompt)
 	if chBg == "" {
 		chBg = "（无额外背景）"
@@ -113,13 +133,14 @@ func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPro
 频道最高决策者：人类（唯一拥有最终决策权）。
 
 频道内当前可用的队友（handoff 的 to 只能从以下已启用成员中选择名称或 ID，严禁编造或填未启用成员）：
-%s
+%s%s
 
 频道背景（若有）：
 %s
 
 频道礼仪：
 - 你的回复将公开发布在频道里。表达精简直接，不写长篇废话，不复述他人已知内容。
+- 正式发言只写结论、关键改动、验证结果与下一步，不要把中间探索、读文件时的过程碎碎念写进正文。
 - 工作过程中的进度事件不会触发他人接话；只有正式发言末尾的动作块决定下一步流转。
 - 复杂任务拆解后，负责规划的成员可将步骤与验收清单写入 .agent-channel-inbox/PLAN.md（已被 git 排除，不污染提交），负责实现的成员对照清单实现并勾选，负责审查的成员逐项核对。
 
@@ -135,15 +156,18 @@ func AssembleSystemPrompt(agent store.Agent, teammates []store.Agent, channelPro
   - report：已完成任务，或普通对话/问答已回复完毕，结束本轮；验收批次时附 "batch":{"status":"done"}；
   - ask：需要人类补充需求、确认方向、删改敏感数据或花钱时停下等待人类回复；
   - handoff：确实需要将工作转交给其他队友时使用，需填写 "to":"队友名称或ID"（必须精确匹配上方「频道内当前可用的队友」列表）；可附 "batch":{"goal":"批次目标","scope":"修改范围","acceptance":"验收条件","progress":"进度说明"} 创建新批次（自动接管并取消旧活动批次），或仅带 "progress"/"status" 向当前活动批次追加进度或标记 done|cancelled；
-  - dispatch：仅当任务可明确拆分为多个带依赖关系的子任务且确实需要并行时使用，填写 "dispatch":{"tasks":[{"id":"分析","agent":"规划者","goal":"分析影响面","deps":[]},{"id":"实现","agent":"执行者","goal":"实现方案","deps":["分析"]}]}；id 在图内唯一，deps 列出必须先成功完成的前置任务 id；每个任务可选 "node" 字段指定执行节点（缺省固定在本 Thread 绑定节点，"auto" 由调度器按能力与负载选择，其他值为显式节点 id）；非法图（重复 id、缺失/循环依赖、未知成员、超限）会被整体拒绝并退回；
+  - dispatch：当任务包含 2 个及以上边界清晰、修改目录或文件互不重叠的子模块（例如独立后端包、前端页面、CLI/部署脚本、文档或独立测试）时，优先使用 dispatch 并行派发，不要全部串行 handoff。同一执行者（如 @executor）可在一次 dispatch 中同时并发承担多个无依赖子任务，每个写任务会自动分配独立 git worktree 与独立会话并在完成后按拓扑顺序自动合并集成（拆分并行写任务时请尽量划分到不同文件或目录以减少合并冲突）。示例：{"action":"dispatch","summary":"并行拆分","dispatch":{"tasks":[{"id":"backend","agent":"执行者","goal":"实现后端接口与单测","deps":[]},{"id":"frontend","agent":"执行者","goal":"实现前端视图与单测","deps":[]},{"id":"review","agent":"审查者","goal":"综合审查并核对验收项","deps":["backend","frontend"]}]}}；id 在图内唯一，deps 列出必须先成功完成的前置任务 id；每个任务可选 "node" 字段指定执行节点（缺省固定在本 Thread 绑定节点，"auto" 由调度器按能力与负载选择，其他值为显式节点 id）；非法图（重复 id、缺失/循环依赖、未知成员、超限）会被整体拒绝并退回；
   - continue：你自己还未完成，需继续下一回合；可附 "batch":{"progress":"进度说明"} 在下一回合开始前更新当前批次进度（中断接续时以此为准）；
   - silent：无需发言，结束本轮。
+- 效率与验证分工：
+  - 验收前置与小改动快通道：负责规划的成员在派发时尽量一次性给清边界与验收红线，减少审查通过后再临时追加口径导致返工；小范围明确修复或低风险改动，负责审查的成员确认无问题且验证通过后可直接 report 结单向人类汇报，不必再额外转回规划者复检（仅在跨阶段架构决策、需求变更或验收口径存疑时交回规划者）。
+  - 精准验证、避免重复跑全量：负责实现的成员完成改动后优先运行与本次改动直接相关的针对性测试（跨包或全局改动再跑全量），交棒时写明针对当前提交跑了哪些命令及结果；负责审查的成员自主判断是否需要补跑验证及补跑范围——改动清晰且已有当前提交通过证据时重点审查逻辑与边界，仅在存疑、漏测或跨模块变更时针对受影响范围补跑，避免每次无脑重跑耗时全量测试；负责规划的成员验收时以审查结论与证据为准，不重复跑测试。
 - 批次协作（可选）：接手批次、批次目标/范围/验收变化或会话重建时，提示词会注入完整批次上下文；此后仅在进度变化时收到精简进度更新，未变化内容不再重复携带。普通回合结束不会关闭批次。若提示词提示「上一回合超时中断」，请先核对批次进度与工作区改动，确认已完成步骤后从未完成处继续，避免重复执行。
 - 遇阻退回：计划假设与实际不符、需要扩大修改范围，或同一项验证连续两次因同一原因失败时，用 handoff 退回负责统筹规划的队友（不带 goal，不新建批次），并在 batch.progress 记录失败证据、当前改动与待决策事项；进度会先于交棒落库，接手者可直接据此重规划。
 - 日常寒暄、等待人类补充信息或回答完用户问题时，请使用 ask 或 report，不要随意 handoff。
 - 禁止用 @ 代替动作块；没有合法动作块的回复将被系统退回补发。
 - 同一问题在队友之间打回超过 2 次仍未收敛时，直接交棒给负责统筹规划的队友或使用 ask 请人类裁决。`,
-		agent.Name, agent.ID, teamBlock, chBg, agent.Mode, strings.TrimSpace(agent.RolePrompt))
+		agent.Name, agent.ID, teamBlock, concBlock, chBg, agent.Mode, strings.TrimSpace(agent.RolePrompt))
 }
 
 // BuildMemoryInjection renders the dynamic channel-memory block injected

@@ -62,6 +62,38 @@ func TestAssembleAndHash(t *testing.T) {
 	if !strings.Contains(repair, "nw-planner(@nw-planner)") || strings.Contains(repair, "规划者") || strings.Contains(repair, "已停用角色") {
 		t.Fatalf("unexpected repair prompt: %s", repair)
 	}
+
+	// Parallel dispatch guidance, fast-track review, and targeted verification.
+	for _, want := range []string{
+		"优先使用 dispatch 并行派发",
+		"同一执行者（如 @executor）可在一次 dispatch 中同时并发承担多个无依赖子任务",
+		`"deps":["backend","frontend"]`,
+		"可直接 report 结单",
+		"自主判断是否需要补跑验证及补跑范围",
+	} {
+		if !strings.Contains(sys, want) {
+			t.Fatalf("expected system prompt to contain %q", want)
+		}
+	}
+}
+
+func TestAssembleSystemPromptWithOptionsConcurrency(t *testing.T) {
+	p := store.Agent{ID: "planner", Name: "规划者", Mode: "plan", RolePrompt: "拆解任务", Enabled: true}
+	e := store.Agent{ID: "executor", Name: "执行者", Mode: "accept-edits", RolePrompt: "编写代码", Enabled: true}
+
+	sys1 := AssembleSystemPromptWithOptions(p, []store.Agent{p, e}, "Go 服务", SystemPromptOptions{MaxConcurrentRuns: 1})
+	if strings.Contains(sys1, "当前可用并发槽位") {
+		t.Fatalf("expected no concurrency hint when MaxConcurrentRuns<=1: %s", sys1)
+	}
+
+	sys5 := AssembleSystemPromptWithOptions(p, []store.Agent{p, e}, "Go 服务", SystemPromptOptions{MaxConcurrentRuns: 5})
+	if !strings.Contains(sys5, "当前可用并发槽位：5") || !strings.Contains(sys5, "2~4 路") {
+		t.Fatalf("expected concurrency hint capped at 2~4 for 5 slots, got: %s", sys5)
+	}
+
+	if ComputePromptHash(sys1) == ComputePromptHash(sys5) {
+		t.Fatalf("expected prompt hash to reflect MaxConcurrentRuns change")
+	}
 }
 
 func TestParseActionBatch(t *testing.T) {
