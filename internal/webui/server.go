@@ -1977,8 +1977,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		"acp_idle_timeout_min": true,
 	}
 	allowedBool := map[string]bool{
-		roleSyncSettingKey: true,
-		"update_enabled":   true,
+		roleSyncSettingKey:      true,
+		"update_enabled":        true,
+		"git_co_author_enabled": true,
 	}
 	validated := make(map[string]string, len(body))
 	var unknown []string

@@ -667,6 +667,128 @@ func TestWebUISettingsReadbackFailure(t *testing.T) {
 	}
 }
 
+func TestWebUISettingsGitCoAuthor(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	srv := NewServer("127.0.0.1:0", "", dir, st, nil, approval.NewCoordinator(st, nil), nil)
+	h := srv.Handler()
+
+	getSettings := func() map[string]string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/settings", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/settings failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode GET /api/settings: %v", err)
+		}
+		return out
+	}
+	putSettings := func(body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	decodeMap := func(rec *httptest.ResponseRecorder) map[string]string {
+		t.Helper()
+		var out map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode response: %v (body=%s)", err, rec.Body.String())
+		}
+		return out
+	}
+
+	// Missing key stays absent for legacy deployments (treated as disabled).
+	initial := getSettings()
+	if _, ok := initial["git_co_author_enabled"]; ok {
+		t.Fatalf("expected missing git_co_author_enabled on fresh store, got %q", initial["git_co_author_enabled"])
+	}
+
+	// Seed unrelated settings to verify isolation.
+	if rec := putSettings(`{"turn_budget":"30","max_concurrent_runs":"2"}`); rec.Code != http.StatusOK {
+		t.Fatalf("seed settings failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Truthy values normalize to "1" and persist.
+	for _, raw := range []string{"1", "true", " TRUE ", "on", "yes"} {
+		rec := putSettings(`{"git_co_author_enabled":` + `"` + raw + `"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT truthy %q failed: %d %s", raw, rec.Code, rec.Body.String())
+		}
+		resp := decodeMap(rec)
+		if resp["git_co_author_enabled"] != "1" {
+			t.Fatalf("PUT truthy %q: got response %q, want 1", raw, resp["git_co_author_enabled"])
+		}
+		if resp["turn_budget"] != "30" || resp["max_concurrent_runs"] != "2" {
+			t.Fatalf("PUT truthy %q altered other settings: %v", raw, resp)
+		}
+		got := getSettings()
+		if got["git_co_author_enabled"] != "1" {
+			t.Fatalf("GET after truthy %q: got %q, want 1", raw, got["git_co_author_enabled"])
+		}
+		if dbVal, ok := st.GetSetting(ctx, "git_co_author_enabled"); !ok || dbVal != "1" {
+			t.Fatalf("store after truthy %q: ok=%v val=%q, want 1", raw, ok, dbVal)
+		}
+	}
+
+	// Falsy values normalize to "0" and persist without affecting other settings.
+	for _, raw := range []string{"0", "false", " FALSE ", "off", "no"} {
+		rec := putSettings(`{"git_co_author_enabled":` + `"` + raw + `"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT falsy %q failed: %d %s", raw, rec.Code, rec.Body.String())
+		}
+		resp := decodeMap(rec)
+		if resp["git_co_author_enabled"] != "0" {
+			t.Fatalf("PUT falsy %q: got response %q, want 0", raw, resp["git_co_author_enabled"])
+		}
+		if resp["turn_budget"] != "30" || resp["max_concurrent_runs"] != "2" {
+			t.Fatalf("PUT falsy %q altered other settings: %v", raw, resp)
+		}
+		got := getSettings()
+		if got["git_co_author_enabled"] != "0" {
+			t.Fatalf("GET after falsy %q: got %q, want 0", raw, got["git_co_author_enabled"])
+		}
+		if dbVal, ok := st.GetSetting(ctx, "git_co_author_enabled"); !ok || dbVal != "0" {
+			t.Fatalf("store after falsy %q: ok=%v val=%q, want 0", raw, ok, dbVal)
+		}
+	}
+
+	// Re-enable, then verify invalid values are rejected with 400 and leave state untouched.
+	if rec := putSettings(`{"git_co_author_enabled":"1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("re-enable failed: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, bad := range []string{"maybe", "", "   ", "2"} {
+		rec := putSettings(`{"git_co_author_enabled":"` + bad + `","turn_budget":"99"}`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("PUT invalid %q: expected 400, got %d %s", bad, rec.Code, rec.Body.String())
+		}
+		got := getSettings()
+		if got["git_co_author_enabled"] != "1" || got["turn_budget"] != "30" || got["max_concurrent_runs"] != "2" {
+			t.Fatalf("PUT invalid %q mutated settings: %v", bad, got)
+		}
+	}
+
+	// Updating other settings leaves git_co_author_enabled untouched.
+	if rec := putSettings(`{"turn_budget":"45"}`); rec.Code != http.StatusOK {
+		t.Fatalf("PUT unrelated setting failed: %d %s", rec.Code, rec.Body.String())
+	}
+	after := getSettings()
+	if after["git_co_author_enabled"] != "1" || after["turn_budget"] != "45" || after["max_concurrent_runs"] != "2" {
+		t.Fatalf("unrelated PUT affected git_co_author_enabled: %v", after)
+	}
+}
+
 func TestWebUIStartPortConflict(t *testing.T) {
 	// Occupy a port, then Server.Start must return an error instead of
 	// blocking or panicking — main propagates it to a non-zero exit.
