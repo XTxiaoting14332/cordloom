@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { AlertTriangle, RefreshCw, Save } from 'lucide-react'
 import { api } from '../api'
-import { Badge, SelectField, type BadgeTone, type SelectOptionItem } from '../components/ui'
+import { Badge, SelectField, Switch, type BadgeTone, type SelectOptionItem } from '../components/ui'
 import type { NodeInfo, NodeLoad, OverviewResponse, RuntimeInfo, SettingsMap, ToastType, UpdateStatus } from '../types'
 import { isNewerVersion } from '../utils'
 import { nodeStateLabel } from '../updateView'
@@ -23,6 +23,9 @@ interface ProbeState {
   modelCount?: number
   error?: string
 }
+
+const CO_AUTHOR_SETTING_KEY = 'git_co_author_enabled'
+const CO_AUTHOR_TRAILER = 'Co-Authored-By: Cordloom <371207117+Cordloom-Bot@users.noreply.github.com>'
 
 const SETTING_FIELDS = [
   {
@@ -103,6 +106,10 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
   const [initial, setInitial] = useState<SettingsMap>({})
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [settingsLoadError, setSettingsLoadError] = useState('')
+  const [coAuthorEnabled, setCoAuthorEnabled] = useState(false)
+  const [coAuthorSaving, setCoAuthorSaving] = useState(false)
+  const [coAuthorError, setCoAuthorError] = useState('')
   const [internalNodes, setNodes] = useState<NodeInfo[]>([])
   const [nodeLoads, setNodeLoads] = useState<Record<string, NodeLoad>>({})
   const [selectedNodeId, setSelectedNodeId] = useState<string>('all')
@@ -123,14 +130,18 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
 
   useEffect(() => {
     setLoading(true)
+    setSettingsLoadError('')
     api
       .settings()
       .then((res) => {
         setValues(res)
         setInitial(res)
+        setCoAuthorEnabled(res[CO_AUTHOR_SETTING_KEY] === '1')
       })
       .catch((err) => {
-        toast(err instanceof Error ? err.message : '加载设置失败', 'err')
+        const msg = err instanceof Error ? err.message : '加载设置失败'
+        setSettingsLoadError(msg)
+        toast(msg, 'err')
       })
       .finally(() => setLoading(false))
   }, [toast])
@@ -356,12 +367,38 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
       const updated = await api.saveSettings(payload)
       setValues(updated)
       setInitial(updated)
+      if (CO_AUTHOR_SETTING_KEY in updated) {
+        setCoAuthorEnabled(updated[CO_AUTHOR_SETTING_KEY] === '1')
+      }
       toast('全局调度设置已保存', 'ok')
       await onRefresh()
     } catch (err) {
       toast(err instanceof Error ? err.message : '保存设置失败', 'err')
     } finally {
       setSaving(false)
+    }
+  }
+
+  async function handleCoAuthorToggle(next: boolean) {
+    setCoAuthorSaving(true)
+    setCoAuthorError('')
+    try {
+      const updated = await api.saveSettings({ [CO_AUTHOR_SETTING_KEY]: next ? '1' : '0' })
+      const persisted =
+        updated && typeof updated === 'object' && CO_AUTHOR_SETTING_KEY in updated
+          ? updated[CO_AUTHOR_SETTING_KEY] === '1'
+          : next
+      setCoAuthorEnabled(persisted)
+      setValues((prev) => ({ ...prev, [CO_AUTHOR_SETTING_KEY]: persisted ? '1' : '0' }))
+      setInitial((prev) => ({ ...prev, [CO_AUTHOR_SETTING_KEY]: persisted ? '1' : '0' }))
+      setSettingsLoadError('')
+      toast(persisted ? '已开启共同作者署名' : '已关闭共同作者署名', 'ok')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '保存共同作者设置失败'
+      setCoAuthorError(msg)
+      toast(msg, 'err')
+    } finally {
+      setCoAuthorSaving(false)
     }
   }
 
@@ -768,6 +805,63 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
             </button>
           </div>
         </form>
+
+        {/* Git commit co-author attribution */}
+        <section className="stripe-card overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-4">
+            <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">Git 提交署名</h2>
+            {!loading && (
+              <Badge tone={coAuthorEnabled ? 'emerald' : 'neutral'}>
+                {coAuthorEnabled ? '已开启' : '已关闭'}
+              </Badge>
+            )}
+          </div>
+
+          {loading ? (
+            <div className="p-5 text-xs text-[#697386] dark:text-[#768191]">加载配置中...</div>
+          ) : (
+            <div className="p-5 space-y-3.5">
+              <div className="flex items-start justify-between gap-4">
+                <div className="space-y-1 min-w-0">
+                  <div className="text-[13px] font-medium text-[#1A1F36] dark:text-[#F1F3F6]">
+                    将 Cordloom 添加为共同作者
+                  </div>
+                  <p className="text-xs leading-relaxed text-[#697386] dark:text-[#768191]">
+                    开启后仅影响新提交，并保留原作者信息，在提交说明末尾自动附加以下固定署名。无需用户填写邮箱或 Token，不承诺 Contributors 统计。
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 pt-0.5">
+                  {coAuthorSaving && (
+                    <span className="text-[11px] text-[#697386] dark:text-[#768191]">保存中...</span>
+                  )}
+                  <Switch
+                    checked={coAuthorEnabled}
+                    disabled={coAuthorSaving}
+                    label="将 Cordloom 添加为共同作者"
+                    onCheckedChange={(next) => void handleCoAuthorToggle(next)}
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-md border border-[#E3E8EE] dark:border-[#262B34] bg-[#F3F5F8] dark:bg-[#1A1E25] px-3.5 py-2.5">
+                <div className="text-[11px] text-[#697386] dark:text-[#768191] mb-1">固定署名</div>
+                <code className="block font-mono text-xs text-[#1A1F36] dark:text-[#F1F3F6] break-all select-all">
+                  {CO_AUTHOR_TRAILER}
+                </code>
+              </div>
+
+              {(coAuthorError || settingsLoadError) && (
+                <div
+                  role="alert"
+                  className="rounded-md border border-rose-200/80 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-500/10 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span className="break-all">{coAuthorError || settingsLoadError}</span>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
 
         {/* Runtimes inventory */}
         <div className="stripe-card overflow-hidden">

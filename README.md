@@ -232,6 +232,7 @@ channel = "stable"
 - **Logging**: Configure `[log]` (`format`: `text`/`json`/`logfmt`, `level`); common secrets are redacted automatically. Per-run logs live under `log_dir/<run_id>.log`.
 - **Crash recovery**: After an unclean exit, unfinished runs are marked `interrupted`, pending approvals `cancelled`, and unconsumed messages are surfaced in Discord.
 - **Worktree cleanup**: Remove stale worktrees with `git worktree remove --force <path>` followed by `git worktree prune` rather than deleting directories directly.
+- **Git co-author attribution**: Toggle **Add Cordloom as co-author** under **WebUI → Settings → Git Commit Attribution** (disabled by default; stored via `/api/settings` key `git_co_author_enabled` as `"1"`/`"0"`). When enabled, it only affects new commits, preserves the original author, and appends the fixed trailer `Co-Authored-By: Cordloom <371207117+Cordloom-Bot@users.noreply.github.com>`. No email or token is required, and GitHub Contributors graph attribution is not guaranteed.
 
 ## License
 
