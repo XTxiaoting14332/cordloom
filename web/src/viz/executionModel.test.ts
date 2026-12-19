@@ -4,6 +4,8 @@ import {
   axisTicks,
   buildWaterfall,
   computeWaterfallDomain,
+  extractIntegrationNote,
+  graphStatusMeta,
   layoutTaskGraph,
   niceStep,
   pctOf,
@@ -372,5 +374,46 @@ describe('axis helpers', () => {
     expect(out.length).toBeLessThanOrEqual([...cjk].length)
     // Short latin text passes through untouched.
     expect(svgTextPx('t-metrics · node-1 · write', 180, 9)).toBe('t-metrics · node-1 · write')
+  })
+
+  it('extractIntegrationNote and graphStatusMeta highlight blocked_parent integration stops', () => {
+    const summary = '- [t1] exec (succeeded): ok\n\n集成：父工作区未更新 —— parent workspace has uncommitted changes'
+    expect(extractIntegrationNote(summary)).toBe(
+      '集成：父工作区未更新 —— parent workspace has uncommitted changes',
+    )
+    const graph: TaskGraph = {
+      id: 'g-blocked',
+      thread_id: 'th-1',
+      coordinator_agent_id: 'plan',
+      status: 'failed',
+      summary,
+      created_at: 1,
+      updated_at: 2,
+      aggregated_at: 2,
+      tasks: [
+        makeTask({
+          id: 't1',
+          graph_id: 'g-blocked',
+          access: 'write',
+          goal: 'fix',
+          status: 'succeeded',
+          result: 'ok',
+          run_id: 'run-1',
+          assigned_node: 'node-1',
+          base_sha: 'aaa',
+          task_branch: 'dag-1',
+          result_sha: 'bbb',
+          integration_status: 'blocked_parent',
+          started_at: 1,
+          finished_at: 2,
+          duration_s: 1,
+        }),
+      ],
+    }
+    expect(graphStatusMeta(graph)).toEqual({ label: '集成未合入', tone: 'amber' })
+    const layout = layoutTaskGraph(graph, agentName, (id) => id)
+    expect(layout.coord.meta).toEqual({ label: '集成未合入', tone: 'amber' })
+    expect(layout.coord.goal).toBe('集成：父工作区未更新 —— parent workspace has uncommitted changes')
+    expect(layout.coord.error).toBe('集成：父工作区未更新 —— parent workspace has uncommitted changes')
   })
 })

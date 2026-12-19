@@ -171,7 +171,7 @@ func (m *Manager) IntegrateTaskGraph(ctx context.Context, req IntegrationRequest
 // caller keeps the integration worktree for humans.
 func (m *Manager) UpdateParentWorkspace(ctx context.Context, parentWS, expectedHEAD, targetSHA string) error {
 	defer m.track()()
-	dirty, detail, err := CheckDirty(ctx, parentWS)
+	dirty, detail, err := CheckTrackedDirty(ctx, parentWS)
 	if err != nil {
 		return fmt.Errorf("check parent workspace: %w", err)
 	}

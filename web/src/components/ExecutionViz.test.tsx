@@ -456,4 +456,22 @@ describe('ExecutionViz tree view', () => {
       vi.useRealTimers()
     }
   })
+
+  it('shows integration stop reason instead of succeeded task summary when all tasks succeeded', () => {
+    const graph: TaskGraph = {
+      ...makeGraph([
+        makeTask({ id: 'seam_fix', status: 'succeeded', access: 'write', integration_status: 'blocked_parent' }),
+      ]),
+      id: 'g-int-stop',
+      status: 'failed',
+      summary: '- [seam_fix] 执行者 (succeeded): done\n\n集成：父工作区未更新 —— parent workspace has uncommitted changes',
+    }
+    renderViz({ runs: [], graphs: [graph] })
+    fireEvent.click(screen.getByRole('button', { name: '分配树' }))
+    expect(screen.getAllByText('集成未合入').length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/集成：父工作区未更新/).length).toBeGreaterThan(0)
+    fireEvent.click(screen.getByTestId('tree-node-coord'))
+    expect(screen.getByTestId('viz-detail').textContent).toContain('集成未合入')
+    expect(screen.getByTestId('viz-detail').textContent).toContain('集成：父工作区未更新')
+  })
 })

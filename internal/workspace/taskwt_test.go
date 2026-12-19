@@ -245,14 +245,35 @@ func TestIntegrateTaskGraphAndParentUpdate(t *testing.T) {
 		t.Fatalf("integration = %+v", res)
 	}
 
-	// Dirty parent blocks the update.
-	if err := os.WriteFile(filepath.Join(repo, "dirty.tmp"), []byte("x"), 0o644); err != nil {
+	// Tracked modification blocks the update.
+	trackedPath := filepath.Join(repo, "a.txt")
+	origTracked, err := os.ReadFile(trackedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(trackedPath, append(append([]byte{}, origTracked...), []byte("dirty\n")...), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := mgr.UpdateParentWorkspace(ctx, repo, baseSHA, res.HEAD); err == nil {
-		t.Fatal("expected dirty-parent refusal")
+		t.Fatal("expected tracked dirty-parent refusal")
 	}
-	if err := os.Remove(filepath.Join(repo, "dirty.tmp")); err != nil {
+	if err := os.WriteFile(trackedPath, origTracked, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Colliding untracked file (same path as fa.txt in res.HEAD) is refused
+	// natively by git merge --ff-only without overwriting the file.
+	collidePath := filepath.Join(repo, "fa.txt")
+	if err := os.WriteFile(collidePath, []byte("local-untracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.UpdateParentWorkspace(ctx, repo, baseSHA, res.HEAD); err == nil {
+		t.Fatal("expected colliding untracked file refusal")
+	}
+	if got, err := os.ReadFile(collidePath); err != nil || string(got) != "local-untracked\n" {
+		t.Fatalf("colliding untracked file modified: %q err=%v", got, err)
+	}
+	if err := os.Remove(collidePath); err != nil {
 		t.Fatal(err)
 	}
 
@@ -261,10 +282,18 @@ func TestIntegrateTaskGraphAndParentUpdate(t *testing.T) {
 	if err := mgr.UpdateParentWorkspace(ctx, repo, baseSHA, res.HEAD); err == nil {
 		t.Fatal("expected drift refusal")
 	}
-	// Restore base for the success path.
+	// Restore base; a non-colliding untracked file must NOT block fast-forward
+	// and must remain intact afterward.
 	gitCmd(t, repo, "reset", "--hard", baseSHA)
+	scratchPath := filepath.Join(repo, "scratch.tmp")
+	if err := os.WriteFile(scratchPath, []byte("keep-me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := mgr.UpdateParentWorkspace(ctx, repo, baseSHA, res.HEAD); err != nil {
-		t.Fatalf("parent update: %v", err)
+		t.Fatalf("parent update with non-colliding untracked file: %v", err)
+	}
+	if got, err := os.ReadFile(scratchPath); err != nil || string(got) != "keep-me\n" {
+		t.Fatalf("non-colliding untracked file lost or modified: %q err=%v", got, err)
 	}
 	if head := gitCmd(t, repo, "rev-parse", "HEAD"); head != res.HEAD {
 		t.Fatalf("parent HEAD = %q, want %q", head, res.HEAD)

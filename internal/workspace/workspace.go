@@ -853,6 +853,17 @@ func CheckDirty(ctx context.Context, wsPath string) (bool, string, error) {
 	return trimmed != "", trimmed, nil
 }
 
+// CheckTrackedDirty returns true and porcelain output if a git workspace has
+// uncommitted changes to tracked files, ignoring untracked files.
+func CheckTrackedDirty(ctx context.Context, wsPath string) (bool, string, error) {
+	out, err := runGit(ctx, wsPath, "status", "--porcelain", "--untracked-files=no")
+	if err != nil {
+		return false, "", err
+	}
+	trimmed := strings.TrimSpace(out)
+	return trimmed != "", trimmed, nil
+}
+
 // PushBranch pushes an agent-thread-* branch to origin. Refuses non-thread branches.
 func PushBranch(ctx context.Context, wsPath, branchName string) error {
 	if !strings.HasPrefix(branchName, "agent-thread-") {

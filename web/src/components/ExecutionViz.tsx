@@ -6,6 +6,8 @@ import {
   axisTicks,
   buildWaterfall,
   computeWaterfallDomain,
+  extractIntegrationNote,
+  graphStatusMeta,
   hasLiveDagTask,
   layoutTaskGraph,
   pctOf,
@@ -612,6 +614,7 @@ function GraphTree({
     return m
   }, [layout])
 
+  const integrationNote = graph.status === 'failed' ? extractIntegrationNote(graph.summary) : ''
   return (
     <div className="rounded-lg border border-[#E3E8EE] dark:border-[#323946]/60">
       <div className="flex flex-wrap items-center gap-2 border-b border-[#E3E8EE] px-3 py-2 text-[11px] dark:border-[#323946]/60">
@@ -621,7 +624,13 @@ function GraphTree({
           <span>协调 {layout.coord.title}</span>
           <span>{done}/{layout.nodes.length} 完成</span>
         </span>
-        {graph.summary ? <span className="truncate text-[#697386] dark:text-[#768191]">{graph.summary}</span> : null}
+        {integrationNote ? (
+          <span className={`truncate ${TONE_TEXT[layout.coord.meta.tone]}`} title={integrationNote}>
+            {integrationNote}
+          </span>
+        ) : graph.summary ? (
+          <span className="truncate text-[#697386] dark:text-[#768191]">{graph.summary}</span>
+        ) : null}
       </div>
       <div className="overflow-x-auto p-2">
         <svg
@@ -980,7 +989,8 @@ function resolveDetail(
     if (!g) return null
     const tasks = g.tasks || []
     const done = tasks.filter((t) => t.status === 'succeeded').length
-    const meta = vizStatusMeta(g.status === 'active' ? 'active' : g.status === 'done' ? 'done' : g.status === 'failed' ? 'failed' : g.status)
+    const meta = graphStatusMeta(g)
+    const integrationNote = g.status === 'failed' ? extractIntegrationNote(g.summary) : ''
     return {
       title: `任务图 ${g.id}`,
       subtitle: `协调 ${agentName(g.coordinator_agent_id) || g.coordinator_agent_id} · ${tasks.length} 个任务`,
@@ -993,6 +1003,7 @@ function resolveDetail(
         ['状态', meta.label],
       ],
       note: g.summary || undefined,
+      error: integrationNote || undefined,
     }
   }
   return null

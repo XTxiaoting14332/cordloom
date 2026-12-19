@@ -38,6 +38,50 @@ export function vizStatusMeta(status: string): VizMeta {
   return RUN_STATUS[status] || { label: status || '未知', tone: 'neutral' }
 }
 
+/** extractIntegrationNote pulls the first `集成：...` status line from a graph summary. */
+export function extractIntegrationNote(summary: string): string {
+  if (!summary) return ''
+  for (const raw of summary.split('\n')) {
+    const line = raw.trim()
+    if (line.startsWith('集成：')) {
+      return line
+    }
+  }
+  return ''
+}
+
+/**
+ * graphStatusMeta distinguishes a graph whose tasks all succeeded but stopped
+ * during integration from a graph with failed subtasks.
+ */
+export function graphStatusMeta(graph: TaskGraph): VizMeta {
+  const tasks = graph.tasks || []
+  if (graph.status === 'failed' && tasks.length > 0 && tasks.every((t) => t.status === 'succeeded')) {
+    const writeTasks = tasks.filter((t) => t.access === 'write')
+    const hasHardFailure = writeTasks.some(
+      (t) =>
+        t.integration_status === 'conflict' ||
+        t.integration_status === 'verify_failed' ||
+        t.integration_status === 'failed' ||
+        t.integration_status === 'commit_failed',
+    )
+    const hasBlockedParent = writeTasks.some((t) => t.integration_status === 'blocked_parent')
+    if (hasBlockedParent && !hasHardFailure) {
+      return { label: '集成未合入', tone: 'amber' }
+    }
+    return { label: '集成失败', tone: 'red' }
+  }
+  return vizStatusMeta(
+    graph.status === 'active'
+      ? 'active'
+      : graph.status === 'done'
+        ? 'done'
+        : graph.status === 'failed'
+          ? 'failed'
+          : graph.status,
+  )
+}
+
 // LIVE_RUN_STATUSES keep extending their bar toward "now" while polling
 // refreshes the run list. Runs are only ever persisted as "running" or
 // "waiting_approval" mid-flight; "queued" is never written to Run records.
@@ -515,6 +559,7 @@ export function layoutTaskGraph(
   const firstTaskY = TREE_TOP + TREE_COORD_H + 64
   const height = firstTaskY + (maxDepth + 1) * (TREE_NODE_H + TREE_GAP_Y) - TREE_GAP_Y + 14
 
+  const integrationNote = graph.status === 'failed' ? extractIntegrationNote(graph.summary || '') : ''
   const coord: TreeNode = {
     key: `coord:${graph.id}`,
     kind: 'coordinator',
@@ -524,13 +569,13 @@ export function layoutTaskGraph(
     agentId: graph.coordinator_agent_id,
     title: agentName(graph.coordinator_agent_id) || graph.coordinator_agent_id,
     subtitle: '协调派发',
-    goal: graph.summary || '',
+    goal: integrationNote || graph.summary || '',
     status: graph.status,
-    meta: vizStatusMeta(graph.status === 'active' ? 'active' : graph.status === 'done' ? 'done' : graph.status === 'failed' ? 'failed' : graph.status),
+    meta: graphStatusMeta(graph),
     durationMs: null,
     nodeId: '',
     access: '',
-    error: '',
+    error: integrationNote,
     result: '',
     deps: [],
     x: (width - TREE_COORD_W) / 2,

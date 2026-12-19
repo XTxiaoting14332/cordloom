@@ -315,12 +315,17 @@ func (e *dagEngine) run() {
 					// loop head observes ctx.Done and cancels the graph.
 					continue
 				}
-				summary += report
 				if !integrated {
 					// Conflict, verify failure, parent drift, or any
-					// other stop condition: the graph did NOT reach a
-					// clean integrated state — it must not report done.
+					// other stop condition: surface the integration reason at
+					// the top so truncated UI views never hide why the graph
+					// did not reach a clean integrated state.
+					if trimmed := strings.TrimSpace(report); trimmed != "" {
+						summary = trimmed + "\n\n" + summary
+					}
 					final = "failed"
+				} else {
+					summary += report
 				}
 			} else {
 				e.markTasksNotIntegrated(tasks)
