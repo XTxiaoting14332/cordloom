@@ -1,17 +1,52 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+:root {
+  --bg-canvas: #f7f8fa;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f3f5f8;
+  --border: #e3e8ee;
+  --border-control: #d4dbe3;
+  --ink-primary: #1a1f36;
+  --ink-secondary: #4f5b76;
+  --ink-muted: #697386;
+  --accent: #5469d4;
+  --accent-hover: #4356b8;
+  --accent-soft: rgba(84, 105, 212, 0.08);
+}
+
+.dark {
+  --bg-canvas: #0d0f12;
+  --bg-surface: #14171c;
+  --bg-subtle: #1a1e25;
+  --border: #262b34;
+  --border-control: #323946;
+  --ink-primary: #f1f3f6;
+  --ink-secondary: #a3adb9;
+  --ink-muted: #768191;
+  --accent: #7a8cf0;
+  --accent-hover: #8c9cf5;
+  --accent-soft: rgba(122, 140, 240, 0.14);
+}
+
 @layer base {
   html,
   body,
   #root {
     height: 100%;
+    font-family: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, -apple-system, sans-serif;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace;
   }
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: rgba(100, 116, 139, 0.28) transparent;
+    scrollbar-color: rgba(105, 115, 134, 0.3) transparent;
   }
 }
 
@@ -20,30 +55,27 @@
 }
 
 .stripe-card {
-  background-color: #ffffff;
-  border: 1px solid #e3e8ee;
-  border-radius: 1rem;
-  box-shadow: 0 1px 2px rgba(10, 37, 64, 0.04), 0 4px 14px rgba(10, 37, 64, 0.03);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
 }
 
 .dark .stripe-card {
-  background-color: #111827;
-  border-color: rgba(148, 163, 184, 0.14);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 6px 20px rgba(0, 0, 0, 0.22);
+  background-color: var(--bg-surface);
+  border-color: var(--border);
+  box-shadow: none;
 }
 
 .stripe-card-hover {
-  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+  transition: border-color 140ms ease;
 }
 
 .stripe-card-hover:hover {
-  border-color: rgba(99, 91, 255, 0.35);
-  box-shadow: 0 4px 12px rgba(10, 37, 64, 0.06), 0 10px 24px rgba(99, 91, 255, 0.06);
-  transform: translateY(-1px);
+  border-color: #c2cbd6;
 }
 
 .dark .stripe-card-hover:hover {
-  border-color: rgba(122, 115, 255, 0.4);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(122, 115, 255, 0.12);
+  border-color: #3a4250;
 }
 

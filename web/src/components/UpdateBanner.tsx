@@ -14,26 +14,26 @@ function StepIcon({ state }: { state: UpdateStep['state'] }) {
     case 'done':
       return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
     case 'active':
-      return <Loader2 className="w-3.5 h-3.5 text-[#635BFF] animate-spin shrink-0" />
+      return <Loader2 className="w-3.5 h-3.5 text-[#5469D4] dark:text-[#7A8CF0] animate-spin shrink-0" />
     case 'failed':
       return <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
     case 'skipped':
-      return <MinusCircle className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 shrink-0" />
+      return <MinusCircle className="w-3.5 h-3.5 text-[#B6C2CF] dark:text-[#424B5C] shrink-0" />
     default:
-      return <Circle className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 shrink-0" />
+      return <Circle className="w-3.5 h-3.5 text-[#B6C2CF] dark:text-[#424B5C] shrink-0" />
   }
 }
 
 function stepTextClass(state: UpdateStep['state']): string {
   switch (state) {
     case 'done':
-      return 'text-[#425466] dark:text-slate-400'
+      return 'text-[#4F5B76] dark:text-[#A3ADB9]'
     case 'active':
-      return 'text-[#0A2540] dark:text-slate-100 font-medium'
+      return 'text-[#1A1F36] dark:text-[#F1F3F6] font-medium'
     case 'failed':
       return 'text-rose-600 dark:text-rose-400 font-medium'
     default:
-      return 'text-[#8792A2] dark:text-slate-500'
+      return 'text-[#697386] dark:text-[#768191]'
   }
 }
 
@@ -58,40 +58,40 @@ export function UpdateBanner({ status, nodes, conn, upgradeLikely }: UpdateBanne
   return (
     <div
       role="status"
-      className="shrink-0 border-b border-[#E3E8EE] dark:border-slate-800 bg-white/95 dark:bg-[#0F172A]/95 backdrop-blur px-4 sm:px-6 py-2.5"
+      className="shrink-0 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] px-4 sm:px-6 py-2.5"
     >
       <div className="max-w-5xl mx-auto flex items-start gap-3">
         {reconnecting ? (
-          <RefreshCw className="w-4 h-4 mt-0.5 text-[#635BFF] animate-spin shrink-0" />
+          <RefreshCw className="w-4 h-4 mt-0.5 text-[#5469D4] dark:text-[#7A8CF0] animate-spin shrink-0" />
         ) : (
           <AlertTriangle className="w-4 h-4 mt-0.5 text-amber-500 shrink-0" />
         )}
         <div className="min-w-0 flex-1">
-          <div className="text-xs font-semibold text-[#0A2540] dark:text-slate-100 truncate">{title}</div>
-          <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1">
+          <div className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6] truncate">{title}</div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1">
             {steps.map((st) => (
-              <span key={st.key} className={`inline-flex items-center gap-1.5 text-[11px] ${stepTextClass(st.state)}`}>
+              <span key={st.key} className={`inline-flex items-center gap-1.5 text-[11px] leading-none ${stepTextClass(st.state)}`}>
                 <StepIcon state={st.state} />
                 <span>{st.label}</span>
-                {st.detail && <span className="font-mono text-[10px] opacity-70">{st.detail}</span>}
+                {st.detail && <span className="font-mono text-[10px] text-[#697386] dark:text-[#768191]">{st.detail}</span>}
               </span>
             ))}
           </div>
-          {/* Worker state chips — only while a roll is visible */}
           {nodes.some((n) => n.update?.state) && (
-            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
               {nodes
                 .filter((n) => n.update?.state || (n.update && !n.update.capable && n.online))
                 .map((n) => (
                   <span
                     key={n.id}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#F6F9FC] dark:bg-slate-800/80 border border-[#E3E8EE] dark:border-slate-700/70 text-[10px] text-[#697386] dark:text-slate-400"
+                    className="inline-flex items-center gap-1.5 h-5 px-2 rounded-[5px] bg-[#F3F5F8] dark:bg-[#1A1E25] border border-[#E3E8EE] dark:border-[#2C333F] text-[11px] leading-none text-[#4F5B76] dark:text-[#A3ADB9]"
                     title={n.update?.detail || nodeStateLabel(n)}
                   >
-                    <span className={`h-1.5 w-1.5 rounded-full ${n.online ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`} />
-                    {n.is_local ? 'Hub' : n.name || n.id}
-                    <span className="font-mono">{nodeStateLabel(n)}</span>
-                    {n.update?.target ? <span className="font-mono opacity-70">→{n.update.target}</span> : null}
+                    <span className="font-medium text-[#1A1F36] dark:text-[#F1F3F6]">{n.is_local ? 'Hub' : n.name || n.id}</span>
+                    <span>{nodeStateLabel(n)}</span>
+                    {n.update?.target ? (
+                      <span className="font-mono tabular-nums text-[10px] text-[#697386] dark:text-[#768191]">{n.update.target}</span>
+                    ) : null}
                   </span>
                 ))}
             </div>

@@ -390,27 +390,22 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
       <div className="max-w-6xl mx-auto px-5 sm:px-8 py-8 space-y-6">
         {/* Header + Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-[#0A2540] dark:text-white">频道绑定</h1>
-            <p className="mt-1.5 text-xs text-[#697386] dark:text-slate-400">
-              将 Discord 频道映射到代码仓库、Worktree 初始化脚本与项目长期记忆（MEMORY.md）。
-            </p>
-          </div>
-          <div className="flex items-center gap-2.5 w-full sm:w-auto">
+          <h1 className="text-xl font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6]">频道绑定</h1>
+          <div className="flex items-center gap-2 w-full sm:w-auto">
             <div className="relative flex-1 sm:w-64">
-              <Search className="w-3.5 h-3.5 text-[#8792A2] absolute left-3 top-3 pointer-events-none" />
+              <Search className="w-3.5 h-3.5 text-[#697386] dark:text-[#768191] absolute left-3 top-2.5 pointer-events-none" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="搜索频道名称或仓库..."
-                className="w-full h-9.5 pl-8.5 pr-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-xs text-[#0A2540] dark:text-slate-100 shadow-[0_1px_1px_rgba(10,37,64,0.03)] focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                className="w-full h-9 pl-8.5 pr-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-xs text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 transition-colors"
               />
             </div>
             <button
               type="button"
               onClick={openNew}
-              className="h-9.5 px-4 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium inline-flex items-center gap-1.5 shadow-[0_1px_2px_rgba(99,91,255,0.3)] cursor-pointer shrink-0 transition-colors"
+              className="h-9 px-3.5 rounded-md bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
             >
               <Plus className="w-3.5 h-3.5" />
               绑定频道
@@ -419,37 +414,30 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
         </div>
 
         {/* Execution Nodes Bar */}
-        <div className="stripe-card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="stripe-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
-            <span className="text-xs font-semibold text-[#0A2540] dark:text-slate-200 inline-flex items-center gap-1.5 mr-1">
-              <Server className="w-3.5 h-3.5 text-[#635BFF] dark:text-[#8B85FF]" />
+            <span className="text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] inline-flex items-center gap-1.5 mr-1 leading-none">
+              <Server className="w-3.5 h-3.5 text-[#5469D4] dark:text-[#7A8CF0]" />
               执行节点
             </span>
             {nodes.length === 0 ? (
-              <span className="text-xs text-[#697386] dark:text-slate-400">本机 (local) 在线</span>
+              <span className="text-xs text-[#697386] dark:text-[#768191]">本机 (local)</span>
             ) : (
               nodes.map((n) => (
                 <span
                   key={n.id}
-                  title={`${n.hostname || n.id} · ${n.os}/${n.arch}${n.runtimes?.length ? ` · Runtimes: ${n.runtimes.join(', ')}` : ''}`}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#E3E8EE] dark:border-slate-700/80 bg-[#F6F9FC] dark:bg-slate-800/60 text-[11px] leading-none text-[#0A2540] dark:text-slate-200"
+                  title={`${n.hostname || n.id} ${n.os}/${n.arch}${n.runtimes?.length ? ` | Runtimes: ${n.runtimes.join(', ')}` : ''}`}
+                  className={`inline-flex items-center gap-1.5 h-6 px-2 rounded-[5px] border text-[11px] leading-none ${
+                    n.online
+                      ? 'border-[#E3E8EE] dark:border-[#2C333F] bg-[#F3F5F8] dark:bg-[#1A1E25] text-[#1A1F36] dark:text-[#F1F3F6]'
+                      : 'border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                  }`}
                 >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      n.online ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-500'
-                    }`}
-                  />
-                  <span className="inline-flex items-baseline gap-1.5">
-                    <span className="font-medium">{n.is_local ? '本机 (Hub)' : n.name || n.id}</span>
-                    <span className="font-mono text-[10px] text-[#697386] dark:text-slate-400">
-                      {n.is_local ? 'local' : n.id}
-                    </span>
-                    {n.os && (
-                      <span className="text-[10px] text-[#8792A2] dark:text-slate-500 hidden sm:inline">
-                        {n.os}/{n.arch}
-                      </span>
-                    )}
+                  <span className="font-medium">{n.is_local ? '本机 (Hub)' : n.name || n.id}</span>
+                  <span className="font-mono text-[10px] text-[#697386] dark:text-[#768191]">
+                    {n.is_local ? 'local' : n.id}
                   </span>
+                  {!n.online && <span className="text-[10px]">离线</span>}
                 </span>
               ))
             )}
@@ -459,7 +447,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
             onClick={() => void refreshNodes()}
             disabled={nodesLoading}
             title="刷新节点在线状态"
-            className="h-7 px-2.5 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-[11px] font-medium text-[#425466] dark:text-slate-300 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+            className="h-7 px-2.5 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] text-[11px] font-medium text-[#4F5B76] dark:text-[#A3ADB9] hover:bg-[#F3F5F8] dark:hover:bg-[#222730] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
           >
             <RefreshCw className={`w-3 h-3 ${nodesLoading ? 'animate-spin' : ''}`} />
             刷新节点
@@ -469,15 +457,12 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
         {/* Grid of channel cards */}
         {filteredChannels.length === 0 ? (
           <div className="stripe-card border-dashed p-12 text-center">
-            <div className="text-sm font-semibold text-[#0A2540] dark:text-slate-200">
+            <div className="text-sm font-medium text-[#1A1F36] dark:text-[#F1F3F6]">
               {channels.length === 0 ? '尚未绑定任何 Discord 频道' : '没有匹配的频道'}
             </div>
-            <p className="mt-1.5 text-xs text-[#697386] dark:text-slate-400">
-              {channels.length === 0 ? '点击右上角「绑定频道」，将 Discord 频道连接到你的项目仓库。' : '尝试更换搜索关键词。'}
-            </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {filteredChannels.map((ch) => {
               const ag = agents.find((a) => a.id === ch.default_agent_id)
               const wsBadge = workspaceModeBadge(ch.workspace_mode)
@@ -494,10 +479,10 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                   <div className="space-y-3.5">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="text-sm font-semibold text-[#0A2540] dark:text-white truncate group-hover:text-[#635BFF] dark:group-hover:text-[#A5A0FF] transition-colors">
+                        <div className="text-sm font-semibold text-[#1A1F36] dark:text-white truncate group-hover:text-[#5469D4] dark:group-hover:text-[#A6B3F7] transition-colors">
                           # {ch.name || ch.discord_channel_id}
                         </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-[#8792A2] dark:text-slate-400 truncate">
+                        <div className="mt-0.5 font-mono text-[11px] text-[#697386] dark:text-[#A3ADB9] truncate">
                           ID: {ch.discord_channel_id}
                         </div>
                       </div>
@@ -510,39 +495,36 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                       </div>
                     </div>
 
-                    <div className="space-y-2 text-xs text-[#425466] dark:text-slate-400">
+                    <div className="space-y-2 text-xs text-[#4F5B76] dark:text-[#A3ADB9]">
                       <div className="flex items-center gap-2 min-w-0">
                         {ch.workspace_mode === 'remote' ? (
-                          <FolderGit2 className="w-3.5 h-3.5 text-[#8792A2] shrink-0" />
+                          <FolderGit2 className="w-3.5 h-3.5 text-[#697386] shrink-0" />
                         ) : (
-                          <Folder className="w-3.5 h-3.5 text-[#8792A2] shrink-0" />
+                          <Folder className="w-3.5 h-3.5 text-[#697386] shrink-0" />
                         )}
                         <span className="font-mono text-[11px] truncate">
                           {ch.repo_path || ch.repo_url || '未绑定仓库（空工作区）'}
                         </span>
                       </div>
                       <div className="flex items-center gap-2 min-w-0">
-                        <Bot className="w-3.5 h-3.5 text-[#8792A2] shrink-0" />
+                        <Bot className="w-3.5 h-3.5 text-[#697386] shrink-0" />
                         <span className="truncate">
-                          默认角色：<span className="text-[#0A2540] dark:text-slate-200 font-medium">{ag?.name || ch.default_agent_id}</span>
+                          默认角色：<span className="text-[#1A1F36] dark:text-[#F1F3F6] font-medium">{ag?.name || ch.default_agent_id}</span>
                         </span>
                       </div>
                       <div className="flex items-center gap-2 min-w-0">
-                        <Server className="w-3.5 h-3.5 text-[#8792A2] shrink-0" />
+                        <Server className="w-3.5 h-3.5 text-[#697386] shrink-0" />
                         <span className="truncate inline-flex items-center gap-1.5">
                           执行节点：
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                              nodeOnline ? 'bg-emerald-500' : 'bg-rose-400'
-                            }`}
-                          />
-                          <span className="text-[#0A2540] dark:text-slate-200 font-medium truncate">{nodeLabel}</span>
+                          <span className={`font-medium truncate ${nodeOnline ? 'text-[#1A1F36] dark:text-[#F1F3F6]' : 'text-rose-600 dark:text-rose-400'}`}>
+                            {nodeLabel}{nodeOnline ? '' : '（离线）'}
+                          </span>
                         </span>
                       </div>
                     </div>
                   </div>
 
-                  <div className="pt-3.5 border-t border-[#E3E8EE] dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#697386] dark:text-slate-400">
+                  <div className="pt-3.5 border-t border-[#E3E8EE] dark:border-[#262B34] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#697386] dark:text-[#A3ADB9]">
                     <div className="flex items-center gap-1.5">
                       {ch.auto_push_branch && <Badge tone="emerald">自动推送</Badge>}
                       {ch.setup_cmd && (
@@ -574,7 +556,6 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
         open={drawerOpen}
         onOpenChange={requestCloseDrawer}
         title={editingChannel ? `# ${editingChannel.name || editingChannel.discord_channel_id}` : '绑定新频道'}
-        subtitle="配置 Discord 频道对应的代码仓库、工作区初始化脚本与默认 Agent。"
         headerActions={
           editingChannel && (
             <div className="flex items-center gap-1.5">
@@ -582,7 +563,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                 type="button"
                 onClick={() => setConfirmWebhook(true)}
                 title="清空 Webhook 缓存"
-                className="h-8 px-2.5 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#425466] dark:text-slate-300 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                className="h-8 px-2.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] hover:bg-[#F7F8FA] dark:hover:bg-[#1A1E25] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
                 <RotateCcw className="w-3 h-3" />
                 <span className="hidden sm:inline">重置 Webhook</span>
@@ -601,16 +582,16 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
       >
         <Tabs.Root value={editingChannel ? subTab : 'config'} onValueChange={(v) => setSubTab(v as 'config' | 'memory')}>
           {editingChannel && (
-            <Tabs.List className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F6F9FC] dark:bg-slate-800/70 border border-[#E3E8EE] dark:border-slate-700/80 mb-5">
+            <Tabs.List className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F7F8FA] dark:bg-[#1A1E25]/70 border border-[#E3E8EE] dark:border-[#323946]/80 mb-5">
               <Tabs.Trigger
                 value="config"
-                className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-white data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#5851DF] dark:data-[state=active]:text-[#A5A0FF] data-[state=active]:shadow-xs cursor-pointer transition-all"
+                className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#4356B8] dark:data-[state=active]:text-[#A6B3F7] data-[state=active]:shadow-xs cursor-pointer transition-all"
               >
                 基础配置
               </Tabs.Trigger>
               <Tabs.Trigger
                 value="memory"
-                className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-white data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#5851DF] dark:data-[state=active]:text-[#A5A0FF] data-[state=active]:shadow-xs cursor-pointer transition-all"
+                className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#4356B8] dark:data-[state=active]:text-[#A6B3F7] data-[state=active]:shadow-xs cursor-pointer transition-all"
               >
                 频道记忆 (MEMORY.md)
               </Tabs.Trigger>
@@ -621,17 +602,17 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
             <form onSubmit={handleSave} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">频道名称</label>
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">频道名称</label>
                   <input
                     type="text"
                     value={draft.name}
                     onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                     placeholder="例如：核心后端"
-                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">
                     Discord 频道 ID <span className="text-rose-500">*</span>
                   </label>
                   <input
@@ -640,14 +621,14 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                     value={draft.discord_channel_id}
                     onChange={(e) => setDraft({ ...draft, discord_channel_id: e.target.value })}
                     placeholder="18-20 位数字 ID"
-                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">
                     默认响应 Agent <span className="text-rose-500">*</span>
                   </label>
                   <SelectField
@@ -658,7 +639,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">
                     执行节点（机器）
                   </label>
                   <SelectField
@@ -686,23 +667,23 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">本地仓库 / 目录路径</label>
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">本地仓库 / 目录路径</label>
                   <input
                     type="text"
                     value={draft.repo_path}
                     onChange={(e) => setDraft({ ...draft, repo_path: e.target.value })}
                     placeholder="/path/to/repo"
-                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">远程仓库地址</label>
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">远程仓库地址</label>
                   <input
                     type="text"
                     value={draft.repo_url}
                     onChange={(e) => setDraft({ ...draft, repo_url: e.target.value })}
                     placeholder="https://github.com/owner/repo"
-                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                   />
                 </div>
               </div>
@@ -711,14 +692,14 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                 <div
                   className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-start gap-2.5 ${
                     pathInspecting
-                      ? 'border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC] dark:bg-slate-900/50 text-[#697386] dark:text-slate-400'
+                      ? 'border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA] dark:bg-[#1A1E25]/50 text-[#697386] dark:text-[#A3ADB9]'
                       : pathInspect?.mode === 'worktree'
                         ? 'border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/60 dark:bg-indigo-500/10 text-indigo-800 dark:text-indigo-200'
                         : pathInspect?.mode === 'dir'
                           ? 'border-amber-200/80 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 text-amber-800 dark:text-amber-200'
                           : pathInspect?.mode === 'invalid'
                             ? 'border-rose-200/80 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                            : 'border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC] dark:bg-slate-900/50 text-[#697386] dark:text-slate-400'
+                            : 'border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA] dark:bg-[#1A1E25]/50 text-[#697386] dark:text-[#A3ADB9]'
                   }`}
                 >
                   {pathInspect?.mode === 'worktree' ? (
@@ -751,18 +732,18 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                 </div>
               )}
 
-              <div className="rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/80 dark:bg-slate-900/50 p-4 space-y-4">
+              <div className="rounded-xl border border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA]/80 dark:bg-[#1A1E25]/50 p-4 space-y-4">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-[#0A2540] dark:text-slate-200 inline-flex items-center gap-1.5">
-                    <GitBranch className="w-3.5 h-3.5 text-[#635BFF] dark:text-[#8B85FF]" />
+                  <span className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6] inline-flex items-center gap-1.5">
+                    <GitBranch className="w-3.5 h-3.5 text-[#5469D4] dark:text-[#7A8CF0]" />
                     Worktree 环境与预算
                   </span>
-                  <label className="inline-flex items-center gap-2 text-xs text-[#425466] dark:text-slate-300 cursor-pointer select-none">
+                  <label className="inline-flex items-center gap-2 text-xs text-[#4F5B76] dark:text-[#A3ADB9] cursor-pointer select-none">
                     <input
                       type="checkbox"
                       checked={draft.auto_push_branch}
                       onChange={(e) => setDraft({ ...draft, auto_push_branch: e.target.checked })}
-                      className="rounded border-[#CBD5E1] accent-[#635BFF]"
+                      className="rounded border-[#CBD5E1] accent-[#5469D4]"
                     />
                     <span>自动推送分支</span>
                   </label>
@@ -770,7 +751,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+                    <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">
                       轮次上限（0 为全局默认）
                     </label>
                     <input
@@ -778,11 +759,11 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                       min={0}
                       value={draft.turn_budget}
                       onChange={(e) => setDraft({ ...draft, turn_budget: Number(e.target.value) || 0 })}
-                      className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                      className="w-full h-9.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+                    <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">
                       需同步复制的文件
                     </label>
                     <input
@@ -790,13 +771,13 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                       value={draft.copy_files}
                       onChange={(e) => setDraft({ ...draft, copy_files: e.target.value })}
                       placeholder=".env,.env.local"
-                      className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                      className="w-full h-9.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                     />
                   </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">
                     Worktree 初始化命令 (Setup Hook)
                   </label>
                   <input
@@ -804,32 +785,23 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                     value={draft.setup_cmd}
                     onChange={(e) => setDraft({ ...draft, setup_cmd: e.target.value })}
                     placeholder="例如：npm ci 或 go mod download"
-                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                   />
                 </div>
               </div>
 
-              <div className="rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/80 dark:bg-slate-900/50 p-4 space-y-3.5">
+              <div className="rounded-xl border border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA]/80 dark:bg-[#1A1E25]/50 p-4 space-y-3.5">
                 <div className="flex items-center justify-between gap-3">
-                  <span className="text-xs font-semibold text-[#0A2540] dark:text-slate-200 inline-flex items-center gap-1.5">
-                    <ListChecks className="w-3.5 h-3.5 text-[#635BFF] dark:text-[#8B85FF]" />
+                  <span className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6] inline-flex items-center gap-1.5">
+                    <ListChecks className="w-3.5 h-3.5 text-[#5469D4] dark:text-[#7A8CF0]" />
                     自动化验证任务
                   </span>
-                  <span className="text-[11px] text-[#8792A2] dark:text-slate-500">
-                    执行者交棒审查时自动并行执行，不占用 Agent 回合
-                  </span>
                 </div>
-
-                {draft.verify_tasks.length === 0 && (
-                  <div className="text-[11px] text-[#8792A2] dark:text-slate-500 py-1">
-                    未配置验证任务。添加测试 / 构建 / 静态检查命令后，交棒审查将自动并行执行并汇总结果。
-                  </div>
-                )}
 
                 {draft.verify_tasks.map((task, idx) => (
                   <div
                     key={idx}
-                    className="rounded-lg border border-[#E3E8EE] dark:border-slate-700/70 bg-white dark:bg-[#0F172A] p-3 space-y-2.5"
+                    className="rounded-lg border border-[#E3E8EE] dark:border-[#323946]/70 bg-white dark:bg-[#14171C] p-3 space-y-2.5"
                   >
                     <div className="grid grid-cols-1 sm:grid-cols-[1fr_1.4fr_auto] gap-2">
                       <input
@@ -841,7 +813,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                           setDraft({ ...draft, verify_tasks: next })
                         }}
                         placeholder="任务名（如 tests）"
-                        className="h-8.5 px-2.5 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-[#F6F9FC] dark:bg-slate-800/60 text-xs font-medium text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] transition-all"
+                        className="h-8.5 px-2.5 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-[#F7F8FA] dark:bg-[#1A1E25]/60 text-xs font-medium text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] transition-all"
                       />
                       <input
                         type="text"
@@ -852,7 +824,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                           setDraft({ ...draft, verify_tasks: next })
                         }}
                         placeholder="验证命令（如 go test ./...）"
-                        className="h-8.5 px-2.5 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-[#F6F9FC] dark:bg-slate-800/60 text-xs font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] transition-all"
+                        className="h-8.5 px-2.5 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-[#F7F8FA] dark:bg-[#1A1E25]/60 text-xs font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] transition-all"
                       />
                       <button
                         type="button"
@@ -863,7 +835,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] text-[#425466] dark:text-slate-400">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] text-[#4F5B76] dark:text-[#A3ADB9]">
                       <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
                         <input
                           type="checkbox"
@@ -873,7 +845,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                             next[idx] = { ...task, enabled: e.target.checked }
                             setDraft({ ...draft, verify_tasks: next })
                           }}
-                          className="rounded border-[#CBD5E1] accent-[#635BFF]"
+                          className="rounded border-[#CBD5E1] accent-[#5469D4]"
                         />
                         启用
                       </label>
@@ -886,7 +858,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                             next[idx] = { ...task, required: e.target.checked }
                             setDraft({ ...draft, verify_tasks: next })
                           }}
-                          className="rounded border-[#CBD5E1] accent-[#635BFF]"
+                          className="rounded border-[#CBD5E1] accent-[#5469D4]"
                         />
                         必需（阻止推送）
                       </label>
@@ -899,7 +871,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                             next[idx] = { ...task, trigger: e.target.value }
                             setDraft({ ...draft, verify_tasks: next })
                           }}
-                          className="h-7 px-1.5 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-[#F6F9FC] dark:bg-slate-800/60 text-[11px] text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF]"
+                          className="h-7 px-1.5 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-[#F7F8FA] dark:bg-[#1A1E25]/60 text-[11px] text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4]"
                         >
                           <option value="handoff">交棒时</option>
                           <option value="always">每次交棒</option>
@@ -917,7 +889,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                             setDraft({ ...draft, verify_tasks: next })
                           }}
                           placeholder="300"
-                          className="h-7 w-16 px-1.5 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-[#F6F9FC] dark:bg-slate-800/60 text-[11px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF]"
+                          className="h-7 w-16 px-1.5 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-[#F7F8FA] dark:bg-[#1A1E25]/60 text-[11px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4]"
                         />
                       </label>
                       <label className="inline-flex items-center gap-1.5">
@@ -932,7 +904,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                             setDraft({ ...draft, verify_tasks: next })
                           }}
                           placeholder="默认"
-                          className="h-7 w-16 px-1.5 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-[#F6F9FC] dark:bg-slate-800/60 text-[11px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF]"
+                          className="h-7 w-16 px-1.5 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-[#F7F8FA] dark:bg-[#1A1E25]/60 text-[11px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4]"
                         />
                       </label>
                     </div>
@@ -943,13 +915,13 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                   <button
                     type="button"
                     onClick={() => setDraft({ ...draft, verify_tasks: [...draft.verify_tasks, emptyVerifyTask()] })}
-                    className="h-8 px-3 rounded-lg border border-dashed border-[#C7D2E0] dark:border-slate-600 text-[11px] font-medium text-[#425466] dark:text-slate-300 hover:border-[#635BFF]/50 hover:text-[#635BFF] dark:hover:text-[#A5A0FF] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    className="h-8 px-3 rounded-lg border border-dashed border-[#C7D2E0] dark:border-[#424B5C] text-[11px] font-medium text-[#4F5B76] dark:text-[#A3ADB9] hover:border-[#5469D4]/50 hover:text-[#5469D4] dark:hover:text-[#A6B3F7] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
                   >
                     <Plus className="w-3 h-3" />
                     添加验证任务
                   </button>
                   {draft.verify_tasks.length > 0 && (
-                    <label className="inline-flex items-center gap-1.5 text-[11px] text-[#425466] dark:text-slate-400">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-[#4F5B76] dark:text-[#A3ADB9]">
                       批次并发上限
                       <input
                         type="number"
@@ -957,7 +929,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                         value={draft.verify_max_concurrent}
                         onChange={(e) => setDraft({ ...draft, verify_max_concurrent: Number(e.target.value) || 0 })}
                         placeholder="4"
-                        className="h-7 w-16 px-1.5 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[11px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF]"
+                        className="h-7 w-16 px-1.5 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[11px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4]"
                       />
                     </label>
                   )}
@@ -965,21 +937,21 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">频道背景说明</label>
+                <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">频道背景说明</label>
                 <textarea
                   rows={4}
                   value={draft.channel_prompt}
                   onChange={(e) => setDraft({ ...draft, channel_prompt: e.target.value })}
                   placeholder="每次该频道下的 Thread 运行时都会附加这段项目背景说明..."
-                  className="w-full p-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                  className="w-full p-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                 />
               </div>
 
-              <div className="pt-4 border-t border-[#E3E8EE] dark:border-slate-800 flex items-center justify-end gap-2">
+              <div className="pt-4 border-t border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-end gap-2">
                 <button
                   type="submit"
                   disabled={saving}
-                  className="h-9.5 px-4 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium shadow-[0_1px_2px_rgba(99,91,255,0.3)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+                  className="h-9.5 px-4 rounded-lg bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium  inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
                 >
                   <Save className="w-3.5 h-3.5" />
                   {saving ? '保存中...' : editingChannel ? '保存配置' : '创建绑定'}
@@ -989,8 +961,8 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
           </Tabs.Content>
 
           <Tabs.Content value="memory" className="space-y-4 focus:outline-none">
-            <div className="rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/80 dark:bg-slate-900/50 p-3.5 flex items-center justify-between text-xs text-[#697386] dark:text-slate-400">
-              <span>跨 Thread 持久化生效，也可在 Discord 中发送 <code className="font-mono text-[#0A2540] dark:text-slate-200">!remember 内容</code> 追加。</span>
+            <div className="rounded-xl border border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA]/80 dark:bg-[#1A1E25]/50 p-3.5 flex items-center justify-between text-xs text-[#697386] dark:text-[#A3ADB9]">
+              <span>跨 Thread 持久化生效，也可在 Discord 中发送 <code className="font-mono text-[#1A1F36] dark:text-[#F1F3F6]">!remember 内容</code> 追加。</span>
               <span className="font-mono shrink-0 ml-2 tabular-nums">
                 {memoryContent.length}/{memoryLimit}
               </span>
@@ -1005,14 +977,14 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                   value={memoryContent}
                   onChange={(e) => setMemoryContent(e.target.value)}
                   placeholder="# 项目长期记忆&#10;- 例如：运行单测必须加 -tags=sqlite_fts5..."
-                  className="w-full p-3.5 rounded-xl border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-xs font-mono leading-relaxed text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                  className="w-full p-3.5 rounded-xl border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-xs font-mono leading-relaxed text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                 />
                 <div className="flex justify-end">
                   <button
                     type="button"
                     disabled={saving}
                     onClick={handleSaveMemory}
-                    className="h-9.5 px-4 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium shadow-[0_1px_2px_rgba(99,91,255,0.3)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+                    className="h-9.5 px-4 rounded-lg bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium  inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
                   >
                     <Save className="w-3.5 h-3.5" />
                     {saving ? '保存中...' : '保存记忆'}

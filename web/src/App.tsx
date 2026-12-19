@@ -431,7 +431,7 @@ export default function App() {
 
   if (authState === 'loading') {
     return (
-      <div className="h-screen flex items-center justify-center bg-[#F6F9FC] dark:bg-[#0B1120] text-xs text-[#697386] dark:text-slate-400">
+      <div className="h-screen flex items-center justify-center bg-[#F7F8FA] dark:bg-[#0D0F12] text-xs text-[#697386] dark:text-[#768191]">
         正在连接控制台...
       </div>
     )
@@ -471,52 +471,48 @@ export default function App() {
     (!!updateStatus?.latest &&
       !updateStatus.latest.unsigned &&
       isNewerVersion(updateStatus.latest.version, updateStatus.current_version))
-  const versionTone = !updateStatus
-    ? 'bg-slate-300 dark:bg-slate-600'
-    : updateAvailable
-      ? 'bg-amber-400'
-      : updateStatus.is_dev
-        ? 'bg-slate-300 dark:bg-slate-600'
-        : 'bg-emerald-400'
 
   return (
-    <div className="h-screen flex flex-col lg:flex-row bg-[#F6F9FC] dark:bg-[#0B1120] text-[#0A2540] dark:text-slate-100">
-      {/* Desktop Left Sidebar (Stripe SaaS Navigation) */}
-      <aside className="hidden lg:flex w-[240px] shrink-0 flex-col border-r border-[#E3E8EE] dark:border-slate-800/90 bg-white dark:bg-[#0F172A]">
+    <div className="h-screen flex flex-col lg:flex-row bg-[#F7F8FA] dark:bg-[#0D0F12] text-[#1A1F36] dark:text-[#F1F3F6]">
+      {/* Desktop Left Sidebar */}
+      <aside className="hidden lg:flex w-[228px] shrink-0 flex-col border-r border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#111419]">
         {/* Brand */}
-        <div className="px-5 pt-5 pb-4 flex items-center gap-3">
-          <img
-            src="/favicon.svg"
-            alt="cordloom"
-            className="h-8 w-8 rounded-xl shrink-0 shadow-[0_4px_12px_rgba(99,91,255,0.22)]"
-          />
-          <div className="min-w-0">
-            <div className="text-sm font-semibold tracking-tight text-[#0A2540] dark:text-white truncate">
+        <div className="px-4 h-14 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <img
+              src="/favicon.svg"
+              alt="cordloom"
+              className="h-6 w-6 rounded-md shrink-0"
+            />
+            <span className="text-[14px] font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6] leading-none truncate">
               cordloom
-            </div>
-            <div className="text-[11px] text-[#697386] dark:text-slate-400">Agents Console</div>
-            {versionLabel && (
-              <button
-                type="button"
-                onClick={() => setTab('settings')}
-                title={updateStatus?.pending ? `新版本 ${updateStatus.pending.version} 已就绪，等待空闲安装` : '查看版本与更新'}
-                className="mt-1 inline-flex items-center gap-1.5 text-[10px] font-mono text-[#697386] dark:text-slate-500 hover:text-[#635BFF] dark:hover:text-[#A5A0FF] cursor-pointer transition-colors"
-              >
-                <span className={`h-1.5 w-1.5 rounded-full ${versionTone} ${updateInProgress(updateStatus, nodes) ? 'animate-pulse' : ''}`} />
-                {versionLabel}
-                {updateInProgress(updateStatus, nodes) && <span className="text-[#635BFF] dark:text-[#A5A0FF]">更新中</span>}
-                {updateStatus?.pending && <span className="text-amber-500">→ {fmtVer(updateStatus.pending.version)}</span>}
-              </button>
-            )}
+            </span>
           </div>
+          {versionLabel && (
+            <button
+              type="button"
+              onClick={() => setTab('settings')}
+              title={updateStatus?.pending ? `新版本 ${updateStatus.pending.version} 已就绪，等待空闲安装` : '查看版本与更新'}
+              className={`shrink-0 inline-flex items-center gap-1 h-5 px-1.5 rounded-[5px] border text-[10px] font-mono tabular-nums leading-none cursor-pointer transition-colors ${
+                updateAvailable
+                  ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/12 dark:text-amber-300'
+                  : 'border-[#E3E8EE] bg-[#F3F5F8] text-[#697386] hover:text-[#1A1F36] dark:border-[#2C333F] dark:bg-[#1A1E25] dark:text-[#A3ADB9] dark:hover:text-[#F1F3F6]'
+              }`}
+            >
+              <span>{versionLabel}</span>
+              {updateInProgress(updateStatus, nodes) && (
+                <span className="font-sans text-[#5469D4] dark:text-[#7A8CF0]">更新中</span>
+              )}
+              {!updateInProgress(updateStatus, nodes) && updateStatus?.pending && (
+                <span className="text-amber-700 dark:text-amber-300">{fmtVer(updateStatus.pending.version)}</span>
+              )}
+            </button>
+          )}
         </div>
 
         {/* Navigation Links */}
-        <div className="px-3 py-2 flex-1 overflow-y-auto">
-          <div className="px-3 mb-2 text-[10px] font-semibold uppercase tracking-wider text-[#8792A2] dark:text-slate-500">
-            控制台
-          </div>
-          <nav className="space-y-1">
+        <div className="px-2.5 py-3 flex-1 overflow-y-auto">
+          <nav className="space-y-0.5">
             {navItems.map((item) => {
               const Icon = item.icon
               const active = tab === item.id
@@ -525,25 +521,25 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setTab(item.id)}
-                  className={`w-full h-10 px-3 rounded-xl text-[13px] font-medium flex items-center justify-between gap-2.5 transition-all cursor-pointer ${
+                  className={`w-full h-8.5 px-2.5 rounded-md text-[13px] font-medium flex items-center justify-between gap-2 transition-colors cursor-pointer ${
                     active
-                      ? 'bg-[#635BFF]/[0.1] dark:bg-[#635BFF]/20 text-[#5851DF] dark:text-[#A5A0FF] shadow-[inset_0_0_0_1px_rgba(99,91,255,0.16)]'
-                      : 'text-[#425466] dark:text-slate-300 hover:bg-[#F6F9FC] dark:hover:bg-slate-800/70 hover:text-[#0A2540] dark:hover:text-white'
+                      ? 'bg-[#5469D4]/[0.08] dark:bg-[#7A8CF0]/[0.14] text-[#3F51B5] dark:text-[#A6B3F7]'
+                      : 'text-[#4F5B76] dark:text-[#A3ADB9] hover:bg-[#F3F5F8] dark:hover:bg-[#1A1E25] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6]'
                   }`}
                 >
-                  <span className="flex items-center gap-2.5 min-w-0">
+                  <span className="flex items-center gap-2.5 min-w-0 leading-none">
                     <Icon
                       className={`w-4 h-4 shrink-0 ${
-                        active ? 'text-[#635BFF] dark:text-[#8B85FF]' : 'text-[#697386] dark:text-slate-400'
+                        active ? 'text-[#5469D4] dark:text-[#7A8CF0]' : 'text-[#697386] dark:text-[#768191]'
                       }`}
                     />
                     <span className="truncate">{item.label}</span>
                   </span>
                   {item.badge > 0 && (
                     <span
-                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold leading-none tabular-nums ${
+                      className={`px-1.5 h-4.5 rounded-[5px] inline-flex items-center text-[10px] font-semibold leading-none tabular-nums ${
                         item.id === 'settings'
-                          ? 'bg-rose-500 text-white'
+                          ? 'bg-rose-600 text-white'
                           : 'bg-amber-500 text-white'
                       }`}
                     >
@@ -557,10 +553,7 @@ export default function App() {
 
           {/* Alerts shortcuts */}
           {(pendingCount > 0 || authErrorCount > 0) && (
-            <div className="mt-6 space-y-2 px-1">
-              <div className="px-2 text-[10px] font-semibold uppercase tracking-wider text-[#8792A2] dark:text-slate-500">
-                需要处理
-              </div>
+            <div className="mt-5 pt-4 border-t border-[#E3E8EE] dark:border-[#262B34] space-y-1.5">
               {pendingCount > 0 && (
                 <button
                   type="button"
@@ -568,10 +561,10 @@ export default function App() {
                     setTab('workbench')
                     setThreadFilter('pending')
                   }}
-                  className="w-full rounded-xl border border-amber-200 dark:border-amber-500/25 bg-amber-50/80 dark:bg-amber-500/10 px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-amber-50 dark:hover:bg-amber-500/15 cursor-pointer transition-colors"
+                  className="w-full rounded-md border border-amber-200/80 dark:border-amber-500/25 bg-amber-50/70 dark:bg-amber-500/10 px-2.5 py-2 text-left flex items-center justify-between gap-2 hover:bg-amber-50 dark:hover:bg-amber-500/15 cursor-pointer transition-colors"
                 >
-                  <span className="text-xs font-medium text-amber-800 dark:text-amber-300">待人工审批</span>
-                  <span className="font-mono text-xs font-semibold text-amber-700 dark:text-amber-200 tabular-nums">
+                  <span className="text-xs font-medium text-amber-800 dark:text-amber-300 leading-none">待人工审批</span>
+                  <span className="font-mono text-xs font-semibold text-amber-800 dark:text-amber-200 tabular-nums leading-none">
                     {pendingCount}
                   </span>
                 </button>
@@ -580,13 +573,13 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setTab('settings')}
-                  className="w-full rounded-xl border border-rose-200 dark:border-rose-500/25 bg-rose-50/80 dark:bg-rose-500/10 px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-rose-50 dark:hover:bg-rose-500/15 cursor-pointer transition-colors"
+                  className="w-full rounded-md border border-rose-200/80 dark:border-rose-500/25 bg-rose-50/70 dark:bg-rose-500/10 px-2.5 py-2 text-left flex items-center justify-between gap-2 hover:bg-rose-50 dark:hover:bg-rose-500/15 cursor-pointer transition-colors"
                 >
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-300">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 leading-none">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                     鉴权异常
                   </span>
-                  <span className="font-mono text-xs font-semibold text-rose-700 dark:text-rose-200 tabular-nums">
+                  <span className="font-mono text-xs font-semibold text-rose-700 dark:text-rose-200 tabular-nums leading-none">
                     {authErrorCount}
                   </span>
                 </button>
@@ -596,24 +589,17 @@ export default function App() {
         </div>
 
         {/* Sidebar Footer: Slot Meter + Utility Controls */}
-        <div className="p-3 border-t border-[#E3E8EE] dark:border-slate-800/90 space-y-2.5">
-          <div className="rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC] dark:bg-[#0B1120] px-3 py-2.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="inline-flex items-center gap-1.5 font-medium text-[#425466] dark:text-slate-300">
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    activeSlots > 0 ? 'bg-[#635BFF] animate-pulse' : 'bg-emerald-500'
-                  }`}
-                />
-                运行槽位
-              </span>
-              <span className="font-mono text-xs font-semibold text-[#0A2540] dark:text-slate-100 tabular-nums">
+        <div className="p-3 border-t border-[#E3E8EE] dark:border-[#262B34] space-y-2.5">
+          <div className="px-1">
+            <div className="flex items-center justify-between text-xs leading-none">
+              <span className="font-medium text-[#4F5B76] dark:text-[#A3ADB9]">运行槽位</span>
+              <span className="font-mono text-xs font-medium text-[#1A1F36] dark:text-[#F1F3F6] tabular-nums">
                 {activeSlots}/{maxSlots}
               </span>
             </div>
-            <div className="mt-2 h-1.5 w-full rounded-full bg-[#E3E8EE] dark:bg-slate-800 overflow-hidden">
+            <div className="mt-2 h-1 w-full rounded-[2px] bg-[#E3E8EE] dark:bg-[#262B34] overflow-hidden">
               <div
-                className="h-full rounded-full bg-gradient-to-r from-[#635BFF] to-[#7A73FF] transition-all duration-300"
+                className="h-full bg-[#5469D4] dark:bg-[#7A8CF0] transition-all duration-200"
                 style={{ width: `${slotPct}%` }}
               />
             </div>
@@ -624,16 +610,16 @@ export default function App() {
               type="button"
               onClick={() => void refreshAll(true)}
               title="刷新数据"
-              className="flex-1 h-8 px-2.5 rounded-lg border border-[#D8DEE6] dark:border-slate-700/80 bg-white dark:bg-slate-800/70 text-xs font-medium text-[#425466] dark:text-slate-300 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 hover:text-[#0A2540] dark:hover:text-white inline-flex items-center justify-center gap-1.5 shadow-[0_1px_1px_rgba(10,37,64,0.03)] cursor-pointer transition-colors"
+              className="flex-1 h-8 px-2.5 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] hover:bg-[#F3F5F8] dark:hover:bg-[#222730] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-[#635BFF]' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-[#5469D4] dark:text-[#7A8CF0]' : ''}`} />
               刷新
             </button>
             <button
               type="button"
               onClick={toggleTheme}
               title={dark ? '切换到浅色模式' : '切换到暗色模式'}
-              className="h-8 w-8 rounded-lg border border-[#D8DEE6] dark:border-slate-700/80 bg-white dark:bg-slate-800/70 flex items-center justify-center text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-white hover:bg-[#F6F9FC] dark:hover:bg-slate-800 shadow-[0_1px_1px_rgba(10,37,64,0.03)] cursor-pointer transition-colors"
+              className="h-8 w-8 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] flex items-center justify-center text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] hover:bg-[#F3F5F8] dark:hover:bg-[#222730] cursor-pointer transition-colors"
             >
               {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
             </button>
@@ -642,7 +628,7 @@ export default function App() {
                 type="button"
                 onClick={handleLogout}
                 title="退出登录"
-                className="h-8 w-8 rounded-lg border border-[#D8DEE6] dark:border-slate-700/80 bg-white dark:bg-slate-800/70 flex items-center justify-center text-[#697386] dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 shadow-[0_1px_1px_rgba(10,37,64,0.03)] cursor-pointer transition-colors"
+                className="h-8 w-8 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] flex items-center justify-center text-[#697386] dark:text-[#A3ADB9] hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer transition-colors"
               >
                 <LogOut className="w-3.5 h-3.5" />
               </button>
@@ -652,22 +638,22 @@ export default function App() {
       </aside>
 
       {/* Mobile / Tablet Compact Header */}
-      <header className="lg:hidden shrink-0 bg-white dark:bg-[#0F172A] border-b border-[#E3E8EE] dark:border-slate-800">
-        <div className="h-13 px-4 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+      <header className="lg:hidden shrink-0 bg-white dark:bg-[#111419] border-b border-[#E3E8EE] dark:border-[#262B34]">
+        <div className="h-12 px-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
             <img
               src="/favicon.svg"
               alt="cordloom"
-              className="h-7 w-7 rounded-lg shrink-0 shadow-xs"
+              className="h-6 w-6 rounded-md shrink-0"
             />
-            <span className="text-sm font-semibold tracking-tight text-[#0A2540] dark:text-white truncate">
+            <span className="text-sm font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6] leading-none truncate">
               cordloom
             </span>
             {versionLabel && (
-              <span className="text-[10px] font-mono text-[#8792A2] dark:text-slate-500 shrink-0">{versionLabel}</span>
+              <span className="text-[10px] font-mono tabular-nums text-[#697386] dark:text-[#768191] leading-none shrink-0">{versionLabel}</span>
             )}
-            <Badge tone={activeSlots > 0 ? 'indigo' : 'neutral'} dot pulse={activeSlots > 0}>
-              <span className="inline-flex items-baseline gap-1">
+            <Badge tone={activeSlots > 0 ? 'indigo' : 'neutral'}>
+              <span className="inline-flex items-center gap-1 leading-none">
                 <span>槽位</span>
                 <span className="font-mono tabular-nums">{activeSlots}/{maxSlots}</span>
               </span>
@@ -679,15 +665,15 @@ export default function App() {
               type="button"
               onClick={() => void refreshAll(true)}
               title="刷新数据"
-              className="h-8 w-8 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800 flex items-center justify-center text-[#425466] dark:text-slate-300 cursor-pointer"
+              className="h-8 w-8 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] flex items-center justify-center text-[#4F5B76] dark:text-[#A3ADB9] cursor-pointer"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-[#635BFF]' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-[#5469D4] dark:text-[#7A8CF0]' : ''}`} />
             </button>
             <button
               type="button"
               onClick={toggleTheme}
               title="切换明暗主题"
-              className="h-8 w-8 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800 flex items-center justify-center text-[#425466] dark:text-slate-300 cursor-pointer"
+              className="h-8 w-8 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] flex items-center justify-center text-[#4F5B76] dark:text-[#A3ADB9] cursor-pointer"
             >
               {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
             </button>
@@ -696,7 +682,7 @@ export default function App() {
                 type="button"
                 onClick={handleLogout}
                 title="退出登录"
-                className="h-8 w-8 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800 flex items-center justify-center text-[#425466] dark:text-slate-300 hover:text-rose-500 cursor-pointer"
+                className="h-8 w-8 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] flex items-center justify-center text-[#4F5B76] dark:text-[#A3ADB9] hover:text-rose-500 cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
               </button>
@@ -704,7 +690,7 @@ export default function App() {
           </div>
         </div>
 
-        <nav className="px-3 pb-2.5 flex items-center gap-1.5 overflow-x-auto">
+        <nav className="px-3 pb-2 flex items-center gap-1 overflow-x-auto">
           {navItems.map((item) => {
             const Icon = item.icon
             const active = tab === item.id
@@ -713,18 +699,18 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`h-8 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
+                className={`h-8 px-2.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 leading-none transition-colors cursor-pointer shrink-0 ${
                   active
-                    ? 'bg-[#635BFF]/10 dark:bg-[#635BFF]/20 text-[#5851DF] dark:text-[#A5A0FF]'
-                    : 'text-[#425466] dark:text-slate-400 hover:bg-[#F6F9FC] dark:hover:bg-slate-800'
+                    ? 'bg-[#5469D4]/[0.08] dark:bg-[#7A8CF0]/[0.14] text-[#3F51B5] dark:text-[#A6B3F7]'
+                    : 'text-[#4F5B76] dark:text-[#A3ADB9] hover:bg-[#F3F5F8] dark:hover:bg-[#1A1E25]'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" />
+                <Icon className="w-3.5 h-3.5 shrink-0" />
                 <span>{item.label}</span>
                 {item.badge > 0 && (
                   <span
-                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold leading-none tabular-nums ${
-                      item.id === 'settings' ? 'bg-rose-500 text-white' : 'bg-amber-500 text-white'
+                    className={`px-1.5 h-4 inline-flex items-center rounded-[4px] text-[10px] font-semibold leading-none tabular-nums ${
+                      item.id === 'settings' ? 'bg-rose-600 text-white' : 'bg-amber-500 text-white'
                     }`}
                   >
                     {item.badge}

@@ -90,24 +90,24 @@ function TaskCardItem({
   const assigneeLabel = ag?.name || task.agent_name || task.agent_id || (poolSize > 0 ? `自动认领池(${poolSize})` : '自动认领')
   const retryCount = task.retry_count || 0
   return (
-    <div className="rounded-lg border border-[#E3E8EE] dark:border-slate-800 bg-white dark:bg-[#0F172A] px-2.5 py-2 text-[11px] space-y-1">
+    <div className="rounded-lg border border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] px-2.5 py-2 text-[11px] space-y-1">
       <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
         <Badge tone={tm.tone} dot={task.status === 'running' || task.status === 'in_review'} pulse={task.status === 'running' || task.status === 'in_review'}>
           {tm.label}
         </Badge>
-        <span className="font-mono font-semibold text-[#0A2540] dark:text-slate-200">{task.id}</span>
-        <span className="text-[#697386] dark:text-slate-400 truncate">
+        <span className="font-mono font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">{task.id}</span>
+        <span className="text-[#697386] dark:text-[#A3ADB9] truncate">
           {task.agent_id ? `@${assigneeLabel}` : assigneeLabel}
         </span>
         <Badge tone={task.access === 'read' ? 'sky' : 'amber'}>{task.access === 'read' ? '只读' : '写'}</Badge>
         {task.reviewer_agent_id && <Badge tone="sky">单卡审</Badge>}
         {retryCount > 0 && <Badge tone="amber">返工×{retryCount}</Badge>}
         {task.dep_ids.length > 0 && (
-          <span className="text-[#8792A2] dark:text-slate-500">← {task.dep_ids.join(', ')}</span>
+          <span className="text-[#697386] dark:text-[#768191] font-mono">依赖 {task.dep_ids.join(', ')}</span>
         )}
         {task.assigned_node && (
           <span
-            className="text-[#697386] dark:text-slate-400 font-mono"
+            className="text-[#697386] dark:text-[#A3ADB9] font-mono"
             title={[
               task.assign_reason ? `分配原因: ${task.assign_reason}` : '',
               task.lease_owner ? `租约: ${task.lease_owner}${task.lease_expires_at ? ` 至 ${fmtTime(task.lease_expires_at)}` : ''}` : '',
@@ -125,12 +125,12 @@ function TaskCardItem({
           </span>
         )}
         {task.duration_s > 0 && (
-          <span className="ml-auto font-mono tabular-nums text-[#8792A2] dark:text-slate-500">
+          <span className="ml-auto font-mono tabular-nums text-[#697386] dark:text-[#768191]">
             {fmtDuration(task.duration_s * 1000)}
           </span>
         )}
       </div>
-      <div className="text-[#425466] dark:text-slate-300 line-clamp-2" title={task.goal}>
+      <div className="text-[#4F5B76] dark:text-[#A3ADB9] line-clamp-2" title={task.goal}>
         {task.goal}
       </div>
       {task.review_feedback && (
@@ -141,12 +141,12 @@ function TaskCardItem({
       {(task.task_branch || task.result_sha || task.integration_status) && (
         <div className="flex items-center gap-1.5 min-w-0 flex-wrap font-mono text-[10px]">
           {task.task_branch && (
-            <span className="text-[#697386] dark:text-slate-400 truncate" title={task.task_branch}>
+            <span className="text-[#697386] dark:text-[#A3ADB9] truncate" title={task.task_branch}>
               ⎇ {task.task_branch}
             </span>
           )}
-          {task.base_sha && <span className="text-[#8792A2] dark:text-slate-500">base {shortSha(task.base_sha)}</span>}
-          {task.result_sha && <span className="text-[#8792A2] dark:text-slate-500">→ {shortSha(task.result_sha)}</span>}
+          {task.base_sha && <span className="text-[#697386] dark:text-[#768191]">base {shortSha(task.base_sha)}</span>}
+          {task.result_sha && <span className="text-[#697386] dark:text-[#768191]">head {shortSha(task.result_sha)}</span>}
           {task.integration_status && dagIntegrationMeta[task.integration_status] && dagIntegrationMeta[task.integration_status].label && (
             <Badge tone={dagIntegrationMeta[task.integration_status].tone}>
               {dagIntegrationMeta[task.integration_status].label}
@@ -155,7 +155,7 @@ function TaskCardItem({
         </div>
       )}
       {task.change_summary && (
-        <div className="text-[#8792A2] dark:text-slate-500 truncate" title={task.change_summary}>
+        <div className="text-[#697386] dark:text-[#768191] truncate" title={task.change_summary}>
           {task.change_summary.split('\n')[0]}
         </div>
       )}
@@ -165,7 +165,7 @@ function TaskCardItem({
         </div>
       )}
       {task.status === 'succeeded' && task.result && (
-        <div className="text-[#697386] dark:text-slate-400 truncate" title={task.result}>
+        <div className="text-[#697386] dark:text-[#A3ADB9] truncate" title={task.result}>
           {task.result}
         </div>
       )}
@@ -249,20 +249,20 @@ export function TaskBoard({
     <div className="space-y-2.5" data-testid="task-board">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#8792A2] dark:text-slate-500">
+          <span className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
             任务板
           </span>
-          {activeGraph && <Badge tone="indigo" dot pulse>活跃看板</Badge>}
+          {activeGraph && <Badge tone="indigo" pulse>活跃看板</Badge>}
         </div>
         <div className="flex items-center gap-1.5">
-          <div className="inline-flex rounded-lg border border-[#E3E8EE] dark:border-slate-700 bg-white dark:bg-[#111827] p-0.5 text-[11px]">
+          <div className="inline-flex rounded-lg border border-[#E3E8EE] dark:border-[#323946] bg-white dark:bg-[#14171C] p-0.5 text-[11px]">
             <button
               type="button"
               onClick={() => setViewMode('kanban')}
               className={`inline-flex items-center gap-1 px-2 h-6 rounded-md cursor-pointer transition-colors ${
                 viewMode === 'kanban'
-                  ? 'bg-[#635BFF] text-white'
-                  : 'text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-slate-200'
+                  ? 'bg-[#5469D4] text-white'
+                  : 'text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6]'
               }`}
             >
               <Kanban className="w-3 h-3" />
@@ -273,8 +273,8 @@ export function TaskBoard({
               onClick={() => setViewMode('list')}
               className={`inline-flex items-center gap-1 px-2 h-6 rounded-md cursor-pointer transition-colors ${
                 viewMode === 'list'
-                  ? 'bg-[#635BFF] text-white'
-                  : 'text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-slate-200'
+                  ? 'bg-[#5469D4] text-white'
+                  : 'text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6]'
               }`}
             >
               <List className="w-3 h-3" />
@@ -288,7 +288,7 @@ export function TaskBoard({
                 setComposerOpen((o) => !o)
                 setSubmitErr('')
               }}
-              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-[11px] font-medium cursor-pointer transition-colors"
+              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[#5469D4] hover:bg-[#4356B8] text-white text-[11px] font-medium cursor-pointer transition-colors"
             >
               <Plus className="w-3.5 h-3.5" />
               添加任务卡片
@@ -300,10 +300,10 @@ export function TaskBoard({
       {composerOpen && !disabled && (
         <form onSubmit={handleSubmit} className="stripe-card px-4 py-3 space-y-2.5" data-testid="task-board-composer">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-[#0A2540] dark:text-slate-100">
+            <span className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
               {activeGraph ? `追加到活跃任务板 (${activeGraph.id})` : '新建任务板卡片'}
             </span>
-            <label className="inline-flex items-center gap-1.5 text-[11px] text-[#425466] dark:text-slate-300 cursor-pointer">
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-[#4F5B76] dark:text-[#A3ADB9] cursor-pointer">
               <input
                 type="checkbox"
                 checked={autoReport}
@@ -316,20 +316,20 @@ export function TaskBoard({
 
           <div className="space-y-2">
             {drafts.map((d, idx) => (
-              <div key={idx} className="rounded-lg border border-[#E3E8EE] dark:border-slate-800 p-2.5 space-y-2 bg-[#F6F9FC]/60 dark:bg-slate-900/40">
+              <div key={idx} className="rounded-lg border border-[#E3E8EE] dark:border-[#262B34] p-2.5 space-y-2 bg-[#F7F8FA]/60 dark:bg-[#1A1E25]/40">
                 <div className="flex flex-wrap items-center gap-2">
                   <input
                     type="text"
                     placeholder="卡片 ID（可选，如 api）"
                     value={d.id}
                     onChange={(e) => updateDraft(idx, { id: e.target.value })}
-                    className="w-36 h-7 px-2 rounded-md border border-[#E3E8EE] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[11px] font-mono"
+                    className="w-36 h-7 px-2 rounded-md border border-[#E3E8EE] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[11px] font-mono"
                   />
                   <select
                     aria-label="认领方式"
                     value={d.agent}
                     onChange={(e) => updateDraft(idx, { agent: e.target.value })}
-                    className="h-7 px-2 rounded-md border border-[#E3E8EE] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[11px]"
+                    className="h-7 px-2 rounded-md border border-[#E3E8EE] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[11px]"
                   >
                     <option value="auto">自动认领（空闲执行者）</option>
                     {enabledAgents.map((a) => (
@@ -343,9 +343,9 @@ export function TaskBoard({
                     placeholder="前置依赖 ID（逗号分隔）"
                     value={d.deps}
                     onChange={(e) => updateDraft(idx, { deps: e.target.value })}
-                    className="w-40 h-7 px-2 rounded-md border border-[#E3E8EE] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[11px] font-mono"
+                    className="w-40 h-7 px-2 rounded-md border border-[#E3E8EE] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[11px] font-mono"
                   />
-                  <label className="inline-flex items-center gap-1 text-[11px] text-[#425466] dark:text-slate-300 cursor-pointer">
+                  <label className="inline-flex items-center gap-1 text-[11px] text-[#4F5B76] dark:text-[#A3ADB9] cursor-pointer">
                     <input
                       type="checkbox"
                       checked={d.review}
@@ -358,7 +358,7 @@ export function TaskBoard({
                       aria-label="审查者"
                       value={d.reviewer}
                       onChange={(e) => updateDraft(idx, { reviewer: e.target.value })}
-                      className="h-7 px-2 rounded-md border border-[#E3E8EE] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[11px]"
+                      className="h-7 px-2 rounded-md border border-[#E3E8EE] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[11px]"
                     >
                       <option value="auto">自动选审查者</option>
                       {planAgents.map((a) => (
@@ -384,7 +384,7 @@ export function TaskBoard({
                   placeholder="任务目标与验收要求（必填）"
                   value={d.goal}
                   onChange={(e) => updateDraft(idx, { goal: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-md border border-[#E3E8EE] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-xs resize-y"
+                  className="w-full px-2.5 py-1.5 rounded-md border border-[#E3E8EE] dark:border-[#323946] bg-white dark:bg-[#14171C] text-xs resize-y"
                 />
               </div>
             ))}
@@ -396,7 +396,7 @@ export function TaskBoard({
             <button
               type="button"
               onClick={() => setDrafts((prev) => [...prev, emptyDraft()])}
-              className="h-7 px-2.5 rounded-md border border-[#E3E8EE] dark:border-slate-700 text-[11px] text-[#425466] dark:text-slate-300 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 cursor-pointer"
+              className="h-7 px-2.5 rounded-md border border-[#E3E8EE] dark:border-[#323946] text-[11px] text-[#4F5B76] dark:text-[#A3ADB9] hover:bg-[#F7F8FA] dark:hover:bg-[#1A1E25] cursor-pointer"
             >
               + 再加一张
             </button>
@@ -404,14 +404,14 @@ export function TaskBoard({
               <button
                 type="button"
                 onClick={() => setComposerOpen(false)}
-                className="h-7 px-3 rounded-md text-[11px] text-[#697386] hover:text-[#0A2540] cursor-pointer"
+                className="h-7 px-3 rounded-md text-[11px] text-[#697386] hover:text-[#1A1F36] cursor-pointer"
               >
                 取消
               </button>
               <button
                 type="submit"
                 disabled={submitting}
-                className="h-7 px-3 rounded-md bg-[#635BFF] hover:bg-[#5851DF] disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer"
+                className="h-7 px-3 rounded-md bg-[#5469D4] hover:bg-[#4356B8] disabled:opacity-50 text-white text-[11px] font-medium cursor-pointer"
               >
                 {submitting ? '派发中...' : activeGraph ? '追加到看板' : '派发到看板'}
               </button>
@@ -421,8 +421,8 @@ export function TaskBoard({
       )}
 
       {graphs.length === 0 ? (
-        <div className="stripe-card px-4 py-4 text-center text-[11px] text-[#697386] dark:text-slate-400">
-          暂无任务卡片，可点击上方按钮添加任务由空闲 Agent 自动认领执行
+        <div className="stripe-card px-4 py-4 text-center text-xs text-[#697386] dark:text-[#768191]">
+          暂无任务卡片
         </div>
       ) : (
         graphs.map((graph) => {
@@ -432,20 +432,21 @@ export function TaskBoard({
           return (
             <div key={graph.id} className="stripe-card px-4 py-3 space-y-2.5">
               <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                <Badge tone={gm.tone} dot={graph.status === 'active'} pulse={graph.status === 'active'}>
+                <Badge tone={gm.tone} pulse={graph.status === 'active'}>
                   {gm.label}
                 </Badge>
-                <span className="text-[13px] font-semibold text-[#0A2540] dark:text-slate-100 font-mono truncate" title={graph.id}>
+                <span className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6] font-mono truncate" title={graph.id}>
                   {graph.id}
                 </span>
-                {coord && <span className="text-[11px] text-[#697386] dark:text-slate-400 shrink-0">协调 @{coord.name}</span>}
+                {coord && <span className="text-[11px] text-[#697386] dark:text-[#768191] shrink-0">协调 @{coord.name}</span>}
                 {graph.auto_report && <Badge tone="emerald">自动结单</Badge>}
-                <span className="ml-auto font-mono text-[11px] text-[#8792A2] dark:text-slate-500 shrink-0">
-                  {done}/{graph.tasks.length} · {fmtTime(graph.created_at)}
+                <span className="ml-auto inline-flex items-center gap-2 font-mono text-[11px] text-[#697386] dark:text-[#768191] tabular-nums shrink-0">
+                  <span>{done}/{graph.tasks.length}</span>
+                  <span>{fmtTime(graph.created_at)}</span>
                 </span>
               </div>
               {graph.summary && (
-                <div className="text-[11px] leading-relaxed text-[#697386] dark:text-slate-400 whitespace-pre-wrap">{graph.summary}</div>
+                <div className="text-[11px] leading-relaxed text-[#697386] dark:text-[#A3ADB9] whitespace-pre-wrap">{graph.summary}</div>
               )}
 
               {viewMode === 'kanban' ? (
@@ -456,15 +457,15 @@ export function TaskBoard({
                       <div
                         key={col.key}
                         data-testid={`kanban-col-${col.key}`}
-                        className="rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/70 dark:bg-slate-900/50 p-2 space-y-1.5 min-h-[76px]"
+                        className="rounded-xl border border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA]/70 dark:bg-[#1A1E25]/50 p-2 space-y-1.5 min-h-[76px]"
                       >
                         <div className="flex items-center justify-between px-1">
-                          <span className="text-[11px] font-semibold text-[#425466] dark:text-slate-300">{col.title}</span>
-                          <span className="font-mono text-[10px] text-[#8792A2] dark:text-slate-500">{colTasks.length}</span>
+                          <span className="text-[11px] font-semibold text-[#4F5B76] dark:text-[#A3ADB9]">{col.title}</span>
+                          <span className="font-mono text-[10px] text-[#697386] dark:text-[#768191]">{colTasks.length}</span>
                         </div>
                         <div className="space-y-1.5">
                           {colTasks.length === 0 ? (
-                            <div className="py-3 text-center text-[10px] text-[#8792A2] dark:text-slate-600">空</div>
+                            <div className="py-3 text-center text-[10px] text-[#697386] dark:text-[#5B6574]">空</div>
                           ) : (
                             colTasks.map((t) => <TaskCardItem key={t.id} task={t} agentMap={agentMap} nodeLabel={nodeLabel} />)
                           )}

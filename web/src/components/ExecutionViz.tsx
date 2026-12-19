@@ -59,7 +59,7 @@ const TONE_TEXT: Record<VizTone, string> = {
   indigo: 'text-indigo-600 dark:text-indigo-400',
   amber: 'text-amber-600 dark:text-amber-400',
   red: 'text-rose-600 dark:text-rose-400',
-  neutral: 'text-slate-500 dark:text-slate-400',
+  neutral: 'text-slate-500 dark:text-[#A3ADB9]',
 }
 
 const TONE_DOT: Record<VizTone, string> = {
@@ -171,10 +171,10 @@ export function ExecutionViz({
       { value: '', label: '全部记录' },
     ]
     for (const b of batches) {
-      opts.push({ value: `batch:${b.id}`, label: `批次 · ${b.goal || b.id.slice(0, 8)}` })
+      opts.push({ value: `batch:${b.id}`, label: `批次 ${b.goal || b.id.slice(0, 8)}` })
     }
     for (const g of graphs) {
-      opts.push({ value: `graph:${g.id}`, label: `任务图 · ${g.id}` })
+      opts.push({ value: `graph:${g.id}`, label: `任务图 ${g.id}` })
     }
     return opts
   }, [batches, graphs])
@@ -185,11 +185,11 @@ export function ExecutionViz({
 
   return (
     <section className="stripe-card mb-4 overflow-hidden" data-testid="execution-viz">
-      <header className="flex flex-wrap items-center gap-2 border-b border-[#E3E8EE] px-4 py-2.5 dark:border-slate-700/60">
-        <Workflow className="h-4 w-4 text-[#635BFF]" />
-        <h3 className="text-sm font-semibold text-[#0A2540] dark:text-slate-100">执行可视化</h3>
+      <header className="flex flex-wrap items-center gap-2 border-b border-[#E3E8EE] px-4 py-2.5 dark:border-[#323946]/60">
+        <Workflow className="h-4 w-4 text-[#5469D4]" />
+        <h3 className="text-sm font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">执行可视化</h3>
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          <div className="flex rounded-lg border border-[#E3E8EE] p-0.5 dark:border-slate-700">
+          <div className="flex rounded-lg border border-[#E3E8EE] p-0.5 dark:border-[#323946]">
             {(
               [
                 { id: 'waterfall' as ViewMode, label: '耗时瀑布', icon: Workflow },
@@ -202,8 +202,8 @@ export function ExecutionViz({
                 onClick={() => setView(t.id)}
                 className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
                   view === t.id
-                    ? 'bg-[#635BFF] text-white'
-                    : 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
+                    ? 'bg-[#5469D4] text-white'
+                    : 'text-slate-500 hover:bg-slate-100 dark:text-[#A3ADB9] dark:hover:bg-[#1A1E25]'
                 }`}
               >
                 <t.icon className="h-3 w-3" />
@@ -215,7 +215,7 @@ export function ExecutionViz({
             <select
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              className="max-w-[9rem] truncate rounded-lg border border-[#E3E8EE] bg-white px-2 py-1 text-[11px] text-slate-600 outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 sm:max-w-[18rem]"
+              className="max-w-[9rem] truncate rounded-lg border border-[#E3E8EE] bg-white px-2 py-1 text-[11px] text-slate-600 outline-none dark:border-[#323946] dark:bg-[#1A1E25] dark:text-[#A3ADB9] sm:max-w-[18rem]"
               aria-label="可视化筛选"
             >
               {filterOptions.map((o) => (
@@ -228,7 +228,7 @@ export function ExecutionViz({
           <button
             type="button"
             onClick={() => setCollapsed((c) => !c)}
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800"
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-[#1A1E25]"
             aria-label={collapsed ? '展开执行可视化' : '折叠执行可视化'}
           >
             <ChevronDown className={`h-4 w-4 transition-transform ${collapsed ? '' : 'rotate-180'}`} />
@@ -315,7 +315,7 @@ function WaterfallView({
   return (
     <div data-testid="waterfall-view">
       {/* Legend */}
-      <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500 dark:text-slate-400">
+      <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500 dark:text-[#A3ADB9]">
         <span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-sm bg-[#B6C2D2] dark:bg-slate-500/70" />排队</span>
         <span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-sm bg-[#7DD3FC] dark:bg-sky-400/70" />会话准备</span>
         <span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-sm bg-emerald-400 dark:bg-emerald-500/75" />执行(按状态着色)</span>
@@ -325,14 +325,14 @@ function WaterfallView({
       </div>
 
       {entries.length === 0 && pending.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-[#D8DEE6] px-4 py-8 text-center text-xs text-slate-400 dark:border-slate-700">
+        <div className="rounded-lg border border-dashed border-[#D4DBE3] px-4 py-8 text-center text-xs text-slate-400 dark:border-[#323946]">
           {loading ? '加载执行记录…' : '暂无可展示的执行记录'}
         </div>
       ) : (
         <div className="max-h-[360px] overflow-auto" data-testid="waterfall-scroll">
           <div className="min-w-[680px]">
             {/* Axis */}
-            <div className="sticky top-0 z-10 bg-white pb-0.5 dark:bg-[#111827]">
+            <div className="sticky top-0 z-10 bg-white pb-0.5 dark:bg-[#14171C]">
               <div className="mb-1 flex items-end">
                 <div className="w-44 shrink-0" />
                 <div className="relative mx-2 h-4 flex-1">
@@ -380,7 +380,7 @@ function WaterfallView({
             ))}
             {notStarted.length > 0 && (
               <>
-                <div className="mt-2 border-t border-dashed border-[#E3E8EE] pt-2 text-[10px] font-medium text-slate-400 dark:border-slate-700">
+                <div className="mt-2 border-t border-dashed border-[#E3E8EE] pt-2 text-[10px] font-medium text-slate-400 dark:border-[#323946]">
                   未开始 / 时间未知（{notStarted.length}）
                 </div>
                 {notStarted.map((e) => (
@@ -411,8 +411,8 @@ function WaterfallView({
                 onClick={() => onSelect(p.key)}
                 className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] transition-colors ${
                   selected === p.key
-                    ? 'border-[#635BFF] bg-[#635BFF]/10 text-[#4A44D6] dark:text-indigo-300'
-                    : 'border-[#E3E8EE] bg-white text-slate-600 hover:border-[#635BFF]/40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                    ? 'border-[#5469D4] bg-[#5469D4]/10 text-[#4A44D6] dark:text-indigo-300'
+                    : 'border-[#E3E8EE] bg-white text-slate-600 hover:border-[#5469D4]/40 dark:border-[#323946] dark:bg-[#1A1E25] dark:text-[#A3ADB9]'
                 }`}
                 title={p.goal}
               >
@@ -468,13 +468,13 @@ function WaterfallRow({
   const started = e.startMs != null
   return (
     <div
-      className={`flex items-center rounded-md transition-colors ${selected ? 'bg-[#635BFF]/10' : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'}`}
+      className={`flex items-center rounded-md transition-colors ${selected ? 'bg-[#5469D4]/10' : 'hover:bg-slate-50 dark:hover:bg-[#1A1E25]/50'}`}
       data-testid={`wf-row-${e.runId}`}
     >
       <button type="button" onClick={onSelect} className="w-44 shrink-0 px-1 py-1 text-left">
         <div className="flex items-center gap-1.5">
           <i className={`h-1.5 w-1.5 shrink-0 rounded-full ${TONE_DOT[e.meta.tone]}`} />
-          <span className="truncate text-[11px] font-medium text-[#0A2540] dark:text-slate-100">
+          <span className="truncate text-[11px] font-medium text-[#1A1F36] dark:text-[#F1F3F6]">
             {e.agentName}
             {e.isRepair ? <span className="ml-1 rounded bg-amber-100 px-1 text-[9px] text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">修复</span> : null}
           </span>
@@ -522,7 +522,7 @@ function WaterfallRow({
           </>
         )}
       </div>
-      <div className="w-14 shrink-0 pr-1 text-right font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
+      <div className="w-14 shrink-0 pr-1 text-right font-mono text-[10px] tabular-nums text-slate-500 dark:text-[#A3ADB9]">
         {started ? fmtDuration(e.durationMs || (e.endMs != null && e.startMs != null ? e.endMs - e.startMs : 0)) : '—'}
       </div>
     </div>
@@ -552,7 +552,7 @@ function TreeView({
 }) {
   if (graphs.length === 0) {
     return (
-      <div className="rounded-lg border border-dashed border-[#D8DEE6] px-4 py-8 text-center text-xs text-slate-400 dark:border-slate-700">
+      <div className="rounded-lg border border-dashed border-[#D4DBE3] px-4 py-8 text-center text-xs text-slate-400 dark:border-[#323946]">
         暂无任务图：该 Thread 未派发 DAG 任务。普通串行执行请查看「耗时瀑布」。
       </div>
     )
@@ -613,14 +613,15 @@ function GraphTree({
   }, [layout])
 
   return (
-    <div className="rounded-lg border border-[#E3E8EE] dark:border-slate-700/60">
-      <div className="flex flex-wrap items-center gap-2 border-b border-[#E3E8EE] px-3 py-2 text-[11px] dark:border-slate-700/60">
-        <span className="font-mono font-medium text-[#0A2540] dark:text-slate-100">{graph.id}</span>
+    <div className="rounded-lg border border-[#E3E8EE] dark:border-[#323946]/60">
+      <div className="flex flex-wrap items-center gap-2 border-b border-[#E3E8EE] px-3 py-2 text-[11px] dark:border-[#323946]/60">
+        <span className="font-mono font-medium text-[#1A1F36] dark:text-[#F1F3F6]">{graph.id}</span>
         <span className={TONE_TEXT[layout.coord.meta.tone]}>{layout.coord.meta.label}</span>
-        <span className="text-slate-400">
-          协调 {layout.coord.title} · {done}/{layout.nodes.length} 完成
+        <span className="inline-flex items-center gap-2 text-[#697386] dark:text-[#768191]">
+          <span>协调 {layout.coord.title}</span>
+          <span>{done}/{layout.nodes.length} 完成</span>
         </span>
-        {graph.summary ? <span className="truncate text-slate-400">· {graph.summary}</span> : null}
+        {graph.summary ? <span className="truncate text-[#697386] dark:text-[#768191]">{graph.summary}</span> : null}
       </div>
       <div className="overflow-x-auto p-2">
         <svg
@@ -655,7 +656,7 @@ function GraphTree({
                 key={`${ed.fromKey}->${ed.toKey}`}
                 d={`M ${x1} ${y1} C ${x1} ${y1 + dy} ${x2} ${y2 - dy} ${x2} ${y2}`}
                 fill="none"
-                stroke="#635BFF"
+                stroke="#5469D4"
                 strokeWidth="1.6"
                 opacity="0.75"
                 markerEnd={`url(#${arrowId})`}
@@ -665,7 +666,7 @@ function GraphTree({
           })}
           <defs>
             <marker id={arrowId} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-              <path d="M0,0 L8,4 L0,8 z" fill="#635BFF" />
+              <path d="M0,0 L8,4 L0,8 z" fill="#5469D4" />
             </marker>
           </defs>
 
@@ -679,9 +680,6 @@ function GraphTree({
           ))}
         </svg>
       </div>
-      <p className="border-t border-[#E3E8EE] px-3 py-1.5 text-[9px] text-slate-400 dark:border-slate-700/60">
-        虚线 = 协调派发 · 实线 = 任务依赖（dep_ids）· 点击节点查看详情
-      </p>
     </div>
   )
 }
@@ -722,23 +720,23 @@ function TreeNodeShape({
         width={w}
         height={h}
         rx={10}
-        className={`fill-white dark:fill-slate-800 ${selected ? 'stroke-[#635BFF] stroke-[2.5]' : 'stroke-[#D8DEE6] dark:stroke-slate-700'}`}
+        className={`fill-white dark:fill-slate-800 ${selected ? 'stroke-[#5469D4] stroke-[2.5]' : 'stroke-[#D4DBE3] dark:stroke-slate-700'}`}
       />
       <rect x={x} y={y} width={4} height={h} rx={2} fill={statusColor} />
       <circle cx={x + 14} cy={y + 16} r={3.5} fill={statusColor} />
-      <text x={x + 22} y={y + 20} fontSize="12" fontWeight="600" fill="#0A2540" className="fill-[#0A2540] dark:fill-slate-100">
+      <text x={x + 22} y={y + 20} fontSize="12" fontWeight="600" fill="#1A1F36" className="fill-[#1A1F36] dark:fill-slate-100">
         {svgTextPx(node.title, titleW, 12)}
       </text>
       <text x={x + w - 10} y={y + 20} fontSize="9" fontWeight="600" textAnchor="end" fill={statusColor}>
         {node.meta.label}
       </text>
-      <text x={x + 14} y={y + 36} fontSize="9.5" fill="#8792A2" fontFamily="monospace">
+      <text x={x + 14} y={y + 36} fontSize="9.5" fill="#697386" fontFamily="monospace">
         {svgTextPx(node.subtitle, innerW, 9.5)}
       </text>
       <text x={x + 14} y={y + 52} fontSize="9.5" fill="#697386" className="fill-[#697386] dark:fill-slate-400">
         {svgTextPx(node.goal || '—', innerW, 9.5)}
       </text>
-      <text x={x + 14} y={y + 68} fontSize="9" fill="#8792A2">
+      <text x={x + 14} y={y + 68} fontSize="9" fill="#697386">
         {svgTextPx(
           `${node.durationMs != null && node.durationMs > 0 ? fmtDuration(node.durationMs) : node.status ? node.meta.label : ''}${node.nodeId ? ` · ${node.nodeId}` : ''}${node.access ? ` · ${node.access}` : ''}`,
           innerW,
@@ -819,23 +817,23 @@ function VizDetail({
   if (!selected) return null
   if (!detail) {
     return (
-      <div className="mt-3 rounded-lg border border-dashed border-[#D8DEE6] px-3 py-2 text-[11px] text-slate-400 dark:border-slate-700">
+      <div className="mt-3 rounded-lg border border-dashed border-[#D4DBE3] px-3 py-2 text-[11px] text-slate-400 dark:border-[#323946]">
         已选中的记录不在当前数据中（可能已被刷新移除）。
       </div>
     )
   }
   const logOpen = log.state !== 'idle'
   return (
-    <div className="mt-3 rounded-lg border border-[#E3E8EE] bg-slate-50/60 px-3 py-2.5 dark:border-slate-700 dark:bg-slate-800/40" data-testid="viz-detail">
+    <div className="mt-3 rounded-lg border border-[#E3E8EE] bg-slate-50/60 px-3 py-2.5 dark:border-[#323946] dark:bg-[#1A1E25]/40" data-testid="viz-detail">
       <div className="flex flex-wrap items-center gap-2">
         <span className={`h-2 w-2 rounded-full ${TONE_DOT[detail.tone]}`} />
-        <span className="text-xs font-semibold text-[#0A2540] dark:text-slate-100">{detail.title}</span>
+        <span className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">{detail.title}</span>
         <span className={`text-[10px] font-medium ${TONE_TEXT[detail.tone]}`}>{detail.statusLabel}</span>
         {detail.runId && fetchRunLog ? (
           <button
             type="button"
             onClick={() => void toggleLog()}
-            className="ml-auto rounded-md bg-[#635BFF] px-2 py-0.5 text-[10px] font-medium text-white hover:bg-[#5449E0]"
+            className="ml-auto rounded-md bg-[#5469D4] px-2 py-0.5 text-[10px] font-medium text-white hover:bg-[#5449E0]"
           >
             {logOpen ? '收起日志' : '查看执行日志'}
           </button>
@@ -846,7 +844,7 @@ function VizDetail({
         {detail.fields.map(([k, v]) => (
           <div key={k} className="flex gap-1.5">
             <dt className="shrink-0 text-slate-400">{k}</dt>
-            <dd className="truncate text-slate-600 dark:text-slate-300" title={v}>{v || '—'}</dd>
+            <dd className="truncate text-slate-600 dark:text-[#A3ADB9]" title={v}>{v || '—'}</dd>
           </div>
         ))}
       </dl>
@@ -857,7 +855,7 @@ function VizDetail({
         </p>
       ) : null}
       {logOpen && (
-        <div className="mt-2 rounded-md bg-[#0A2540] p-2.5" data-testid="viz-log">
+        <div className="mt-2 rounded-md bg-[#1A1F36] p-2.5" data-testid="viz-log">
           {log.state === 'loading' && <div className="text-[11px] text-slate-400">加载日志中…</div>}
           {log.state === 'ok' && (
             <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all font-mono text-[10.5px] leading-relaxed text-slate-200">

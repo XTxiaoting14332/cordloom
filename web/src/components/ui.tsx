@@ -21,16 +21,16 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: E
   render() {
     if (this.state.error) {
       return (
-        <div className="min-h-screen flex items-center justify-center p-6 bg-[#F6F9FC] dark:bg-[#0B1120] text-[#0A2540] dark:text-slate-100">
-          <div className="w-full max-w-md rounded-2xl border border-rose-200 dark:border-rose-500/30 bg-white dark:bg-[#111827] p-6 shadow-lg space-y-3.5">
+        <div className="min-h-screen flex items-center justify-center p-6 bg-[#F7F8FA] dark:bg-[#0D0F12] text-[#1A1F36] dark:text-[#F1F3F6]">
+          <div className="w-full max-w-md rounded-lg border border-rose-200 dark:border-rose-500/30 bg-white dark:bg-[#14171C] p-6 space-y-3.5">
             <div className="text-sm font-semibold text-rose-600 dark:text-rose-400">界面渲染异常</div>
-            <pre className="text-xs font-mono whitespace-pre-wrap break-all text-[#425466] dark:text-slate-300 bg-[#F6F9FC] dark:bg-[#0B1120] p-3.5 rounded-xl border border-[#E3E8EE] dark:border-slate-800">
+            <pre className="text-xs font-mono whitespace-pre-wrap break-all text-[#4F5B76] dark:text-[#A3ADB9] bg-[#F3F5F8] dark:bg-[#0D0F12] p-3.5 rounded-md border border-[#E3E8EE] dark:border-[#262B34]">
               {this.state.error.message}
             </pre>
             <button
               type="button"
               onClick={() => location.reload()}
-              className="h-9 px-4 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium shadow-xs cursor-pointer transition-colors"
+              className="h-9 px-4 rounded-md bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium cursor-pointer transition-colors"
             >
               刷新页面
             </button>
@@ -46,20 +46,20 @@ export type BadgeTone = 'neutral' | 'indigo' | 'emerald' | 'amber' | 'red' | 'sk
 
 const TONE_CLASSES: Record<BadgeTone, string> = {
   neutral:
-    'border-[#E3E8EE] bg-[#F6F9FC] text-[#425466] dark:border-slate-700/80 dark:bg-slate-800/70 dark:text-slate-300',
+    'border-[#E3E8EE] bg-[#F3F5F8] text-[#4F5B76] dark:border-[#2C333F] dark:bg-[#1A1E25] dark:text-[#A3ADB9]',
   indigo:
-    'border-[#635BFF]/20 bg-[#635BFF]/10 text-[#5851DF] dark:border-[#7A73FF]/30 dark:bg-[#635BFF]/15 dark:text-[#A5A0FF]',
+    'border-[#5469D4]/20 bg-[#5469D4]/[0.08] text-[#3F51B5] dark:border-[#7A8CF0]/25 dark:bg-[#7A8CF0]/[0.14] dark:text-[#A6B3F7]',
   emerald:
-    'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/25 dark:bg-emerald-500/12 dark:text-emerald-300',
+    'border-emerald-200/80 bg-emerald-50 text-emerald-700 dark:border-emerald-500/25 dark:bg-emerald-500/12 dark:text-emerald-300',
   amber:
-    'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/25 dark:bg-amber-500/12 dark:text-amber-300',
-  red: 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/25 dark:bg-rose-500/12 dark:text-rose-300',
-  sky: 'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-500/25 dark:bg-sky-500/12 dark:text-sky-300',
+    'border-amber-200/80 bg-amber-50 text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/12 dark:text-amber-300',
+  red: 'border-rose-200/80 bg-rose-50 text-rose-700 dark:border-rose-500/25 dark:bg-rose-500/12 dark:text-rose-300',
+  sky: 'border-sky-200/80 bg-sky-50 text-sky-700 dark:border-sky-500/25 dark:bg-sky-500/12 dark:text-sky-300',
 }
 
 const DOT_CLASSES: Record<BadgeTone, string> = {
-  neutral: 'bg-slate-400 dark:bg-slate-500',
-  indigo: 'bg-[#635BFF] dark:bg-[#8B85FF]',
+  neutral: 'bg-[#697386] dark:bg-[#768191]',
+  indigo: 'bg-[#5469D4] dark:bg-[#7A8CF0]',
   emerald: 'bg-emerald-500',
   amber: 'bg-amber-500',
   red: 'bg-rose-500',
@@ -69,7 +69,7 @@ const DOT_CLASSES: Record<BadgeTone, string> = {
 export function Badge({
   children,
   tone = 'neutral',
-  dot = false,
+  dot: _dot = false,
   pulse = false,
   className = '',
   title,
@@ -81,19 +81,13 @@ export function Badge({
   className?: string
   title?: string
 }) {
+  void _dot
   return (
     <span
       title={title}
-      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 h-[22px] text-[11px] font-medium border leading-none whitespace-nowrap ${TONE_CLASSES[tone]} ${className}`}
+      className={`inline-flex items-center gap-1 rounded-[5px] px-1.5 h-[20px] text-[11px] font-medium border leading-none whitespace-nowrap ${TONE_CLASSES[tone]} ${className}`}
     >
-      {dot && (
-        <span className="relative flex h-1.5 w-1.5 shrink-0">
-          {pulse && (
-            <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${DOT_CLASSES[tone]}`} />
-          )}
-          <span className={`relative inline-flex rounded-full h-1.5 w-1.5 ${DOT_CLASSES[tone]}`} />
-        </span>
-      )}
+      {pulse && <span className={`inline-flex rounded-full h-[5px] w-[5px] shrink-0 ${DOT_CLASSES[tone]}`} />}
       <span className="inline-flex items-center gap-1 leading-none">{children}</span>
     </span>
   )
@@ -144,15 +138,15 @@ export function SelectField({ value, onValueChange, options, placeholder = '请�
       disabled={disabled}
     >
       <Select.Trigger
-        className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700/80 bg-white dark:bg-[#0F172A] text-[13px] text-[#0A2540] dark:text-slate-100 shadow-[0_1px_1px_rgba(10,37,64,0.03)] flex items-center justify-between gap-2 hover:border-[#B6C2CF] dark:hover:border-slate-600 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 disabled:opacity-50 cursor-pointer transition-all"
+        className="w-full h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] text-[#1A1F36] dark:text-[#F1F3F6] shadow-[0_1px_1px_rgba(16,24,40,0.03)] flex items-center justify-between gap-2 hover:border-[#B6C2CF] dark:hover:border-[#424B5C] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 disabled:opacity-50 cursor-pointer transition-colors"
       >
-        <span className="flex items-baseline gap-2.5 min-w-0 flex-1 overflow-hidden text-left">
+        <span className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden text-left leading-none">
           <span className="truncate">{selectedOpt ? selectedOpt.label : placeholder}</span>
           {selectedOpt?.meta && (
-            <span className="font-mono text-xs text-[#697386] dark:text-slate-400 truncate">{selectedOpt.meta}</span>
+            <span className="font-mono text-xs text-[#697386] dark:text-[#768191] truncate">{selectedOpt.meta}</span>
           )}
         </span>
-        <Select.Icon className="shrink-0 text-[#697386] dark:text-slate-400">
+        <Select.Icon className="shrink-0 text-[#697386] dark:text-[#768191]">
           <ChevronDown className="w-3.5 h-3.5" />
         </Select.Icon>
       </Select.Trigger>
@@ -162,13 +156,13 @@ export function SelectField({ value, onValueChange, options, placeholder = '请�
           position="popper"
           sideOffset={6}
           collisionPadding={12}
-          className="z-[70] min-w-[var(--radix-select-trigger-width)] max-w-[92vw] max-h-72 overflow-hidden rounded-xl border border-[#E3E8EE] dark:border-slate-700/80 bg-white dark:bg-[#111827] shadow-[0_12px_32px_rgba(10,37,64,0.12),0_2px_6px_rgba(10,37,64,0.06)]"
+          className="z-[70] min-w-[var(--radix-select-trigger-width)] max-w-[92vw] max-h-72 overflow-hidden rounded-lg border border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] shadow-[0_8px_24px_rgba(16,24,40,0.12)]"
         >
-          <Select.Viewport className="p-1.5 max-h-72 overflow-y-auto">
+          <Select.Viewport className="p-1 max-h-72 overflow-y-auto">
             {grouped.map((g, gi) => (
               <Select.Group key={g.name || `g-${gi}`}>
                 {g.name && (
-                  <Select.Label className="px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#697386] dark:text-slate-400">
+                  <Select.Label className="px-2.5 py-1.5 text-[11px] font-medium text-[#697386] dark:text-[#768191]">
                     {g.name}
                   </Select.Label>
                 )}
@@ -179,20 +173,20 @@ export function SelectField({ value, onValueChange, options, placeholder = '请�
                       key={itemVal}
                       value={itemVal}
                       disabled={o.disabled}
-                      className="relative flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[13px] text-[#425466] dark:text-slate-200 outline-none select-none cursor-pointer data-[highlighted]:bg-[#635BFF]/[0.08] data-[highlighted]:text-[#0A2540] dark:data-[highlighted]:bg-[#635BFF]/15 dark:data-[highlighted]:text-white data-[state=checked]:font-medium data-[state=checked]:text-[#5851DF] dark:data-[state=checked]:text-[#A5A0FF] data-[disabled]:opacity-40 data-[disabled]:pointer-events-none"
+                      className="relative flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] text-[#4F5B76] dark:text-[#A3ADB9] outline-none select-none cursor-pointer data-[highlighted]:bg-[#5469D4]/[0.08] data-[highlighted]:text-[#1A1F36] dark:data-[highlighted]:bg-[#7A8CF0]/[0.14] dark:data-[highlighted]:text-[#F1F3F6] data-[state=checked]:font-medium data-[state=checked]:text-[#3F51B5] dark:data-[state=checked]:text-[#A6B3F7] data-[disabled]:opacity-40 data-[disabled]:pointer-events-none"
                     >
-                      <span className="flex items-baseline gap-2.5 min-w-0 flex-1">
+                      <span className="flex items-center gap-2 min-w-0 flex-1 leading-snug">
                         <Select.ItemText>{o.label}</Select.ItemText>
                         {o.meta && (
-                          <span className="font-mono text-xs text-[#697386] dark:text-slate-400 truncate">{o.meta}</span>
+                          <span className="font-mono text-xs text-[#697386] dark:text-[#768191] truncate">{o.meta}</span>
                         )}
                         {o.badge && (
-                          <span className="rounded-md px-1.5 py-0.5 text-[10px] leading-none border border-[#E3E8EE] dark:border-slate-700 bg-[#F6F9FC] dark:bg-slate-800 text-[#697386] dark:text-slate-400 shrink-0 self-center">
+                          <span className="rounded-[4px] px-1.5 py-0.5 text-[10px] leading-none border border-[#E3E8EE] dark:border-[#2C333F] bg-[#F3F5F8] dark:bg-[#1A1E25] text-[#697386] dark:text-[#A3ADB9] shrink-0">
                             {o.badge}
                           </span>
                         )}
                       </span>
-                      <Select.ItemIndicator className="shrink-0 text-[#635BFF] dark:text-[#8B85FF]">
+                      <Select.ItemIndicator className="shrink-0 text-[#5469D4] dark:text-[#7A8CF0]">
                         <Check className="w-3.5 h-3.5" />
                       </Select.ItemIndicator>
                     </Select.Item>
@@ -269,10 +263,10 @@ export function ComboboxField({
         <button
           type="button"
           title={value && matched?.meta ? `${triggerLabel} (${matched.meta})` : triggerLabel}
-          className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700/80 bg-white dark:bg-[#0F172A] text-[13px] text-[#0A2540] dark:text-slate-100 shadow-[0_1px_1px_rgba(10,37,64,0.03)] flex items-center justify-between gap-2 hover:border-[#B6C2CF] dark:hover:border-slate-600 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 cursor-pointer text-left transition-all"
+          className="w-full h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] text-[#1A1F36] dark:text-[#F1F3F6] shadow-[0_1px_1px_rgba(16,24,40,0.03)] flex items-center justify-between gap-2 hover:border-[#B6C2CF] dark:hover:border-[#424B5C] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 cursor-pointer text-left transition-colors"
         >
-          <span className="truncate min-w-0 flex-1">{triggerLabel}</span>
-          <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[#697386] dark:text-slate-400" />
+          <span className="truncate min-w-0 flex-1 leading-none">{triggerLabel}</span>
+          <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[#697386] dark:text-[#768191]" />
         </button>
       </Popover.Trigger>
 
@@ -282,24 +276,24 @@ export function ComboboxField({
           sideOffset={6}
           collisionPadding={12}
           style={{ minWidth: 'var(--radix-popover-trigger-width)' }}
-          className="z-[70] w-[min(380px,90vw)] rounded-xl border border-[#E3E8EE] dark:border-slate-700/80 bg-white dark:bg-[#111827] shadow-[0_12px_32px_rgba(10,37,64,0.12),0_2px_6px_rgba(10,37,64,0.06)] p-1.5"
+          className="z-[70] w-[min(380px,90vw)] rounded-lg border border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] shadow-[0_8px_24px_rgba(16,24,40,0.12)] p-1"
         >
           {options.length > 6 && (
-            <div className="relative px-1 pt-1 pb-2 mb-1 border-b border-[#E3E8EE] dark:border-slate-800">
-              <Search className="w-3.5 h-3.5 text-[#697386] absolute left-3 top-3 pointer-events-none" />
+            <div className="relative px-1 pt-1 pb-2 mb-1 border-b border-[#E3E8EE] dark:border-[#262B34]">
+              <Search className="w-3.5 h-3.5 text-[#697386] dark:text-[#768191] absolute left-3 top-3 pointer-events-none" />
               <input
                 type="text"
                 autoFocus
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={placeholder}
-                className="w-full h-8 pl-7.5 pr-2.5 rounded-lg bg-[#F6F9FC] dark:bg-[#0B1120] border border-[#E3E8EE] dark:border-slate-700 text-xs text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-2 focus:ring-[#635BFF]/15"
+                className="w-full h-8 pl-7.5 pr-2.5 rounded-md bg-[#F3F5F8] dark:bg-[#0D0F12] border border-[#E3E8EE] dark:border-[#323946] text-xs text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15"
               />
             </div>
           )}
 
           <div className="max-h-64 overflow-y-auto">
-            {loading && <div className="px-2.5 py-2 text-xs text-[#697386]">{loadingText}</div>}
+            {loading && <div className="px-2.5 py-2 text-xs text-[#697386] dark:text-[#768191]">{loadingText}</div>}
 
             <button
               type="button"
@@ -307,31 +301,31 @@ export function ComboboxField({
                 onValueChange('')
                 setOpen(false)
               }}
-              className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[13px] text-left cursor-pointer hover:bg-[#635BFF]/[0.08] dark:hover:bg-[#635BFF]/15 ${
+              className={`w-full flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] text-left cursor-pointer hover:bg-[#5469D4]/[0.08] dark:hover:bg-[#7A8CF0]/[0.14] ${
                 !value
-                  ? 'font-medium text-[#5851DF] dark:text-[#A5A0FF]'
-                  : 'text-[#425466] dark:text-slate-300'
+                  ? 'font-medium text-[#3F51B5] dark:text-[#A6B3F7]'
+                  : 'text-[#4F5B76] dark:text-[#A3ADB9]'
               }`}
             >
               <div className="min-w-0 flex-1">
                 <div className="truncate">{defaultOptionLabel}</div>
                 {defaultOptionMeta && (
-                  <div className="mt-0.5 font-mono text-[11px] text-[#697386] dark:text-slate-400 truncate">
+                  <div className="mt-0.5 font-mono text-[11px] text-[#697386] dark:text-[#768191] truncate">
                     {defaultOptionMeta}
                   </div>
                 )}
               </div>
-              {!value && <Check className="w-3.5 h-3.5 shrink-0 text-[#635BFF] dark:text-[#8B85FF]" />}
+              {!value && <Check className="w-3.5 h-3.5 shrink-0 text-[#5469D4] dark:text-[#7A8CF0]" />}
             </button>
 
             {value && !matched && (
               <button
                 type="button"
                 onClick={() => setOpen(false)}
-                className="w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[13px] text-left cursor-pointer hover:bg-[#635BFF]/[0.08] font-medium text-[#5851DF] dark:text-[#A5A0FF]"
+                className="w-full flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] text-left cursor-pointer hover:bg-[#5469D4]/[0.08] dark:hover:bg-[#7A8CF0]/[0.14] font-medium text-[#3F51B5] dark:text-[#A6B3F7]"
               >
                 <span className="font-mono text-xs truncate">{value}</span>
-                <Check className="w-3.5 h-3.5 shrink-0 text-[#635BFF] dark:text-[#8B85FF]" />
+                <Check className="w-3.5 h-3.5 shrink-0 text-[#5469D4] dark:text-[#7A8CF0]" />
               </button>
             )}
 
@@ -345,46 +339,46 @@ export function ComboboxField({
                     onValueChange(o.value)
                     setOpen(false)
                   }}
-                  className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[13px] text-left cursor-pointer hover:bg-[#635BFF]/[0.08] dark:hover:bg-[#635BFF]/15 ${
+                  className={`w-full flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] text-left cursor-pointer hover:bg-[#5469D4]/[0.08] dark:hover:bg-[#7A8CF0]/[0.14] ${
                     selected
-                      ? 'font-medium text-[#5851DF] dark:text-[#A5A0FF]'
-                      : 'text-[#425466] dark:text-slate-300'
+                      ? 'font-medium text-[#3F51B5] dark:text-[#A6B3F7]'
+                      : 'text-[#4F5B76] dark:text-[#A3ADB9]'
                   }`}
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="truncate">{o.label}</span>
                       {o.badge && (
-                        <span className="rounded-md px-1.5 py-0.5 text-[10px] leading-none border border-[#E3E8EE] dark:border-slate-700 bg-[#F6F9FC] dark:bg-slate-800 text-[#697386] dark:text-slate-400 shrink-0">
+                        <span className="rounded-[4px] px-1.5 py-0.5 text-[10px] leading-none border border-[#E3E8EE] dark:border-[#2C333F] bg-[#F3F5F8] dark:bg-[#1A1E25] text-[#697386] dark:text-[#A3ADB9] shrink-0">
                           {o.badge}
                         </span>
                       )}
                     </div>
                     {o.meta && (
-                      <div className="mt-0.5 font-mono text-[11px] text-[#697386] dark:text-slate-400 truncate">
+                      <div className="mt-0.5 font-mono text-[11px] text-[#697386] dark:text-[#768191] truncate">
                         {o.meta}
                       </div>
                     )}
                   </div>
-                  {selected && <Check className="w-3.5 h-3.5 shrink-0 text-[#635BFF] dark:text-[#8B85FF]" />}
+                  {selected && <Check className="w-3.5 h-3.5 shrink-0 text-[#5469D4] dark:text-[#7A8CF0]" />}
                 </button>
               )
             })}
 
             {filtered.length === 0 && !loading && (
-              <div className="px-2.5 py-2.5 text-xs text-[#697386]">无匹配模型</div>
+              <div className="px-2.5 py-2.5 text-xs text-[#697386] dark:text-[#768191]">无匹配模型</div>
             )}
 
             {onSelectManual && (
               <>
-                <div className="h-px bg-[#E3E8EE] dark:bg-slate-800 my-1.5" />
+                <div className="h-px bg-[#E3E8EE] dark:border-[#262B34] dark:bg-[#262B34] my-1" />
                 <button
                   type="button"
                   onClick={() => {
                     setOpen(false)
                     onSelectManual()
                   }}
-                  className="w-full rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#635BFF] dark:text-[#A5A0FF] text-left cursor-pointer hover:bg-[#635BFF]/[0.08] dark:hover:bg-[#635BFF]/15"
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs font-medium text-[#5469D4] dark:text-[#A6B3F7] text-left cursor-pointer hover:bg-[#5469D4]/[0.08] dark:hover:bg-[#7A8CF0]/[0.14]"
                 >
                   {manualActionLabel}
                 </button>
@@ -410,15 +404,15 @@ export function Drawer({ open, onOpenChange, title, subtitle, headerActions, chi
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-[#0A2540]/35 dark:bg-black/65 backdrop-blur-[3px] transition-opacity" />
-        <Dialog.Content className="fixed inset-y-0 right-0 z-50 w-full max-w-[600px] sm:rounded-l-2xl border-l border-[#E3E8EE] dark:border-slate-800 bg-white dark:bg-[#111827] shadow-[0_24px_60px_rgba(10,37,64,0.18)] flex flex-col focus:outline-none">
-          <div className="shrink-0 px-6 py-5 border-b border-[#E3E8EE] dark:border-slate-800 flex items-start justify-between gap-4">
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-[#1A1F36]/30 dark:bg-black/60 transition-opacity" />
+        <Dialog.Content className="fixed inset-y-0 right-0 z-50 w-full max-w-[600px] border-l border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] shadow-[0_16px_48px_rgba(16,24,40,0.16)] flex flex-col focus:outline-none">
+          <div className="shrink-0 px-6 py-4 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-4">
             <div className="min-w-0">
-              <Dialog.Title className="text-base font-semibold tracking-tight text-[#0A2540] dark:text-slate-100 truncate">
+              <Dialog.Title className="text-[15px] font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6] truncate">
                 {title}
               </Dialog.Title>
               {subtitle && (
-                <Dialog.Description className="mt-1 text-xs text-[#697386] dark:text-slate-400">
+                <Dialog.Description className="mt-1 text-xs text-[#697386] dark:text-[#768191]">
                   {subtitle}
                 </Dialog.Description>
               )}
@@ -429,7 +423,7 @@ export function Drawer({ open, onOpenChange, title, subtitle, headerActions, chi
                 <button
                   type="button"
                   aria-label="关闭"
-                  className="h-8 w-8 rounded-lg border border-transparent hover:border-[#E3E8EE] dark:hover:border-slate-700 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 flex items-center justify-center text-[#697386] hover:text-[#0A2540] dark:hover:text-white cursor-pointer transition-colors"
+                  className="h-8 w-8 rounded-md border border-transparent hover:border-[#E3E8EE] dark:hover:border-[#262B34] hover:bg-[#F3F5F8] dark:hover:bg-[#1A1E25] flex items-center justify-center text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] cursor-pointer transition-colors"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -469,30 +463,30 @@ export function ConfirmDialog({
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-[60] bg-[#0A2540]/40 dark:bg-black/70 backdrop-blur-[3px]" />
-        <Dialog.Content className="fixed left-1/2 top-1/2 z-[60] w-[min(92vw,440px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[#E3E8EE] dark:border-slate-700/80 bg-white dark:bg-[#111827] p-6 shadow-[0_24px_64px_rgba(10,37,64,0.2)] focus:outline-none">
-          <div className="flex items-start justify-between gap-3">
-            <Dialog.Title className="text-[15px] font-semibold text-[#0A2540] dark:text-slate-100">{title}</Dialog.Title>
+        <Dialog.Overlay className="fixed inset-0 z-[60] bg-[#1A1F36]/35 dark:bg-black/65" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-[60] w-[min(92vw,440px)] -translate-x-1/2 -translate-y-1/2 rounded-lg border border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] p-6 shadow-[0_16px_48px_rgba(16,24,40,0.18)] focus:outline-none">
+          <div className="flex items-center justify-between gap-3">
+            <Dialog.Title className="text-[15px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">{title}</Dialog.Title>
             <Dialog.Close asChild>
               <button
                 type="button"
                 aria-label="关闭"
-                className="rounded-lg p-1 text-[#697386] hover:bg-[#F6F9FC] dark:hover:bg-slate-800 hover:text-[#0A2540] dark:hover:text-slate-200 cursor-pointer"
+                className="rounded-md p-1 text-[#697386] dark:text-[#A3ADB9] hover:bg-[#F3F5F8] dark:hover:bg-[#1A1E25] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </Dialog.Close>
           </div>
-          <Dialog.Description className="mt-2 text-xs leading-relaxed text-[#425466] dark:text-slate-400">
+          <Dialog.Description className="mt-2 text-xs leading-relaxed text-[#4F5B76] dark:text-[#A3ADB9]">
             {description}
           </Dialog.Description>
           {children && <div className="mt-4">{children}</div>}
-          <div className="mt-6 pt-4 border-t border-[#E3E8EE] dark:border-slate-800 flex items-center justify-end gap-2.5">
+          <div className="mt-5 pt-4 border-t border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-end gap-2">
             <Dialog.Close asChild>
               <button
                 type="button"
                 disabled={busy}
-                className="h-9 px-3.5 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#425466] dark:text-slate-200 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 shadow-[0_1px_1px_rgba(10,37,64,0.04)] cursor-pointer transition-colors"
+                className="h-8.5 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] hover:bg-[#F3F5F8] dark:hover:bg-[#222730] cursor-pointer transition-colors"
               >
                 取消
               </button>
@@ -501,10 +495,10 @@ export function ConfirmDialog({
               type="button"
               disabled={busy}
               onClick={onConfirm}
-              className={`h-9 px-4 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50 transition-colors shadow-xs ${
+              className={`h-8.5 px-3.5 rounded-md text-xs font-medium cursor-pointer disabled:opacity-50 transition-colors ${
                 danger
                   ? 'bg-rose-600 text-white hover:bg-rose-500'
-                  : 'bg-[#635BFF] text-white hover:bg-[#5851DF]'
+                  : 'bg-[#5469D4] text-white hover:bg-[#4356B8]'
               }`}
             >
               {busy ? '处理中...' : confirmText}
@@ -538,10 +532,10 @@ export function Switch({
         e.stopPropagation()
         onCheckedChange(!checked)
       }}
-      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border transition-colors focus:outline-none focus:ring-3 focus:ring-[#635BFF]/20 disabled:opacity-50 ${
+      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-[#5469D4]/25 disabled:opacity-50 ${
         checked
-          ? 'border-[#635BFF] bg-[#635BFF]'
-          : 'border-[#CBD5E1] dark:border-slate-700 bg-[#E2E8F0] dark:bg-slate-800'
+          ? 'border-[#5469D4] bg-[#5469D4] dark:border-[#7A8CF0] dark:bg-[#7A8CF0]'
+          : 'border-[#CBD5E1] dark:border-[#323946] bg-[#E3E8EE] dark:bg-[#1A1E25]'
       }`}
     >
       <span
@@ -560,10 +554,10 @@ export function ToastContainer({ toasts }: { toasts: ToastItem[] }) {
       {toasts.map((t) => (
         <div
           key={t.id}
-          className={`pointer-events-auto rounded-xl border px-4 py-2.5 text-xs font-medium shadow-[0_12px_28px_rgba(10,37,64,0.14)] backdrop-blur-md ${
+          className={`pointer-events-auto rounded-lg border px-3.5 py-2 text-xs font-medium shadow-[0_8px_20px_rgba(16,24,40,0.12)] ${
             t.type === 'err'
-              ? 'border-rose-200 dark:border-rose-500/30 bg-rose-50/95 dark:bg-rose-950/90 text-rose-700 dark:text-rose-200'
-              : 'border-[#E3E8EE] dark:border-slate-700 bg-white/95 dark:bg-[#111827]/95 text-[#0A2540] dark:text-slate-100'
+              ? 'border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-950 text-rose-700 dark:text-rose-200'
+              : 'border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] text-[#1A1F36] dark:text-[#F1F3F6]'
           }`}
         >
           {t.message}

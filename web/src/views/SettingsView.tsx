@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { AlertTriangle, Cpu, Download, RefreshCw, Save, Terminal } from 'lucide-react'
+import { AlertTriangle, RefreshCw, Save } from 'lucide-react'
 import { api } from '../api'
 import { Badge, SelectField, type BadgeTone, type SelectOptionItem } from '../components/ui'
 import type { NodeInfo, NodeLoad, OverviewResponse, RuntimeInfo, SettingsMap, ToastType, UpdateStatus } from '../types'
@@ -367,7 +367,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
     }
     const probe = probes[probeKey(rt.id)]
     if (probe?.status === 'probing') {
-      return { tone: 'indigo', label: '探测中...', dotColor: 'bg-[#635BFF]' }
+      return { tone: 'indigo', label: '探测中...', dotColor: 'bg-[#5469D4]' }
     }
     if (probe?.status === 'err') {
       return { tone: 'red', label: '连接失败', dotColor: 'bg-rose-500', detail: probe.error }
@@ -386,7 +386,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
       return { tone: 'emerald', label: '内置就绪', dotColor: 'bg-emerald-500' }
     }
     if (rt.category === 'api') {
-      return { tone: 'indigo', label: '已配密钥', dotColor: 'bg-[#635BFF]' }
+      return { tone: 'indigo', label: '已配密钥', dotColor: 'bg-[#5469D4]' }
     }
     return { tone: 'neutral', label: '已安装', dotColor: 'bg-slate-400 dark:bg-slate-500' }
   }
@@ -395,17 +395,14 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
     <div className="flex-1 overflow-y-auto">
       <div className="max-w-5xl mx-auto px-5 sm:px-8 py-8 space-y-7">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[#0A2540] dark:text-white">系统设置</h1>
-          <p className="mt-1.5 text-xs text-[#697386] dark:text-slate-400">
-            管理全局调度并发、超时预算，并检测各 CLI / API 运行时的真实连通性与鉴权状态。
-          </p>
+          <h1 className="text-xl font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6]">系统设置</h1>
         </div>
 
         {/* Auth health alerts if any */}
         {authErrors.length > 0 && (
-          <div className="rounded-2xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/90 dark:bg-rose-500/10 p-4 space-y-2">
+          <div className="rounded-lg border border-rose-200 dark:border-rose-500/30 bg-rose-50/80 dark:bg-rose-500/10 p-4 space-y-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-rose-700 dark:text-rose-300">
-              <AlertTriangle className="w-4 h-4" />
+              <AlertTriangle className="w-4 h-4 shrink-0" />
               检测到运行时鉴权异常 ({authErrors.length})
             </div>
             <div className="space-y-1.5">
@@ -421,19 +418,14 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
         {/* Version & auto-update */}
         {upd && (
           <section className="stripe-card overflow-hidden">
-            <div className="px-6 py-4 border-b border-[#E3E8EE] dark:border-slate-800 flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2.5">
-                <span className="h-7 w-7 rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
-                  <Download className="w-4 h-4" />
-                </span>
-                <h2 className="text-sm font-semibold text-[#0A2540] dark:text-white">版本与更新</h2>
-              </div>
+            <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-4">
+              <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">版本与更新</h2>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => void handleUpdateCheck()}
                   disabled={updBusy !== null || upd.checking || upd.downloading}
-                  className="h-8 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-[#425466] dark:text-slate-300 inline-flex items-center gap-1.5 cursor-pointer hover:border-[#635BFF] disabled:opacity-40 transition-colors"
+                  className="h-8 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] inline-flex items-center gap-1.5 cursor-pointer hover:border-[#5469D4] dark:hover:border-[#7A8CF0] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] disabled:opacity-40 transition-colors"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${upd.checking ? 'animate-spin' : ''}`} />
                   {upd.checking ? '检查中...' : '立即检查'}
@@ -443,7 +435,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                     type="button"
                     onClick={() => void handleUpdateCancel()}
                     disabled={updBusy !== null}
-                    className="h-8 px-3 rounded-lg border border-rose-200 dark:border-rose-500/30 bg-white dark:bg-slate-800 text-xs font-medium text-rose-600 dark:text-rose-300 inline-flex items-center gap-1.5 cursor-pointer hover:bg-rose-50 dark:hover:bg-rose-500/10 disabled:opacity-40 transition-colors"
+                    className="h-8 px-3 rounded-md border border-rose-200 dark:border-rose-500/30 bg-white dark:bg-[#1A1E25] text-xs font-medium text-rose-600 dark:text-rose-300 inline-flex items-center gap-1.5 cursor-pointer hover:bg-rose-50 dark:hover:bg-rose-500/10 disabled:opacity-40 transition-colors"
                   >
                     {upd.downloading && !upd.pending ? '取消下载' : '取消待更新'}
                   </button>
@@ -451,49 +443,50 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
               </div>
             </div>
 
-            <div className="p-6 space-y-5">
+            <div className="p-5 space-y-4">
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                 <div>
-                  <div className="text-[11px] text-[#697386] dark:text-slate-400 mb-1">当前版本</div>
-                  <div className="text-sm font-mono font-semibold text-[#0A2540] dark:text-white">
+                  <div className="text-[11px] text-[#697386] dark:text-[#768191] mb-1">当前版本</div>
+                  <div className="text-sm font-mono font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
                     {upd.is_dev ? 'dev' : fmtVer(upd.current_version)}
                   </div>
-                  <div className="text-[10px] font-mono text-[#8792A2] dark:text-slate-500 mt-0.5 truncate" title={upd.commit}>
-                    {upd.commit ? upd.commit.slice(0, 8) : ''} · {upd.build_date || '—'}
+                  <div className="text-[11px] font-mono text-[#697386] dark:text-[#768191] mt-0.5 flex items-center gap-2 truncate" title={upd.commit}>
+                    {upd.commit && <span>{upd.commit.slice(0, 8)}</span>}
+                    <span>{upd.build_date || '—'}</span>
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-[#697386] dark:text-slate-400 mb-1">最新版本</div>
-                  <div className="text-sm font-mono font-semibold text-[#0A2540] dark:text-white">
+                  <div className="text-[11px] text-[#697386] dark:text-[#768191] mb-1">最新版本</div>
+                  <div className="text-sm font-mono font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
                     {upd.checking ? '检查中…' : upd.latest ? fmtVer(upd.latest.version) : '已是最新'}
                   </div>
                   {upd.latest?.unsigned && (
-                    <div className="text-[10px] text-amber-600 dark:text-amber-400 mt-0.5">无可信签名，不会自动安装</div>
+                    <div className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">无可信签名，不会自动安装</div>
                   )}
                 </div>
                 <div>
-                  <div className="text-[11px] text-[#697386] dark:text-slate-400 mb-1">运行平台 / 方式</div>
-                  <div className="text-sm font-medium text-[#0A2540] dark:text-white">{upd.platform || '—'}</div>
-                  <div className="text-[10px] text-[#8792A2] dark:text-slate-500 mt-0.5">{upd.run_mode || '—'}</div>
+                  <div className="text-[11px] text-[#697386] dark:text-[#768191] mb-1">运行平台</div>
+                  <div className="text-sm font-medium text-[#1A1F36] dark:text-[#F1F3F6]">{upd.platform || '—'}</div>
+                  <div className="text-[11px] text-[#697386] dark:text-[#768191] mt-0.5">{upd.run_mode || '—'}</div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-[#697386] dark:text-slate-400 mb-1">上次 / 下次检查</div>
-                  <div className="text-xs text-[#425466] dark:text-slate-300">{fmtTs(upd.last_check_at)}</div>
-                  <div className="text-[10px] text-[#8792A2] dark:text-slate-500 mt-0.5">{fmtTs(upd.next_check_at)}</div>
+                  <div className="text-[11px] text-[#697386] dark:text-[#768191] mb-1">检查记录</div>
+                  <div className="text-xs text-[#4F5B76] dark:text-[#A3ADB9]">{fmtTs(upd.last_check_at)}</div>
+                  <div className="text-[11px] text-[#697386] dark:text-[#768191] mt-0.5">{fmtTs(upd.next_check_at)}</div>
                 </div>
               </div>
 
               {/* Status banner */}
               <div
-                className={`rounded-xl border px-4 py-3 text-xs flex items-start gap-2 ${
+                className={`rounded-md border px-3.5 py-2.5 text-xs flex items-start gap-2 ${
                   upd.pending
-                    ? 'border-amber-200 dark:border-amber-500/30 bg-amber-50/80 dark:bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                    ? 'border-amber-200/80 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 text-amber-800 dark:text-amber-200'
                     : upd.last_error
-                      ? 'border-rose-200 dark:border-rose-500/30 bg-rose-50/80 dark:bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                      : 'border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/70 dark:bg-slate-900/40 text-[#425466] dark:text-slate-300'
+                      ? 'border-rose-200/80 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      : 'border-[#E3E8EE] dark:border-[#262B34] bg-[#F3F5F8] dark:bg-[#1A1E25] text-[#4F5B76] dark:text-[#A3ADB9]'
                 }`}
               >
-                <AlertTriangle className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${upd.pending || upd.last_error ? '' : 'invisible'}`} />
+                {(upd.pending || upd.last_error) && <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />}
                 <div className="space-y-1 min-w-0">
                   {upd.pending ? (
                     <>
@@ -506,12 +499,14 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                             : '等待系统空闲后自动安装'}
                       </div>
                       {!upd.switching && !upd.draining && (upd.idle_window_sec ?? 0) > 0 && (
-                        <div className="text-[11px] opacity-80 font-mono">
+                        <div className="text-[11px] opacity-85 font-mono">
                           连续空闲 {upd.idle_for_sec ?? 0}s / 需 {upd.idle_window_sec}s
-                          {upd.ready_to_switch ? ' — 空闲窗口已满足' : ''}
+                          {upd.ready_to_switch ? '（已满足）' : ''}
                         </div>
                       )}
-                      <div className="text-[11px] opacity-80">原因：{upd.pending.reason || 'idle'} · 校验 SHA256 与发布签名后方可安装</div>
+                      {upd.pending.reason && (
+                        <div className="text-[11px] opacity-80">原因：{upd.pending.reason}</div>
+                      )}
                     </>
                   ) : upd.downloading ? (
                     <div className="font-medium">正在下载新版本…</div>
@@ -526,32 +521,32 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                     <div>
                       发现新版本 <span className="font-mono font-semibold">{fmtVer(upd.latest.version)}</span>
                       {upd.latest.unsigned ? '（无可信签名，不会自动安装）' : ''}
-                      {upd.latest.name ? ` — ${upd.latest.name}` : ''}
-                      {upd.latest.published_at ? `（发布于 ${upd.latest.published_at.slice(0, 10)}）` : ''}
+                      {upd.latest.name ? ` ${upd.latest.name}` : ''}
+                      {upd.latest.published_at ? `（${upd.latest.published_at.slice(0, 10)}）` : ''}
                     </div>
                   ) : upd.last_check_at > 0 ? (
-                    <div>当前已是最新版本{upd.is_dev ? '（开发构建不会自动更新）' : ''}。</div>
+                    <div>当前已是最新版本{upd.is_dev ? '（开发构建）' : ''}</div>
                   ) : (
-                    <div>尚未检查新版本{upd.is_dev ? '（开发构建不会自动更新）' : ''}。</div>
+                    <div>尚未检查新版本{upd.is_dev ? '（开发构建）' : ''}</div>
                   )}
                 </div>
               </div>
 
               {/* Release notes */}
               {(upd.pending?.notes || upd.latest?.notes) && (
-                <details className="rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/60 dark:bg-slate-900/40">
-                  <summary className="px-4 py-2.5 text-xs font-medium text-[#425466] dark:text-slate-300 cursor-pointer select-none">
-                    更新日志{upd.pending ? ` — ${fmtVer(upd.pending.version)}` : upd.latest ? ` — ${fmtVer(upd.latest.version)}` : ''}
+                <details className="rounded-md border border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA] dark:bg-[#1A1E25]">
+                  <summary className="px-3.5 py-2 text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] cursor-pointer select-none">
+                    更新日志{upd.pending ? ` ${fmtVer(upd.pending.version)}` : upd.latest ? ` ${fmtVer(upd.latest.version)}` : ''}
                   </summary>
-                  <pre className="px-4 pb-4 pt-1 text-[11px] leading-relaxed font-sans whitespace-pre-wrap text-[#425466] dark:text-slate-400 max-h-56 overflow-y-auto">
+                  <pre className="px-3.5 pb-3.5 pt-1 text-[11px] leading-relaxed font-sans whitespace-pre-wrap text-[#4F5B76] dark:text-[#A3ADB9] max-h-56 overflow-y-auto">
                     {upd.pending?.notes || upd.latest?.notes}
                   </pre>
                 </details>
               )}
 
               {/* Preferences */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
-                <label className="flex items-center gap-3 cursor-pointer select-none">
+              <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
+                <label className="flex items-center gap-2 cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={updEnabled ?? upd.enabled}
@@ -559,12 +554,12 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                       updPrefsDirty.current = true
                       setUpdEnabled(e.target.checked)
                     }}
-                    className="h-4 w-4 rounded accent-[#635BFF] cursor-pointer"
+                    className="h-4 w-4 rounded accent-[#5469D4] dark:accent-[#7A8CF0] cursor-pointer"
                   />
-                  <span className="text-xs font-medium text-[#425466] dark:text-slate-300">自动更新（检测到新版本后自动下载并在空闲时安装）</span>
+                  <span className="text-xs font-medium text-[#1A1F36] dark:text-[#F1F3F6]">自动更新</span>
                 </label>
-                <div className="flex items-center gap-2.5">
-                  <span className="text-xs text-[#697386] dark:text-slate-400 shrink-0">检查间隔</span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-[#697386] dark:text-[#768191] shrink-0">检查间隔</span>
                   <input
                     type="number"
                     min={5}
@@ -574,36 +569,33 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                       updPrefsDirty.current = true
                       setUpdInterval(e.target.value)
                     }}
-                    className="w-24 h-9 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 tabular-nums transition-all"
+                    className="w-20 h-8.5 px-2.5 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 tabular-nums transition-colors"
                   />
-                  <span className="text-xs text-[#697386] dark:text-slate-400">分钟（5–1440）</span>
+                  <span className="text-xs text-[#697386] dark:text-[#768191]">分钟</span>
                   <button
                     type="button"
                     onClick={() => void handleUpdatePrefsSave()}
                     disabled={updBusy !== null || updEnabled === null}
-                    className="h-9 px-3.5 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+                    className="h-8.5 px-3.5 rounded-md bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
                   >
                     <Save className="w-3.5 h-3.5" />
                     {updBusy === 'prefs' ? '保存中...' : '保存'}
                   </button>
                 </div>
               </div>
-              <p className="text-[11px] text-[#697386] dark:text-slate-400 -mt-2">
-                关闭自动更新后仍可手动检查；已下载的待安装版本会被取消，不会自动安装。仅安装官方 GitHub Stable Release，SHA256 与发布签名验证失败时拒绝安装。
-              </p>
 
               {/* Recent events */}
               {upd.events && upd.events.length > 0 && (
-                <div>
-                  <div className="text-[11px] font-medium text-[#697386] dark:text-slate-400 mb-2">最近更新事件</div>
-                  <div className="space-y-1">
+                <div className="pt-2 border-t border-[#E3E8EE] dark:border-[#262B34]">
+                  <div className="text-[11px] font-medium text-[#697386] dark:text-[#768191] mb-2">最近更新事件</div>
+                  <div className="space-y-1.5">
                     {upd.events.slice(0, 8).map((ev) => (
-                      <div key={ev.id} className="flex items-baseline gap-3 text-[11px] font-mono text-[#697386] dark:text-slate-400">
-                        <span className="shrink-0">{fmtTs(ev.ts)}</span>
+                      <div key={ev.id} className="flex items-center gap-2.5 text-[11px] text-[#4F5B76] dark:text-[#A3ADB9]">
+                        <span className="font-mono shrink-0 text-[#697386] dark:text-[#768191] tabular-nums">{fmtTs(ev.ts)}</span>
                         <Badge tone={ev.kind === 'error' ? 'red' : ev.kind === 'pending' || ev.kind === 'install' ? 'amber' : 'neutral'}>
                           {UPDATE_KIND_LABEL[ev.kind] || ev.kind}
                         </Badge>
-                        <span className="truncate">{ev.version ? `${fmtVer(ev.version)} ` : ''}{ev.detail}</span>
+                        <span className="truncate font-mono">{ev.version ? `${fmtVer(ev.version)} ` : ''}{ev.detail}</span>
                       </div>
                     ))}
                   </div>
@@ -616,13 +608,10 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
         {/* Node update status — Hub + Workers through one list */}
         {nodes.length > 0 && nodes.some((n) => n.version || n.update) && (
           <section className="stripe-card overflow-hidden">
-            <div className="px-6 py-4 border-b border-[#E3E8EE] dark:border-slate-800 flex items-center gap-2.5">
-              <span className="h-7 w-7 rounded-lg bg-[#635BFF]/10 text-[#635BFF] dark:text-[#A5A0FF] flex items-center justify-center">
-                <RefreshCw className="w-4 h-4" />
-              </span>
-              <h2 className="text-sm font-semibold text-[#0A2540] dark:text-white">节点更新状态</h2>
+            <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-4">
+              <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">节点更新状态</h2>
             </div>
-            <div className="divide-y divide-[#E3E8EE] dark:divide-slate-800/80">
+            <div className="divide-y divide-[#E3E8EE] dark:divide-[#262B34]">
               {nodes.map((n) => {
                 const u = n.update
                 const name = n.is_local ? '本机 (Hub)' : n.name || n.id
@@ -653,22 +642,21 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                       ? '节点本地已关闭自动更新'
                       : '')
                 return (
-                  <div key={n.id} className="px-6 py-3.5 flex flex-wrap items-center gap-x-5 gap-y-1.5">
+                  <div key={n.id} className="px-5 py-3 flex flex-wrap items-center gap-x-4 gap-y-1.5">
                     <div className="min-w-0 flex items-center gap-2">
-                      <span className={`h-2 w-2 rounded-full shrink-0 ${n.online ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`} />
-                      <span className="text-[13px] font-medium text-[#0A2540] dark:text-slate-100 truncate">{name}</span>
-                      <span className="font-mono text-[10px] text-[#8792A2] dark:text-slate-500">{n.id}</span>
+                      <span className="text-[13px] font-medium text-[#1A1F36] dark:text-[#F1F3F6] truncate">{name}</span>
+                      <span className="font-mono text-[11px] text-[#697386] dark:text-[#768191]">{n.id}</span>
                     </div>
-                    <div className="font-mono text-xs text-[#425466] dark:text-slate-300">
-                      {version ? (version.startsWith('v') ? version : `v${version}`) : '—'}
-                      {u?.target ? <span className="text-[#8792A2] dark:text-slate-500"> → {u.target}</span> : null}
+                    <div className="font-mono text-xs text-[#4F5B76] dark:text-[#A3ADB9] flex items-center gap-1.5 tabular-nums">
+                      <span>{version ? (version.startsWith('v') ? version : `v${version}`) : '—'}</span>
+                      {u?.target ? <span className="text-[#697386] dark:text-[#768191]">({u.target})</span> : null}
                     </div>
-                    <Badge tone={stateTone} dot={stateTone === 'indigo'}>
+                    <Badge tone={stateTone} pulse={stateTone === 'indigo'}>
                       {stateLabel}
                     </Badge>
-                    <span className="text-[11px] text-[#697386] dark:text-slate-400">{capability}</span>
+                    <span className="text-xs text-[#697386] dark:text-[#768191]">{capability}</span>
                     {detail && (
-                      <span className="text-[11px] font-mono text-[#8792A2] dark:text-slate-500 truncate" title={detail}>
+                      <span className="text-[11px] font-mono text-[#697386] dark:text-[#768191] truncate" title={detail}>
                         {detail}
                       </span>
                     )}
@@ -681,48 +669,41 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
 
         {/* Scheduler settings form */}
         <form onSubmit={handleSave} className="stripe-card overflow-hidden">
-          <div className="px-6 py-4 border-b border-[#E3E8EE] dark:border-slate-800 flex items-center justify-between gap-4">
-            <div className="flex items-center gap-2.5">
-              <span className="h-7 w-7 rounded-lg bg-[#635BFF]/10 text-[#635BFF] dark:text-[#A5A0FF] flex items-center justify-center">
-                <Cpu className="w-4 h-4" />
-              </span>
-              <h2 className="text-sm font-semibold text-[#0A2540] dark:text-white">调度与资源预算</h2>
-            </div>
-            {isDirty && <Badge tone="amber" dot>有未保存更改</Badge>}
+          <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-4">
+            <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">调度与资源预算</h2>
+            {isDirty && <Badge tone="amber">未保存</Badge>}
           </div>
 
           {loading ? (
-            <div className="p-6 text-xs text-[#697386]">加载配置中...</div>
+            <div className="p-5 text-xs text-[#697386] dark:text-[#768191]">加载配置中...</div>
           ) : (
-            <div className="p-6 grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-5">
               {SETTING_FIELDS.map((f) => (
                 <div key={f.key} className="space-y-1.5">
-                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300">
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
                     {f.label}
                   </label>
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex items-center gap-2">
                     <input
                       type="number"
                       min={1}
                       required
                       value={values[f.key] ?? ''}
                       onChange={(e) => setValues({ ...values, [f.key]: e.target.value })}
-                      className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 shadow-[0_1px_1px_rgba(10,37,64,0.03)] focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 tabular-nums transition-all"
+                      className="w-full h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 tabular-nums transition-colors"
                     />
-                    <span className="text-xs text-[#697386] dark:text-slate-400 shrink-0 w-8">{f.unit}</span>
+                    <span className="text-xs text-[#697386] dark:text-[#768191] shrink-0 w-8">{f.unit}</span>
                   </div>
-                  <p className="text-[11px] text-[#697386] dark:text-slate-400">{f.desc}</p>
                 </div>
               ))}
             </div>
           )}
 
-          <div className="px-6 py-4 bg-[#F6F9FC]/80 dark:bg-slate-900/50 border-t border-[#E3E8EE] dark:border-slate-800 flex items-center justify-between gap-4">
-            <span className="text-xs text-[#697386] dark:text-slate-400">修改后立即对新触发的回合生效，无需重启 daemon。</span>
+          <div className="px-5 py-3 bg-[#F7F8FA] dark:bg-[#1A1E25]/60 border-t border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-end gap-4">
             <button
               type="submit"
               disabled={saving || loading || !isDirty}
-              className="h-9 px-4 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium shadow-[0_1px_2px_rgba(99,91,255,0.3)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+              className="h-8.5 px-3.5 rounded-md bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
             >
               <Save className="w-3.5 h-3.5" />
               {saving ? '保存中...' : '保存设置'}
@@ -732,13 +713,8 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
 
         {/* Runtimes inventory */}
         <div className="stripe-card overflow-hidden">
-          <div className="px-6 py-4 border-b border-[#E3E8EE] dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <span className="h-7 w-7 rounded-lg bg-[#635BFF]/10 text-[#635BFF] dark:text-[#A5A0FF] flex items-center justify-center">
-                <Terminal className="w-4 h-4" />
-              </span>
-              <h2 className="text-sm font-semibold text-[#0A2540] dark:text-white">运行时可用性检测</h2>
-            </div>
+          <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">运行时可用性检测</h2>
             <div className="flex items-center gap-2">
               <div className="w-44">
                 <SelectField value={selectedNodeId} onValueChange={setSelectedNodeId} options={nodeOptions} />
@@ -747,46 +723,43 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                 type="button"
                 disabled={probingAll}
                 onClick={() => void probeAllAvailable()}
-                className="h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#425466] dark:text-slate-200 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 hover:text-[#0A2540] dark:hover:text-white shadow-[0_1px_1px_rgba(10,37,64,0.03)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors shrink-0"
+                className="h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] hover:bg-[#F3F5F8] dark:hover:bg-[#222730] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors shrink-0"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${probingAll ? 'animate-spin text-[#635BFF]' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${probingAll ? 'animate-spin text-[#5469D4] dark:text-[#7A8CF0]' : ''}`} />
                 探测连通性
               </button>
             </div>
           </div>
 
-          <div className="divide-y divide-[#E3E8EE] dark:divide-slate-800/80">
+          <div className="divide-y divide-[#E3E8EE] dark:divide-[#262B34]">
             {effectiveRuntimes.map((rt) => {
               const st = resolveRuntimeBadge(rt)
               const canProbe = rt.available && rt.id !== 'mock'
               const isProbing = probes[probeKey(rt.id)]?.status === 'probing'
               return (
-                <div key={rt.id} className="px-6 py-4 space-y-1.5 hover:bg-[#F6F9FC]/60 dark:hover:bg-slate-800/30 transition-colors">
-                  <div className="grid grid-cols-[1fr_auto] sm:grid-cols-[1fr_64px_128px_68px] items-center gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span className={`h-2 w-2 rounded-full shrink-0 ${st.dotColor}`} />
-                      <div className="min-w-0">
-                        <div className="flex items-baseline gap-2.5 min-w-0">
-                          <span className="text-[13px] font-semibold text-[#0A2540] dark:text-slate-100 truncate">
-                            {rt.name}
+                <div key={rt.id} className="px-5 py-3.5 space-y-1.5 hover:bg-[#F7F8FA] dark:hover:bg-[#1A1E25]/40 transition-colors">
+                  <div className="grid grid-cols-[1fr_auto] sm:grid-cols-[1fr_56px_124px_64px] items-center gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-[13px] font-medium text-[#1A1F36] dark:text-[#F1F3F6] truncate">
+                          {rt.name}
+                        </span>
+                        <span className="font-mono text-xs text-[#697386] dark:text-[#768191] shrink-0">{rt.id}</span>
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[#697386] dark:text-[#768191]">
+                        <span className="truncate">{rt.command}</span>
+                        {selectedNodeId === 'all' && rt.category === 'cli' && rt.available_nodes && rt.available_nodes.length > 0 && (
+                          <span className="inline-flex flex-wrap items-center gap-1">
+                            {rt.available_nodes.map((nid) => (
+                              <span
+                                key={nid}
+                                className="px-1.5 h-4.5 inline-flex items-center rounded-[4px] bg-[#F3F5F8] dark:bg-[#1A1E25] border border-[#E3E8EE] dark:border-[#2C333F] text-[10px] font-sans leading-none text-[#4F5B76] dark:text-[#A3ADB9]"
+                              >
+                                {nodeNameById.get(nid) || nid}
+                              </span>
+                            ))}
                           </span>
-                          <span className="font-mono text-xs text-[#697386] dark:text-slate-400 shrink-0">{rt.id}</span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[#8792A2] dark:text-slate-500">
-                          <span className="truncate">{rt.command}</span>
-                          {selectedNodeId === 'all' && rt.category === 'cli' && rt.available_nodes && rt.available_nodes.length > 0 && (
-                            <span className="inline-flex flex-wrap items-center gap-1">
-                              {rt.available_nodes.map((nid) => (
-                                <span
-                                  key={nid}
-                                  className="px-1.5 py-0.5 rounded bg-[#F6F9FC] dark:bg-slate-800 border border-[#E3E8EE] dark:border-slate-700 text-[10px] font-sans text-[#425466] dark:text-slate-300"
-                                >
-                                  {nodeNameById.get(nid) || nid}
-                                </span>
-                              ))}
-                            </span>
-                          )}
-                        </div>
+                        )}
                       </div>
                     </div>
 
@@ -795,7 +768,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                     </div>
 
                     <div className="flex justify-end">
-                      <Badge tone={st.tone} dot>
+                      <Badge tone={st.tone} pulse={isProbing}>
                         {st.label}
                       </Badge>
                     </div>
@@ -806,18 +779,18 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                           type="button"
                           disabled={isProbing}
                           onClick={() => void probeOne(rt)}
-                          className="h-7 px-2.5 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/70 text-[11px] font-medium text-[#425466] dark:text-slate-300 hover:border-[#635BFF]/40 hover:text-[#635BFF] dark:hover:text-[#A5A0FF] cursor-pointer disabled:opacity-40 transition-colors"
+                          className="h-7 px-2.5 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] text-[11px] font-medium text-[#4F5B76] dark:text-[#A3ADB9] hover:border-[#5469D4] dark:hover:border-[#7A8CF0] hover:text-[#5469D4] dark:hover:text-[#A6B3F7] cursor-pointer disabled:opacity-40 transition-colors"
                         >
                           {isProbing ? '探测中' : '探测'}
                         </button>
                       ) : (
-                        <span className="text-xs text-[#8792A2] dark:text-slate-600">-</span>
+                        <span className="text-xs text-[#697386] dark:text-[#424B5C]">—</span>
                       )}
                     </div>
                   </div>
 
                   {st.detail && (
-                    <div className="pl-5 text-[11px] font-mono text-rose-600 dark:text-rose-400 break-all">
+                    <div className="text-[11px] font-mono text-rose-600 dark:text-rose-400 break-all">
                       {st.detail}
                     </div>
                   )}

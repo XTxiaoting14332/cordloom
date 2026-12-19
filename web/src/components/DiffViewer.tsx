@@ -134,13 +134,13 @@ export function DiffViewer({ patch, truncated }: { patch: string; truncated?: bo
       <div className="stripe-card p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-3 text-xs">
-            <span className="font-semibold text-[#0A2540] dark:text-slate-100">
+            <span className="font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
               变更文件 ({files.length})
             </span>
             <span className="font-mono text-emerald-600 dark:text-emerald-400 tabular-nums">+{totals.add}</span>
             <span className="font-mono text-rose-600 dark:text-rose-400 tabular-nums">-{totals.del}</span>
             {truncated && (
-              <span className="rounded-full border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 px-2.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-300">
+              <span className="rounded-[5px] border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 px-2.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-300">
                 补丁过大已截断
               </span>
             )}
@@ -149,7 +149,7 @@ export function DiffViewer({ patch, truncated }: { patch: string; truncated?: bo
             <button
               type="button"
               onClick={toggleAll}
-              className="text-xs font-medium text-[#635BFF] dark:text-[#A5A0FF] hover:underline cursor-pointer"
+              className="text-xs font-medium text-[#5469D4] dark:text-[#A6B3F7] hover:underline cursor-pointer"
             >
               {allCollapsed ? '展开全部' : '收起全部'}
             </button>
@@ -157,13 +157,13 @@ export function DiffViewer({ patch, truncated }: { patch: string; truncated?: bo
         </div>
 
         {files.length > 1 && (
-          <div className="mt-3 pt-3 border-t border-[#E3E8EE] dark:border-slate-800 flex flex-wrap gap-1.5">
+          <div className="mt-3 pt-3 border-t border-[#E3E8EE] dark:border-[#262B34] flex flex-wrap gap-1.5">
             {files.map((f) => (
               <button
                 key={f.id}
                 type="button"
                 onClick={() => scrollToFile(f.id)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E3E8EE] dark:border-slate-700/80 bg-[#F6F9FC] dark:bg-slate-800/70 px-2.5 py-1 text-[11px] font-mono text-[#425466] dark:text-slate-300 hover:border-[#635BFF]/40 hover:text-[#0A2540] dark:hover:text-white cursor-pointer transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E3E8EE] dark:border-[#323946]/80 bg-[#F7F8FA] dark:bg-[#1A1E25]/70 px-2.5 py-1 text-[11px] font-mono text-[#4F5B76] dark:text-[#A3ADB9] hover:border-[#5469D4]/40 hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] cursor-pointer transition-colors"
               >
                 <span className="truncate max-w-[220px]">{f.path}</span>
                 <span className="text-emerald-600 dark:text-emerald-400">+{f.additions}</span>
@@ -187,7 +187,7 @@ export function DiffViewer({ patch, truncated }: { patch: string; truncated?: bo
             <button
               type="button"
               onClick={() => setCollapsed((prev) => ({ ...prev, [file.id]: !isCollapsed }))}
-              className="w-full px-4 py-2.5 bg-[#F6F9FC]/90 dark:bg-slate-800/60 border-b border-[#E3E8EE] dark:border-slate-800 flex items-center justify-between gap-3 text-left cursor-pointer hover:bg-[#EDF2F7] dark:hover:bg-slate-800 transition-colors"
+              className="w-full px-4 py-2.5 bg-[#F7F8FA]/90 dark:bg-[#1A1E25]/60 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-3 text-left cursor-pointer hover:bg-[#EDF2F7] dark:hover:bg-[#1A1E25] transition-colors"
             >
               <div className="flex items-center gap-2 min-w-0">
                 {isCollapsed ? (
@@ -195,8 +195,8 @@ export function DiffViewer({ patch, truncated }: { patch: string; truncated?: bo
                 ) : (
                   <ChevronDown className="w-3.5 h-3.5 text-[#697386] shrink-0" />
                 )}
-                <StatusIcon className="w-3.5 h-3.5 text-[#635BFF] dark:text-[#8B85FF] shrink-0" />
-                <span className="font-mono text-xs font-medium text-[#0A2540] dark:text-slate-100 truncate">
+                <StatusIcon className="w-3.5 h-3.5 text-[#5469D4] dark:text-[#7A8CF0] shrink-0" />
+                <span className="font-mono text-xs font-medium text-[#1A1F36] dark:text-[#F1F3F6] truncate">
                   {file.path}
                 </span>
               </div>
@@ -207,24 +207,24 @@ export function DiffViewer({ patch, truncated }: { patch: string; truncated?: bo
             </button>
 
             {!isCollapsed && (
-              <div className="overflow-x-auto bg-white dark:bg-[#0B1120] font-mono text-[11.5px] leading-5">
+              <div className="overflow-x-auto bg-white dark:bg-[#0D0F12] font-mono text-[11.5px] leading-5">
                 <table className="w-full border-collapse">
                   <tbody>
                     {file.lines.map((ln, idx) => {
                       if (ln.type === 'header') {
                         return (
-                          <tr key={idx} className="text-[#8792A2] dark:text-slate-500 bg-[#F6F9FC]/60 dark:bg-slate-900/50">
-                            <td className="w-10 px-2 select-none text-right border-r border-[#E3E8EE] dark:border-slate-800" />
-                            <td className="w-10 px-2 select-none text-right border-r border-[#E3E8EE] dark:border-slate-800" />
+                          <tr key={idx} className="text-[#697386] dark:text-[#768191] bg-[#F7F8FA]/60 dark:bg-[#1A1E25]/50">
+                            <td className="w-10 px-2 select-none text-right border-r border-[#E3E8EE] dark:border-[#262B34]" />
+                            <td className="w-10 px-2 select-none text-right border-r border-[#E3E8EE] dark:border-[#262B34]" />
                             <td className="px-3 whitespace-pre">{ln.text}</td>
                           </tr>
                         )
                       }
                       if (ln.type === 'hunk') {
                         return (
-                          <tr key={idx} className="bg-[#635BFF]/[0.07] dark:bg-[#635BFF]/15 text-[#5851DF] dark:text-[#A5A0FF]">
-                            <td className="w-10 px-2 select-none text-right border-r border-[#635BFF]/15">...</td>
-                            <td className="w-10 px-2 select-none text-right border-r border-[#635BFF]/15">...</td>
+                          <tr key={idx} className="bg-[#5469D4]/[0.07] dark:bg-[#5469D4]/15 text-[#4356B8] dark:text-[#A6B3F7]">
+                            <td className="w-10 px-2 select-none text-right border-r border-[#5469D4]/15">...</td>
+                            <td className="w-10 px-2 select-none text-right border-r border-[#5469D4]/15">...</td>
                             <td className="px-3 py-0.5 whitespace-pre">{ln.text}</td>
                           </tr>
                         )
@@ -234,14 +234,14 @@ export function DiffViewer({ patch, truncated }: { patch: string; truncated?: bo
                           ? 'bg-emerald-500/[0.08] text-emerald-900 dark:text-emerald-300'
                           : ln.type === 'del'
                             ? 'bg-rose-500/[0.08] text-rose-900 dark:text-rose-300'
-                            : 'text-[#425466] dark:text-slate-300'
+                            : 'text-[#4F5B76] dark:text-[#A3ADB9]'
                       const sign = ln.type === 'add' ? '+' : ln.type === 'del' ? '-' : ' '
                       return (
                         <tr key={idx} className={rowCls}>
-                          <td className="w-10 px-2 select-none text-right text-[10px] text-[#8792A2] dark:text-slate-600 border-r border-[#E3E8EE] dark:border-slate-800 tabular-nums">
+                          <td className="w-10 px-2 select-none text-right text-[10px] text-[#697386] dark:text-[#5B6574] border-r border-[#E3E8EE] dark:border-[#262B34] tabular-nums">
                             {ln.oldNo ?? ''}
                           </td>
-                          <td className="w-10 px-2 select-none text-right text-[10px] text-[#8792A2] dark:text-slate-600 border-r border-[#E3E8EE] dark:border-slate-800 tabular-nums">
+                          <td className="w-10 px-2 select-none text-right text-[10px] text-[#697386] dark:text-[#5B6574] border-r border-[#E3E8EE] dark:border-[#262B34] tabular-nums">
                             {ln.newNo ?? ''}
                           </td>
                           <td className="px-3 whitespace-pre">

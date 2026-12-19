@@ -146,7 +146,7 @@ function RunStageMetrics({ run }: { run: Run }) {
   const isLive = run.status === 'running' || run.status === 'waiting_approval' || run.status === 'queued'
   if (m == null) {
     if (isLive) return null
-    return <div className="px-4 pb-3 text-[11px] text-[#8792A2] dark:text-slate-500">分阶段耗时：无记录（该运行早于指标采集）</div>
+    return <div className="px-4 pb-3 text-[11px] text-[#697386] dark:text-[#768191]">分阶段耗时：无记录（该运行早于指标采集）</div>
   }
   const stages: Array<[string, string]> = [
     ['排队', fmtMetric(m.queue_ms)],
@@ -156,11 +156,11 @@ function RunStageMetrics({ run }: { run: Run }) {
     ['交棒', fmtMetric(m.handoff_ms)],
   ]
   return (
-    <div className="px-4 pb-3 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-[#697386] dark:text-slate-400" title={RUN_METRICS_TITLE}>
+    <div className="px-4 pb-3 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-[#697386] dark:text-[#A3ADB9]" title={RUN_METRICS_TITLE}>
       {stages.map(([label, v]) => (
         <span key={label} className="inline-flex items-baseline gap-1">
-          <span className="text-[#8792A2] dark:text-slate-500">{label}</span>
-          <span className="font-mono tabular-nums text-[#425466] dark:text-slate-300">{v}</span>
+          <span className="text-[#697386] dark:text-[#768191]">{label}</span>
+          <span className="font-mono tabular-nums text-[#4F5B76] dark:text-[#A3ADB9]">{v}</span>
         </span>
       ))}
     </div>
@@ -181,30 +181,30 @@ function BatchStatsCard({ batch, agentMap }: { batch: ThreadBatchWithStats; agen
         <Badge tone={meta.tone} dot={batch.status === 'active'}>
           {meta.label}
         </Badge>
-        <span className="text-[13px] font-semibold text-[#0A2540] dark:text-slate-100 truncate" title={batch.goal}>
+        <span className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6] truncate" title={batch.goal}>
           {batch.goal || batch.id}
         </span>
-        {owner && <span className="text-[11px] text-[#697386] dark:text-slate-400 shrink-0">@{owner.name}</span>}
-        <span className="ml-auto font-mono text-[11px] text-[#8792A2] dark:text-slate-500 shrink-0">{fmtTime(batch.created_at)}</span>
+        {owner && <span className="text-[11px] text-[#697386] dark:text-[#A3ADB9] shrink-0">@{owner.name}</span>}
+        <span className="ml-auto font-mono text-[11px] text-[#697386] dark:text-[#768191] shrink-0">{fmtTime(batch.created_at)}</span>
       </div>
       {batch.progress && (
-        <div className="text-[11px] leading-relaxed text-[#697386] dark:text-slate-400 line-clamp-2">{batch.progress}</div>
+        <div className="text-[11px] leading-relaxed text-[#697386] dark:text-[#A3ADB9] line-clamp-2">{batch.progress}</div>
       )}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-[#697386] dark:text-slate-400" title={RUN_METRICS_TITLE}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-[#697386] dark:text-[#A3ADB9]" title={RUN_METRICS_TITLE}>
         <span>
-          运行 <span className="tabular-nums text-[#425466] dark:text-slate-300">{st.run_count}</span> 次
+          运行 <span className="tabular-nums text-[#4F5B76] dark:text-[#A3ADB9]">{st.run_count}</span> 次
           {st.repair_count > 0 && <span className="text-amber-600 dark:text-amber-400">（修复 {st.repair_count}）</span>}
           {st.local_repairs > 0 && <span className="text-emerald-600 dark:text-emerald-400">（本地修复 {st.local_repairs}）</span>}
         </span>
         <span>
-          累计执行 <span className="tabular-nums text-[#425466] dark:text-slate-300">{fmtDuration(st.runtime_ms)}</span>
+          累计执行 <span className="tabular-nums text-[#4F5B76] dark:text-[#A3ADB9]">{fmtDuration(st.runtime_ms)}</span>
         </span>
         <span title="已采集分阶段指标的运行数 / 批次总运行数；阶段合计仅覆盖已采集样本，历史运行显示为未知">
-          指标样本 <span className="tabular-nums text-[#425466] dark:text-slate-300">{st.metrics_count}/{st.run_count}</span>
+          指标样本 <span className="tabular-nums text-[#4F5B76] dark:text-[#A3ADB9]">{st.metrics_count}/{st.run_count}</span>
         </span>
         {st.wall_ms > 0 && (
           <span>
-            墙钟 <span className="tabular-nums text-[#425466] dark:text-slate-300">{fmtDuration(st.wall_ms)}</span>
+            墙钟 <span className="tabular-nums text-[#4F5B76] dark:text-[#A3ADB9]">{fmtDuration(st.wall_ms)}</span>
           </span>
         )}
         <span>排队 {fmtBatchStage(st.queue_ms, hasMetrics)}</span>
@@ -213,12 +213,12 @@ function BatchStatsCard({ batch, agentMap }: { batch: ThreadBatchWithStats; agen
         <span>交棒 {fmtBatchStage(st.handoff_ms, hasMetrics)}</span>
         {st.first_event_count > 0 && (
           <span>
-            首事件均值 <span className="tabular-nums text-[#425466] dark:text-slate-300">{fmtMetric(st.avg_first_event_ms)}</span>
-            <span className="text-[#8792A2] dark:text-slate-500">（{st.first_event_count}）</span>
+            首事件均值 <span className="tabular-nums text-[#4F5B76] dark:text-[#A3ADB9]">{fmtMetric(st.avg_first_event_ms)}</span>
+            <span className="text-[#697386] dark:text-[#768191]">（{st.first_event_count}）</span>
           </span>
         )}
       </div>
-      {statusSummary && <div className="text-[10px] text-[#8792A2] dark:text-slate-500">{statusSummary}</div>}
+      {statusSummary && <div className="text-[10px] text-[#697386] dark:text-[#768191]">{statusSummary}</div>}
     </div>
   )
 }
@@ -947,20 +947,20 @@ export function WorkbenchView({
   return (
     <div className="flex-1 min-h-0 flex flex-col md:flex-row">
       {/* Left rail: Thread list */}
-      <aside className="w-full md:w-76 lg:w-80 shrink-0 border-b md:border-b-0 md:border-r border-[#E3E8EE] dark:border-slate-800 flex flex-col min-h-0 max-h-[38vh] md:max-h-none bg-white/80 dark:bg-[#0F172A]/80">
-        <div className="p-3.5 border-b border-[#E3E8EE] dark:border-slate-800 space-y-2.5">
+      <aside className="w-full md:w-76 lg:w-80 shrink-0 border-b md:border-b-0 md:border-r border-[#E3E8EE] dark:border-[#262B34] flex flex-col min-h-0 max-h-[38vh] md:max-h-none bg-white/80 dark:bg-[#14171C]/80">
+        <div className="p-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] space-y-2.5">
           <div className="relative">
-            <Search className="w-3.5 h-3.5 text-[#8792A2] absolute left-3 top-2.5 pointer-events-none" />
+            <Search className="w-3.5 h-3.5 text-[#697386] absolute left-3 top-2.5 pointer-events-none" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="筛选任务 / 分支 / 频道..."
-              className="w-full h-8.5 pl-8.5 pr-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-[#F6F9FC] dark:bg-[#0B1120] text-xs text-[#0A2540] dark:text-slate-100 focus:outline-none focus:bg-white dark:focus:bg-[#0F172A] focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+              className="w-full h-8.5 pl-8.5 pr-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-[#F7F8FA] dark:bg-[#0D0F12] text-xs text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:bg-white dark:focus:bg-[#0F172A] focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
             />
           </div>
 
-          <div className="grid grid-cols-3 gap-1 rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC] dark:bg-[#0B1120] p-1 text-[11px]">
+          <div className="grid grid-cols-3 gap-1 rounded-xl border border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA] dark:bg-[#0D0F12] p-1 text-[11px]">
             {(
               [
                 { id: 'all', label: `全部 (${threads.length})` },
@@ -974,8 +974,8 @@ export function WorkbenchView({
                 onClick={() => onChangeFilter(f.id)}
                 className={`h-6.5 rounded-lg font-medium transition-all cursor-pointer tabular-nums ${
                   threadFilter === f.id
-                    ? 'bg-white dark:bg-[#111827] text-[#5851DF] dark:text-[#A5A0FF] shadow-xs'
-                    : 'text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-white'
+                    ? 'bg-white dark:bg-[#14171C] text-[#4356B8] dark:text-[#A6B3F7] shadow-xs'
+                    : 'text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6]'
                 }`}
               >
                 {f.label}
@@ -986,7 +986,7 @@ export function WorkbenchView({
 
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
           {filteredThreads.length === 0 ? (
-            <div className="p-8 text-center text-xs text-[#697386] dark:text-slate-400">
+            <div className="p-8 text-center text-xs text-[#697386] dark:text-[#A3ADB9]">
               {threads.length === 0 ? '暂无 Thread，在 Discord 频道发消息后将自动创建' : '当前筛选条件下无匹配任务'}
             </div>
           ) : (
@@ -1007,42 +1007,43 @@ export function WorkbenchView({
                   onClick={() => onSelectThread(t.id)}
                   className={`w-full text-left px-3 py-2.5 rounded-xl transition-all cursor-pointer ${
                     active
-                      ? 'bg-[#635BFF]/[0.09] dark:bg-[#635BFF]/18 shadow-[inset_0_0_0_1px_rgba(99,91,255,0.22)]'
-                      : 'hover:bg-[#F6F9FC] dark:hover:bg-slate-800/60'
+                      ? 'bg-[#5469D4]/[0.09] dark:bg-[#5469D4]/18 shadow-[inset_0_0_0_1px_rgba(99,91,255,0.22)]'
+                      : 'hover:bg-[#F7F8FA] dark:hover:bg-[#1A1E25]/60'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <span
                       className={`text-[13px] font-medium line-clamp-1 ${
-                        active ? 'text-[#5851DF] dark:text-[#A5A0FF]' : 'text-[#0A2540] dark:text-slate-100'
+                        active ? 'text-[#4356B8] dark:text-[#A6B3F7]' : 'text-[#1A1F36] dark:text-[#F1F3F6]'
                       }`}
                     >
                       {t.title || t.discord_thread_id}
                     </span>
-                    <Badge tone={badgeTone} dot pulse={isRunning && !hasPending}>
+                    <Badge tone={badgeTone} pulse={isRunning && !hasPending}>
                       {badgeLabel}
                     </Badge>
                   </div>
-                  <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] leading-none text-[#697386] dark:text-slate-400">
+                  <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] leading-none text-[#697386] dark:text-[#768191]">
                     <span className="truncate font-mono inline-flex items-center gap-1.5 min-w-0">
                       <span
-                        className={`inline-flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded text-[10px] leading-none ${
+                        className={`inline-flex items-center gap-1 shrink-0 px-1.5 h-4.5 rounded-[4px] text-[10px] leading-none ${
                           t.node_id
-                            ? 'bg-[#EEF2F6] dark:bg-slate-800 text-[#425466] dark:text-slate-300'
-                            : 'bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                            ? 'bg-[#F3F5F8] dark:bg-[#1A1E25] text-[#4F5B76] dark:text-[#A3ADB9]'
+                            : 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300'
                         }`}
                         title={t.node_id ? `执行节点: ${t.node_id}` : '执行节点归属不明'}
                       >
                         <Server className="w-2.5 h-2.5 shrink-0" />
                         {t.node_id || '未知节点'}
                       </span>
-                      <span className="truncate leading-normal">
-                        #{ch?.name || t.channel_id}
-                        {t.branch_name ? ` · ${t.branch_name}` : ''}
+                      <span className="inline-flex items-center gap-1.5 truncate">
+                        <span>#{ch?.name || t.channel_id}</span>
+                        {t.branch_name ? <span className="truncate">{t.branch_name}</span> : null}
                       </span>
                     </span>
-                    <span className="shrink-0 font-mono tabular-nums">
-                      {t.turns_used}/{t.turn_budget || '-'} · {fmtRelTime(t.updated_at)}
+                    <span className="shrink-0 inline-flex items-center gap-2 font-mono tabular-nums">
+                      <span>{t.turns_used}/{t.turn_budget || '-'}</span>
+                      <span>{fmtRelTime(t.updated_at)}</span>
                     </span>
                   </div>
                 </button>
@@ -1054,7 +1055,7 @@ export function WorkbenchView({
               type="button"
               disabled={threadsLoadingMore}
               onClick={() => void onLoadMoreThreads()}
-              className="w-full mt-1 px-3 py-2 rounded-xl border border-dashed border-[#D8DEE6] dark:border-slate-700 text-[11px] font-medium text-[#697386] dark:text-slate-400 hover:text-[#5851DF] dark:hover:text-[#A5A0FF] hover:border-[#635BFF]/40 cursor-pointer transition-colors disabled:opacity-50"
+              className="w-full mt-1 px-3 py-2 rounded-xl border border-dashed border-[#D4DBE3] dark:border-[#323946] text-[11px] font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-[#4356B8] dark:hover:text-[#A6B3F7] hover:border-[#5469D4]/40 cursor-pointer transition-colors disabled:opacity-50"
             >
               {threadsLoadingMore ? '加载中…' : '加载更早的 Thread'}
             </button>
@@ -1062,9 +1063,9 @@ export function WorkbenchView({
         </div>
 
         {cleanups.length > 0 && (
-          <div className="border-t border-[#E3E8EE] dark:border-slate-800 p-2 space-y-1.5 max-h-56 overflow-y-auto">
+          <div className="border-t border-[#E3E8EE] dark:border-[#262B34] p-2 space-y-1.5 max-h-56 overflow-y-auto">
             <div className="px-2 pt-1.5 pb-1 flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8792A2] dark:text-slate-500 inline-flex items-center gap-1">
+              <span className="text-[11px] font-medium text-[#697386] dark:text-[#768191] inline-flex items-center gap-1">
                 <HardDriveDownload className="w-3 h-3" />
                 待清理工作区 ({cleanups.length})
               </span>
@@ -1073,7 +1074,7 @@ export function WorkbenchView({
                 onClick={() => void loadCleanups()}
                 disabled={cleanupsLoading}
                 title="刷新清理队列"
-                className="text-[#8792A2] hover:text-[#635BFF] dark:hover:text-[#A5A0FF] cursor-pointer disabled:opacity-50"
+                className="text-[#697386] hover:text-[#5469D4] dark:hover:text-[#A6B3F7] cursor-pointer disabled:opacity-50"
               >
                 <RefreshCw className={`w-3 h-3 ${cleanupsLoading ? 'animate-spin' : ''}`} />
               </button>
@@ -1086,11 +1087,10 @@ export function WorkbenchView({
                   key={c.id}
                   className="rounded-xl border border-amber-200/80 dark:border-amber-500/25 bg-amber-50/60 dark:bg-amber-500/[0.07] px-2.5 py-2"
                 >
-                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#0A2540] dark:text-slate-200">
+                  <div className="flex items-center gap-2 text-[11px] font-medium text-[#1A1F36] dark:text-[#F1F3F6]">
                     <Server className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
                     <span className="font-mono truncate">{c.node_id || '未知节点'}</span>
-                    <span className="text-[#8792A2] dark:text-slate-500">·</span>
-                    <span className="font-mono text-[10px] text-[#697386] dark:text-slate-400 truncate" title={c.workspace_path}>
+                    <span className="font-mono text-[10px] text-[#697386] dark:text-[#768191] truncate" title={c.workspace_path}>
                       {c.workspace_path}
                     </span>
                   </div>
@@ -1104,7 +1104,7 @@ export function WorkbenchView({
                       <select
                         value={picked}
                         onChange={(e) => setCleanupNodePick((prev) => ({ ...prev, [c.id]: e.target.value }))}
-                        className="flex-1 h-6.5 min-w-0 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0B1120] px-1.5 text-[10px] text-[#0A2540] dark:text-slate-100"
+                        className="flex-1 h-6.5 min-w-0 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] px-1.5 text-[10px] text-[#1A1F36] dark:text-[#F1F3F6]"
                       >
                         <option value="">选择节点…</option>
                         {nodeOptions.map((o) => (
@@ -1120,7 +1120,7 @@ export function WorkbenchView({
                       type="button"
                       disabled={busyAction || (needsPick && !picked)}
                       onClick={() => void handleRetryCleanup(c)}
-                      className="h-6.5 px-2 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-[10px] font-medium text-[#425466] dark:text-slate-200 hover:border-emerald-400 hover:text-emerald-600 dark:hover:text-emerald-400 cursor-pointer disabled:opacity-40 transition-colors"
+                      className="h-6.5 px-2 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-[10px] font-medium text-[#4F5B76] dark:text-[#F1F3F6] hover:border-emerald-400 hover:text-emerald-600 dark:hover:text-emerald-400 cursor-pointer disabled:opacity-40 transition-colors"
                     >
                       重试
                     </button>
@@ -1129,7 +1129,7 @@ export function WorkbenchView({
                       disabled={busyAction}
                       onClick={() => void handleDeleteCleanupItem(c)}
                       title="忽略并移除该清理记录"
-                      className="h-6.5 px-2 rounded-md border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-[10px] font-medium text-[#697386] dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer disabled:opacity-40 transition-colors"
+                      className="h-6.5 px-2 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-[10px] font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer disabled:opacity-40 transition-colors"
                     >
                       忽略
                     </button>
@@ -1142,13 +1142,10 @@ export function WorkbenchView({
       </aside>
 
       {/* Right pane: Selected thread detail */}
-      <section className="flex-1 min-w-0 flex flex-col min-h-0 bg-[#F6F9FC] dark:bg-[#0B1120]">
+      <section className="flex-1 min-w-0 flex flex-col min-h-0 bg-[#F7F8FA] dark:bg-[#0D0F12]">
         {!selectedThread ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-            <div className="text-sm font-semibold text-[#0A2540] dark:text-slate-200">未选择任务 Thread</div>
-            <p className="mt-1.5 text-xs text-[#697386] dark:text-slate-400 max-w-md">
-              在左侧选择一条 Thread 后，可实时查看对话流、执行日志、按文件折叠的 Diff 审阅以及审批记录。
-            </p>
+            <div className="text-xs text-[#697386] dark:text-[#768191]">选择左侧 Thread 查看详情</div>
           </div>
         ) : (
           <Tabs.Root
@@ -1157,16 +1154,15 @@ export function WorkbenchView({
             className="flex-1 min-h-0 flex flex-col"
           >
             {/* Thread Header */}
-            <div className="px-6 py-4 border-b border-[#E3E8EE] dark:border-slate-800 bg-white dark:bg-[#0F172A]">
+            <div className="px-6 py-4 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C]">
               <div className="max-w-5xl mx-auto w-full flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2.5">
-                    <h2 className="text-base font-semibold tracking-tight text-[#0A2540] dark:text-white truncate">
+                    <h2 className="text-base font-semibold tracking-tight text-[#1A1F36] dark:text-white truncate">
                       {selectedThread.title || selectedThread.discord_thread_id}
                     </h2>
                     <Badge
                       tone={selectedQueueInfo?.running ? 'indigo' : threadStatusMeta(selectedThread.status, false).tone}
-                      dot
                       pulse={Boolean(selectedQueueInfo?.running)}
                     >
                       {selectedQueueInfo?.running
@@ -1176,13 +1172,13 @@ export function WorkbenchView({
                         : threadStatusMeta(selectedThread.status, false).label}
                     </Badge>
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#697386] dark:text-slate-400 font-mono">
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#697386] dark:text-[#768191] font-mono">
                     <span>#{channelMap.get(selectedThread.channel_id)?.name || selectedThread.channel_id}</span>
                     {selectedThread.branch_name && (
                       <span className="inline-flex items-center gap-1">
-                        <GitBranch className="w-3 h-3 text-[#635BFF] dark:text-[#8B85FF]" />
+                        <GitBranch className="w-3 h-3 text-[#5469D4] dark:text-[#7A8CF0]" />
                         {selectedThread.branch_name}
-                        {selectedThread.base_ref ? ` ← ${selectedThread.base_ref}` : ''}
+                        {selectedThread.base_ref ? <span className="opacity-70">({selectedThread.base_ref})</span> : null}
                       </span>
                     )}
                     <span className="tabular-nums">
@@ -1201,7 +1197,7 @@ export function WorkbenchView({
                       <Server className="w-3 h-3" />
                       节点 {nodeLabel(selectedThread.node_id)}
                       {selectedThread.workspace_path && (
-                        <span className="max-w-[220px] truncate text-[#8792A2] dark:text-slate-500">
+                        <span className="max-w-[220px] truncate text-[#697386] dark:text-[#768191]">
                           ({selectedThread.workspace_path})
                         </span>
                       )}
@@ -1215,7 +1211,7 @@ export function WorkbenchView({
                       href={diffData.compare_url}
                       target="_blank"
                       rel="noreferrer"
-                      className="h-8 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#425466] dark:text-slate-200 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 inline-flex items-center gap-1.5 shadow-[0_1px_1px_rgba(10,37,64,0.03)] transition-colors"
+                      className="h-8 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] hover:bg-[#F7F8FA] dark:hover:bg-[#1A1E25] inline-flex items-center gap-1.5  transition-colors"
                     >
                       Compare
                       <ExternalLink className="w-3 h-3" />
@@ -1225,7 +1221,7 @@ export function WorkbenchView({
                     type="button"
                     disabled={busyAction}
                     onClick={handleStopThread}
-                    className="h-8 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#425466] dark:text-slate-200 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 inline-flex items-center gap-1.5 shadow-[0_1px_1px_rgba(10,37,64,0.03)] cursor-pointer transition-colors"
+                    className="h-8 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] hover:bg-[#F7F8FA] dark:hover:bg-[#1A1E25] inline-flex items-center gap-1.5  cursor-pointer transition-colors"
                   >
                     <Square className="w-3 h-3" />
                     停止
@@ -1234,7 +1230,7 @@ export function WorkbenchView({
                     type="button"
                     disabled={busyAction}
                     onClick={() => setResetConfirmOpen(true)}
-                    className="h-8 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#425466] dark:text-slate-200 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 inline-flex items-center gap-1.5 shadow-[0_1px_1px_rgba(10,37,64,0.03)] cursor-pointer transition-colors"
+                    className="h-8 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] hover:bg-[#F7F8FA] dark:hover:bg-[#1A1E25] inline-flex items-center gap-1.5  cursor-pointer transition-colors"
                   >
                     <RotateCcw className="w-3 h-3" />
                     重置
@@ -1257,7 +1253,7 @@ export function WorkbenchView({
               <div className="px-6 py-3 border-b border-amber-200 dark:border-amber-500/25 bg-amber-50/90 dark:bg-amber-500/10 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2 min-w-0">
                   <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                  <span className="text-xs text-[#0A2540] dark:text-slate-100 font-mono truncate">
+                  <span className="text-xs text-[#1A1F36] dark:text-[#F1F3F6] font-mono truncate">
                     {selectedPendingApproval.action_desc}
                   </span>
                 </div>
@@ -1274,7 +1270,7 @@ export function WorkbenchView({
                     type="button"
                     disabled={busyAction}
                     onClick={() => decideApproval(selectedPendingApproval.id, 'reject')}
-                    className="h-7.5 px-3 rounded-lg border border-amber-300/80 dark:border-white/15 bg-white dark:bg-slate-800 text-xs font-medium text-[#425466] dark:text-slate-200 hover:bg-amber-50 dark:hover:bg-slate-700 cursor-pointer transition-colors"
+                    className="h-7.5 px-3 rounded-lg border border-amber-300/80 dark:border-white/15 bg-white dark:bg-[#1A1E25] text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] hover:bg-amber-50 dark:hover:bg-slate-700 cursor-pointer transition-colors"
                   >
                     拒绝
                   </button>
@@ -1288,7 +1284,7 @@ export function WorkbenchView({
                 <div className="max-w-5xl mx-auto w-full flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2 min-w-0">
                     <Unlink className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
-                    <span className="text-xs text-[#0A2540] dark:text-slate-100">
+                    <span className="text-xs text-[#1A1F36] dark:text-[#F1F3F6]">
                       该存量 Thread 的执行节点归属不明，已暂停执行。请绑定节点后继续。
                     </span>
                   </div>
@@ -1296,7 +1292,7 @@ export function WorkbenchView({
                     <select
                       value={bindNodeId}
                       onChange={(e) => setBindNodeId(e.target.value)}
-                      className="h-8 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0B1120] px-2.5 text-xs text-[#0A2540] dark:text-slate-100"
+                      className="h-8 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] px-2.5 text-xs text-[#1A1F36] dark:text-[#F1F3F6]"
                     >
                       <option value="">选择执行节点…</option>
                       {nodeOptions.map((o) => (
@@ -1309,7 +1305,7 @@ export function WorkbenchView({
                       type="button"
                       disabled={busyAction || !bindNodeId}
                       onClick={() => void handleBindNode()}
-                      className="h-8 px-3 rounded-lg bg-[#5851DF] text-white text-xs font-medium hover:bg-[#4B44D4] shadow-xs cursor-pointer transition-colors disabled:opacity-50"
+                      className="h-8 px-3 rounded-lg bg-[#4356B8] text-white text-xs font-medium hover:bg-[#4B44D4] shadow-xs cursor-pointer transition-colors disabled:opacity-50"
                     >
                       绑定并继续
                     </button>
@@ -1324,7 +1320,7 @@ export function WorkbenchView({
                 <div className="max-w-5xl mx-auto w-full flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2 min-w-0">
                     <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                    <span className="text-xs text-[#0A2540] dark:text-slate-100">
+                    <span className="text-xs text-[#1A1F36] dark:text-[#F1F3F6]">
                       上一回合在执行节点断线时结果未知，已阻止自动重跑。请确认后再继续。
                     </span>
                   </div>
@@ -1341,7 +1337,7 @@ export function WorkbenchView({
                       type="button"
                       disabled={busyAction}
                       onClick={() => void handleResolveUnknown()}
-                      className="h-8 px-3 rounded-lg border border-amber-400/80 dark:border-white/15 bg-white dark:bg-slate-800 text-xs font-medium text-[#425466] dark:text-slate-200 hover:bg-amber-50 dark:hover:bg-slate-700 cursor-pointer transition-colors disabled:opacity-50"
+                      className="h-8 px-3 rounded-lg border border-amber-400/80 dark:border-white/15 bg-white dark:bg-[#1A1E25] text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] hover:bg-amber-50 dark:hover:bg-slate-700 cursor-pointer transition-colors disabled:opacity-50"
                     >
                       标记已处理
                     </button>
@@ -1351,33 +1347,33 @@ export function WorkbenchView({
             )}
 
             {/* Sub-navigation tabs */}
-            <div className="px-6 py-2.5 border-b border-[#E3E8EE] dark:border-slate-800 bg-white/80 dark:bg-[#0F172A]/80">
+            <div className="px-6 py-2.5 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white/80 dark:bg-[#14171C]/80">
               <div className="max-w-5xl mx-auto w-full flex items-center justify-between gap-3">
-                <Tabs.List className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F6F9FC] dark:bg-[#0B1120] border border-[#E3E8EE] dark:border-slate-800">
+                <Tabs.List className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F7F8FA] dark:bg-[#0D0F12] border border-[#E3E8EE] dark:border-[#262B34]">
                   <Tabs.Trigger
                     value="messages"
-                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-white data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#5851DF] dark:data-[state=active]:text-[#A5A0FF] data-[state=active]:shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all"
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#4356B8] dark:data-[state=active]:text-[#A6B3F7] data-[state=active]:shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all"
                   >
                     <MessageSquare className="w-3.5 h-3.5" />
                     对话流 ({messages.length})
                   </Tabs.Trigger>
                   <Tabs.Trigger
                     value="runs"
-                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-white data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#5851DF] dark:data-[state=active]:text-[#A5A0FF] data-[state=active]:shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all"
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#4356B8] dark:data-[state=active]:text-[#A6B3F7] data-[state=active]:shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all"
                   >
                     <Play className="w-3.5 h-3.5" />
                     执行记录 ({threadRuns.length})
                   </Tabs.Trigger>
                   <Tabs.Trigger
                     value="diff"
-                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-white data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#5851DF] dark:data-[state=active]:text-[#A5A0FF] data-[state=active]:shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all"
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#4356B8] dark:data-[state=active]:text-[#A6B3F7] data-[state=active]:shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all"
                   >
                     <FileDiff className="w-3.5 h-3.5" />
                     Diff 审阅
                   </Tabs.Trigger>
                   <Tabs.Trigger
                     value="approvals"
-                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-white data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#5851DF] dark:data-[state=active]:text-[#A5A0FF] data-[state=active]:shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all"
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] data-[state=active]:bg-white dark:data-[state=active]:bg-[#111827] data-[state=active]:text-[#4356B8] dark:data-[state=active]:text-[#A6B3F7] data-[state=active]:shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all"
                   >
                     <ShieldAlert className="w-3.5 h-3.5" />
                     审批 ({threadAppr.items.length})
@@ -1388,7 +1384,7 @@ export function WorkbenchView({
                   <button
                     type="button"
                     onClick={() => void loadDiff(selectedThread.id)}
-                    className="text-xs font-medium text-[#635BFF] dark:text-[#A5A0FF] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                    className="text-xs font-medium text-[#5469D4] dark:text-[#A6B3F7] hover:underline inline-flex items-center gap-1 cursor-pointer"
                   >
                     <RefreshCw className={`w-3 h-3 ${diffLoading ? 'animate-spin' : ''}`} />
                     刷新 Diff
@@ -1407,7 +1403,7 @@ export function WorkbenchView({
                         type="button"
                         disabled={msgsPage.loadingMore}
                         onClick={() => void loadEarlierMessages()}
-                        className="px-3 py-1.5 rounded-lg border border-dashed border-[#D8DEE6] dark:border-slate-700 text-[11px] font-medium text-[#697386] dark:text-slate-400 hover:text-[#5851DF] dark:hover:text-[#A5A0FF] hover:border-[#635BFF]/40 cursor-pointer transition-colors disabled:opacity-50"
+                        className="px-3 py-1.5 rounded-lg border border-dashed border-[#D4DBE3] dark:border-[#323946] text-[11px] font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-[#4356B8] dark:hover:text-[#A6B3F7] hover:border-[#5469D4]/40 cursor-pointer transition-colors disabled:opacity-50"
                       >
                         {msgsPage.loadingMore ? '加载中…' : '加载更早的消息'}
                       </button>
@@ -1427,9 +1423,9 @@ export function WorkbenchView({
                           key={m.id}
                           className={`rounded-2xl border p-4 ${
                             isHuman
-                              ? 'border-[#635BFF]/20 bg-[#635BFF]/[0.04] dark:bg-[#635BFF]/10'
+                              ? 'border-[#5469D4]/20 bg-[#5469D4]/[0.04] dark:bg-[#5469D4]/10'
                               : isSystem
-                                ? 'border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC] dark:bg-slate-900/60'
+                                ? 'border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA] dark:bg-[#1A1E25]/60'
                                 : 'stripe-card'
                           }`}
                         >
@@ -1437,21 +1433,21 @@ export function WorkbenchView({
                             <div className="flex items-baseline gap-2 text-xs">
                               <span className="inline-flex items-center gap-1.5">
                                 {isHuman ? (
-                                  <User className="w-3.5 h-3.5 text-[#635BFF] dark:text-[#A5A0FF]" />
+                                  <User className="w-3.5 h-3.5 text-[#5469D4] dark:text-[#A6B3F7]" />
                                 ) : (
-                                  <Bot className="w-3.5 h-3.5 text-[#697386] dark:text-slate-400" />
+                                  <Bot className="w-3.5 h-3.5 text-[#697386] dark:text-[#A3ADB9]" />
                                 )}
-                                <span className="font-semibold text-[#0A2540] dark:text-slate-100">
+                                <span className="font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
                                   {isHuman ? 'Human' : isSystem ? 'System' : ag?.name || m.author_id}
                                 </span>
                               </span>
                               {!isHuman && !isSystem && (
-                                <span className="font-mono text-xs text-[#697386] dark:text-slate-400">@{m.author_id}</span>
+                                <span className="font-mono text-xs text-[#697386] dark:text-[#A3ADB9]">@{m.author_id}</span>
                               )}
                             </div>
-                            <span className="font-mono text-[11px] text-[#8792A2] dark:text-slate-500">{fmtTime(m.created_at)}</span>
+                            <span className="font-mono text-[11px] text-[#697386] dark:text-[#768191]">{fmtTime(m.created_at)}</span>
                           </div>
-                          <div className="text-[13px] leading-relaxed text-[#425466] dark:text-slate-200 whitespace-pre-wrap break-words">
+                          <div className="text-[13px] leading-relaxed text-[#4F5B76] dark:text-[#F1F3F6] whitespace-pre-wrap break-words">
                             {m.content}
                           </div>
                         </div>
@@ -1464,7 +1460,7 @@ export function WorkbenchView({
 
               <form
                 onSubmit={handleSendMessage}
-                className="shrink-0 border-t border-[#E3E8EE] dark:border-slate-800 bg-white dark:bg-[#0F172A] px-6 py-3.5"
+                className="shrink-0 border-t border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] px-6 py-3.5"
               >
                 <div className="max-w-5xl mx-auto w-full flex items-center gap-2.5">
                   <input
@@ -1472,12 +1468,12 @@ export function WorkbenchView({
                     value={composerText}
                     onChange={(e) => setComposerText(e.target.value)}
                     placeholder="发送消息追问 Agent，或输入 !status / !stop / !remember ..."
-                    className="flex-1 h-10 px-3.5 rounded-xl border border-[#D8DEE6] dark:border-slate-700 bg-[#F6F9FC] dark:bg-[#0B1120] text-xs text-[#0A2540] dark:text-slate-100 focus:outline-none focus:bg-white dark:focus:bg-[#0F172A] focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                    className="flex-1 h-10 px-3.5 rounded-xl border border-[#D4DBE3] dark:border-[#323946] bg-[#F7F8FA] dark:bg-[#0D0F12] text-xs text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:bg-white dark:focus:bg-[#0F172A] focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                   />
                   <button
                     type="submit"
                     disabled={sendingMsg || !composerText.trim()}
-                    className="h-10 px-4 rounded-xl bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium shadow-[0_1px_2px_rgba(99,91,255,0.3)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+                    className="h-10 px-4 rounded-xl bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium  inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
                   >
                     <Send className="w-3.5 h-3.5" />
                     发送
@@ -1502,7 +1498,7 @@ export function WorkbenchView({
                 />
                 {wfRuns.length > 0 && (
                   <div className="space-y-2">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8792A2] dark:text-slate-500">
+                    <div className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
                       自动化验证
                     </div>
                     {wfRuns.map((wr) => {
@@ -1515,21 +1511,21 @@ export function WorkbenchView({
                               <Badge tone={st.tone} dot pulse={live}>
                                 {st.label}
                               </Badge>
-                              <span className="text-[13px] font-semibold text-[#0A2540] dark:text-slate-100 font-mono">
+                              <span className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6] font-mono">
                                 {wr.task_name}
                               </span>
                               {wr.exit_code !== 0 && wr.status !== 'queued' && wr.status !== 'running' && (
                                 <span className="font-mono text-[11px] text-rose-500">exit {wr.exit_code}</span>
                               )}
                             </div>
-                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#697386] dark:text-slate-400">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#697386] dark:text-[#A3ADB9]">
                               <span className="font-mono tabular-nums">{fmtDuration(wr.duration_ms)}</span>
                               <span className="font-mono text-[11px]">{nodeLabel(wr.node_id)}</span>
                               <span className="font-mono text-[11px]">{fmtTime(wr.started_at || wr.created_at)}</span>
                             </div>
                           </div>
                           {wr.output_tail && (
-                            <pre className="mt-2 text-[11px] leading-relaxed font-mono text-[#425466] dark:text-slate-400 bg-[#F6F9FC] dark:bg-slate-900/60 rounded-lg px-3 py-2 overflow-x-auto max-h-40 overflow-y-auto whitespace-pre-wrap break-all">
+                            <pre className="mt-2 text-[11px] leading-relaxed font-mono text-[#4F5B76] dark:text-[#A3ADB9] bg-[#F7F8FA] dark:bg-[#1A1E25]/60 rounded-lg px-3 py-2 overflow-x-auto max-h-40 overflow-y-auto whitespace-pre-wrap break-all">
                               {wr.output_tail}
                             </pre>
                           )}
@@ -1540,7 +1536,7 @@ export function WorkbenchView({
                 )}
                 {batches.length > 0 && (
                   <div className="space-y-2">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8792A2] dark:text-slate-500">
+                    <div className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
                       批次统计
                     </div>
                     {batches.map((b) => (
@@ -1580,16 +1576,16 @@ export function WorkbenchView({
                             <Badge tone={st.tone} dot pulse={isLive}>
                               {st.label}
                             </Badge>
-                            <span className="text-[13px] font-semibold text-[#0A2540] dark:text-slate-100">
+                            <span className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
                               {ag?.name || run.agent_id}
                             </span>
                             {run.is_repair && <Badge tone="amber">修复轮</Badge>}
                             {run.batch_id && <Badge tone="sky" title={run.batch_id}>批次</Badge>}
                             {run.metrics?.action_parse === 'local' && <Badge tone="emerald" title="动作块经本地确定性修复，未额外调用模型">本地修复</Badge>}
-                            {run.action && <span className="font-mono text-xs text-[#697386] dark:text-slate-400">{run.action}</span>}
+                            {run.action && <span className="font-mono text-xs text-[#697386] dark:text-[#A3ADB9]">{run.action}</span>}
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-[#697386] dark:text-slate-400 min-w-0">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-[#697386] dark:text-[#A3ADB9] min-w-0">
                             <span className="font-mono tabular-nums shrink-0 whitespace-nowrap">{fmtDuration(run.duration_ms)}</span>
                             {run.token_usage && (() => {
                               const tu = fmtTokenUsage(run.token_usage)
@@ -1603,7 +1599,7 @@ export function WorkbenchView({
                             <button
                               type="button"
                               onClick={() => void toggleRunLog(run.id)}
-                              className="h-7.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#425466] dark:text-slate-200 hover:border-[#635BFF]/40 hover:text-[#635BFF] dark:hover:text-[#A5A0FF] inline-flex items-center shrink-0 whitespace-nowrap cursor-pointer transition-colors"
+                              className="h-7.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] hover:border-[#5469D4]/40 hover:text-[#5469D4] dark:hover:text-[#A6B3F7] inline-flex items-center shrink-0 whitespace-nowrap cursor-pointer transition-colors"
                             >
                               {isLogOpen ? '收起日志' : isLive ? '实时日志' : '查看日志'}
                             </button>
@@ -1617,7 +1613,7 @@ export function WorkbenchView({
                         )}
 
                         {isLogOpen && (
-                          <div className="border-t border-[#E3E8EE] dark:border-slate-800 bg-[#0A2540] text-slate-200 p-4">
+                          <div className="border-t border-[#E3E8EE] dark:border-[#262B34] bg-[#1A1F36] text-slate-200 p-4">
                             {runLogLoading ? (
                               <div className="text-xs text-slate-400">加载日志中...</div>
                             ) : (
@@ -1637,7 +1633,7 @@ export function WorkbenchView({
                       type="button"
                       disabled={runsPage.loadingMore}
                       onClick={() => void loadMoreRuns()}
-                      className="px-3 py-1.5 rounded-lg border border-dashed border-[#D8DEE6] dark:border-slate-700 text-[11px] font-medium text-[#697386] dark:text-slate-400 hover:text-[#5851DF] dark:hover:text-[#A5A0FF] hover:border-[#635BFF]/40 cursor-pointer transition-colors disabled:opacity-50"
+                      className="px-3 py-1.5 rounded-lg border border-dashed border-[#D4DBE3] dark:border-[#323946] text-[11px] font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-[#4356B8] dark:hover:text-[#A6B3F7] hover:border-[#5469D4]/40 cursor-pointer transition-colors disabled:opacity-50"
                     >
                       {runsPage.loadingMore ? '加载中…' : '加载更早的执行记录'}
                     </button>
@@ -1675,8 +1671,8 @@ export function WorkbenchView({
 
                     {diffData.diff.commits && (
                       <div>
-                        <div className="text-xs font-semibold text-[#425466] dark:text-slate-300 mb-2">提交记录</div>
-                        <pre className="stripe-card p-4 text-xs font-mono text-[#0A2540] dark:text-slate-200 overflow-x-auto">
+                        <div className="text-xs font-semibold text-[#4F5B76] dark:text-[#A3ADB9] mb-2">提交记录</div>
+                        <pre className="stripe-card p-4 text-xs font-mono text-[#1A1F36] dark:text-[#F1F3F6] overflow-x-auto">
                           {diffData.diff.commits}
                         </pre>
                       </div>
@@ -1698,13 +1694,13 @@ export function WorkbenchView({
             <Tabs.Content value="approvals" className="flex-1 overflow-y-auto p-6 focus:outline-none">
               <div className="max-w-5xl mx-auto w-full space-y-3.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs text-[#697386] dark:text-slate-400">
+                  <span className="text-xs text-[#697386] dark:text-[#A3ADB9]">
                     {showAllApprovals ? '显示全局审批记录' : '仅显示当前 Thread 审批记录'}
                   </span>
                   <button
                     type="button"
                     onClick={() => setShowAllApprovals((v) => !v)}
-                    className="text-xs font-medium text-[#635BFF] dark:text-[#A5A0FF] hover:underline cursor-pointer"
+                    className="text-xs font-medium text-[#5469D4] dark:text-[#A6B3F7] hover:underline cursor-pointer"
                   >
                     {showAllApprovals ? '仅看当前 Thread' : '查看全局记录'}
                   </button>
@@ -1725,9 +1721,9 @@ export function WorkbenchView({
                             <Badge tone={st.tone} dot>
                               {st.label}
                             </Badge>
-                            <span className="font-mono text-[11px] text-[#8792A2] dark:text-slate-400">{fmtTime(ap.created_at)}</span>
+                            <span className="font-mono text-[11px] text-[#697386] dark:text-[#A3ADB9]">{fmtTime(ap.created_at)}</span>
                           </div>
-                          <div className="text-xs font-mono text-[#0A2540] dark:text-slate-200 break-all">
+                          <div className="text-xs font-mono text-[#1A1F36] dark:text-[#F1F3F6] break-all">
                             {ap.action_desc}
                           </div>
                         </div>
@@ -1745,7 +1741,7 @@ export function WorkbenchView({
                               type="button"
                               disabled={busyAction}
                               onClick={() => decideApproval(ap.id, 'reject')}
-                              className="h-8 px-3.5 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-[#425466] dark:text-slate-200 hover:bg-[#F6F9FC] dark:hover:bg-slate-700 cursor-pointer transition-colors"
+                              className="h-8 px-3.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] hover:bg-[#F7F8FA] dark:hover:bg-slate-700 cursor-pointer transition-colors"
                             >
                               拒绝
                             </button>
@@ -1761,7 +1757,7 @@ export function WorkbenchView({
                       type="button"
                       disabled={displayedApprovalsPage.loadingMore}
                       onClick={loadMoreApprovals}
-                      className="px-3 py-1.5 rounded-lg border border-dashed border-[#D8DEE6] dark:border-slate-700 text-[11px] font-medium text-[#697386] dark:text-slate-400 hover:text-[#5851DF] dark:hover:text-[#A5A0FF] hover:border-[#635BFF]/40 cursor-pointer transition-colors disabled:opacity-50"
+                      className="px-3 py-1.5 rounded-lg border border-dashed border-[#D4DBE3] dark:border-[#323946] text-[11px] font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-[#4356B8] dark:hover:text-[#A6B3F7] hover:border-[#5469D4]/40 cursor-pointer transition-colors disabled:opacity-50"
                     >
                       {displayedApprovalsPage.loadingMore ? '加载中…' : '加载更多审批记录'}
                     </button>

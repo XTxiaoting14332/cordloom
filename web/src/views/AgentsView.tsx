@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
-import { Plus, RefreshCw, Save, Search, Shield, Sparkles, Trash2, Upload, X } from 'lucide-react'
+import { Bot, Plus, RefreshCw, Save, Search, Shield, Trash2, Upload, X } from 'lucide-react'
 import { api } from '../api'
 import { Badge, ComboboxField, ConfirmDialog, Drawer, SelectField, Switch, type SelectOptionItem } from '../components/ui'
 import type { Agent, Channel, ModelListResult, NodeInfo, RuntimeInfo, ToastType } from '../types'
@@ -578,27 +578,22 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
       <div className="max-w-6xl mx-auto px-5 sm:px-8 py-8 space-y-6">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-[#0A2540] dark:text-white">Agent 名册</h1>
-            <p className="mt-1.5 text-xs text-[#697386] dark:text-slate-400">
-              为不同角色配置异构模型与 CLI 运行时（如规划者用 Gemini，执行者用 Codex），在 Discord 中通过 <code className="font-mono text-[#5851DF] dark:text-[#A5A0FF]">@id</code> 点名协作。
-            </p>
-          </div>
-          <div className="flex items-center gap-2.5 w-full sm:w-auto">
+          <h1 className="text-xl font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6]">Agent 名册</h1>
+          <div className="flex items-center gap-2 w-full sm:w-auto">
             <div className="relative flex-1 sm:w-64">
-              <Search className="w-3.5 h-3.5 text-[#8792A2] absolute left-3 top-3 pointer-events-none" />
+              <Search className="w-3.5 h-3.5 text-[#697386] dark:text-[#768191] absolute left-3 top-2.5 pointer-events-none" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="搜索 Agent、模型或运行时..."
-                className="w-full h-9.5 pl-8.5 pr-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-xs text-[#0A2540] dark:text-slate-100 shadow-[0_1px_1px_rgba(10,37,64,0.03)] focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                className="w-full h-9 pl-8.5 pr-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-xs text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 transition-colors"
               />
             </div>
             <button
               type="button"
               onClick={openNew}
-              className="h-9.5 px-4 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium inline-flex items-center gap-1.5 shadow-[0_1px_2px_rgba(99,91,255,0.3)] cursor-pointer shrink-0 transition-colors"
+              className="h-9 px-3.5 rounded-md bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
             >
               <Plus className="w-3.5 h-3.5" />
               新建 Agent
@@ -609,13 +604,12 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
         {/* Cards grid */}
         {filteredAgents.length === 0 ? (
           <div className="stripe-card border-dashed p-12 text-center">
-            <div className="text-sm font-semibold text-[#0A2540] dark:text-slate-200">
+            <div className="text-sm font-medium text-[#1A1F36] dark:text-[#F1F3F6]">
               {agents.length === 0 ? '暂无 Agent' : '没有匹配的 Agent'}
             </div>
-            <p className="mt-1.5 text-xs text-[#697386] dark:text-slate-400">点击右上角「新建 Agent」添加协作角色。</p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {filteredAgents.map((a) => {
               const rtObj = runtimes.find((r) => r.id === a.runtime)
               const boundCount = channels.filter((c) => c.default_agent_id === a.id).length
@@ -623,25 +617,25 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
                 <div
                   key={a.id}
                   onClick={() => openEdit(a)}
-                  className={`group stripe-card stripe-card-hover p-5 cursor-pointer flex flex-col justify-between gap-4 ${
-                    a.enabled ? '' : 'opacity-70 hover:opacity-100'
+                  className={`group stripe-card stripe-card-hover p-4 cursor-pointer flex flex-col justify-between gap-3.5 ${
+                    a.enabled ? '' : 'opacity-65 hover:opacity-100'
                   }`}
                 >
-                  <div className="space-y-3.5">
+                  <div className="space-y-3">
                     <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="h-9 w-9 rounded-xl border border-[#E3E8EE] dark:border-slate-700 bg-[#635BFF]/[0.08] dark:bg-[#635BFF]/15 flex items-center justify-center shrink-0 overflow-hidden">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="h-8 w-8 rounded-md border border-[#E3E8EE] dark:border-[#2C333F] bg-[#F3F5F8] dark:bg-[#1A1E25] flex items-center justify-center shrink-0 overflow-hidden text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
                           {a.avatar_url ? (
                             <img src={a.avatar_url} alt={a.name} className="h-full w-full object-cover" />
                           ) : (
-                            <Sparkles className="w-4 h-4 text-[#635BFF] dark:text-[#A5A0FF]" />
+                            <span>{(a.name || a.id).slice(0, 1)}</span>
                           )}
                         </div>
                         <div className="min-w-0">
-                          <div className="text-sm font-semibold text-[#0A2540] dark:text-white truncate group-hover:text-[#635BFF] dark:group-hover:text-[#A5A0FF] transition-colors">
+                          <div className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6] truncate group-hover:text-[#5469D4] dark:group-hover:text-[#A6B3F7] transition-colors">
                             {a.name}
                           </div>
-                          <div className="font-mono text-[11px] text-[#8792A2] dark:text-slate-400 truncate">@{a.id}</div>
+                          <div className="font-mono text-[11px] text-[#697386] dark:text-[#768191] truncate">@{a.id}</div>
                         </div>
                       </div>
 
@@ -653,12 +647,12 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
                       />
                     </div>
 
-                    <p className="text-xs text-[#425466] dark:text-slate-400 line-clamp-2 leading-relaxed min-h-[2.4rem]">
+                    <p className="text-xs text-[#4F5B76] dark:text-[#A3ADB9] line-clamp-2 leading-relaxed min-h-[2.4rem]">
                       {a.role_prompt}
                     </p>
                   </div>
 
-                  <div className="space-y-2.5 pt-3.5 border-t border-[#E3E8EE] dark:border-slate-800">
+                  <div className="space-y-2 pt-3 border-t border-[#E3E8EE] dark:border-[#262B34]">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge tone={rtObj?.available === false ? 'amber' : 'indigo'}>
                         {rtObj?.name || a.runtime}
@@ -670,7 +664,7 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
                       {boundCount > 0 && <Badge>{boundCount} 个默认频道</Badge>}
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-[#697386] dark:text-slate-400">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-[#697386] dark:text-[#768191]">
                       <span className="truncate">{a.model || '跟随运行时默认模型'}</span>
                       {a.effort && <span className="shrink-0">{a.effort}</span>}
                     </div>
@@ -687,14 +681,13 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
         open={drawerOpen}
         onOpenChange={requestCloseDrawer}
         title={editingAgent ? `编辑 · ${editingAgent.name}` : '新建 Agent'}
-        subtitle={`在 Discord 中可用 @${draft.id || 'id'} 显式点名调用。`}
         headerActions={
           editingAgent && (
             <button
               type="button"
               onClick={openDeleteFlow}
               title="删除 Agent"
-              className="h-8 w-8 rounded-lg border border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 inline-flex items-center justify-center cursor-pointer transition-colors"
+              className="h-8 w-8 rounded-md border border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 inline-flex items-center justify-center cursor-pointer transition-colors"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -702,17 +695,14 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
         }
       >
         <form onSubmit={handleSave} className="space-y-4">
-          <div className="flex items-center justify-between rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/80 dark:bg-slate-900/50 px-4 py-3">
-            <div>
-              <div className="text-xs font-semibold text-[#0A2540] dark:text-slate-100">启用状态</div>
-              <div className="text-[11px] text-[#697386] dark:text-slate-400">停用后不会被路由或接管 Thread</div>
-            </div>
+          <div className="flex items-center justify-between rounded-md border border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA] dark:bg-[#1A1E25] px-4 py-2.5">
+            <div className="text-xs font-medium text-[#1A1F36] dark:text-[#F1F3F6]">启用状态</div>
             <Switch checked={draft.enabled} onCheckedChange={(next) => setDraft({ ...draft, enabled: next })} />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">
+              <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">
                 名称 <span className="text-rose-500">*</span>
               </label>
               <input
@@ -721,42 +711,42 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
                 value={draft.name}
                 onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                 placeholder="例如：架构规划者"
-                className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                className="w-full h-9.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">ID</label>
+              <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">ID</label>
               <input
                 type="text"
                 disabled={Boolean(editingAgent)}
                 value={draft.id}
                 onChange={(e) => setDraft({ ...draft, id: e.target.value })}
                 placeholder="留空自动生成"
-                className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 disabled:opacity-50 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                className="w-full h-9.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] disabled:opacity-50 focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
               />
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-[1fr_1.5fr] gap-4">
             <div>
-              <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">探测机器</label>
+              <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">探测机器</label>
               <SelectField value={probeNodeId} onValueChange={setProbeNodeId} options={probeNodeOptions} />
             </div>
             <div>
-              <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">执行运行时</label>
+              <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">执行运行时</label>
               <SelectField value={draft.runtime} onValueChange={changeRuntime} options={runtimeOptions} />
             </div>
           </div>
 
           {isAPIRuntime(draft.runtime) && (
-            <div className="rounded-xl border border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/80 dark:bg-slate-900/50 p-4 space-y-3">
+            <div className="rounded-xl border border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA]/80 dark:bg-[#1A1E25]/50 p-4 space-y-3">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[#0A2540] dark:text-slate-200">直连接口凭据</span>
+                <span className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">直连接口凭据</span>
                 <button
                   type="button"
                   disabled={modelsLoading}
                   onClick={() => void probeModels(draft.runtime, true, draft)}
-                  className="text-xs font-medium text-[#635BFF] dark:text-[#A5A0FF] hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  className="text-xs font-medium text-[#5469D4] dark:text-[#A6B3F7] hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3 h-3 ${modelsLoading ? 'animate-spin' : ''}`} />
                   拉取模型
@@ -764,18 +754,18 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-[#697386] dark:text-slate-400 mb-1">接口地址</label>
+                  <label className="block text-xs text-[#697386] dark:text-[#A3ADB9] mb-1">接口地址</label>
                   <input
                     type="text"
                     value={draft.api_base_url}
                     onChange={(e) => setDraft({ ...draft, api_base_url: e.target.value })}
                     placeholder={defaultAPIBasePlaceholder(draft.runtime)}
-                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-xs font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-xs font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                   />
                 </div>
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="text-xs text-[#697386] dark:text-slate-400">API Key</label>
+                    <label className="text-xs text-[#697386] dark:text-[#A3ADB9]">API Key</label>
                     {editingAgent && draft.api_key_set && !draft.clear_api_key && (
                       <button
                         type="button"
@@ -797,7 +787,7 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
                           ? '已保存密钥（留空保持不变）'
                           : '输入密钥'
                     }
-                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-xs font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-xs font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                   />
                 </div>
               </div>
@@ -808,13 +798,13 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
             <div className="grid grid-cols-1 sm:grid-cols-[1.5fr_1fr] gap-4">
               <div className={efforts.length === 0 ? 'sm:col-span-2' : ''}>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-medium text-[#425466] dark:text-slate-300">模型</label>
+                  <label className="text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">模型</label>
                   <div className="flex items-center gap-3">
                     {customModelInput && (
                       <button
                         type="button"
                         onClick={() => setCustomModelInput(false)}
-                        className="text-[11px] font-medium text-[#635BFF] dark:text-[#A5A0FF] hover:underline cursor-pointer"
+                        className="text-[11px] font-medium text-[#5469D4] dark:text-[#A6B3F7] hover:underline cursor-pointer"
                       >
                         返回列表
                       </button>
@@ -823,7 +813,7 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
                       type="button"
                       disabled={modelsLoading}
                       onClick={() => void probeModels(draft.runtime, true, draft)}
-                      className="text-[11px] font-medium text-[#635BFF] dark:text-[#A5A0FF] hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      className="text-[11px] font-medium text-[#5469D4] dark:text-[#A6B3F7] hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                     >
                       <RefreshCw className={`w-3 h-3 ${modelsLoading ? 'animate-spin' : ''}`} />
                       刷新
@@ -837,7 +827,7 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
                     value={draft.model}
                     onChange={(e) => setDraft({ ...draft, model: e.target.value })}
                     placeholder="输入模型 ID（留空跟随默认）"
-                    className="w-full h-9.5 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                    className="w-full h-9.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
                   />
                 ) : (
                   <ComboboxField
@@ -859,7 +849,7 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
 
               {efforts.length > 0 && (
                 <div>
-                  <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">思考强度</label>
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">思考强度</label>
                   <SelectField
                     value={draft.effort}
                     onValueChange={(v) => setDraft({ ...draft, effort: v })}
@@ -871,8 +861,8 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
           )}
 
           <div>
-            <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">权限模式</label>
-            <div className="grid grid-cols-3 rounded-xl border border-[#E3E8EE] dark:border-slate-700/80 p-1 bg-[#F6F9FC] dark:bg-slate-900">
+            <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">权限模式</label>
+            <div className="grid grid-cols-3 rounded-xl border border-[#E3E8EE] dark:border-[#323946]/80 p-1 bg-[#F7F8FA] dark:bg-[#1A1E25]">
               {(['plan', 'accept-edits', 'auto'] as const).map((m) => {
                 const active = draft.mode === m
                 return (
@@ -882,8 +872,8 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
                     onClick={() => setDraft({ ...draft, mode: m })}
                     className={`h-8 rounded-lg text-xs font-medium transition-all cursor-pointer ${
                       active
-                        ? 'bg-white dark:bg-[#111827] text-[#5851DF] dark:text-[#A5A0FF] shadow-xs'
-                        : 'text-[#697386] dark:text-slate-400 hover:text-[#0A2540] dark:hover:text-white'
+                        ? 'bg-white dark:bg-[#14171C] text-[#4356B8] dark:text-[#A6B3F7] shadow-xs'
+                        : 'text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6]'
                     }`}
                   >
                     {modeLabel(m)}
@@ -892,7 +882,7 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
               })}
             </div>
             {runtimes.find((r) => r.id === draft.runtime)?.mode_hint && (
-              <div className="mt-1.5 text-[11px] text-[#8792A2] dark:text-slate-500">
+              <div className="mt-1.5 text-[11px] text-[#697386] dark:text-[#768191]">
                 {runtimes.find((r) => r.id === draft.runtime)?.mode_hint}
               </div>
             )}
@@ -900,12 +890,12 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
 
           <div>
             <div className="flex items-center justify-between mb-1.5">
-              <label className="text-xs font-medium text-[#425466] dark:text-slate-300">
+              <label className="text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
                 角色职责 <span className="text-rose-500">*</span>
               </label>
               <span
                 className={`font-mono text-[11px] tabular-nums ${
-                  draft.role_prompt.length > 500 ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-[#8792A2]'
+                  draft.role_prompt.length > 500 ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-[#697386]'
                 }`}
               >
                 {draft.role_prompt.length}/500
@@ -917,13 +907,13 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
               value={draft.role_prompt}
               onChange={(e) => setDraft({ ...draft, role_prompt: e.target.value })}
               placeholder="定义该 Agent 的专长、工作流程、约束和回复风格..."
-              className="w-full p-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-[13px] text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+              className="w-full p-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-[13px] text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
             />
           </div>
 
           <div>
             <div className="flex items-center justify-between mb-1.5">
-              <label className="text-xs font-medium text-[#425466] dark:text-slate-300">头像（可选）</label>
+              <label className="text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">头像（可选）</label>
               {draft.avatar_url && (
                 <button
                   type="button"
@@ -945,16 +935,16 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
               onDrop={handleAvatarDrop}
               className={`rounded-xl border p-3.5 transition-all space-y-3 ${
                 avatarDragOver
-                  ? 'border-[#635BFF] bg-[#635BFF]/[0.06] dark:bg-[#635BFF]/15'
-                  : 'border-[#E3E8EE] dark:border-slate-800 bg-[#F6F9FC]/70 dark:bg-slate-900/50'
+                  ? 'border-[#5469D4] bg-[#5469D4]/[0.06] dark:bg-[#5469D4]/15'
+                  : 'border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA]/70 dark:bg-[#1A1E25]/50'
               }`}
             >
               <div className="flex items-center gap-3.5">
-                <div className="h-12 w-12 rounded-xl border border-[#E3E8EE] dark:border-slate-700 bg-white dark:bg-[#0F172A] flex items-center justify-center shrink-0 overflow-hidden shadow-xs">
+                <div className="h-11 w-11 rounded-md border border-[#E3E8EE] dark:border-[#2C333F] bg-white dark:bg-[#0D0F12] flex items-center justify-center shrink-0 overflow-hidden">
                   {draft.avatar_url ? (
                     <img src={draft.avatar_url} alt={draft.name || 'avatar'} className="h-full w-full object-cover" />
                   ) : (
-                    <Sparkles className="w-5 h-5 text-[#635BFF] dark:text-[#A5A0FF]" />
+                    <Bot className="w-5 h-5 text-[#697386] dark:text-[#768191]" />
                   )}
                 </div>
 
@@ -971,12 +961,12 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
                       type="button"
                       disabled={uploadingAvatar}
                       onClick={() => avatarInputRef.current?.click()}
-                      className="h-8 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#0A2540] dark:text-slate-200 hover:border-[#635BFF]/50 hover:text-[#635BFF] dark:hover:text-[#A5A0FF] inline-flex items-center gap-1.5 shadow-[0_1px_1px_rgba(10,37,64,0.03)] cursor-pointer disabled:opacity-50 transition-colors"
+                      className="h-8 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#1A1F36] dark:text-[#F1F3F6] hover:border-[#5469D4]/50 hover:text-[#5469D4] dark:hover:text-[#A6B3F7] inline-flex items-center gap-1.5  cursor-pointer disabled:opacity-50 transition-colors"
                     >
                       <Upload className="w-3.5 h-3.5" />
                       {uploadingAvatar ? '上传中...' : '上传图片'}
                     </button>
-                    <span className="text-[11px] text-[#697386] dark:text-slate-400">
+                    <span className="text-[11px] text-[#697386] dark:text-[#A3ADB9]">
                       支持拖拽图片，或在下方输入框直接 Ctrl+V 粘贴截图
                     </span>
                   </div>
@@ -988,22 +978,22 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
                 value={draft.avatar_url}
                 onChange={(e) => setDraft({ ...draft, avatar_url: e.target.value })}
                 placeholder="输入图片 URL（https://...），或直接粘贴剪贴板图片"
-                className="w-full h-9 px-3 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-[#0F172A] text-xs font-mono text-[#0A2540] dark:text-slate-100 focus:outline-none focus:border-[#635BFF] focus:ring-3 focus:ring-[#635BFF]/15 transition-all"
+                className="w-full h-9 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-xs font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] focus:ring-2 focus:ring-[#5469D4]/15 transition-all"
               />
 
               {draft.avatar_url.startsWith('/avatars/') && (
-                <p className="text-[11px] text-[#697386] dark:text-slate-400">
+                <p className="text-[11px] text-[#697386] dark:text-[#A3ADB9]">
                   已保存到本地服务端，WebUI 立即生效；Discord 端如需显示本地头像，需配置可公网访问的 <code className="font-mono">webui_public_url</code>（或改填公网图片 URL）。
                 </p>
               )}
             </div>
           </div>
 
-          <div className="pt-4 border-t border-[#E3E8EE] dark:border-slate-800 flex items-center justify-end">
+          <div className="pt-4 border-t border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-end">
             <button
               type="submit"
               disabled={saving}
-              className="h-9.5 px-4 rounded-lg bg-[#635BFF] hover:bg-[#5851DF] text-white text-xs font-medium shadow-[0_1px_2px_rgba(99,91,255,0.3)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+              className="h-9.5 px-4 rounded-lg bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium  inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
             >
               <Save className="w-3.5 h-3.5" />
               {saving ? '保存中...' : editingAgent ? '保存更改' : '创建 Agent'}
@@ -1025,38 +1015,38 @@ export function AgentsView({ agents, channels, runtimes, onRefresh, toast }: Age
 
       <Dialog.Root open={reassignDialogOpen} onOpenChange={setReassignDialogOpen}>
         <Dialog.Portal>
-          <Dialog.Overlay className="fixed inset-0 z-[60] bg-[#0A2540]/40 dark:bg-black/70 backdrop-blur-[3px]" />
-          <Dialog.Content className="fixed left-1/2 top-1/2 z-[60] w-[min(92vw,460px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[#E3E8EE] dark:border-slate-700/80 bg-white dark:bg-[#111827] p-6 shadow-[0_24px_64px_rgba(10,37,64,0.2)] focus:outline-none">
-            <div className="flex items-start justify-between gap-3">
-              <Dialog.Title className="text-[15px] font-semibold text-[#0A2540] dark:text-slate-100">
-                删除 Agent · {editingAgent?.name}
+          <Dialog.Overlay className="fixed inset-0 z-[60] bg-[#1A1F36]/35 dark:bg-black/65" />
+          <Dialog.Content className="fixed left-1/2 top-1/2 z-[60] w-[min(92vw,460px)] -translate-x-1/2 -translate-y-1/2 rounded-lg border border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] p-6 shadow-[0_16px_48px_rgba(16,24,40,0.18)] focus:outline-none">
+            <div className="flex items-center justify-between gap-3">
+              <Dialog.Title className="text-[15px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
+                删除 Agent（{editingAgent?.name}）
               </Dialog.Title>
               <Dialog.Close asChild>
                 <button
                   type="button"
                   aria-label="关闭"
-                  className="rounded-lg p-1 text-[#697386] hover:bg-[#F6F9FC] dark:hover:bg-slate-800 cursor-pointer"
+                  className="rounded-lg p-1 text-[#697386] hover:bg-[#F7F8FA] dark:hover:bg-[#1A1E25] cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </Dialog.Close>
             </div>
-            <Dialog.Description className="mt-2 text-xs text-[#425466] dark:text-slate-400">
+            <Dialog.Description className="mt-2 text-xs text-[#4F5B76] dark:text-[#A3ADB9]">
               当前被以下频道设为默认响应角色：
-              <strong className="text-[#0A2540] dark:text-slate-200 ml-1">
+              <strong className="text-[#1A1F36] dark:text-[#F1F3F6] ml-1">
                 {referencingChannels.map((c) => c.name || c.discord_channel_id).join('、')}
               </strong>
             </Dialog.Description>
             <div className="mt-4">
-              <label className="block text-xs font-medium text-[#425466] dark:text-slate-300 mb-1.5">将这些频道改绑到</label>
+              <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] mb-1.5">将这些频道改绑到</label>
               <SelectField value={reassignTo} onValueChange={setReassignTo} options={reassignOptions} />
             </div>
-            <div className="mt-6 pt-4 border-t border-[#E3E8EE] dark:border-slate-800 flex items-center justify-end gap-2.5">
+            <div className="mt-6 pt-4 border-t border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-end gap-2.5">
               <Dialog.Close asChild>
                 <button
                   type="button"
                   disabled={saving}
-                  className="h-9 px-3.5 rounded-lg border border-[#D8DEE6] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-xs font-medium text-[#425466] dark:text-slate-200 hover:bg-[#F6F9FC] dark:hover:bg-slate-800 cursor-pointer"
+                  className="h-9 px-3.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] hover:bg-[#F7F8FA] dark:hover:bg-[#1A1E25] cursor-pointer"
                 >
                   取消
                 </button>
