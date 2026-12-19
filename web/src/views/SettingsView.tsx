@@ -808,13 +808,8 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
 
         {/* Git commit co-author attribution */}
         <section className="stripe-card overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-4">
+          <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34]">
             <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">Git 提交署名</h2>
-            {!loading && (
-              <Badge tone={coAuthorEnabled ? 'emerald' : 'neutral'}>
-                {coAuthorEnabled ? '已开启' : '已关闭'}
-              </Badge>
-            )}
           </div>
 
           {loading ? (
@@ -826,9 +821,6 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                   <div className="text-[13px] font-medium text-[#1A1F36] dark:text-[#F1F3F6]">
                     将 Cordloom 添加为共同作者
                   </div>
-                  <p className="text-xs leading-relaxed text-[#697386] dark:text-[#768191]">
-                    开启后仅影响新提交，并保留原作者信息，在提交说明末尾自动附加以下固定署名。无需用户填写邮箱或 Token，不承诺 Contributors 统计。
-                  </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0 pt-0.5">
                   {coAuthorSaving && (
