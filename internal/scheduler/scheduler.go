@@ -1728,9 +1728,12 @@ func (s *Scheduler) executeSingleTurn(
 	var turnPrompt string
 	var maxSeenID int64
 
+	coAuthorEnabled := s.gitCoAuthorEnabled(ctx)
+	sessCtx := runtime.WithGitCoAuthorEnabled(ctx, coAuthorEnabled)
+
 	if !needRebuild {
 		if resumer, ok := rt.(runtime.SessionResumer); ok {
-			resumedID, rErr := resumer.ResumeSession(ctx, sess.RuntimeSessionID, agent, th, sysPrompt)
+			resumedID, rErr := resumer.ResumeSession(sessCtx, sess.RuntimeSessionID, agent, th, sysPrompt)
 			if rErr == nil && resumedID != "" {
 				runtimeSID = resumedID
 			} else {
@@ -1873,7 +1876,7 @@ func (s *Scheduler) executeSingleTurn(
 			maxSeenID = th.ResetSeq
 		}
 
-		sid, eErr := rt.EnsureSession(ctx, agent, th, sysPrompt)
+		sid, eErr := rt.EnsureSession(sessCtx, agent, th, sysPrompt)
 		if eErr != nil {
 			s.logger.Warn("runtime session setup failed",
 				"component", "scheduler",
@@ -2415,6 +2418,14 @@ func (s *Scheduler) collectDiffSummary(ctx context.Context, nodeID, wsPath, base
 	return workspace.CollectDiffSummary(ctx, wsPath, baseRef)
 }
 
+func (s *Scheduler) gitCoAuthorEnabled(ctx context.Context) bool {
+	if s == nil || s.store == nil {
+		return false
+	}
+	val, ok := s.store.GetSetting(ctx, workspace.GitCoAuthorSettingKey)
+	return workspace.IsGitCoAuthorEnabledSetting(val, ok)
+}
+
 func (s *Scheduler) pushBranch(ctx context.Context, nodeID, wsPath, branchName string) error {
 	if nm := s.getNodeMgr(); nm != nil {
 		exec, err := nm.Get(nodeID)
@@ -2775,9 +2786,11 @@ func (s *Scheduler) runRuntimeWithProgress(
 	tc.activeRuntime = rt
 	s.mu.Unlock()
 
+	coAuthorEnabled := s.gitCoAuthorEnabled(ctx)
 	turnCtx = runtime.WithTurnMeta(turnCtx, runtime.TurnMeta{
-		RunID:    runID,
-		ThreadID: th.ID,
+		RunID:              runID,
+		ThreadID:           th.ID,
+		GitCoAuthorEnabled: &coAuthorEnabled,
 		OnMCPPrepare: func(st runtime.MCPPrepareStats) {
 			mt.setMCP(st)
 		},

@@ -60,6 +60,8 @@ type ClaudeRuntime struct {
 	shutdown   bool
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
+
+	coAuthor coAuthorHookManager
 }
 
 type claudeSess struct {
@@ -149,7 +151,8 @@ func (c *ClaudeRuntime) idleTimeout() time.Duration {
 	return 10 * time.Minute
 }
 
-func (c *ClaudeRuntime) EnsureSession(_ context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+func (c *ClaudeRuntime) EnsureSession(ctx context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+	c.coAuthor.sync(ctx)
 	id := fmt.Sprintf("claude-pending-%d", c.seq.Add(1))
 	c.mu.Lock()
 	c.sessions[id] = &claudeSess{
@@ -162,7 +165,8 @@ func (c *ClaudeRuntime) EnsureSession(_ context.Context, agent store.Agent, thre
 	return id, nil
 }
 
-func (c *ClaudeRuntime) ResumeSession(_ context.Context, sessionID string, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+func (c *ClaudeRuntime) ResumeSession(ctx context.Context, sessionID string, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+	c.coAuthor.sync(ctx)
 	c.mu.Lock()
 	sess, ok := c.sessions[sessionID]
 	if !ok {
@@ -221,6 +225,7 @@ func (c *ClaudeRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 // missing result is reported as ErrOutcomeUnknown rather than replayed.
 // attemptsLeft bounds those safe retries.
 func (c *ClaudeRuntime) runTurn(ctx context.Context, sessionID, prompt string, onEvent func(Event), attemptsLeft int) (string, error) {
+	c.coAuthor.sync(ctx)
 	c.mu.Lock()
 	sess, ok := c.sessions[sessionID]
 	c.mu.Unlock()
@@ -264,7 +269,7 @@ func (c *ClaudeRuntime) runTurn(ctx context.Context, sessionID, prompt string, o
 			if resumeID == "" {
 				initUsed = sess.initPrompt
 			}
-			proc, err = c.spawnProc(sess, args, wantKey, initUsed)
+			proc, err = c.spawnProc(ctx, sess, args, wantKey, initUsed)
 			if err != nil {
 				return "", err
 			}
@@ -532,7 +537,7 @@ func claudeProcKey(agent store.Agent, wsPath string) string {
 }
 
 // spawnProc execs a resident claude process.
-func (c *ClaudeRuntime) spawnProc(sess *claudeSess, args []string, procKey, initPrompt string) (*claudeProc, error) {
+func (c *ClaudeRuntime) spawnProc(ctx context.Context, sess *claudeSess, args []string, procKey, initPrompt string) (*claudeProc, error) {
 	c.mu.Lock()
 	if c.shutdown {
 		c.mu.Unlock()
@@ -548,6 +553,7 @@ func (c *ClaudeRuntime) spawnProc(sess *claudeSess, args []string, procKey, init
 	if sess.thread.WorkspacePath != "" {
 		cmd.Dir = sess.thread.WorkspacePath
 	}
+	cmd.Env = c.coAuthor.envForResident(ctx, os.Environ())
 	setProcGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -791,6 +797,7 @@ func (c *ClaudeRuntime) Shutdown() {
 	for _, p := range procs {
 		c.closeProc(p)
 	}
+	c.coAuthor.close()
 }
 
 // ParseClaudeStreamJSONLine parses one `claude -p --output-format stream-json --verbose` JSONL line.

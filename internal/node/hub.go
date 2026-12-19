@@ -986,23 +986,33 @@ type remoteRuntime struct {
 
 func (r *remoteRuntime) EnsureSession(ctx context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
 	var resp sessionResp
+	var coAuthor *bool
+	if v, ok := runtime.GitCoAuthorEnabledFromContext(ctx); ok {
+		coAuthor = &v
+	}
 	err := r.node.call(ctx, methodRuntimeEnsureSession, ensureSessionReq{
-		Runtime:    r.name,
-		Agent:      agent,
-		Thread:     thread,
-		InitPrompt: initPrompt,
+		Runtime:            r.name,
+		Agent:              agent,
+		Thread:             thread,
+		InitPrompt:         initPrompt,
+		GitCoAuthorEnabled: coAuthor,
 	}, &resp)
 	return resp.SessionID, err
 }
 
 func (r *remoteRuntime) ResumeSession(ctx context.Context, sessionID string, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
 	var resp sessionResp
+	var coAuthor *bool
+	if v, ok := runtime.GitCoAuthorEnabledFromContext(ctx); ok {
+		coAuthor = &v
+	}
 	err := r.node.call(ctx, methodRuntimeResumeSession, resumeSessionReq{
-		Runtime:    r.name,
-		SessionID:  sessionID,
-		Agent:      agent,
-		Thread:     thread,
-		InitPrompt: initPrompt,
+		Runtime:            r.name,
+		SessionID:          sessionID,
+		Agent:              agent,
+		Thread:             thread,
+		InitPrompt:         initPrompt,
+		GitCoAuthorEnabled: coAuthor,
 	}, &resp)
 	return resp.SessionID, err
 }
@@ -1038,15 +1048,20 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 		activity.Touch()
 	}()
 
+	var coAuthor *bool
+	if v, ok := runtime.GitCoAuthorEnabledFromContext(ctx); ok {
+		coAuthor = &v
+	}
 	var resp runTurnResp
 	err := r.node.call(ctx, methodRuntimeRunTurn, runTurnReq{
-		Runtime:   r.name,
-		SessionID: sessionID,
-		Prompt:    prompt,
-		RunID:     runID,
-		Bypass:    bypass,
-		BypassSeq: bypassSeq,
-		ThreadID:  meta.ThreadID,
+		Runtime:            r.name,
+		SessionID:          sessionID,
+		Prompt:             prompt,
+		RunID:              runID,
+		Bypass:             bypass,
+		BypassSeq:          bypassSeq,
+		ThreadID:           meta.ThreadID,
+		GitCoAuthorEnabled: coAuthor,
 	}, &resp)
 	if err != nil {
 		var inFlight *InFlightDisconnectError

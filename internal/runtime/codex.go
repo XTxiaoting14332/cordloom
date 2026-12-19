@@ -38,6 +38,8 @@ type CodexRuntime struct {
 
 	mu       sync.Mutex
 	sessions map[string]*codexSess
+
+	coAuthor coAuthorHookManager
 }
 
 type codexSess struct {
@@ -127,6 +129,11 @@ func (c *CodexRuntime) BuildArgs(agent store.Agent, thread store.Thread, resumeI
 	return args
 }
 
+// Shutdown cleans up any managed git co-author hooks directory owned by this runtime.
+func (c *CodexRuntime) Shutdown() {
+	c.coAuthor.close()
+}
+
 func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEvent func(Event)) (string, error) {
 	c.mu.Lock()
 	sess, ok := c.sessions[sessionID]
@@ -151,12 +158,14 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 	cmd.Dir = sess.thread.WorkspacePath
 	cmd.Stdin = strings.NewReader(fullPrompt)
 	setProcGroup(cmd)
+	baseEnv := os.Environ()
 	if sess.agent.Mode == "plan" {
-		cmd.Env = append(os.Environ(),
+		baseEnv = append(baseEnv,
 			"GOCACHE=/tmp/agent-channel-gocache",
 			"TMPDIR=/tmp",
 		)
 	}
+	cmd.Env = c.coAuthor.envForEphemeral(ctx, baseEnv)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

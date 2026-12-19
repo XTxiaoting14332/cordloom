@@ -1006,8 +1006,11 @@ func (e *dagEngine) finishTaskWorktree(t store.DagTask, tw *workspace.TaskWorktr
 	}
 	switch {
 	case succeeded && t.Access == "write":
-		commit, err := exec.CommitTaskWorktree(ctx, *tw,
-			fmt.Sprintf("dag task %s (%s)", t.ID, t.AgentName))
+		commitMsg := fmt.Sprintf("dag task %s (%s)", t.ID, t.AgentName)
+		if s.gitCoAuthorEnabled(ctx) {
+			commitMsg = workspace.EnsureCoAuthorTrailer(commitMsg)
+		}
+		commit, err := exec.CommitTaskWorktree(ctx, *tw, commitMsg)
 		if err != nil {
 			_ = s.store.SetDagTaskArtifacts(ctx, e.graphID, t.ID, "", "", "commit_failed")
 			return fmt.Errorf("commit task worktree: %w", err)
@@ -1164,16 +1167,18 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	sess, sessErr := s.store.GetSession(sctx, agent.ID, scope)
 	var runtimeSID string
 	needEnsure := true
+	coAuthorEnabled := s.gitCoAuthorEnabled(sctx)
+	sessCtx := runtime.WithGitCoAuthorEnabled(sctx, coAuthorEnabled)
 	if sessErr == nil && sess.RuntimeSessionID != "" {
 		if resumer, ok := rt.(runtime.SessionResumer); ok {
-			if resumed, rErr := resumer.ResumeSession(sctx, sess.RuntimeSessionID, agent, rtThread, sysPrompt); rErr == nil && resumed != "" {
+			if resumed, rErr := resumer.ResumeSession(sessCtx, sess.RuntimeSessionID, agent, rtThread, sysPrompt); rErr == nil && resumed != "" {
 				runtimeSID = resumed
 				needEnsure = false
 			}
 		}
 	}
 	if needEnsure {
-		sid, err := rt.EnsureSession(sctx, agent, rtThread, sysPrompt)
+		sid, err := rt.EnsureSession(sessCtx, agent, rtThread, sysPrompt)
 		if err != nil {
 			return "", fmt.Errorf("ensure session: %w", err)
 		}
@@ -1206,8 +1211,9 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	defer turnProg.close()
 	defer e.setTaskApprovalWait(runID, false)
 	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
-		RunID:    runID,
-		ThreadID: th.ID,
+		RunID:              runID,
+		ThreadID:           th.ID,
+		GitCoAuthorEnabled: &coAuthorEnabled,
 		IsBypass: func() bool {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -1333,7 +1339,8 @@ func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, wri
 	if wsOverride != "" {
 		rtThread.WorkspacePath = wsOverride
 	}
-	runtimeSID, err := rt.EnsureSession(sctx, reviewer, rtThread, sysPrompt)
+	coAuthorEnabled := s.gitCoAuthorEnabled(sctx)
+	runtimeSID, err := rt.EnsureSession(runtime.WithGitCoAuthorEnabled(sctx, coAuthorEnabled), reviewer, rtThread, sysPrompt)
 	if err != nil {
 		return "", fmt.Errorf("ensure review session: %w", err)
 	}
@@ -1364,8 +1371,9 @@ func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, wri
 	defer turnProg.close()
 	defer e.setTaskApprovalWait(runID, false)
 	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
-		RunID:    runID,
-		ThreadID: th.ID,
+		RunID:              runID,
+		ThreadID:           th.ID,
+		GitCoAuthorEnabled: &coAuthorEnabled,
 		OnApprovalWait: func(waiting bool) {
 			e.setTaskApprovalWait(runID, waiting)
 			turnProg.setApproval(waiting)

@@ -88,6 +88,10 @@ type TurnMeta struct {
 	BypassState func() (on bool, seq uint64)
 	// OnMCPPrepare, when set, receives this turn's MCP preparation stats.
 	OnMCPPrepare func(stats MCPPrepareStats)
+	// GitCoAuthorEnabled, when non-nil, toggles the Cordloom Co-Authored-By
+	// trailer for managed git commits executed during this turn (including
+	// across reused resident processes).
+	GitCoAuthorEnabled *bool
 }
 
 func WithTurnMeta(ctx context.Context, meta TurnMeta) context.Context {
