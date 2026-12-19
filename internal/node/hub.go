@@ -384,6 +384,12 @@ func (m *Manager) authorizeWorker(r *http.Request) (ok bool, boundNodeID string)
 	return false, ""
 }
 
+// AuthorizeWorkerRequest reports whether r carries a valid worker token.
+func (m *Manager) AuthorizeWorkerRequest(r *http.Request) bool {
+	ok, _ := m.authorizeWorker(r)
+	return ok
+}
+
 // HandleWorkerWS upgrades and serves an inbound Worker node WebSocket connection.
 func (m *Manager) HandleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	ok, boundNodeID := m.authorizeWorker(r)

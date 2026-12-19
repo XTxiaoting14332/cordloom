@@ -222,6 +222,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/login", s.handleLogin)
 	mux.HandleFunc("POST /api/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/worker/ws", s.handleWorkerWS)
+	mux.HandleFunc("GET /api/worker/update/latest", s.handleWorkerUpdateLatest)
+	mux.HandleFunc("GET /api/worker/update/releases/{tag}/{asset}", s.handleWorkerUpdateAsset)
 
 	mux.Handle("GET /api/overview", s.requireAuth(http.HandlerFunc(s.handleOverview)))
 	mux.Handle("GET /api/nodes", s.requireAuth(http.HandlerFunc(s.handleListNodes)))
@@ -898,6 +900,30 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.nodeMgr.HandleWorkerWS(w, r)
+}
+
+func (s *Server) handleWorkerUpdateLatest(w http.ResponseWriter, r *http.Request) {
+	if s.nodeMgr == nil || !s.nodeMgr.AuthorizeWorkerRequest(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized worker token"})
+		return
+	}
+	if s.updateMgr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "update manager unavailable"})
+		return
+	}
+	s.updateMgr.ServeMirrorLatest(w, r)
+}
+
+func (s *Server) handleWorkerUpdateAsset(w http.ResponseWriter, r *http.Request) {
+	if s.nodeMgr == nil || !s.nodeMgr.AuthorizeWorkerRequest(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized worker token"})
+		return
+	}
+	if s.updateMgr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "update manager unavailable"})
+		return
+	}
+	s.updateMgr.ServeMirrorAsset(w, r, r.PathValue("tag"), r.PathValue("asset"))
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, _ *http.Request) {

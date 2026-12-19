@@ -151,6 +151,11 @@ type Manager struct {
 	draining      bool
 	readyNotified bool
 	probeGap      bool // last probe tick errored/busy: next idle tick re-anchors fresh
+	// Hub-side untrusted mirror cache state (protected by mirrorMu).
+	mirrorMu       sync.Mutex
+	mirrorLatest   *ReleaseInfo
+	mirrorLatestAt time.Time
+	mirrorInFlight map[string]*mirrorCall
 }
 
 // NewManager builds a Manager and loads persisted state.
@@ -735,10 +740,10 @@ func (m *Manager) downloadAndVerify(ctx context.Context, rel *ReleaseInfo, ra *R
 	}
 	sumsPath := filepath.Join(dir, sumsAssetName)
 	sigPath := filepath.Join(dir, sigAssetName)
-	if _, err := m.opts.Client.DownloadAsset(dlCtx, sumsAsset, sumsPath); err != nil {
+	if _, err := m.opts.Client.DownloadReleaseAsset(dlCtx, rel.TagName, sumsAsset, sumsPath); err != nil {
 		return fmt.Errorf("download manifest: %w", err)
 	}
-	if _, err := m.opts.Client.DownloadAsset(dlCtx, sigAsset, sigPath); err != nil {
+	if _, err := m.opts.Client.DownloadReleaseAsset(dlCtx, rel.TagName, sigAsset, sigPath); err != nil {
 		return fmt.Errorf("download signature: %w", err)
 	}
 	manifest, err := os.ReadFile(sumsPath)
@@ -767,7 +772,7 @@ func (m *Manager) downloadAndVerify(ctx context.Context, rel *ReleaseInfo, ra *R
 
 	// 2. Binary. The signed manifest MUST cover this exact asset — a missing
 	// entry is a refusal, not a skip (fail-closed).
-	sum, err := m.opts.Client.DownloadAsset(dlCtx, ra, binPath)
+	sum, err := m.opts.Client.DownloadReleaseAsset(dlCtx, rel.TagName, ra, binPath)
 	if err != nil {
 		return fmt.Errorf("download %s: %w", ra.Name, err)
 	}

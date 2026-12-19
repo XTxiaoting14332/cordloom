@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -282,6 +283,7 @@ func (f *workerFleet) OnCoord(ctx context.Context, coord node.UpdateCoordPayload
 	}()
 
 	var st update.Status
+	reportedDownloading := false
 	poll := time.NewTicker(f.coordPollDur())
 	defer poll.Stop()
 waitCheck:
@@ -306,6 +308,11 @@ waitCheck:
 			f.setCoord("", "", "")
 			return
 		case <-poll.C:
+			if !reportedDownloading && f.mgr.Status().Downloading {
+				reportedDownloading = true
+				f.setCoord(node.UpdatePhaseDownloading, "", target)
+				report(node.UpdatePhaseDownloading, "")
+			}
 		}
 	}
 
@@ -667,6 +674,45 @@ func workerStateDir(configured string) string {
 	return "./.cordloom-worker-state"
 }
 
+// hubHTTPBase derives a Hub's HTTP(S) base URL from its worker WebSocket URL
+// while preserving any reverse-proxy path prefix.
+func hubHTTPBase(wsURL string) string {
+	u, err := url.Parse(strings.TrimSpace(wsURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "ws":
+		u.Scheme = "http"
+	case "wss":
+		u.Scheme = "https"
+	case "http", "https":
+	default:
+		return ""
+	}
+	u.Path = strings.TrimSuffix(u.Path, "/api/worker/ws")
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/")
+}
+
+func workerMirrorSources(specs []config.WorkerConfig) []update.MirrorSource {
+	seen := make(map[string]bool, len(specs))
+	var out []update.MirrorSource
+	for _, s := range specs {
+		base := hubHTTPBase(s.Hub)
+		if base == "" || seen[base] {
+			continue
+		}
+		seen[base] = true
+		out = append(out, update.MirrorSource{
+			BaseURL: base,
+			Token:   strings.TrimSpace(s.Token),
+		})
+	}
+	return out
+}
+
 // workerAutoUpdateEnabled ANDs the per-spec local authorization: every
 // configured worker entry must leave auto_update unset or true.
 func workerAutoUpdateEnabled(specs []config.WorkerConfig) bool {
@@ -790,10 +836,15 @@ func setupWorkerFleet(ctx context.Context, daemonArgs []string, specs []config.W
 		}, nil
 	}
 
+	var client *update.ReleaseClient
+	if mirrors := workerMirrorSources(specs); len(mirrors) > 0 {
+		client = &update.ReleaseClient{Mirrors: mirrors}
+	}
 	var mgr *update.Manager
 	mgr, mgrErr := update.NewManager(update.Options{
 		Store:              st,
 		Dir:                filepath.Join(stateDir, "updates"),
+		Client:             client,
 		DefaultEnabled:     workerAutoUpdateEnabled(specs),
 		DefaultIntervalMin: 30,
 		Logger:             logger,

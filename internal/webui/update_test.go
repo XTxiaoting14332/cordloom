@@ -5,10 +5,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"cordloom/internal/node"
 	"cordloom/internal/store"
 	"cordloom/internal/update"
 )
@@ -203,5 +205,74 @@ func TestWebUIUpdateRollNodes(t *testing.T) {
 	srv.SetNodeRollFunc(func() (int, bool, error) { return 0, false, errors.New("dev build") })
 	if rec := post(); rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad request: expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestWebUIWorkerUpdateMirrorAuthAndRoutes(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(update.ReleaseInfo{TagName: "v0.5.2", Name: "v0.5.2"})
+	}))
+	defer relSrv.Close()
+
+	updDir := filepath.Join(dir, "updates")
+	if err := os.MkdirAll(filepath.Join(updDir, "v0.5.2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(updDir, "v0.5.2", "SHA256SUMS.txt"), []byte("abc  cordloom-linux-amd64\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := update.NewManager(update.Options{
+		Store:  st,
+		Dir:    updDir,
+		Client: &update.ReleaseClient{BaseURL: relSrv.URL, Repo: "o/r"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	local := node.NewLocalNode(nil, nil)
+	nm := node.NewManager(local, nil, "wtok", nil)
+	srv := NewServer("127.0.0.1:0", "admin-tok", dir, st, nil, nil, nil)
+	srv.SetNodeManager(nm)
+	srv.SetUpdateManager(mgr)
+	h := srv.Handler()
+
+	doGet := func(path, auth string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Missing / wrong token → 401.
+	if rec := doGet("/api/worker/update/latest", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token: expected 401, got %d", rec.Code)
+	}
+	if rec := doGet("/api/worker/update/releases/v0.5.2/SHA256SUMS.txt", "Bearer wrong"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token: expected 401, got %d", rec.Code)
+	}
+
+	// Valid worker token → 200 on latest and cached asset.
+	if rec := doGet("/api/worker/update/latest", "Bearer wtok"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "v0.5.2") {
+		t.Fatalf("latest mirror: got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doGet("/api/worker/update/releases/v0.5.2/SHA256SUMS.txt", "Bearer wtok"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "cordloom-linux-amd64") {
+		t.Fatalf("cached asset mirror: got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Disallowed asset name → 400.
+	if rec := doGet("/api/worker/update/releases/v0.5.2/evil.sh", "Bearer wtok"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("disallowed asset: expected 400, got %d", rec.Code)
 	}
 }

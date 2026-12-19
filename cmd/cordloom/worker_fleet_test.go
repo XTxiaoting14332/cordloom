@@ -990,3 +990,92 @@ func TestWorkerFleetStatusClearsObsoleteDeferredWhenTargetStaged(t *testing.T) {
 		t.Fatalf("expected obsolete deferred cleared after staging target, got %+v", st)
 	}
 }
+
+func TestHubHTTPBase(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"ws://100.99.123.118:8080/api/worker/ws", "http://100.99.123.118:8080"},
+		{"wss://hub.example.com/sub/api/worker/ws?foo=1", "https://hub.example.com/sub"},
+		{"http://127.0.0.1:9000/api/worker/ws/", "http://127.0.0.1:9000/api/worker/ws"},
+		{"ftp://bad.example.com/api/worker/ws", ""},
+		{"not a url", ""},
+	}
+	for _, tc := range cases {
+		if got := hubHTTPBase(tc.in); got != tc.want {
+			t.Errorf("hubHTTPBase(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestWorkerFleetOnCoordReportsDownloadingPhase(t *testing.T) {
+	d := newWorkerFleetDrill(t, "v2.0.0", "v2-payload")
+	dir := t.TempDir()
+	pend := fleetPayload(t, dir, "v2.0.0", "v2-slow-payload")
+	assetName := version.AssetName()
+
+	var slowSrv *httptest.Server
+	slowSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/test/repo/releases/latest" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v2.0.0", "name": "v2.0.0", "body": "drill",
+				"draft": false, "prerelease": false, "published_at": "2026-01-01T00:00:00Z",
+				"assets": []map[string]any{
+					{"name": "SHA256SUMS.txt", "browser_download_url": slowSrv.URL + "/dl/SHA256SUMS.txt", "size": 128},
+					{"name": "SHA256SUMS.txt.sig", "browser_download_url": slowSrv.URL + "/dl/SHA256SUMS.txt.sig", "size": 128},
+					{"name": assetName, "browser_download_url": slowSrv.URL + "/dl/" + assetName, "size": pend.Size},
+				},
+			})
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/dl/") {
+			name := filepath.Base(r.URL.Path)
+			if name == assetName {
+				time.Sleep(150 * time.Millisecond)
+			}
+			b, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(b)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer slowSrv.Close()
+
+	mgr, err := update.NewManager(update.Options{
+		Store: d.st, Dir: d.dlDir, DefaultEnabled: true,
+		Client:    &update.ReleaseClient{BaseURL: slowSrv.URL, Repo: "test/repo"},
+		VerifyKey: drillSignPub,
+		Logger:    slog.Default(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.fleet.mgr = mgr
+	d.fleet.deps.mgr = mgr
+	d.fleet.coordPoll = 20 * time.Millisecond
+
+	var mu sync.Mutex
+	var phases []string
+	d.fleet.OnCoord(d.ctx, node.UpdateCoordPayload{
+		AttemptID: "att-dl-phase", Action: node.UpdateCoordCheck, Version: "v2.0.0",
+		DeadlineUnix: time.Now().Add(10 * time.Minute).Unix(),
+	}, coordReport(&phases, &mu))
+
+	mu.Lock()
+	got := append([]string(nil), phases...)
+	mu.Unlock()
+	var sawDownloading, sawReady bool
+	for _, p := range got {
+		if strings.HasPrefix(p, node.UpdatePhaseDownloading) {
+			sawDownloading = true
+		}
+		if strings.HasPrefix(p, node.UpdatePhaseReady) {
+			sawReady = true
+		}
+	}
+	if !sawDownloading || !sawReady {
+		t.Fatalf("expected downloading then ready phases, got %v", got)
+	}
+}
