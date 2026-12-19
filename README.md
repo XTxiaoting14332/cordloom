@@ -186,8 +186,13 @@ Alongside serial `handoff`, agents can fan work out into a dependency graph via 
 ```
 
 - Each task runs in its own isolated git worktree (reusing gitignored `node_modules`/`.venv` dependency directories) and isolated session, merging results in topological order on completion.
+- While a task graph runs, cordloom maintains and updates a **single live progress board** in place inside the original Discord thread (no extra configuration or commands required):
+  - **Task status & dependency waiting**: Shows each task's state—waiting on upstream dependencies, queued, running, in review, completed, failed, skipped, or cancelled—and summarizes counts by status (task-level progress only, without exact completion percentages).
+  - **Running activity**: Displays recent activity and elapsed time for active tasks so you can see which subtasks are moving forward.
+  - **Review & rework**: When per-task review is enabled, reflects the review stage and any rework retry rounds when a reviewer requests changes.
+  - **Cleanup on finish**: Automatically cleans up the temporary progress board once the graph finishes, fails, or is cancelled to avoid clutter, leaving only the final summary or handoff result in the thread.
 - With `"auto_report": true`, a fully green graph that passes required verification closes and reports automatically without waking the planner again; any task failure, a `TASK_FAILED: <reason>` marker, or a merge conflict preserves the workspace and hands control back to the planner.
-- Cancel an active graph anytime with `!stop` or `!reset`, and inspect progress under **WebUI → Thread → Task Graph**.
+- Cancel an active graph anytime with `!stop` or `!reset`. For full dependency layouts, task details, and run logs, open **WebUI → Thread → Runs** and inspect the **Assignment Tree** and **Task Board** views.
 
 ### Automated Verification
 
