@@ -111,10 +111,13 @@ type dagEngine struct {
 	// superseding graph or reset can never overlap live task work.
 	tasksWg sync.WaitGroup
 
-	mu       sync.Mutex
-	active   map[string]bool
-	finished chan struct{}
-	done     chan struct{}
+	mu            sync.Mutex
+	active        map[string]bool
+	approvalWaits map[string]bool // guarded by s.mu; keeps tc.waitingApproval accurate across parallel cards
+	finished      chan struct{}
+	done          chan struct{}
+
+	progress *dagProgress
 }
 
 // launchTaskGraph registers and starts the engine for an active graph.
@@ -142,21 +145,65 @@ func (s *Scheduler) launchTaskGraph(ctx context.Context, threadID, graphID strin
 		done:      make(chan struct{}),
 	}
 
+	g, err := s.store.GetTaskGraph(ctx, graphID)
+	if err != nil {
+		g = store.TaskGraph{ID: graphID, ThreadID: threadID, Status: "active"}
+	}
+	progress := newDagProgress(s, th, g)
+
 	s.mu.Lock()
 	if s.shuttingDown {
 		s.mu.Unlock()
 		cancel()
+		progress.stop()
 		return
 	}
+	e.progress = progress
 	s.dagEngines[threadID] = e
+	progress.startLocked()
+	s.wg.Add(1)
 	s.mu.Unlock()
 	activity.Touch()
 
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		e.run()
 	}()
+}
+
+func (e *dagEngine) stopProgress() {
+	if e != nil && e.progress != nil {
+		e.progress.stop()
+	}
+}
+
+func (e *dagEngine) setProgressPhase(phase string) {
+	if e != nil && e.progress != nil {
+		e.progress.setPhase(phase)
+	}
+}
+
+func (e *dagEngine) setTaskApprovalWait(key string, waiting bool) {
+	s := e.sched
+	s.mu.Lock()
+	if waiting {
+		if e.approvalWaits == nil {
+			e.approvalWaits = make(map[string]bool)
+		}
+		e.approvalWaits[key] = true
+	} else {
+		delete(e.approvalWaits, key)
+	}
+	anyWaiting := len(e.approvalWaits) > 0
+	if tc := s.threads[e.threadID]; tc != nil {
+		tc.waitingApproval = anyWaiting
+		if anyWaiting {
+			tc.waitReason = "等待人类审批"
+		} else {
+			tc.waitReason = ""
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Scheduler) unregisterDagEngine(threadID string, e *dagEngine) {
@@ -188,6 +235,7 @@ func (s *Scheduler) cancelDagEngine(threadID string) {
 func (e *dagEngine) run() {
 	defer close(e.done)
 	defer e.sched.unregisterDagEngine(e.threadID, e)
+	defer e.stopProgress()
 	// Registered last → runs first: the engine does not release graph
 	// ownership until every in-flight task goroutine has exited (turn
 	// abort, artifact commit, worktree release all included).
@@ -195,6 +243,7 @@ func (e *dagEngine) run() {
 
 	for {
 		if e.ctx.Err() != nil {
+			e.stopProgress()
 			e.cancelGraph("cancelled", "任务图已被取消")
 			return
 		}
@@ -206,6 +255,7 @@ func (e *dagEngine) run() {
 			return
 		}
 		if g.Status != "active" {
+			e.stopProgress()
 			e.aggregate(g, tasks)
 			return
 		}
@@ -218,6 +268,8 @@ func (e *dagEngine) run() {
 			if _, err := e.sched.store.SkipDagTasks(context.Background(), e.graphID, blocked); err != nil {
 				e.sched.logger.Warn("dag skip blocked failed",
 					"component", "scheduler", "graph_id", e.graphID, "err", logging.Redact(err.Error()))
+			} else {
+				e.progress.markTasksTerminal(blocked)
 			}
 			continue
 		}
@@ -238,6 +290,7 @@ func (e *dagEngine) run() {
 			if err := e.sched.store.MarkDagTaskReady(e.ctx, e.graphID, id); err != nil {
 				continue // lost the claim or state moved on
 			}
+			e.progress.requestRender()
 			e.mu.Lock()
 			e.active[id] = true
 			e.mu.Unlock()
@@ -332,6 +385,8 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			if rerr := e.sched.store.ReleaseDagTaskReady(context.Background(), e.graphID, t.ID); rerr != nil && !isStoreConflict(rerr) {
 				e.sched.logger.Warn("dag paused-node requeue failed",
 					"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID, "err", logging.Redact(rerr.Error()))
+			} else {
+				e.progress.taskReleased(t.ID)
 			}
 			return
 		}
@@ -341,6 +396,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	e.sched.assignMu.Unlock()
 	t = claimedTask
 	taskNode := assign.nodeID
+	e.progress.taskAssigned(t.ID, t.AgentName)
 
 	// Claim assigned -> running with the run id before any fallible
 	// work, so every later error path can still reach a guarded
@@ -349,6 +405,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	if err := e.sched.store.StartDagTask(e.ctx, e.graphID, t.ID, runID); err != nil {
 		return // graph/task moved on (e.g. bulk cancel)
 	}
+	e.progress.taskAssigned(t.ID, t.AgentName)
 
 	// Execute the write/read turn inside a scoped closure so its execution slot
 	// and shared workspace lock are ALWAYS released before entering per-task
@@ -445,6 +502,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 		}
 		return
 	}
+	e.progress.taskEnteringReview(t.ID)
 	fresh, err := e.sched.store.GetDagTask(sctx, e.graphID, t.ID)
 	if err != nil {
 		e.finishTask(t, "failed", writeResult, "reload task for review: "+err.Error())
@@ -460,6 +518,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 		e.finishTask(fresh, "failed", writeResult, "resolve reviewer: "+err.Error())
 		return
 	}
+	e.progress.taskAssigned(fresh.ID, reviewer.Name)
 
 	// Confine review to workspace node when reviewing a committed task SHA.
 	revNode := e.nodeID
@@ -534,6 +593,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 			}
 			return
 		}
+		e.progress.taskRequeued(fresh.ID)
 		select {
 		case e.finished <- struct{}{}:
 		default:
@@ -1012,6 +1072,7 @@ func (e *dagEngine) finishTask(t store.DagTask, status, result, errMsg string) {
 			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
 			"err", logging.Redact(err.Error()))
 	}
+	e.progress.taskTerminal(t.ID)
 }
 
 // executeTask runs the single runtime turn for a task and returns the
@@ -1136,6 +1197,9 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 
 	// Per-turn timeout mirrors runRuntimeWithProgress; expiry cancels the
 	// runtime session so remote work does not linger.
+	turnProg := e.progress.beginTurn(t.ID, agent.Name, false)
+	defer turnProg.close()
+	defer e.setTaskApprovalWait(runID, false)
 	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
 		RunID:    runID,
 		ThreadID: th.ID,
@@ -1156,16 +1220,8 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 			return false, 0
 		},
 		OnApprovalWait: func(waiting bool) {
-			s.mu.Lock()
-			if tc := s.threads[e.threadID]; tc != nil {
-				tc.waitingApproval = waiting
-				if waiting {
-					tc.waitReason = "等待人类审批"
-				} else {
-					tc.waitReason = ""
-				}
-			}
-			s.mu.Unlock()
+			e.setTaskApprovalWait(runID, waiting)
+			turnProg.setApproval(waiting)
 			if waiting {
 				s.logger.Info("dag task run waiting for approval",
 					"component", "scheduler",
@@ -1186,7 +1242,7 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	} else if timeoutMin := s.store.GetSettingInt(sctx, "turn_timeout_min", 15); timeoutMin > 0 {
 		turnCtx, cancelTurn = context.WithTimeout(turnCtx, time.Duration(timeoutMin)*time.Minute)
 	}
-	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, func(runtime.Event) {})
+	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, turnProg.onEvent)
 	cancelTurn()
 	endedAt := time.Now()
 	durationMs := endedAt.Sub(startedAt).Milliseconds()
@@ -1299,9 +1355,28 @@ func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, wri
 		return "", fmt.Errorf("record review run: %w", err)
 	}
 
+	turnProg := e.progress.beginTurn(t.ID, reviewer.Name, true)
+	defer turnProg.close()
+	defer e.setTaskApprovalWait(runID, false)
 	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
 		RunID:    runID,
 		ThreadID: th.ID,
+		OnApprovalWait: func(waiting bool) {
+			e.setTaskApprovalWait(runID, waiting)
+			turnProg.setApproval(waiting)
+			if waiting {
+				s.logger.Info("dag review run waiting for approval",
+					"component", "scheduler",
+					"thread_id", th.ID,
+					"run_id", runID,
+					"task_id", t.ID,
+					"agent_id", reviewer.ID,
+				)
+				_ = s.store.UpdateRunStatus(sctx, runID, "waiting_approval", 0)
+			} else {
+				_ = s.store.UpdateRunStatus(sctx, runID, "running", 0)
+			}
+		},
 	})
 	cancelTurn := context.CancelFunc(func() {})
 	if s.turnTimeout > 0 {
@@ -1309,7 +1384,7 @@ func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, wri
 	} else if timeoutMin := s.store.GetSettingInt(sctx, "turn_timeout_min", 15); timeoutMin > 0 {
 		turnCtx, cancelTurn = context.WithTimeout(turnCtx, time.Duration(timeoutMin)*time.Minute)
 	}
-	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, b.String(), func(runtime.Event) {})
+	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, b.String(), turnProg.onEvent)
 	cancelTurn()
 	endedAt := time.Now()
 	durationMs := endedAt.Sub(startedAt).Milliseconds()
@@ -1862,6 +1937,7 @@ func (e *dagEngine) integrateGraph(tasks []store.DagTask) (string, bool, bool) {
 	if ctx.Err() != nil {
 		return "", false, true
 	}
+	e.setProgressPhase("integrating")
 	res, err := exec.IntegrateTaskGraph(ctx, workspace.IntegrationRequest{
 		ParentWS:      th.WorkspacePath,
 		GraphID:       e.graphID,
@@ -1875,21 +1951,26 @@ func (e *dagEngine) integrateGraph(tasks []store.DagTask) (string, bool, bool) {
 		}
 		if errors.Is(err, workspace.ErrTaskWorktreeUnsupported) {
 			e.setIntegrationStatus(writeTasks, "unsupported")
+			e.setProgressPhase("integration_failed")
 			return "\n\n集成：执行节点不支持工作区集成，任务分支已保留。", false, false
 		}
 		e.setIntegrationStatus(writeTasks, "failed")
+		e.setProgressPhase("integration_failed")
 		return fmt.Sprintf("\n\n集成：失败 —— %v", err), false, false
 	}
 
 	switch res.Status {
 	case "exists":
 		e.setIntegrationStatus(writeTasks, "manual_required")
+		e.setProgressPhase("integration_failed")
 		return "\n\n集成：中止 —— " + res.Reason, false, false
 	case "failed":
 		e.setIntegrationStatus(writeTasks, "failed")
+		e.setProgressPhase("integration_failed")
 		return "\n\n集成：失败 —— " + res.Reason, false, false
 	case "conflict":
 		e.setIntegrationStatus(writeTasks, "conflict")
+		e.setProgressPhase("integration_failed")
 		return fmt.Sprintf("\n\n集成：冲突 —— %s，冲突文件：%s。集成工作区与任务分支均已保留，请人工处理。",
 			res.Reason, boundRunes(strings.Join(res.Conflicts, ", "), 500)), false, false
 	case "no_changes":
@@ -1907,6 +1988,7 @@ func (e *dagEngine) integrateGraph(tasks []store.DagTask) (string, bool, bool) {
 		if ctx.Err() != nil {
 			return "", false, true
 		}
+		e.setProgressPhase("integration_failed")
 		return "\n\n集成：验证失败 —— " + boundRunes(vreport, 800) + "。集成工作区已保留。", false, false
 	}
 
@@ -1917,8 +1999,10 @@ func (e *dagEngine) integrateGraph(tasks []store.DagTask) (string, bool, bool) {
 	if ctx.Err() != nil {
 		return "", false, true
 	}
+	e.setProgressPhase("integrating")
 	if cur, gerr := s.store.GetTaskGraph(context.Background(), e.graphID); gerr != nil || cur.Status != "active" {
 		e.setIntegrationStatus(writeTasks, "manual_required")
+		e.setProgressPhase("integration_failed")
 		return "\n\n集成：中止 —— 任务图已不再活跃，成果保留待人工处理。", false, false
 	}
 	if err := exec.UpdateParentWorkspace(ctx, th.WorkspacePath, baseSHA, res.HEAD); err != nil {
@@ -1926,6 +2010,7 @@ func (e *dagEngine) integrateGraph(tasks []store.DagTask) (string, bool, bool) {
 			return "", false, true
 		}
 		e.setIntegrationStatus(writeTasks, "blocked_parent")
+		e.setProgressPhase("integration_failed")
 		return fmt.Sprintf("\n\n集成：父工作区未更新 —— %v。集成工作区与成果已保留。", err), false, false
 	}
 	e.setIntegrationStatus(writeTasks, "integrated")
@@ -1948,6 +2033,7 @@ func (e *dagEngine) verifyIntegration(ctx context.Context, th store.Thread, ch s
 	if e.sched.workflow == nil {
 		return "集成验证：验证管理器不可用", false
 	}
+	e.setProgressPhase("verifying")
 	return e.sched.workflow.VerifyWorkspace(ctx, th, ch, wsPath, "dag_integration")
 }
 
@@ -2019,6 +2105,9 @@ func (e *dagEngine) setIntegrationStatus(tasks []store.DagTask, status string) {
 				"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID,
 				"err", logging.Redact(err.Error()))
 		}
+	}
+	if len(tasks) > 0 {
+		e.progress.requestRender()
 	}
 }
 
@@ -2488,6 +2577,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 		if err := s.store.AppendDagTasks(ctx, activeGraph.ID, newRows); err != nil {
 			return SubmitBoardResult{}, fmt.Errorf("append board tasks: %w", err)
 		}
+		liveEngine.progress.requestRender()
 		select {
 		case liveEngine.finished <- struct{}{}:
 		default:
