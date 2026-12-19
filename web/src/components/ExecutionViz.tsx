@@ -102,6 +102,7 @@ export function ExecutionViz({
 }: ExecutionVizProps) {
   const [view, setView] = useState<ViewMode>(defaultView ?? 'waterfall')
   const [filter, setFilter] = useState(DEFAULT_FILTER)
+  const [treeScope, setTreeScope] = useState('latest')
   const [collapsed, setCollapsed] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -111,6 +112,7 @@ export function ExecutionViz({
   useEffect(() => {
     setSelected(null)
     setFilter(DEFAULT_FILTER)
+    setTreeScope('latest')
   }, [resetKey])
 
   const agentMap = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents])
@@ -158,13 +160,35 @@ export function ExecutionViz({
     return { entries: model.entries, pending: model.pending }
   }, [model, filter])
 
-  // Tree view honors a 'graph:' filter chosen in the waterfall; other
-  // filter kinds don't map onto DAG structure and show every graph.
+  // Tree view defaults to the active graph (or newest graph) instead of
+  // stacking every historical DAG vertically.
   const treeGraphs = useMemo(() => {
-    if (!filter.startsWith('graph:')) return graphs
-    const gid = filter.slice(6)
-    return graphs.filter((g) => g.id === gid)
-  }, [graphs, filter])
+    if (graphs.length === 0) return []
+    const fallback = graphs.find((g) => g.status === 'active') ?? graphs[0]
+    if (treeScope === 'all') return graphs
+    if (treeScope.startsWith('graph:')) {
+      const gid = treeScope.slice(6)
+      const hit = graphs.find((g) => g.id === gid)
+      return hit ? [hit] : [fallback]
+    }
+    if (filter.startsWith('graph:')) {
+      const gid = filter.slice(6)
+      const hit = graphs.find((g) => g.id === gid)
+      if (hit) return [hit]
+    }
+    return [fallback]
+  }, [graphs, treeScope, filter])
+
+  const treeOptions = useMemo(() => {
+    const opts: Array<{ value: string; label: string }> = [
+      { value: 'latest', label: '最新任务图' },
+      { value: 'all', label: `全部任务图（共 ${graphs.length} 张）` },
+    ]
+    for (const g of graphs) {
+      opts.push({ value: `graph:${g.id}`, label: `${g.id} · ${graphStatusMeta(g).label}` })
+    }
+    return opts
+  }, [graphs])
 
   const filterOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string }> = [
@@ -221,6 +245,20 @@ export function ExecutionViz({
               aria-label="可视化筛选"
             >
               {filterOptions.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          )}
+          {view === 'tree' && graphs.length > 1 && (
+            <select
+              value={treeScope}
+              onChange={(e) => setTreeScope(e.target.value)}
+              className="max-w-[9rem] truncate rounded-lg border border-[#E3E8EE] bg-white px-2 py-1 text-[11px] text-slate-600 outline-none dark:border-[#323946] dark:bg-[#1A1E25] dark:text-[#A3ADB9] sm:max-w-[18rem]"
+              aria-label="任务图筛选"
+            >
+              {treeOptions.map((o) => (
                 <option key={o.value} value={o.value}>
                   {o.label}
                 </option>

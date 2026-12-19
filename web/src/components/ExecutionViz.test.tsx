@@ -474,4 +474,64 @@ describe('ExecutionViz tree view', () => {
     expect(screen.getByTestId('viz-detail').textContent).toContain('集成未合入')
     expect(screen.getByTestId('viz-detail').textContent).toContain('集成：父工作区未更新')
   })
+
+  it('defaults tree view to only the latest/active graph and lets the user switch scope', () => {
+    const gNewest = makeGraph([makeTask({ id: 'tn', graph_id: 'g-newest', status: 'cancelled' })], {
+      id: 'g-newest',
+      status: 'cancelled',
+      summary: '最新已取消',
+    })
+    const gFailed = makeGraph([makeTask({ id: 'tf', graph_id: 'g-failed', status: 'failed' })], {
+      id: 'g-failed',
+      status: 'failed',
+      summary: '旧失败图',
+    })
+    const gDone = makeGraph([makeTask({ id: 'td', graph_id: 'g-done', status: 'succeeded' })], {
+      id: 'g-done',
+      status: 'done',
+      summary: '旧完成图',
+    })
+
+    const { rerender } = renderViz({ runs: [], graphs: [gNewest, gFailed, gDone] })
+    fireEvent.click(screen.getByRole('button', { name: '分配树' }))
+
+    const scopeSelect = screen.getByLabelText('任务图筛选') as HTMLSelectElement
+    expect(scopeSelect.value).toBe('latest')
+    // Only the newest graph is rendered by default.
+    expect(screen.getByTestId('tree-node-tn')).toBeTruthy()
+    expect(screen.queryByTestId('tree-node-tf')).toBeNull()
+    expect(screen.queryByTestId('tree-node-td')).toBeNull()
+
+    // Switch to all → all three graphs render.
+    fireEvent.change(scopeSelect, { target: { value: 'all' } })
+    expect(screen.getByTestId('tree-node-tn')).toBeTruthy()
+    expect(screen.getByTestId('tree-node-tf')).toBeTruthy()
+    expect(screen.getByTestId('tree-node-td')).toBeTruthy()
+
+    // Switch to a single historical graph → only that graph renders.
+    fireEvent.change(scopeSelect, { target: { value: 'graph:g-done' } })
+    expect(screen.queryByTestId('tree-node-tn')).toBeNull()
+    expect(screen.queryByTestId('tree-node-tf')).toBeNull()
+    expect(screen.getByTestId('tree-node-td')).toBeTruthy()
+
+    // If an active graph exists alongside older graphs, 'latest' prefers the active one.
+    const gActive = makeGraph([makeTask({ id: 'ta', graph_id: 'g-active', status: 'running' })], {
+      id: 'g-active',
+      status: 'active',
+      summary: '执行中',
+    })
+    fireEvent.change(scopeSelect, { target: { value: 'latest' } })
+    rerender(
+      <ExecutionViz
+        runs={[]}
+        batches={[]}
+        graphs={[gNewest, gActive, gDone]}
+        agents={agents}
+        nodeLabel={nodeLabel}
+      />,
+    )
+    expect(screen.getByTestId('tree-node-ta')).toBeTruthy()
+    expect(screen.queryByTestId('tree-node-tn')).toBeNull()
+    expect(screen.queryByTestId('tree-node-td')).toBeNull()
+  })
 })
