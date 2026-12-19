@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -57,6 +58,8 @@ type PiRuntime struct {
 	shutdown   bool
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
+
+	coAuthor coAuthorHookManager
 }
 
 // piWarmProc is an exec'd pi process awaiting its first session.
@@ -337,6 +340,7 @@ func splitPiModel(id string) (provider, modelID string) {
 }
 
 func (r *PiRuntime) EnsureSession(ctx context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+	r.coAuthor.sync(ctx)
 	mode := piModeFor(agent.Mode, false)
 	proc := r.takeWarmProc(piWarmKey(thread.WorkspacePath, mode, initPrompt))
 	if proc == nil {
@@ -385,6 +389,7 @@ func (r *PiRuntime) EnsureSession(ctx context.Context, agent store.Agent, thread
 }
 
 func (r *PiRuntime) ResumeSession(ctx context.Context, sessionID string, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+	r.coAuthor.sync(ctx)
 	r.mu.Lock()
 	sess, ok := r.sessions[sessionID]
 	if ok && sess.proc != nil && !sess.proc.isDead() {
@@ -531,6 +536,7 @@ func (r *PiRuntime) applyModelAndEffort(ctx context.Context, proc *piProc, agent
 }
 
 func (r *PiRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEvent func(Event)) (string, error) {
+	r.coAuthor.sync(ctx)
 	r.mu.Lock()
 	sess, ok := r.sessions[sessionID]
 	if !ok {
@@ -772,6 +778,7 @@ func (r *PiRuntime) Shutdown() {
 	for _, p := range procs {
 		r.closeProc(p)
 	}
+	r.coAuthor.close()
 }
 
 func (r *PiRuntime) scheduleIdleLocked(sess *piSession) {
@@ -864,6 +871,7 @@ func (r *PiRuntime) startProc(ctx context.Context, wsPath, mode, resumeKey, init
 	if wsPath != "" {
 		cmd.Dir = wsPath
 	}
+	cmd.Env = r.coAuthor.envForResident(ctx, os.Environ())
 	setProcGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()

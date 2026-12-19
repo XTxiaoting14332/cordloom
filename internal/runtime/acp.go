@@ -58,6 +58,8 @@ type ACPRuntime struct {
 	shutdown   bool
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
+
+	coAuthor coAuthorHookManager
 }
 
 // acpWarmProc is a fully initialized ACP process awaiting its first session.
@@ -278,6 +280,7 @@ func acpSystemPromptMeta(initPrompt string) map[string]any {
 }
 
 func (a *ACPRuntime) EnsureSession(ctx context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+	a.coAuthor.sync(ctx)
 	proc := a.takeWarmProc(thread.WorkspacePath)
 	if proc == nil {
 		var err error
@@ -334,6 +337,7 @@ func (a *ACPRuntime) EnsureSession(ctx context.Context, agent store.Agent, threa
 }
 
 func (a *ACPRuntime) ResumeSession(ctx context.Context, sessionID string, agent store.Agent, thread store.Thread, initPrompt string) (string, error) {
+	a.coAuthor.sync(ctx)
 	a.mu.Lock()
 	sess, ok := a.sessions[sessionID]
 	if ok && sess.proc != nil && !sess.proc.isDead() {
@@ -418,6 +422,7 @@ func (a *ACPRuntime) ResumeSession(ctx context.Context, sessionID string, agent 
 }
 
 func (a *ACPRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEvent func(Event)) (string, error) {
+	a.coAuthor.sync(ctx)
 	a.mu.Lock()
 	sess, ok := a.sessions[sessionID]
 	if !ok {
@@ -571,6 +576,7 @@ func (a *ACPRuntime) Shutdown() {
 	for _, p := range procs {
 		a.closeProc(p)
 	}
+	a.coAuthor.close()
 }
 
 func (a *ACPRuntime) scheduleIdleLocked(sess *acpSession) {
@@ -653,6 +659,7 @@ func (a *ACPRuntime) startProc(ctx context.Context, wsPath string) (*acpProc, er
 	if wsPath != "" {
 		cmd.Dir = wsPath
 	}
+	cmd.Env = a.coAuthor.envForResident(ctx, os.Environ())
 	setProcGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()

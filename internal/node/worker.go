@@ -347,6 +347,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 			IdleTimeout:  idleTimeoutFn,
 			MaxWarmProcs: maxWarmFn,
 		})
+		codexRT := runtime.NewCodexRuntime("codex")
 		claudeRT := runtime.NewClaudeRuntime(runtime.ClaudeOptions{
 			Command:      "claude",
 			MaxIdleProcs: maxIdleFn,
@@ -358,11 +359,11 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 			"opencode": opencodeRT,
 			"kimi":     kimiRT,
 			"pi":       piRT,
-			"codex":    runtime.NewCodexRuntime("codex"),
+			"codex":    codexRT,
 			"claude":   claudeRT,
 			"mock":     runtime.NewMockRuntime(nil),
 		}
-		w.shutdown = []func(){acpRT.Shutdown, devinRT.Shutdown, opencodeRT.Shutdown, kimiRT.Shutdown, piRT.Shutdown, claudeRT.Shutdown}
+		w.shutdown = []func(){acpRT.Shutdown, devinRT.Shutdown, opencodeRT.Shutdown, kimiRT.Shutdown, piRT.Shutdown, codexRT.Shutdown, claudeRT.Shutdown}
 	}
 	return w, nil
 }
@@ -1186,7 +1187,11 @@ func (wc *workerConn) handleReq(env Envelope) {
 			replyErr(fmt.Errorf("runtime %q not available on node %s", req.Runtime, w.cfg.NodeID))
 			return
 		}
-		sid, err := rt.EnsureSession(ctx, req.Agent, req.Thread, req.InitPrompt)
+		callCtx := ctx
+		if req.GitCoAuthorEnabled != nil {
+			callCtx = runtime.WithGitCoAuthorEnabled(callCtx, *req.GitCoAuthorEnabled)
+		}
+		sid, err := rt.EnsureSession(callCtx, req.Agent, req.Thread, req.InitPrompt)
 		if err != nil {
 			replyErr(err)
 			return
@@ -1204,8 +1209,12 @@ func (wc *workerConn) handleReq(env Envelope) {
 			replyErr(fmt.Errorf("runtime %q not available on node %s", req.Runtime, w.cfg.NodeID))
 			return
 		}
+		callCtx := ctx
+		if req.GitCoAuthorEnabled != nil {
+			callCtx = runtime.WithGitCoAuthorEnabled(callCtx, *req.GitCoAuthorEnabled)
+		}
 		if resumer, ok := rt.(runtime.SessionResumer); ok {
-			sid, err := resumer.ResumeSession(ctx, req.SessionID, req.Agent, req.Thread, req.InitPrompt)
+			sid, err := resumer.ResumeSession(callCtx, req.SessionID, req.Agent, req.Thread, req.InitPrompt)
 			if err != nil {
 				replyErr(err)
 				return
@@ -1213,7 +1222,7 @@ func (wc *workerConn) handleReq(env Envelope) {
 			replyOK(sessionResp{SessionID: sid})
 			return
 		}
-		sid, err := rt.EnsureSession(ctx, req.Agent, req.Thread, req.InitPrompt)
+		sid, err := rt.EnsureSession(callCtx, req.Agent, req.Thread, req.InitPrompt)
 		if err != nil {
 			replyErr(err)
 			return
@@ -1234,8 +1243,9 @@ func (wc *workerConn) handleReq(env Envelope) {
 		turnCtx, cancel := context.WithCancel(ctx)
 		turnCtx = withWorkerConn(turnCtx, wc)
 		turnCtx = runtime.WithTurnMeta(turnCtx, runtime.TurnMeta{
-			RunID:    req.RunID,
-			ThreadID: req.ThreadID,
+			RunID:              req.RunID,
+			ThreadID:           req.ThreadID,
+			GitCoAuthorEnabled: req.GitCoAuthorEnabled,
 			IsBypass: func() bool {
 				// Live lookup: bypass_sync frames and later run_turn
 				// seeds keep this current for the whole turn. Older hubs

@@ -205,6 +205,8 @@ type APIRuntime struct {
 
 	mcpPool     *MCPPool
 	ownsMCPPool bool
+
+	coAuthor coAuthorHookManager
 }
 
 func NewAPIRuntime(opts APIRuntimeOptions) *APIRuntime {
@@ -235,6 +237,7 @@ func (r *APIRuntime) Shutdown() {
 	if r.ownsMCPPool && r.mcpPool != nil {
 		r.mcpPool.Close()
 	}
+	r.coAuthor.close()
 }
 
 // MCPStats returns pool counters (cold connects, reuse hits, init latency)
@@ -1176,7 +1179,7 @@ func (r *APIRuntime) execTool(ctx context.Context, agent store.Agent, thread sto
 				}
 			}
 		}
-		return runWorkspaceShell(ctx, wsPath, command)
+		return runWorkspaceShellWithEnv(ctx, wsPath, command, r.coAuthor.envForEphemeral(ctx, os.Environ()))
 
 	default:
 		return fmt.Sprintf("unknown tool: %s", tc.Name), true
@@ -1271,12 +1274,19 @@ func searchTextInDir(wsRoot, searchRoot, query string) string {
 }
 
 func runWorkspaceShell(ctx context.Context, wsPath, command string) (string, bool) {
+	return runWorkspaceShellWithEnv(ctx, wsPath, command, nil)
+}
+
+func runWorkspaceShellWithEnv(ctx context.Context, wsPath, command string, env []string) (string, bool) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
 	cmd := exec.Command("sh", "-c", command)
 	if wsPath != "" {
 		cmd.Dir = wsPath
+	}
+	if len(env) > 0 {
+		cmd.Env = env
 	}
 	setProcGroup(cmd)
 

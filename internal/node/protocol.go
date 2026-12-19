@@ -166,18 +166,20 @@ type execResp struct {
 }
 
 type ensureSessionReq struct {
-	Runtime    string       `json:"runtime"`
-	Agent      store.Agent  `json:"agent"`
-	Thread     store.Thread `json:"thread"`
-	InitPrompt string       `json:"init_prompt"`
+	Runtime            string       `json:"runtime"`
+	Agent              store.Agent  `json:"agent"`
+	Thread             store.Thread `json:"thread"`
+	InitPrompt         string       `json:"init_prompt"`
+	GitCoAuthorEnabled *bool        `json:"git_co_author_enabled,omitempty"`
 }
 
 type resumeSessionReq struct {
-	Runtime    string       `json:"runtime"`
-	SessionID  string       `json:"session_id"`
-	Agent      store.Agent  `json:"agent"`
-	Thread     store.Thread `json:"thread"`
-	InitPrompt string       `json:"init_prompt"`
+	Runtime            string       `json:"runtime"`
+	SessionID          string       `json:"session_id"`
+	Agent              store.Agent  `json:"agent"`
+	Thread             store.Thread `json:"thread"`
+	InitPrompt         string       `json:"init_prompt"`
+	GitCoAuthorEnabled *bool        `json:"git_co_author_enabled,omitempty"`
 }
 
 type sessionResp struct {
@@ -202,6 +204,11 @@ type runTurnReq struct {
 	// thread. Old workers ignore the field and fall back to the
 	// session's thread, preserving prior behavior.
 	ThreadID string `json:"thread_id,omitempty"`
+	// GitCoAuthorEnabled mirrors the Hub's global git_co_author_enabled
+	// setting for this turn so remote workers update their managed hook
+	// state file before executing commits. Old workers ignore the field;
+	// old hubs omit it (nil).
+	GitCoAuthorEnabled *bool `json:"git_co_author_enabled,omitempty"`
 }
 
 type runTurnResp struct {
