@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strings"
@@ -51,8 +52,13 @@ func (v *ActionVerifyTask) UnmarshalJSON(data []byte) error {
 	}
 	type alias ActionVerifyTask
 	var a alias
-	if err := json.Unmarshal(data, &a); err != nil {
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&a); err != nil {
 		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("unexpected trailing data in verify task")
 	}
 	*v = ActionVerifyTask(a)
 	return nil
@@ -259,7 +265,7 @@ func AssembleSystemPromptWithOptions(agent store.Agent, teammates []store.Agent,
 %s
 
 回合协议（严格遵守）：
-- 每次正式发言的最后一行必须附带一个动作块：
+- 每次正式发言的最后一行必须附带一个合规的 `+"```action"+` 代码块；`+"`action`"+` 仅允许 `+"`report | ask | handoff | dispatch | continue | silent`"+`，字段必须严格遵循定义（未定义字段或缺失必填字段将被系统拒绝并打回重写）：
   `+"```action"+`
   {"action":"report","summary":"一句话结论"}
   `+"```"+`
@@ -267,7 +273,7 @@ func AssembleSystemPromptWithOptions(agent store.Agent, teammates []store.Agent,
   - report：已完成任务，或普通对话/问答已回复完毕，结束本轮；验收批次时附 "batch":{"status":"done"}；可选 "verify":["命令1","命令2"]（或对象 {"name","command","timeout_sec","required"}）在结单与推送前同步执行动态验证，必需项失败将阻断完成；
   - ask：需要人类补充需求、确认方向、删改敏感数据或花钱时停下等待人类回复；
   - handoff：确实需要将工作转交给其他队友时使用，需填写 "to":"队友名称或ID"（必须精确匹配上方「频道内当前可用的队友」列表）；可附 "batch":{"goal":"批次目标","scope":"修改范围","acceptance":"验收条件","progress":"进度说明"} 创建新批次（自动接管并取消旧活动批次），或仅带 "progress"/"status" 向当前活动批次追加进度或标记 done|cancelled；可选 "verify":[...] 为下一位队友后台触发本次动态验证（无需预先配置频道级验证任务，审查者交棒时也可使用）；
-  - dispatch：当任务包含 2 个及以上边界清晰、修改目录或文件互不重叠的子模块（例如独立后端包、前端页面、CLI/部署脚本、文档或独立测试）时，优先使用 dispatch 并行派发，不要全部串行 handoff。同一执行者（如 @executor）可在一次 dispatch 中同时并发承担多个无依赖子任务，每个写任务会自动分配独立 git worktree 与独立会话并在完成后按拓扑顺序自动合并集成（拆分并行写任务时请尽量划分到不同文件或目录以减少合并冲突）。示例：{"action":"dispatch","summary":"并行拆分","dispatch":{"auto_report":true,"verify":["go test ./..."],"tasks":[{"id":"backend","agent":"执行者","goal":"实现后端接口与单测","deps":[]},{"id":"frontend","agent":"执行者","goal":"实现前端视图与单测","deps":[]},{"id":"review","agent":"审查者","goal":"综合审查并核对验收项","deps":["backend","frontend"]}]}}；id 在图内唯一，deps 列出必须先成功完成的前置任务 id；每个任务可选 "node" 字段指定执行节点（缺省固定在本 Thread 绑定节点，"auto" 由调度器按能力与负载选择，其他值为显式节点 id）；支持 "agent":"auto" 或 "pool":["执行者A","执行者B"] 由空闲队友自动认领，并支持单卡加设 "review":true（可选 "reviewer" 与 "max_retries"）在写完后立即进入单卡审查与自动返工而不打断整张图，或附 "append":true 向当前活跃任务板增量追加卡片；可选 "verify":[...]（字符串命令简写或对象，最多 8 条）在集成工作区自动执行并作为集成/结单门禁，无需预先配置频道级 verify_tasks；可选 "auto_report":true 表示当任务图内已包含完整实现与验收/审查且全部成功时，直接由系统自动结单汇报并触发推送，跳过再唤醒规划者多等一轮（若任意子任务失败、审查输出 TASK_FAILED:、合并冲突或必需验证未通过，仍会自动唤醒规划者处理）；非法图（重复 id、缺失/循环依赖、未知成员、超限）会被整体拒绝并退回；
+  - dispatch：当任务包含 2 个及以上边界清晰、修改目录或文件互不重叠的子模块（例如独立后端包、前端页面、CLI/部署脚本、文档或独立测试）时，优先使用 dispatch 并行派发，不要全部串行 handoff。同一执行者（如 @executor）可在一次 dispatch 中同时并发承担多个无依赖子任务，每个写任务会自动分配独立 git worktree 与独立会话并在完成后按拓扑顺序自动合并集成（拆分并行写任务时请尽量划分到不同文件或目录以减少合并冲突）。**格式要求**：任务数组必须放在 `+"`dispatch.tasks[]`"+` 内，每项必填 `+"`id` / `agent` / `goal` / `deps`"+`。示例：{"action":"dispatch","summary":"并行拆分","dispatch":{"auto_report":true,"verify":["go test ./..."],"tasks":[{"id":"backend","agent":"执行者","goal":"实现后端接口与单测","deps":[]},{"id":"frontend","agent":"执行者","goal":"实现前端视图与单测","deps":[]},{"id":"review","agent":"审查者","goal":"综合审查并核对验收项","deps":["backend","frontend"]}]}}；id 在图内唯一，deps 列出必须先成功完成的前置任务 id；每个任务可选 "node" 字段指定执行节点（缺省固定在本 Thread 绑定节点，"auto" 由调度器按能力与负载选择，其他值为显式节点 id）；支持 "agent":"auto" 或 "pool":["执行者A","执行者B"] 由空闲队友自动认领，并支持单卡加设 "review":true（可选 "reviewer" 与 "max_retries"）在写完后立即进入单卡审查与自动返工而不打断整张图，或附 "append":true 向当前活跃任务板增量追加卡片；可选 "verify":[...]（字符串命令简写或对象，最多 8 条）在集成工作区自动执行并作为集成/结单门禁，无需预先配置频道级 verify_tasks；可选 "auto_report":true 表示当任务图内已包含完整实现与验收/审查且全部成功时，直接由系统自动结单汇报并触发推送，跳过再唤醒规划者多等一轮（若任意子任务失败、审查输出 TASK_FAILED:、合并冲突或必需验证未通过，仍会自动唤醒规划者处理）；非法图（重复 id、缺失/循环依赖、未知成员、超限）会被整体拒绝并退回；
   - continue：你自己还未完成，需继续下一回合；可附 "batch":{"progress":"进度说明"} 在下一回合开始前更新当前批次进度（中断接续时以此为准）；
   - silent：无需发言，结束本轮。
 - 效率与验证分工：
@@ -296,24 +302,56 @@ func BuildMemoryInjection(memoryText string) string {
 	return "[系统: 频道长期记忆（MEMORY.md）已更新 —— 以下为当前完整内容，有效替代此前注入的所有记忆版本；标记为空表示记忆已清空，请勿再沿用旧记忆]\n" + body
 }
 
-// BuildActionRepairPrompt builds a repair prompt when an agent omits a valid ```action block,
-// listing only currently enabled teammates and avoiding hardcoded example names.
-func BuildActionRepairPrompt(agent store.Agent, teammates []store.Agent) string {
+// BuildAvailableActionsBlock renders the strict, copy-pasteable list of legal
+// action blocks available to agent on this turn. Only positive closed-schema
+// definitions are shown; unknown fields and invalid actions are rejected by
+// the strict validator and returned with exact diagnostics.
+func BuildAvailableActionsBlock(agent store.Agent, teammates []store.Agent) string {
 	var names []string
+	firstRef := ""
 	for _, tm := range teammates {
 		if tm.ID == agent.ID || !tm.Enabled {
 			continue
 		}
 		names = append(names, fmt.Sprintf("%s(@%s)", tm.Name, tm.ID))
+		if firstRef == "" {
+			firstRef = tm.Name
+			if strings.TrimSpace(firstRef) == "" {
+				firstRef = tm.ID
+			}
+		}
 	}
-	handoffHint := "当前无其他可用队友，请勿使用 handoff。"
+	var sb strings.Builder
+	sb.WriteString("[系统: 本轮可用动作块（回复末尾必须用 action 代码块严格输出以下合法 JSON 之一，仅允许列出的 action 与字段，未通过校验将被打回重写）]\n")
+	sb.WriteString("- report：{\"action\":\"report\",\"summary\":\"...\"}（可选 \"batch\":{\"status\":\"done\"}、\"verify\":[\"命令\"]）\n")
+	sb.WriteString("- ask：{\"action\":\"ask\",\"summary\":\"...\"}\n")
 	if len(names) > 0 {
-		handoffHint = fmt.Sprintf("仅当确实需要转交队友时才使用 handoff，且 to 必须是以下可用队友之一：%s。", strings.Join(names, "、"))
+		fmt.Fprintf(&sb, "- 可用队友：%s\n", strings.Join(names, "、"))
+		fmt.Fprintf(&sb, "- handoff：{\"action\":\"handoff\",\"to\":\"%s\",\"summary\":\"...\"}（可选 \"batch\":{...}、\"verify\":[\"命令\"]）\n", firstRef)
+		fmt.Fprintf(&sb, "- dispatch：{\"action\":\"dispatch\",\"summary\":\"...\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"%s\",\"goal\":\"...\",\"deps\":[]}]}}（必填 dispatch.tasks[].{id, agent, goal, deps}；可选 auto_report / verify / append / pool / review）\n", firstRef)
+	} else {
+		sb.WriteString("- 当前无其他可用队友，不可使用 handoff 或 dispatch。\n")
 	}
-	return fmt.Sprintf("你的上一条发言缺少合法动作块，请仅输出一个合规的 ```action 代码块（不要重复正文）。\n"+
-		"- 如果需要等人类回复或补充需求，用 ask；如果已回复完毕，用 report；\n"+
-		"- %s\n"+
-		"示例：\n```action\n{\"action\":\"ask\",\"summary\":\"等待人类进一步说明\"}\n```", handoffHint)
+	sb.WriteString("- continue：{\"action\":\"continue\",\"summary\":\"...\"}\n")
+	sb.WriteString("- silent：{\"action\":\"silent\"}")
+	return sb.String()
+}
+
+// BuildActionRepairPrompt builds a repair prompt when an agent omits a valid
+// ```action block or fails strict schema validation. Optional reason carries
+// the exact machine-generated validation error from DiagnoseActionFailure.
+func BuildActionRepairPrompt(agent store.Agent, teammates []store.Agent, reason ...string) string {
+	why := ""
+	if len(reason) > 0 {
+		why = strings.TrimSpace(reason[0])
+	}
+	header := "你的上一条发言缺少合法动作块。"
+	if why != "" {
+		header = fmt.Sprintf("你的上一条发言缺少合法动作块（原因：%s）。", why)
+	}
+	return header + "\n" +
+		"请仅输出一个严格合规的 ```action 代码块（不要重复正文），并保留你上一条发言原本的协作意图。\n\n" +
+		BuildAvailableActionsBlock(agent, teammates)
 }
 
 func BuildTurnIdentity(agent store.Agent) string {
@@ -700,11 +738,24 @@ func formatSpeaker(m store.Message, agentNames map[string]string) string {
 // validateActionBlock parses and semantically validates one action JSON
 // payload, returning the normalized block and its display badge. Shared by
 // ParseAction (standard fenced block) and RepairAction (deterministic local
-// repair) so both enforce identical action semantics.
+// repair) so both enforce identical strict schema validation.
 func validateActionBlock(jsonBody string) (*ActionBlock, string, bool) {
+	act, badge, reason := validateActionBlockWithReason(jsonBody)
+	return act, badge, reason == ""
+}
+
+// validateActionBlockWithReason enforces closed-schema JSON decoding
+// (DisallowUnknownFields), action enum checks, and per-action required fields,
+// returning a machine-generated failure reason suitable for agent repair turns.
+func validateActionBlockWithReason(jsonBody string) (*ActionBlock, string, string) {
 	var parsed ActionBlock
-	if err := json.Unmarshal([]byte(jsonBody), &parsed); err != nil {
-		return nil, "", false
+	dec := json.NewDecoder(strings.NewReader(jsonBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, "", fmt.Sprintf("JSON 校验失败：%v", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, "", "JSON 校验失败：动作块内存在多余内容"
 	}
 	parsed.Action = strings.ToLower(strings.TrimSpace(parsed.Action))
 	parsed.To = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(parsed.To), "@"))
@@ -782,7 +833,7 @@ func validateActionBlock(jsonBody string) (*ActionBlock, string, bool) {
 	switch parsed.Action {
 	case "handoff":
 		if parsed.To == "" {
-			return nil, "", false
+			return nil, "", `action="handoff" 缺少必填字段 to`
 		}
 		badge = "↳ 交棒给 " + parsed.To
 	case "report":
@@ -795,13 +846,40 @@ func validateActionBlock(jsonBody string) (*ActionBlock, string, bool) {
 		badge = "↳ 保持静默"
 	case "dispatch":
 		if parsed.Dispatch == nil {
-			return nil, "", false
+			return nil, "", `action="dispatch" 缺少非空字段 dispatch.tasks`
+		}
+		for i, t := range parsed.Dispatch.Tasks {
+			if t.ID == "" {
+				return nil, "", fmt.Sprintf("dispatch.tasks[%d] 缺少必填字段 id", i)
+			}
+			if t.Goal == "" {
+				return nil, "", fmt.Sprintf("dispatch.tasks[%d] 缺少必填字段 goal", i)
+			}
+			if t.Agent == "" && len(t.Pool) == 0 {
+				return nil, "", fmt.Sprintf("dispatch.tasks[%d] 缺少必填字段 agent 或 pool", i)
+			}
 		}
 		badge = fmt.Sprintf("⑂ 派发 %d 个任务", len(parsed.Dispatch.Tasks))
 	default:
-		return nil, "", false
+		return nil, "", fmt.Sprintf("不支持的 action 值 %q，仅允许：report | ask | handoff | dispatch | continue | silent", parsed.Action)
 	}
-	return &parsed, badge, true
+	return &parsed, badge, ""
+}
+
+// DiagnoseActionFailure returns the exact strict-validation failure reason for
+// the trailing action block in raw, so repair prompts report concrete machine
+// errors instead of generic guesses.
+func DiagnoseActionFailure(raw string) string {
+	matches := actionFenceRe.FindAllStringSubmatchIndex(raw, -1)
+	if len(matches) == 0 {
+		return "回复末尾未找到合规的 action 代码块"
+	}
+	last := matches[len(matches)-1]
+	_, _, reason := validateActionBlockWithReason(strings.TrimSpace(raw[last[2]:last[3]]))
+	if reason == "" {
+		return "动作块未通过校验"
+	}
+	return reason
 }
 
 // ParseAction extracts the last valid ```action ... ``` block, returns clean display text and badge.

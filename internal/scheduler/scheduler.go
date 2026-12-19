@@ -1939,7 +1939,7 @@ func (s *Scheduler) executeSingleTurn(
 		turnPrompt = incText
 	}
 	agent = agentForDisplay(rt, runtimeSID, agent)
-	identityPrefix := prompt.BuildTurnIdentity(agent)
+	identityPrefix := prompt.BuildTurnIdentity(agent) + "\n" + prompt.BuildAvailableActionsBlock(agent, routableAgents)
 	if batchInject != "" {
 		identityPrefix += "\n\n" + batchInject
 	}
@@ -2047,7 +2047,8 @@ func (s *Scheduler) executeSingleTurn(
 		// since the main RunTurn returned: message/session persist, preemption
 		// check, action parse, and repair prompt build.
 		repairMT.setPrepare(time.Since(lastRuntimeEnd))
-		repairPrompt := prompt.BuildTurnIdentity(agent) + "\n\n" + prompt.BuildActionRepairPrompt(agent, routableAgents)
+		repairReason := prompt.DiagnoseActionFailure(rawReply)
+		repairPrompt := prompt.BuildTurnIdentity(agent) + "\n\n" + prompt.BuildActionRepairPrompt(agent, routableAgents, repairReason)
 		repairReply, rSID, _, _, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true, batchID, repairMT)
 		lastRuntimeEnd = time.Now()
 		if rSID != "" {

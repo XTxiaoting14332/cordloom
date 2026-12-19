@@ -247,6 +247,93 @@ func TestParseActionVerifyTasks(t *testing.T) {
 	}
 }
 
+func TestRejectsNonStandardDagActionBlock(t *testing.T) {
+	cases := []struct {
+		name       string
+		raw        string
+		wantReason string
+	}{
+		{
+			name:       "action dag with top-level tasks and alias fields",
+			raw:        "收到。\n```action\n{\"action\":\"dag\",\"summary\":\"并行\",\"tasks\":[{\"id\":\"seam-fix\",\"to\":\"nw-executor\",\"depends_on\":[],\"task\":\"修复接缝\"}]}\n```",
+			wantReason: `unknown field "tasks"`,
+		},
+		{
+			name:       "action dag alone reports unsupported enum",
+			raw:        "收到。\n```action\n{\"action\":\"dag\",\"summary\":\"并行\"}\n```",
+			wantReason: `不支持的 action 值 "dag"`,
+		},
+		{
+			name:       "action dispatch with unknown field foo",
+			raw:        "收到。\n```action\n{\"action\":\"dispatch\",\"foo\":1,\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"nw-executor\",\"goal\":\"修复\",\"deps\":[]}]}}\n```",
+			wantReason: `unknown field "foo"`,
+		},
+		{
+			name:       "action dispatch missing required goal",
+			raw:        "收到。\n```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"nw-executor\",\"deps\":[]}]}}\n```",
+			wantReason: "缺少必填字段 goal",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, _, ok := ParseAction(tc.raw); ok {
+				t.Fatalf("ParseAction must reject non-standard block %q", tc.name)
+			}
+			if _, _, _, ok := RepairAction(tc.raw); ok {
+				t.Fatalf("RepairAction must reject non-standard block %q", tc.name)
+			}
+			reason := DiagnoseActionFailure(tc.raw)
+			if !strings.Contains(reason, tc.wantReason) {
+				t.Fatalf("DiagnoseActionFailure(%q) = %q, want substring %q", tc.name, reason, tc.wantReason)
+			}
+		})
+	}
+	if reason := DiagnoseActionFailure("只有正文没有代码块"); !strings.Contains(reason, "未找到") {
+		t.Fatalf("expected missing block diagnostic, got %q", reason)
+	}
+}
+
+func TestBuildAvailableActionsBlockAndRepairPrompt(t *testing.T) {
+	self := store.Agent{ID: "nw-planner", Name: "nw-planner", Mode: "plan", Enabled: true}
+	exec := store.Agent{ID: "nw-executor", Name: "nw-executor", Mode: "accept-edits", Enabled: true}
+	disabled := store.Agent{ID: "old", Name: "已停用角色", Mode: "plan", Enabled: false}
+
+	sys := AssembleSystemPrompt(self, []store.Agent{self, exec, disabled}, "测试项目")
+	block := BuildAvailableActionsBlock(self, []store.Agent{self, exec, disabled})
+	repair := BuildActionRepairPrompt(self, []store.Agent{self, exec, disabled}, `不支持的 action 值 "foo"`)
+
+	for _, want := range []string{
+		"report", "ask", "handoff", "dispatch", "continue", "silent",
+		`{"action":"dispatch"`,
+		`"dispatch":{"tasks":[`,
+		"nw-executor(@nw-executor)",
+	} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("available actions block missing %q:\n%s", want, block)
+		}
+	}
+	if !strings.Contains(repair, `不支持的 action 值 "foo"`) || !strings.Contains(repair, "缺少合法动作块") || !strings.Contains(repair, `{"action":"dispatch"`) {
+		t.Fatalf("repair prompt missing exact diagnostic or schema:\n%s", repair)
+	}
+	for label, text := range map[string]string{"system": sys, "block": block, "repair": repair} {
+		if strings.Contains(text, `"dag"`) || strings.Contains(text, "depends_on") {
+			t.Fatalf("%s prompt must not contain guessed blacklist hints:\n%s", label, text)
+		}
+	}
+	if strings.Contains(block, "已停用角色") || strings.Contains(block, "规划者") ||
+		strings.Contains(repair, "已停用角色") || strings.Contains(repair, "规划者") {
+		t.Fatalf("prompts leaked disabled or hardcoded role")
+	}
+
+	solo := BuildAvailableActionsBlock(self, []store.Agent{self, disabled})
+	if strings.Contains(solo, `{"action":"handoff"`) || strings.Contains(solo, `{"action":"dispatch"`) {
+		t.Fatalf("solo available actions block must omit handoff/dispatch templates:\n%s", solo)
+	}
+	if !strings.Contains(solo, "不可使用 handoff 或 dispatch") {
+		t.Fatalf("solo available actions block missing restriction note:\n%s", solo)
+	}
+}
+
 func TestBuildBatchContext(t *testing.T) {
 	b := store.ThreadBatch{
 		ID:           "batch-1",
