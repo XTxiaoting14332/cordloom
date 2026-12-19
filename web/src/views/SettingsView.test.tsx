@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { NodeInfo, OverviewResponse, RuntimeInfo, UpdateStatus } from '../types'
 import { SettingsView } from './SettingsView'
@@ -15,6 +15,7 @@ vi.mock('../api', () => ({
     updateStatus: vi.fn(),
     updateCheck: vi.fn(),
     updateCancel: vi.fn(),
+    updateRollNodes: vi.fn(),
   },
 }))
 import { api } from '../api'
@@ -105,6 +106,7 @@ beforeEach(() => {
   mockApi.updateStatus.mockResolvedValue(upd())
   mockApi.updateCheck.mockResolvedValue(upd())
   mockApi.updateCancel.mockResolvedValue(upd())
+  mockApi.updateRollNodes.mockResolvedValue({ started: true, targets: 1, message: '已触发 1 个落后节点的同步升级' })
 })
 
 afterEach(cleanup)
@@ -160,5 +162,55 @@ describe('SettingsView update section', () => {
     })
     await screen.findByText('版本与更新')
     expect(screen.queryByText('节点更新状态')).toBeNull()
+  })
+
+  it('renders deferred badge in amber instead of emerald', async () => {
+    renderView({
+      updateStatus: upd({ current_version: 'v0.5.1' }),
+      nodes: [
+        { ...HUB_NODE, version: 'v0.5.1', update: { capable: true, enabled: true } },
+        {
+          ...WORKER_NODE,
+          version: 'v0.5.0',
+          update: { capable: true, enabled: true, state: 'deferred', target: '0.5.1', detail: 'download failed' },
+        },
+      ],
+    })
+    const badge = (await screen.findByText('已推迟')).parentElement
+    expect(badge?.className).toContain('amber')
+    expect(badge?.className).not.toContain('emerald')
+  })
+
+  it('shows sync button only when a capable online worker lags Hub version and triggers roll API', async () => {
+    const { rerender } = renderView({
+      updateStatus: upd({ current_version: 'v0.5.1' }),
+      nodes: [
+        { ...HUB_NODE, version: 'v0.5.1', update: { capable: true, enabled: true } },
+        { ...WORKER_NODE, version: 'v0.5.1', update: { capable: true, enabled: true } },
+      ],
+    })
+    await screen.findByText('节点更新状态')
+    expect(screen.queryByRole('button', { name: '同步节点版本' })).toBeNull()
+
+    rerender(
+      <SettingsView
+        runtimes={RUNTIMES}
+        overview={OVERVIEW}
+        onRefresh={async () => {}}
+        toast={() => {}}
+        updateStatus={upd({ current_version: 'v0.5.1' })}
+        nodes={[
+          { ...HUB_NODE, version: 'v0.5.1', update: { capable: true, enabled: true } },
+          {
+            ...WORKER_NODE,
+            version: 'v0.5.0',
+            update: { capable: true, enabled: true, state: 'deferred', target: '0.5.1', detail: 'stale' },
+          },
+        ]}
+      />,
+    )
+    const btn = await screen.findByRole('button', { name: '同步节点版本' })
+    fireEvent.click(btn)
+    await waitFor(() => expect(mockApi.updateRollNodes).toHaveBeenCalledTimes(1))
   })
 })

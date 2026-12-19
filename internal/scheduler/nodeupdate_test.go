@@ -863,3 +863,59 @@ func TestRollNodeUpgradeAbortDuringUpgradeWait(t *testing.T) {
 		t.Fatal("node still paused after abort")
 	}
 }
+
+func TestLaggingCapableNodes(t *testing.T) {
+	f := newRollFixture(t)
+
+	// Lagging, online, capable, enabled → included.
+	wLag := f.spawn("w-lag", "1.0.0", &rollStubUpdater{status: node.NodeUpdateInfo{Enabled: true}})
+	defer f.stop(wLag)
+	// Same version → excluded.
+	wSame := f.spawn("w-same", "2.0.0", &rollStubUpdater{status: node.NodeUpdateInfo{Enabled: true}})
+	defer f.stop(wSame)
+	// Newer version → excluded.
+	wNewer := f.spawn("w-newer", "2.1.0", &rollStubUpdater{status: node.NodeUpdateInfo{Enabled: true}})
+	defer f.stop(wNewer)
+	// Disabled auto-update → excluded.
+	wDisabled := f.spawn("w-disabled", "1.0.0", &rollStubUpdater{status: node.NodeUpdateInfo{Enabled: false}})
+	defer f.stop(wDisabled)
+	// Already mid-upgrade → excluded.
+	wBusy := f.spawn("w-busy", "1.0.0", &rollStubUpdater{status: node.NodeUpdateInfo{Enabled: true, State: node.UpdatePhaseChecking}})
+	defer f.stop(wBusy)
+	// Incapable (no updater) → excluded.
+	wIncap := f.spawn("w-incap", "1.0.0", nil)
+	defer f.stop(wIncap)
+
+	// Offline lagging worker → excluded.
+	wOff := f.spawn("w-off", "1.0.0", &rollStubUpdater{status: node.NodeUpdateInfo{Enabled: true}})
+	f.stop(wOff)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		stillOnline := false
+		for _, info := range f.mgr.ListNodes() {
+			if info.ID == "w-off" && info.Online {
+				stillOnline = true
+				break
+			}
+		}
+		if !stillOnline {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("w-off remained online after stop")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if got := f.sched.LaggingCapableNodes(""); len(got) != 0 {
+		t.Fatalf("empty target: got %+v, want none", got)
+	}
+	if got := f.sched.LaggingCapableNodes("not-a-semver"); len(got) != 0 {
+		t.Fatalf("invalid target: got %+v, want none", got)
+	}
+
+	got := f.sched.LaggingCapableNodes("v2.0.0")
+	if len(got) != 1 || got[0].ID != "w-lag" {
+		t.Fatalf("LaggingCapableNodes(v2.0.0) = %+v, want only [w-lag]", got)
+	}
+}

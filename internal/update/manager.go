@@ -209,6 +209,24 @@ func (m *Manager) loadState() {
 		return
 	}
 	_ = json.Unmarshal([]byte(raw), &m.state)
+	if m.pruneStalePendingLocked() {
+		m.saveState()
+	}
+}
+
+func (m *Manager) pruneStalePendingLocked() bool {
+	if m.state.Pending == nil || version.IsDev() {
+		return false
+	}
+	if IsNewerVersion(m.state.Pending.Version, version.Version) {
+		return false
+	}
+	m.state.Pending = nil
+	m.idleSince = time.Time{}
+	m.idleFor = 0
+	m.readyNotified = false
+	m.probeGap = false
+	return true
 }
 
 func (m *Manager) saveState() {
@@ -611,6 +629,7 @@ func (m *Manager) runCheckBody(ctx context.Context, manual bool, ch chan struct{
 	}
 	if !IsNewerVersion(rel.TagName, version.Version) {
 		m.mu.Lock()
+		m.pruneStalePendingLocked()
 		m.state.Latest = &LatestInfo{
 			Version:     rel.TagName,
 			Name:        rel.Name,

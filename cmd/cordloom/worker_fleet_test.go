@@ -927,3 +927,66 @@ func TestWorkerFleetOnCoordFailsFastOnCheckError(t *testing.T) {
 		t.Fatalf("expected deferred on check error, got %v", got)
 	}
 }
+
+func TestWorkerFleetOnCoordReportsCheckErrorOverStalePending(t *testing.T) {
+	d := newWorkerFleetDrill(t, "v2.0.0", "v2-payload")
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer errSrv.Close()
+
+	mgr, err := update.NewManager(update.Options{
+		Store: d.st, Dir: d.dlDir, DefaultEnabled: true,
+		Client:    &update.ReleaseClient{BaseURL: errSrv.URL, Repo: "test/repo"},
+		VerifyKey: drillSignPub,
+		Logger:    slog.Default(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := fleetPayload(t, filepath.Join(d.dlDir, "v1.5.0"), "v1.5.0", "v15-binary")
+	mgr.SetPendingForTest(stale)
+	d.fleet.mgr = mgr
+	d.fleet.deps.mgr = mgr
+
+	var mu sync.Mutex
+	var phases []string
+	d.fleet.OnCoord(d.ctx, node.UpdateCoordPayload{
+		AttemptID: "att-err-over-stale", Action: node.UpdateCoordCheck, Version: "v2.0.0",
+		DeadlineUnix: time.Now().Add(10 * time.Minute).Unix(),
+	}, coordReport(&phases, &mu))
+
+	mu.Lock()
+	got := append([]string(nil), phases...)
+	mu.Unlock()
+	if len(got) == 0 {
+		t.Fatal("expected deferred report")
+	}
+	last := got[len(got)-1]
+	if !strings.HasPrefix(last, node.UpdatePhaseDeferred+":") {
+		t.Fatalf("expected deferred, got %q", last)
+	}
+	if !strings.Contains(last, "500") {
+		t.Fatalf("expected HTTP 500 check error detail, got %q", last)
+	}
+	if strings.Contains(last, "release mismatch") || strings.Contains(last, "verified release is") {
+		t.Fatalf("must not mask check error with stale pending mismatch: %q", last)
+	}
+	st := d.fleet.Status()
+	if st.State != node.UpdatePhaseDeferred || !strings.Contains(st.Detail, "500") {
+		t.Fatalf("expected status deferred with check error, got %+v", st)
+	}
+}
+
+func TestWorkerFleetStatusClearsObsoleteDeferredWhenTargetStaged(t *testing.T) {
+	d := newWorkerFleetDrill(t, "v2.0.0", "v2-payload")
+	d.fleet.setCoord(node.UpdatePhaseDeferred, "verified release is v1.5.0, hub targets 2.0.0", "2.0.0")
+	if st := d.fleet.Status(); st.State != node.UpdatePhaseDeferred {
+		t.Fatalf("expected deferred before staging target, got %+v", st)
+	}
+	d.stagePending(t, "v2.0.0")
+	st := d.fleet.Status()
+	if st.State != "" || st.Detail != "" {
+		t.Fatalf("expected obsolete deferred cleared after staging target, got %+v", st)
+	}
+}

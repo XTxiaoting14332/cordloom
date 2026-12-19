@@ -292,6 +292,8 @@ export const api = {
   updateStatus: () => request<UpdateStatus>('/api/update'),
   updateCheck: () => request<UpdateStatus>('/api/update/check', { method: 'POST' }),
   updateCancel: () => request<UpdateStatus>('/api/update/cancel', { method: 'POST' }),
+  updateRollNodes: () =>
+    request<{ started: boolean; targets: number; message?: string }>('/api/update/roll-nodes', { method: 'POST' }),
 
   discordRoles: () => request<DiscordRolesOverview>('/api/discord/roles'),
   guildRoles: (guildId: string) =>

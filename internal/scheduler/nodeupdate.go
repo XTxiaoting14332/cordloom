@@ -163,6 +163,38 @@ func remoteNodeInfos(nm *node.Manager) []node.NodeInfo {
 	return out
 }
 
+// LaggingCapableNodes returns online remote workers that support coordinated
+// upgrades, have auto-update enabled locally, are not already mid-upgrade,
+// and run a semver strictly older than target.
+func (s *Scheduler) LaggingCapableNodes(target string) []node.NodeInfo {
+	nm := s.getNodeMgr()
+	if nm == nil {
+		return nil
+	}
+	target = strings.TrimPrefix(strings.TrimSpace(target), "v")
+	if target == "" {
+		return nil
+	}
+	if _, err := update.ParseSemver(target); err != nil {
+		return nil
+	}
+	var out []node.NodeInfo
+	for _, info := range remoteNodeInfos(nm) {
+		if !info.Online || !info.Update.Capable || !info.Update.Enabled {
+			continue
+		}
+		if inProgressUpdateStates[info.Update.State] {
+			continue
+		}
+		cmp, err := update.CompareSemver(info.Version, target)
+		if err != nil || cmp >= 0 {
+			continue
+		}
+		out = append(out, info)
+	}
+	return out
+}
+
 // rollOneNode runs the pause → hold → drain → check → verify cycle for
 // a single worker. Deferred/skipped outcomes return without touching
 // scheduling; only attempted nodes pause.

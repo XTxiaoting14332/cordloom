@@ -495,6 +495,7 @@ func runWithArgs(args []string) int {
 		},
 	)
 	var updMgr *update.Manager
+	var catchUp *nodeCatchUpCoordinator
 	updMgr, updErr := update.NewManager(update.Options{
 		Store:              st,
 		Dir:                filepath.Join(filepath.Dir(cfg.Server.DBPath), "updates"),
@@ -523,6 +524,9 @@ func runWithArgs(args []string) int {
 			// never splits across a half-applied roll; deferred nodes
 			// (offline/old/disabled/busy) are reported, not forced.
 			Switch: func(sctx context.Context, p update.PendingInfo) error {
+				if catchUp != nil {
+					catchUp.CancelAndWait(sctx)
+				}
 				reports, rollErr := sched.RollNodeUpgrade(sctx, scheduler.NodeUpgradeOptions{
 					TargetVersion: p.Version,
 					// The roll can wait many minutes across nodes; a
@@ -591,8 +595,13 @@ func runWithArgs(args []string) int {
 	if updErr != nil {
 		logger.Warn("auto-update disabled: init failed", "component", "update", "err", updErr)
 	} else {
+		catchUp = newNodeCatchUpCoordinator(sched, updMgr, st, logger)
 		go updMgr.Run(updCtx)
+		go catchUp.RunLoop(updCtx)
 		webSrv.SetUpdateManager(updMgr)
+		webSrv.SetNodeRollFunc(func() (int, bool, error) {
+			return catchUp.TriggerManual(updCtx)
+		})
 	}
 
 	// Listen binds synchronously: "daemon ready" is only emitted after the

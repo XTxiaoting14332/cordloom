@@ -60,6 +60,8 @@ type Server struct {
 	roleMgr discordRoleManager
 	// updateMgr drives the auto-updater; nil disables the /api/update routes.
 	updateMgr *update.Manager
+	// nodeRollFn triggers a manual catch-up roll of lagging workers; nil returns 503.
+	nodeRollFn func() (int, bool, error)
 
 	httpSrv *http.Server
 	handler http.Handler
@@ -75,6 +77,14 @@ func (s *Server) SetNodeManager(m *node.Manager) {
 
 func (s *Server) SetUpdateManager(m *update.Manager) {
 	s.updateMgr = m
+}
+
+// ErrNodeRollInProgress is returned by the node roll callback when a catch-up
+// roll is already executing.
+var ErrNodeRollInProgress = errors.New("node roll already in progress")
+
+func (s *Server) SetNodeRollFunc(fn func() (int, bool, error)) {
+	s.nodeRollFn = fn
 }
 
 func (s *Server) SetModelDiscoverer(d *runtime.ModelDiscoverer) {
@@ -272,6 +282,7 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /api/update", s.requireAuth(http.HandlerFunc(s.handleGetUpdate)))
 	mux.Handle("POST /api/update/check", s.requireAuth(http.HandlerFunc(s.handleUpdateCheck)))
 	mux.Handle("POST /api/update/cancel", s.requireAuth(http.HandlerFunc(s.handleUpdateCancel)))
+	mux.Handle("POST /api/update/roll-nodes", s.requireAuth(http.HandlerFunc(s.handleUpdateRollNodes)))
 
 	sub, _ := fs.Sub(staticFS, "static")
 	fileServer := http.FileServer(http.FS(sub))
@@ -2038,6 +2049,35 @@ func (s *Server) handleUpdateCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	s.updateMgr.CancelPending()
 	writeJSON(w, http.StatusOK, s.updateMgr.Status())
+}
+
+func (s *Server) handleUpdateRollNodes(w http.ResponseWriter, r *http.Request) {
+	if s.nodeRollFn == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "node roll unavailable"})
+		return
+	}
+	targets, started, err := s.nodeRollFn()
+	if errors.Is(err, ErrNodeRollInProgress) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "节点同步升级正在进行中"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if !started {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"started": false,
+			"targets": 0,
+			"message": "当前没有需要同步升级的在线节点",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"started": true,
+		"targets": targets,
+		"message": fmt.Sprintf("已触发 %d 个落后节点的同步升级", targets),
+	})
 }
 
 const maxAvatarBytes = 4 * 1024 * 1024

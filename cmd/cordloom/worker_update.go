@@ -160,6 +160,24 @@ func (f *workerFleet) Status() node.NodeUpdateInfo {
 	state, detail, target := f.coordState, f.coordDetail, f.coordTarget
 	auth := f.auth
 	f.mu.Unlock()
+	if state == node.UpdatePhaseDeferred && target != "" {
+		obsolete := false
+		if p := f.mgr.PendingSnapshot(); p != nil && strings.TrimPrefix(p.Version, "v") == target {
+			obsolete = true
+		} else if !version.IsDev() {
+			if cmp, err := update.CompareSemver(version.Version, target); err == nil && cmp >= 0 {
+				obsolete = true
+			}
+		}
+		if obsolete {
+			f.mu.Lock()
+			if f.coordState == node.UpdatePhaseDeferred && f.coordTarget == target {
+				f.coordState, f.coordDetail, f.coordTarget = "", "", ""
+				state, detail, target = "", "", ""
+			}
+			f.mu.Unlock()
+		}
+	}
 	if state == "" {
 		// A post-upgrade health window rejects business RPCs while still
 		// answering idle_status — report it as held so EVERY hub defers
@@ -303,20 +321,24 @@ waitCheck:
 	}
 
 	p := f.mgr.PendingSnapshot()
-	if p != nil {
-		pv := strings.TrimPrefix(p.Version, "v")
-		if pv == target {
-			if !f.grantAuth(ctx, coord, target, *p) {
-				// Released (or deadline-expired) between the check
-				// completion and the grant — never resurrect it.
-				f.setCoord("", "", "")
-				report(node.UpdatePhaseDeferred, "install authorization refused: attempt already released")
-				return
-			}
+	if p != nil && strings.TrimPrefix(p.Version, "v") == target {
+		if !f.grantAuth(ctx, coord, target, *p) {
+			// Released (or deadline-expired) between the check
+			// completion and the grant — never resurrect it.
 			f.setCoord("", "", "")
-			report(node.UpdatePhaseReady, "verified payload staged; awaiting coordinated install")
+			report(node.UpdatePhaseDeferred, "install authorization refused: attempt already released")
 			return
 		}
+		f.setCoord("", "", "")
+		report(node.UpdatePhaseReady, "verified payload staged; awaiting coordinated install")
+		return
+	}
+	if detail := strings.TrimSpace(st.LastError); detail != "" {
+		f.setCoord(node.UpdatePhaseDeferred, detail, target)
+		report(node.UpdatePhaseDeferred, detail)
+		return
+	}
+	if p != nil {
 		f.setCoord(node.UpdatePhaseDeferred,
 			fmt.Sprintf("verified release is %s, hub targets %s", p.Version, coord.Version), target)
 		report(node.UpdatePhaseDeferred,
@@ -324,10 +346,7 @@ waitCheck:
 		return
 	}
 
-	detail := strings.TrimSpace(st.LastError)
-	if detail == "" {
-		detail = fmt.Sprintf("release check did not stage %s (%s)", coord.Version, st.LastResult)
-	}
+	detail := fmt.Sprintf("release check did not stage %s (%s)", coord.Version, st.LastResult)
 	f.setCoord(node.UpdatePhaseDeferred, detail, target)
 	report(node.UpdatePhaseDeferred, detail)
 }

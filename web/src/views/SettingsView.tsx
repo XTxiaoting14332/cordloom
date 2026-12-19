@@ -77,6 +77,11 @@ const UPDATE_KIND_LABEL: Record<string, string> = {
   skipped: '跳过',
   cancelled: '已取消',
   up_to_date: '最新',
+  ready: '就绪',
+  switching: '切换中',
+  switched: '已切换',
+  rolled_back: '已回滚',
+  node_roll: '节点同步',
 }
 
 function fmtTs(ts: number): string {
@@ -274,6 +279,46 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
       setUpdBusy(null)
     }
   }
+
+  async function handleRollNodes() {
+    setUpdBusy('roll')
+    try {
+      const res = await api.updateRollNodes()
+      toast(res.message || '已触发落后节点同步升级', 'ok')
+      await onRefresh()
+      if (!propNodes) {
+        try {
+          setNodes(await api.nodes())
+        } catch {
+          // ignore refresh error
+        }
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '同步节点版本失败', 'err')
+    } finally {
+      setUpdBusy(null)
+    }
+  }
+
+  const hubVersion = upd?.current_version || nodes.find((n) => n.is_local)?.version || ''
+  const hasLaggingNodes =
+    !upd?.is_dev &&
+    !upd?.pending &&
+    Boolean(hubVersion) &&
+    nodes.some(
+      (n) =>
+        !n.is_local &&
+        n.online &&
+        n.update?.capable &&
+        n.update?.enabled !== false &&
+        Boolean(n.version) &&
+        isNewerVersion(hubVersion, n.version!),
+    )
+  const anyNodeRolling = nodes.some((n) =>
+    Boolean(
+      n.update?.state && ['held', 'checking', 'downloading', 'ready', 'switching', 'draining'].includes(n.update.state),
+    ),
+  )
 
   async function handleUpdatePrefsSave() {
     if (updEnabled === null) return
@@ -610,6 +655,17 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
           <section className="stripe-card overflow-hidden">
             <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-4">
               <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">节点更新状态</h2>
+              {hasLaggingNodes && (
+                <button
+                  type="button"
+                  onClick={() => void handleRollNodes()}
+                  disabled={updBusy !== null || anyNodeRolling}
+                  className="h-8 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25] text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9] inline-flex items-center gap-1.5 cursor-pointer hover:border-[#5469D4] dark:hover:border-[#7A8CF0] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] disabled:opacity-40 transition-colors"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${updBusy === 'roll' || anyNodeRolling ? 'animate-spin' : ''}`} />
+                  同步节点版本
+                </button>
+              )}
             </div>
             <div className="divide-y divide-[#E3E8EE] dark:divide-[#262B34]">
               {nodes.map((n) => {
@@ -622,9 +678,11 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                     ? 'neutral'
                     : u?.state === 'failed'
                       ? 'red'
-                      : u?.state && ['held', 'checking', 'downloading', 'ready', 'switching', 'draining', 'pending'].includes(u.state)
-                        ? 'indigo'
-                        : 'emerald'
+                      : u?.state === 'deferred' || u?.state === 'released'
+                        ? 'amber'
+                        : u?.state && ['held', 'checking', 'downloading', 'ready', 'switching', 'draining', 'pending'].includes(u.state)
+                          ? 'indigo'
+                          : 'emerald'
                 const capability = n.is_local
                   ? '本机更新器'
                   : !n.online

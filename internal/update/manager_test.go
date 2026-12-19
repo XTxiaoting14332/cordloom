@@ -689,3 +689,76 @@ func TestManagerCancelInCompletionWindow(t *testing.T) {
 		t.Fatalf("user cancel must not count as failure, FailCount=%d", st.FailCount)
 	}
 }
+
+func TestManagerPrunesStalePendingOnBootAndUpToDateCheck(t *testing.T) {
+	setReleaseVersion(t, "v0.5.0")
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	fg := newFakeGitHub(t, &ReleaseInfo{TagName: "v0.5.0", Name: "v0.5.0"}, nil)
+	dbPath := filepath.Join(t.TempDir(), "cordloom.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+	ctx := context.Background()
+
+	// Seed a stale pending payload matching the running version (v0.5.0).
+	staleDir := t.TempDir()
+	staleRaw, _ := json.Marshal(persisted{
+		Pending: &PendingInfo{Version: "v0.5.0", Path: filepath.Join(staleDir, "v0.5.0", "bin")},
+	})
+	if err := st.SetSetting(ctx, settingState, string(staleRaw)); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(Options{
+		Store:              st,
+		Client:             &ReleaseClient{BaseURL: fg.srv.URL, Repo: "o/r"},
+		Dir:                t.TempDir(),
+		VerifyKey:          pub,
+		DefaultEnabled:     true,
+		DefaultIntervalMin: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := m.PendingSnapshot(); p != nil {
+		t.Fatalf("expected stale pending v0.5.0 cleared on boot, got %+v", p)
+	}
+	rawAfter, _ := st.GetSetting(ctx, settingState)
+	var pAfter persisted
+	if err := json.Unmarshal([]byte(rawAfter), &pAfter); err != nil {
+		t.Fatal(err)
+	}
+	if pAfter.Pending != nil {
+		t.Fatalf("expected persisted pending cleared on boot, got %+v", pAfter.Pending)
+	}
+
+	// A strictly newer pending payload (v0.6.0) must be preserved on boot.
+	newerRaw, _ := json.Marshal(persisted{
+		Pending: &PendingInfo{Version: "v0.6.0", Path: filepath.Join(staleDir, "v0.6.0", "bin")},
+	})
+	if err := st.SetSetting(ctx, settingState, string(newerRaw)); err != nil {
+		t.Fatal(err)
+	}
+	m2, err := NewManager(Options{
+		Store:              st,
+		Client:             &ReleaseClient{BaseURL: fg.srv.URL, Repo: "o/r"},
+		Dir:                t.TempDir(),
+		VerifyKey:          pub,
+		DefaultEnabled:     true,
+		DefaultIntervalMin: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := m2.PendingSnapshot(); p == nil || p.Version != "v0.6.0" {
+		t.Fatalf("expected newer pending v0.6.0 preserved on boot, got %+v", p)
+	}
+
+	// An already-up-to-date check must clear stale pending (v0.5.0).
+	m2.SetPendingForTest(PendingInfo{Version: "v0.5.0", Path: filepath.Join(staleDir, "v0.5.0", "bin")})
+	m2.check(ctx, true)
+	if p := m2.PendingSnapshot(); p != nil {
+		t.Fatalf("expected stale pending cleared on up-to-date check, got %+v", p)
+	}
+}

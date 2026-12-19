@@ -2,6 +2,7 @@ package webui
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -137,5 +138,70 @@ func TestWebUIUpdateEndpoints(t *testing.T) {
 	}
 	if settings["update_enabled"] != "0" || settings["update_interval_min"] != "10" {
 		t.Fatalf("settings map missing update keys: %v", settings)
+	}
+}
+
+func TestWebUIUpdateRollNodes(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	srv := NewServer("127.0.0.1:0", "tok", dir, st, nil, nil, nil)
+	h := srv.Handler()
+
+	post := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/update/roll-nodes", nil)
+		req.Header.Set("Authorization", "Bearer tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// No callback → 503.
+	if rec := post(); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("no fn: expected 503, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Started → 200 with started=true, targets=2.
+	srv.SetNodeRollFunc(func() (int, bool, error) { return 2, true, nil })
+	rec := post()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("started: expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["started"] != true || body["targets"] != float64(2) {
+		t.Fatalf("unexpected started body: %v", body)
+	}
+
+	// No-op → 200 with started=false.
+	srv.SetNodeRollFunc(func() (int, bool, error) { return 0, false, nil })
+	rec = post()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("noop: expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	body = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["started"] != false || body["targets"] != float64(0) {
+		t.Fatalf("unexpected noop body: %v", body)
+	}
+
+	// Conflict → 409.
+	srv.SetNodeRollFunc(func() (int, bool, error) { return 0, false, ErrNodeRollInProgress })
+	if rec := post(); rec.Code != http.StatusConflict {
+		t.Fatalf("conflict: expected 409, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Validation error → 400.
+	srv.SetNodeRollFunc(func() (int, bool, error) { return 0, false, errors.New("dev build") })
+	if rec := post(); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad request: expected 400, got %d %s", rec.Code, rec.Body.String())
 	}
 }
