@@ -253,6 +253,41 @@ func TestTaskGraphAutoReportRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTaskGraphVerifyTasksRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-vt")
+
+	g, tasks := dagTestGraph("g-vt", "th-vt",
+		DagTask{ID: "a", Goal: "g", AgentID: "executor", Status: "pending"},
+	)
+	g.VerifyTasks = []VerifyTask{
+		{Name: "unit", Command: "go test ./...", Enabled: true, Required: true, Trigger: "always", TimeoutSec: 120},
+	}
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	got, err := st.GetTaskGraph(ctx, "g-vt")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if len(got.VerifyTasks) != 1 || got.VerifyTasks[0].Name != "unit" || got.VerifyTasks[0].Command != "go test ./..." || !got.VerifyTasks[0].Required || got.VerifyTasks[0].TimeoutSec != 120 {
+		t.Fatalf("verify tasks lost: %+v", got.VerifyTasks)
+	}
+
+	updated := append(got.VerifyTasks, VerifyTask{Name: "vet", Command: "go vet ./...", Enabled: true, Required: false, Trigger: "always"})
+	if err := st.UpdateTaskGraphVerifyTasks(ctx, "g-vt", updated); err != nil {
+		t.Fatalf("update verify tasks: %v", err)
+	}
+	got2, err := st.GetTaskGraph(ctx, "g-vt")
+	if err != nil {
+		t.Fatalf("get2: %v", err)
+	}
+	if len(got2.VerifyTasks) != 2 || got2.VerifyTasks[1].Name != "vet" || got2.VerifyTasks[1].Required {
+		t.Fatalf("updated verify tasks mismatch: %+v", got2.VerifyTasks)
+	}
+}
+
 func TestDagTaskPoolReviewAndAppendTransitions(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)

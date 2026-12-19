@@ -2035,11 +2035,18 @@ func (e *dagEngine) integrateGraph(tasks []store.DagTask) (string, bool, bool) {
 // fast-forwards instead of demanding a second run. Returns (report, ok);
 // ok=false means a required task failed or verification could not run.
 func (e *dagEngine) verifyIntegration(ctx context.Context, th store.Thread, ch store.Channel, wsPath string) (string, bool) {
+	var extra []store.VerifyTask
+	if g, err := e.sched.store.GetTaskGraph(context.Background(), e.graphID); err == nil {
+		extra = g.VerifyTasks
+	}
+	if len(ch.EnabledVerifyTasks()) == 0 && len(extra) == 0 {
+		return "", true
+	}
 	if e.sched.workflow == nil {
 		return "集成验证：验证管理器不可用", false
 	}
 	e.setProgressPhase("verifying")
-	return e.sched.workflow.VerifyWorkspace(ctx, th, ch, wsPath, "dag_integration")
+	return e.sched.workflow.VerifyWorkspaceExtra(ctx, th, ch, wsPath, "dag_integration", extra)
 }
 
 // topoWriteBranches orders write-task branches so every task's write
@@ -2176,10 +2183,11 @@ type BoardTaskInput struct {
 // SubmitBoardRequest creates a new task graph or incrementally appends cards
 // to the thread's currently active task graph.
 type SubmitBoardRequest struct {
-	Tasks              []BoardTaskInput `json:"tasks"`
-	AutoReport         bool             `json:"auto_report,omitempty"`
-	Append             bool             `json:"append,omitempty"`
-	CoordinatorAgentID string           `json:"coordinator_agent_id,omitempty"`
+	Tasks              []BoardTaskInput   `json:"tasks"`
+	AutoReport         bool               `json:"auto_report,omitempty"`
+	Append             bool               `json:"append,omitempty"`
+	CoordinatorAgentID string             `json:"coordinator_agent_id,omitempty"`
+	Verify             []store.VerifyTask `json:"verify,omitempty"`
 }
 
 // SubmitBoardResult reports the persisted graph and card count.
@@ -2209,11 +2217,16 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 			MaxRetries: dt.MaxRetries,
 		})
 	}
+	verifyTasks, verr := prompt.ActionVerifyToStore(act.Dispatch.Verify)
+	if verr != nil {
+		return "", 0, fmt.Errorf("invalid verify config: %w", verr)
+	}
 	res, err := s.SubmitBoardTasks(ctx, th.ID, SubmitBoardRequest{
 		Tasks:              tasks,
 		AutoReport:         act.Dispatch.AutoReport,
 		Append:             act.Dispatch.Append,
 		CoordinatorAgentID: dispatcher.ID,
+		Verify:             verifyTasks,
 	})
 	return res.GraphID, res.TaskCount, err
 }
@@ -2577,7 +2590,55 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 		return out
 	}
 
+	if len(req.Verify) > 0 {
+		if len(req.Verify) > prompt.MaxDynamicVerifyTasks {
+			return SubmitBoardResult{}, fmt.Errorf("at most %d dynamic verify tasks allowed, got %d", prompt.MaxDynamicVerifyTasks, len(req.Verify))
+		}
+		seenNames := make(map[string]bool, len(req.Verify))
+		for i := range req.Verify {
+			v := &req.Verify[i]
+			v.Name = strings.TrimSpace(v.Name)
+			v.Command = strings.TrimSpace(v.Command)
+			if v.Name == "" || len(v.Name) > 64 {
+				return SubmitBoardResult{}, fmt.Errorf("verify[%d]: invalid name %q", i, v.Name)
+			}
+			if seenNames[v.Name] {
+				return SubmitBoardResult{}, fmt.Errorf("verify: duplicate name %q", v.Name)
+			}
+			seenNames[v.Name] = true
+			if v.Command == "" || len(v.Command) > 4096 {
+				return SubmitBoardResult{}, fmt.Errorf("verify[%d] (%s): invalid command", i, v.Name)
+			}
+			v.Enabled = true
+			if v.Trigger == "" {
+				v.Trigger = "always"
+			}
+		}
+	}
 	if liveEngine != nil {
+		if len(req.Verify) > 0 {
+			merged := append([]store.VerifyTask(nil), activeGraph.VerifyTasks...)
+			seenName := make(map[string]bool, len(merged))
+			seenCmd := make(map[string]bool, len(merged))
+			for _, t := range merged {
+				seenName[t.Name] = true
+				seenCmd[strings.TrimSpace(t.Command)] = true
+			}
+			for _, t := range req.Verify {
+				if seenName[t.Name] || seenCmd[strings.TrimSpace(t.Command)] {
+					continue
+				}
+				if len(merged) >= prompt.MaxDynamicVerifyTasks {
+					return SubmitBoardResult{}, fmt.Errorf("at most %d dynamic verify tasks allowed on one graph", prompt.MaxDynamicVerifyTasks)
+				}
+				merged = append(merged, t)
+				seenName[t.Name] = true
+				seenCmd[strings.TrimSpace(t.Command)] = true
+			}
+			if err := s.store.UpdateTaskGraphVerifyTasks(ctx, activeGraph.ID, merged); err != nil {
+				return SubmitBoardResult{}, fmt.Errorf("update graph verify tasks: %w", err)
+			}
+		}
 		newRows := buildPersistedTasks(activeGraph.ID)
 		if err := s.store.AppendDagTasks(ctx, activeGraph.ID, newRows); err != nil {
 			return SubmitBoardResult{}, fmt.Errorf("append board tasks: %w", err)
@@ -2621,6 +2682,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 		CoordinatorAgentID: coordID,
 		Status:             "active",
 		AutoReport:         req.AutoReport,
+		VerifyTasks:        req.Verify,
 	}
 	tasks := buildPersistedTasks(graphID)
 	if err := s.store.CreateTaskGraph(ctx, row, tasks); err != nil {

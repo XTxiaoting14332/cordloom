@@ -23,12 +23,116 @@ type ActionBatch struct {
 	Status     string `json:"status,omitempty"`
 }
 
+// MaxDynamicVerifyTasks caps agent-declared verification commands per action/graph.
+const MaxDynamicVerifyTasks = 8
+
+// ActionVerifyTask is an agent-declared verification command attached to a
+// dispatch, handoff, or report action. It accepts either a plain command string
+// or an object with optional name, timeout_sec, and required (default true).
+type ActionVerifyTask struct {
+	Name       string `json:"name,omitempty"`
+	Command    string `json:"command"`
+	TimeoutSec int    `json:"timeout_sec,omitempty"`
+	Required   *bool  `json:"required,omitempty"`
+}
+
+func (v *ActionVerifyTask) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if strings.HasPrefix(trimmed, `"`) {
+		var cmd string
+		if err := json.Unmarshal(data, &cmd); err != nil {
+			return err
+		}
+		v.Name = ""
+		v.Command = strings.TrimSpace(cmd)
+		v.TimeoutSec = 0
+		v.Required = nil
+		return nil
+	}
+	type alias ActionVerifyTask
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*v = ActionVerifyTask(a)
+	return nil
+}
+
+// ActionVerifyToStore validates and converts agent-declared verification tasks
+// into store.VerifyTask entries with Enabled=true and Trigger="always".
+func ActionVerifyToStore(tasks []ActionVerifyTask) ([]store.VerifyTask, error) {
+	if len(tasks) == 0 {
+		return nil, nil
+	}
+	if len(tasks) > MaxDynamicVerifyTasks {
+		return nil, fmt.Errorf("at most %d dynamic verify tasks allowed, got %d", MaxDynamicVerifyTasks, len(tasks))
+	}
+	used := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		if name := strings.TrimSpace(t.Name); name != "" {
+			used[name] = true
+		}
+	}
+	seen := make(map[string]bool, len(tasks))
+	out := make([]store.VerifyTask, 0, len(tasks))
+	autoIdx := 1
+	for i, t := range tasks {
+		cmd := strings.TrimSpace(t.Command)
+		if cmd == "" {
+			return nil, fmt.Errorf("verify[%d]: command must not be empty", i)
+		}
+		if len(cmd) > 4096 {
+			return nil, fmt.Errorf("verify[%d]: command too long (max 4096)", i)
+		}
+		name := strings.TrimSpace(t.Name)
+		if name == "" {
+			for {
+				cand := fmt.Sprintf("verify-%d", autoIdx)
+				autoIdx++
+				if !used[cand] {
+					name = cand
+					used[cand] = true
+					break
+				}
+			}
+		}
+		if len(name) > 64 {
+			return nil, fmt.Errorf("verify[%d] (%s): name too long (max 64)", i, name)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("verify: duplicate name %q", name)
+		}
+		seen[name] = true
+		if t.TimeoutSec < 0 {
+			return nil, fmt.Errorf("verify[%d] (%s): timeout_sec must be >= 0", i, name)
+		}
+		timeout := t.TimeoutSec
+		if timeout > 900 {
+			timeout = 900
+		}
+		required := true
+		if t.Required != nil {
+			required = *t.Required
+		}
+		out = append(out, store.VerifyTask{
+			Name:       name,
+			Command:    cmd,
+			Enabled:    true,
+			TimeoutSec: timeout,
+			Trigger:    "always",
+			Required:   required,
+		})
+	}
+	return out, nil
+}
+
 type ActionBlock struct {
-	Action   string          `json:"action"`
-	To       string          `json:"to,omitempty"`
-	Summary  string          `json:"summary,omitempty"`
-	Batch    *ActionBatch    `json:"batch,omitempty"`
-	Dispatch *ActionDispatch `json:"dispatch,omitempty"`
+	Action   string             `json:"action"`
+	To       string             `json:"to,omitempty"`
+	Summary  string             `json:"summary,omitempty"`
+	Batch    *ActionBatch       `json:"batch,omitempty"`
+	Dispatch *ActionDispatch    `json:"dispatch,omitempty"`
+	Verify   []ActionVerifyTask `json:"verify,omitempty"`
 }
 
 // ActionDispatch carries a structured task graph for the "dispatch" action.
@@ -40,6 +144,7 @@ type ActionDispatch struct {
 	Tasks      []ActionDispatchTask `json:"tasks"`
 	AutoReport bool                 `json:"auto_report,omitempty"`
 	Append     bool                 `json:"append,omitempty"`
+	Verify     []ActionVerifyTask   `json:"verify,omitempty"`
 }
 
 // ActionDispatchTask is one node of a dispatch spec.
@@ -159,10 +264,10 @@ func AssembleSystemPromptWithOptions(agent store.Agent, teammates []store.Agent,
   {"action":"report","summary":"一句话结论"}
   `+"```"+`
 - action 可选值：
-  - report：已完成任务，或普通对话/问答已回复完毕，结束本轮；验收批次时附 "batch":{"status":"done"}；
+  - report：已完成任务，或普通对话/问答已回复完毕，结束本轮；验收批次时附 "batch":{"status":"done"}；可选 "verify":["命令1","命令2"]（或对象 {"name","command","timeout_sec","required"}）在结单与推送前同步执行动态验证，必需项失败将阻断完成；
   - ask：需要人类补充需求、确认方向、删改敏感数据或花钱时停下等待人类回复；
-  - handoff：确实需要将工作转交给其他队友时使用，需填写 "to":"队友名称或ID"（必须精确匹配上方「频道内当前可用的队友」列表）；可附 "batch":{"goal":"批次目标","scope":"修改范围","acceptance":"验收条件","progress":"进度说明"} 创建新批次（自动接管并取消旧活动批次），或仅带 "progress"/"status" 向当前活动批次追加进度或标记 done|cancelled；
-  - dispatch：当任务包含 2 个及以上边界清晰、修改目录或文件互不重叠的子模块（例如独立后端包、前端页面、CLI/部署脚本、文档或独立测试）时，优先使用 dispatch 并行派发，不要全部串行 handoff。同一执行者（如 @executor）可在一次 dispatch 中同时并发承担多个无依赖子任务，每个写任务会自动分配独立 git worktree 与独立会话并在完成后按拓扑顺序自动合并集成（拆分并行写任务时请尽量划分到不同文件或目录以减少合并冲突）。示例：{"action":"dispatch","summary":"并行拆分","dispatch":{"auto_report":true,"tasks":[{"id":"backend","agent":"执行者","goal":"实现后端接口与单测","deps":[]},{"id":"frontend","agent":"执行者","goal":"实现前端视图与单测","deps":[]},{"id":"review","agent":"审查者","goal":"综合审查并核对验收项","deps":["backend","frontend"]}]}}；id 在图内唯一，deps 列出必须先成功完成的前置任务 id；每个任务可选 "node" 字段指定执行节点（缺省固定在本 Thread 绑定节点，"auto" 由调度器按能力与负载选择，其他值为显式节点 id）；支持 "agent":"auto" 或 "pool":["执行者A","执行者B"] 由空闲队友自动认领，并支持单卡加设 "review":true（可选 "reviewer" 与 "max_retries"）在写完后立即进入单卡审查与自动返工而不打断整张图，或附 "append":true 向当前活跃任务板增量追加卡片；可选 "auto_report":true 表示当任务图内已包含完整实现与验收/审查且全部成功时，直接由系统自动结单汇报并触发推送，跳过再唤醒规划者多等一轮（若任意子任务失败、审查输出 TASK_FAILED:、合并冲突或必需验证未通过，仍会自动唤醒规划者处理）；非法图（重复 id、缺失/循环依赖、未知成员、超限）会被整体拒绝并退回；
+  - handoff：确实需要将工作转交给其他队友时使用，需填写 "to":"队友名称或ID"（必须精确匹配上方「频道内当前可用的队友」列表）；可附 "batch":{"goal":"批次目标","scope":"修改范围","acceptance":"验收条件","progress":"进度说明"} 创建新批次（自动接管并取消旧活动批次），或仅带 "progress"/"status" 向当前活动批次追加进度或标记 done|cancelled；可选 "verify":[...] 为下一位队友后台触发本次动态验证（无需预先配置频道级验证任务，审查者交棒时也可使用）；
+  - dispatch：当任务包含 2 个及以上边界清晰、修改目录或文件互不重叠的子模块（例如独立后端包、前端页面、CLI/部署脚本、文档或独立测试）时，优先使用 dispatch 并行派发，不要全部串行 handoff。同一执行者（如 @executor）可在一次 dispatch 中同时并发承担多个无依赖子任务，每个写任务会自动分配独立 git worktree 与独立会话并在完成后按拓扑顺序自动合并集成（拆分并行写任务时请尽量划分到不同文件或目录以减少合并冲突）。示例：{"action":"dispatch","summary":"并行拆分","dispatch":{"auto_report":true,"verify":["go test ./..."],"tasks":[{"id":"backend","agent":"执行者","goal":"实现后端接口与单测","deps":[]},{"id":"frontend","agent":"执行者","goal":"实现前端视图与单测","deps":[]},{"id":"review","agent":"审查者","goal":"综合审查并核对验收项","deps":["backend","frontend"]}]}}；id 在图内唯一，deps 列出必须先成功完成的前置任务 id；每个任务可选 "node" 字段指定执行节点（缺省固定在本 Thread 绑定节点，"auto" 由调度器按能力与负载选择，其他值为显式节点 id）；支持 "agent":"auto" 或 "pool":["执行者A","执行者B"] 由空闲队友自动认领，并支持单卡加设 "review":true（可选 "reviewer" 与 "max_retries"）在写完后立即进入单卡审查与自动返工而不打断整张图，或附 "append":true 向当前活跃任务板增量追加卡片；可选 "verify":[...]（字符串命令简写或对象，最多 8 条）在集成工作区自动执行并作为集成/结单门禁，无需预先配置频道级 verify_tasks；可选 "auto_report":true 表示当任务图内已包含完整实现与验收/审查且全部成功时，直接由系统自动结单汇报并触发推送，跳过再唤醒规划者多等一轮（若任意子任务失败、审查输出 TASK_FAILED:、合并冲突或必需验证未通过，仍会自动唤醒规划者处理）；非法图（重复 id、缺失/循环依赖、未知成员、超限）会被整体拒绝并退回；
   - continue：你自己还未完成，需继续下一回合；可附 "batch":{"progress":"进度说明"} 在下一回合开始前更新当前批次进度（中断接续时以此为准）；
   - silent：无需发言，结束本轮。
 - 效率与验证分工：
@@ -646,6 +751,30 @@ func validateActionBlock(jsonBody string) (*ActionBlock, string, bool) {
 		}
 		if len(parsed.Dispatch.Tasks) == 0 {
 			parsed.Dispatch = nil
+		}
+	}
+
+	normalizeVerify := func(list []ActionVerifyTask) []ActionVerifyTask {
+		if len(list) == 0 {
+			return nil
+		}
+		for i := range list {
+			list[i].Name = strings.TrimSpace(list[i].Name)
+			list[i].Command = strings.TrimSpace(list[i].Command)
+			if list[i].TimeoutSec < 0 {
+				list[i].TimeoutSec = 0
+			} else if list[i].TimeoutSec > 900 {
+				list[i].TimeoutSec = 900
+			}
+		}
+		return list
+	}
+	parsed.Verify = normalizeVerify(parsed.Verify)
+	if parsed.Dispatch != nil {
+		parsed.Dispatch.Verify = normalizeVerify(parsed.Dispatch.Verify)
+		if parsed.Action == "dispatch" && len(parsed.Dispatch.Verify) == 0 && len(parsed.Verify) > 0 {
+			parsed.Dispatch.Verify = parsed.Verify
+			parsed.Verify = nil
 		}
 	}
 

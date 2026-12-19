@@ -2138,6 +2138,36 @@ func (s *Scheduler) executeSingleTurn(
 				}
 				return turnOutcome{stop: true}
 			}
+			if len(act.Verify) > 0 {
+				extraTasks, verr := prompt.ActionVerifyToStore(act.Verify)
+				if verr != nil {
+					_ = s.store.UpdateThreadStatus(ctx, th.ID, "open")
+					if m := s.getMessenger(); m != nil {
+						_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("动态验证配置无效，暂不标记 Thread/批次完成：%v", verr))
+					}
+					return turnOutcome{stop: true}
+				}
+				vreport, vok := s.workflow.VerifyTasksSync(ctx, th, th.WorkspacePath, "agent_verify", extraTasks)
+				if !vok {
+					pb := act.Batch
+					if pb != nil {
+						cp := *pb
+						cp.Status = ""
+						pb = &cp
+					}
+					s.applyActionBatch(ctx, th, ch, pb, "")
+					_ = s.store.UpdateThreadStatus(ctx, th.ID, "open")
+					if m := s.getMessenger(); m != nil {
+						_ = m.SendSystemMessage(ctx, th, "已收到完成报告，但动态验证未通过，暂不标记 Thread/批次完成：\n"+vreport)
+					}
+					return turnOutcome{stop: true}
+				}
+				if strings.TrimSpace(vreport) != "" {
+					if m := s.getMessenger(); m != nil {
+						_ = m.SendSystemMessage(ctx, th, "动态验证已通过：\n"+vreport)
+					}
+				}
+			}
 		}
 		_ = s.store.UpdateThreadStatus(ctx, th.ID, "done")
 		s.applyActionBatch(ctx, th, ch, act.Batch, "")
@@ -2233,6 +2263,40 @@ func (s *Scheduler) executeSingleTurn(
 				}
 			}
 			verifyNote = s.workflow.Note(ctx, th, ch)
+			if len(act.Verify) > 0 {
+				extraTasks, verr := prompt.ActionVerifyToStore(act.Verify)
+				if verr != nil {
+					if m := s.getMessenger(); m != nil {
+						_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 动态验证参数无效：%v", verr))
+					}
+				} else {
+					res := s.workflow.TriggerExtra(ctx, th, ch, runID, "agent_verify", extraTasks)
+					switch {
+					case res.Failed != "":
+						s.logger.Warn("dynamic workflow verification failed to start",
+							"component", "scheduler", "thread_id", th.ID,
+							"err", logging.Redact(res.Failed))
+						if m := s.getMessenger(); m != nil {
+							_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 动态验证未能启动：%s", res.Failed))
+						}
+					case res.Started+res.Reused > 0:
+						s.logger.Info("dynamic workflow verification triggered",
+							"component", "scheduler", "thread_id", th.ID, "node_id", th.NodeID,
+							"started", res.Started, "reused", res.Reused)
+						names := make([]string, 0, len(extraTasks))
+						for _, t := range extraTasks {
+							names = append(names, t.Name)
+						}
+						line := fmt.Sprintf("[系统: 动态验证已触发] %s（已启动 %d，复用 %d）",
+							strings.Join(names, "、"), res.Started, res.Reused)
+						if verifyNote != "" {
+							verifyNote += "\n" + line
+						} else {
+							verifyNote = line
+						}
+					}
+				}
+			}
 		}
 		handoffNote := s.buildHandoffGitNote(ctx, th, ch)
 		if verifyNote != "" {

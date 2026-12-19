@@ -3695,3 +3695,95 @@ func TestGitReportFailsClosedOnCollectDiffError(t *testing.T) {
 		t.Fatalf("expected 0 pushes on collectDiff error, got %d", got)
 	}
 }
+
+func TestDynamicVerifyOnHandoffFromReviewer(t *testing.T) {
+	ctx := context.Background()
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		switch agent.ID {
+		case "reviewer":
+			return "请跑动态检查。\n```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"summary\":\"补测\",\"verify\":[\"echo ok\"]}\n```", nil
+		default:
+			return "完成。\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+		}
+	})
+	// Ensure channel has NO configured VerifyTasks.
+	setChannelVerifyTasks(t, st, func(ch *store.Channel) {
+		ch.VerifyTasks = nil
+	})
+	wfExec := &schedWfExec{version: "v1"}
+	installFakeWorkflow(sched, st, wfExec)
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@审查者 检查", "m-dyn-ho"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		runs, _ := st.ListWorkflowRuns(ctx, "th-1", 10)
+		if len(runs) == 1 && runs[0].Status == "success" && runs[0].TaskName == "verify-1" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	runs, _ := st.ListWorkflowRuns(ctx, "th-1", 10)
+	t.Fatalf("expected dynamic workflow run from reviewer handoff, got %+v", runs)
+}
+
+func TestDynamicVerifyOnReportBlocksFailureAndAllowsSuccess(t *testing.T) {
+	ctx := context.Background()
+	var turn atomic.Int32
+	st, sched, _, _ := setupSchedulerTest(t, func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if turn.Add(1) == 1 {
+			return "尝试结单。\n```action\n{\"action\":\"report\",\"summary\":\"done\",\"verify\":[{\"name\":\"smoke\",\"command\":\"false\"}]}\n```", nil
+		}
+		return "修复后结单。\n```action\n{\"action\":\"report\",\"summary\":\"done\",\"verify\":[{\"name\":\"smoke\",\"command\":\"true\"}]}\n```", nil
+	})
+	setChannelVerifyTasks(t, st, func(ch *store.Channel) {
+		ch.VerifyTasks = nil
+	})
+	wfExec := &schedWfExec{
+		version: "v1",
+		runFn: func(_ context.Context, cmd string) (workspace.CommandResult, error) {
+			if strings.TrimSpace(cmd) == "false" {
+				return workspace.CommandResult{ExitCode: 1, DurationMs: 2, OutputTail: "fail"}, nil
+			}
+			return workspace.CommandResult{ExitCode: 0, DurationMs: 2, OutputTail: "ok"}, nil
+		},
+	}
+	installFakeWorkflow(sched, st, wfExec)
+
+	if err := st.CreateThread(ctx, store.Thread{
+		ID:              "th-dyn-rep",
+		ChannelID:       "ch-1",
+		DiscordThreadID: "dth-dyn-rep",
+		Title:           "dyn report",
+		WorkspacePath:   t.TempDir(),
+		WorkspaceType:   "worktree",
+		BranchName:      "main",
+		BaseRef:         "main",
+		NodeID:          store.DefaultNodeID,
+		Status:          "open",
+		TurnBudget:      12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-dyn-rep", "@执行者 结单", "m-dyn-rep-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-dyn-rep")
+	th, _ := st.GetThread(ctx, "th-dyn-rep")
+	if th.Status == "done" {
+		t.Fatal("report with failing dynamic verify must not mark thread done")
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-dyn-rep", "@执行者 重试结单", "m-dyn-rep-2"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-dyn-rep")
+	th, _ = st.GetThread(ctx, "th-dyn-rep")
+	if th.Status != "done" {
+		t.Fatalf("report with passing dynamic verify should mark thread done, got %q", th.Status)
+	}
+}

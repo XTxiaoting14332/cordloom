@@ -176,6 +176,77 @@ func TestParseActionDispatch(t *testing.T) {
 	}
 }
 
+func TestParseActionVerifyTasks(t *testing.T) {
+	// String shorthand and object form inside dispatch.
+	raw := "```action\n{\"action\":\"dispatch\",\"dispatch\":{\"verify\":[\" go test ./... \",{\"name\":\"lint\",\"command\":\"go vet ./...\",\"timeout_sec\":1200,\"required\":false}],\"tasks\":[{\"id\":\"t1\",\"agent\":\"执行者\",\"goal\":\"do\",\"deps\":[]}]}}\n```"
+	_, act, _, ok := ParseAction(raw)
+	if !ok || act == nil || act.Dispatch == nil || len(act.Dispatch.Verify) != 2 {
+		t.Fatalf("expected 2 dispatch verify tasks, got %+v ok=%v", act, ok)
+	}
+	if act.Dispatch.Verify[0].Command != "go test ./..." || act.Dispatch.Verify[1].TimeoutSec != 900 {
+		t.Fatalf("unexpected verify normalization: %+v", act.Dispatch.Verify)
+	}
+	stTasks, err := ActionVerifyToStore(act.Dispatch.Verify)
+	if err != nil {
+		t.Fatalf("ActionVerifyToStore: %v", err)
+	}
+	if len(stTasks) != 2 || stTasks[0].Name != "verify-1" || !stTasks[0].Required || !stTasks[0].Enabled || stTasks[0].Trigger != "always" {
+		t.Fatalf("unexpected store task[0]: %+v", stTasks[0])
+	}
+	if stTasks[1].Name != "lint" || stTasks[1].Required || stTasks[1].TimeoutSec != 900 {
+		t.Fatalf("unexpected store task[1]: %+v", stTasks[1])
+	}
+
+	// Top-level verify falls back into dispatch.verify.
+	fallbackRaw := "```action\n{\"action\":\"dispatch\",\"verify\":[\"make test\"],\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"执行者\",\"goal\":\"do\",\"deps\":[]}]}}\n```"
+	_, fbAct, _, fbOK := ParseAction(fallbackRaw)
+	if !fbOK || fbAct.Dispatch == nil || len(fbAct.Dispatch.Verify) != 1 || len(fbAct.Verify) != 0 {
+		t.Fatalf("expected top-level verify moved into dispatch, got %+v ok=%v", fbAct, fbOK)
+	}
+
+	// handoff / report verify preserved.
+	handoffRaw := "```action\n{\"action\":\"handoff\",\"to\":\"执行者\",\"verify\":[\"echo ok\"]}\n```"
+	_, hoAct, _, hoOK := ParseAction(handoffRaw)
+	if !hoOK || len(hoAct.Verify) != 1 || hoAct.Verify[0].Command != "echo ok" {
+		t.Fatalf("expected handoff verify, got %+v ok=%v", hoAct, hoOK)
+	}
+	reportRaw := "```action\n{\"action\":\"report\",\"summary\":\"done\",\"verify\":[{\"name\":\"smoke\",\"command\":\"echo hi\"}]}\n```"
+	_, rpAct, _, rpOK := ParseAction(reportRaw)
+	if !rpOK || len(rpAct.Verify) != 1 || rpAct.Verify[0].Name != "smoke" {
+		t.Fatalf("expected report verify, got %+v ok=%v", rpAct, rpOK)
+	}
+
+	// Validation errors in ActionVerifyToStore.
+	if _, err := ActionVerifyToStore([]ActionVerifyTask{{Command: "   "}}); err == nil {
+		t.Fatal("expected error for empty command")
+	}
+	if _, err := ActionVerifyToStore([]ActionVerifyTask{{Name: "dup", Command: "a"}, {Name: "dup", Command: "b"}}); err == nil {
+		t.Fatal("expected error for duplicate names")
+	}
+	if _, err := ActionVerifyToStore([]ActionVerifyTask{{Command: "a", TimeoutSec: -1}}); err == nil {
+		t.Fatal("expected error for negative timeout")
+	}
+	tooMany := make([]ActionVerifyTask, MaxDynamicVerifyTasks+1)
+	for i := range tooMany {
+		tooMany[i] = ActionVerifyTask{Command: "echo ok"}
+	}
+	if _, err := ActionVerifyToStore(tooMany); err == nil {
+		t.Fatal("expected error for > MaxDynamicVerifyTasks")
+	}
+
+	// Auto-name avoids colliding with explicit verify-1.
+	collision, err := ActionVerifyToStore([]ActionVerifyTask{
+		{Name: "verify-1", Command: "echo one"},
+		{Command: "echo two"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected collision error: %v", err)
+	}
+	if collision[0].Name != "verify-1" || collision[1].Name != "verify-2" {
+		t.Fatalf("expected auto-name to avoid collision, got %+v", collision)
+	}
+}
+
 func TestBuildBatchContext(t *testing.T) {
 	b := store.ThreadBatch{
 		ID:           "batch-1",

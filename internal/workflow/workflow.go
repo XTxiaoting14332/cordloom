@@ -121,7 +121,17 @@ func configHash(tasks []store.VerifyTask) string {
 // command execution itself always runs on background goroutines tracked by
 // the manager's WaitGroup and never occupies an agent execution slot.
 func (m *Manager) Trigger(ctx context.Context, th store.Thread, ch store.Channel, agentRunID, trigger string) TriggerResult {
-	tasks := ch.EnabledVerifyTasks()
+	return m.triggerTaskSet(ctx, th, ch, agentRunID, trigger, ch.EnabledVerifyTasks(), false)
+}
+
+// TriggerExtra asynchronously runs agent-declared dynamic verification tasks
+// on the thread's workspace under their own configHash, without mutating or
+// blocking channel-level verify_tasks.
+func (m *Manager) TriggerExtra(ctx context.Context, th store.Thread, ch store.Channel, agentRunID, trigger string, extra []store.VerifyTask) TriggerResult {
+	return m.triggerTaskSet(ctx, th, ch, agentRunID, trigger, extra, true)
+}
+
+func (m *Manager) triggerTaskSet(ctx context.Context, th store.Thread, ch store.Channel, agentRunID, trigger string, tasks []store.VerifyTask, skipActiveCheck bool) TriggerResult {
 	if len(tasks) == 0 {
 		return TriggerResult{Skipped: "no enabled verify tasks"}
 	}
@@ -150,7 +160,7 @@ func (m *Manager) Trigger(ctx context.Context, th store.Thread, ch store.Channel
 		return TriggerResult{Failed: fmt.Sprintf("无法获取工作区版本：%v", probeErrHint(err))}
 	}
 
-	cfgHash := configHash(ch.VerifyTasks)
+	cfgHash := configHash(tasks)
 
 	// Dedup 1: identical version+config already verified successfully —
 	// reuse those results instead of re-running.
@@ -161,8 +171,10 @@ func (m *Manager) Trigger(ctx context.Context, th store.Thread, ch store.Channel
 
 	// Dedup 2: runs already queued/running for this thread — do not stack
 	// duplicate trigger batches.
-	if active, aerr := m.store.HasActiveWorkflowRuns(ctx, th.ID); aerr == nil && active {
-		return TriggerResult{Skipped: "verification already in flight"}
+	if !skipActiveCheck {
+		if active, aerr := m.store.HasActiveWorkflowRuns(ctx, th.ID); aerr == nil && active {
+			return TriggerResult{Skipped: "verification already in flight"}
+		}
 	}
 
 	batchID := ""
@@ -175,14 +187,16 @@ func (m *Manager) Trigger(ctx context.Context, th store.Thread, ch store.Channel
 	for _, t := range tasks {
 		// Trigger rules: "" / "handoff" run on handoff events, "always" runs
 		// on every trigger kind. Unknown task triggers never auto-run.
-		switch t.Trigger {
-		case "", "handoff":
-			if trigger != "handoff" && trigger != "always" {
+		if trigger != "agent_verify" {
+			switch t.Trigger {
+			case "", "handoff":
+				if trigger != "handoff" && trigger != "always" {
+					continue
+				}
+			case "always":
+			default:
 				continue
 			}
-		case "always":
-		default:
-			continue
 		}
 		if _, ok := prior[t.Name]; ok {
 			res.Reused++
@@ -345,7 +359,39 @@ func (m *Manager) launch(th store.Thread, task store.VerifyTask, run store.Workf
 // required-task failures (or infrastructure errors) make ok=false;
 // optional failures are reported but do not block integration.
 func (m *Manager) VerifyWorkspace(ctx context.Context, th store.Thread, ch store.Channel, wsPath, trigger string) (report string, ok bool) {
-	tasks := ch.EnabledVerifyTasks()
+	return m.verifyTaskSet(ctx, th, wsPath, trigger, ch.EnabledVerifyTasks())
+}
+
+// VerifyWorkspaceExtra runs the channel's enabled verification tasks first,
+// then runs any agent-declared dynamic tasks under their own configHash so
+// dynamic runs never collide with or invalidate channel RequiredGate checks.
+func (m *Manager) VerifyWorkspaceExtra(ctx context.Context, th store.Thread, ch store.Channel, wsPath, trigger string, extra []store.VerifyTask) (report string, ok bool) {
+	report, ok = m.verifyTaskSet(ctx, th, wsPath, trigger, ch.EnabledVerifyTasks())
+	if !ok || len(extra) == 0 {
+		return report, ok
+	}
+	extraReport, extraOK := m.verifyTaskSet(ctx, th, wsPath, "agent_verify", extra)
+	if strings.TrimSpace(report) != "" && strings.TrimSpace(extraReport) != "" {
+		report = strings.TrimRight(report, "\n") + "\n" + extraReport
+	} else if strings.TrimSpace(extraReport) != "" {
+		report = extraReport
+	}
+	return report, extraOK
+}
+
+// VerifyTasksSync synchronously verifies an explicit dynamic task list inside
+// wsPath (no-op for empty task lists or non-worktree threads).
+func (m *Manager) VerifyTasksSync(ctx context.Context, th store.Thread, wsPath, trigger string, tasks []store.VerifyTask) (report string, ok bool) {
+	if len(tasks) == 0 {
+		return "", true
+	}
+	if th.WorkspaceType != "worktree" || strings.TrimSpace(wsPath) == "" {
+		return "", true
+	}
+	return m.verifyTaskSet(ctx, th, wsPath, trigger, tasks)
+}
+
+func (m *Manager) verifyTaskSet(ctx context.Context, th store.Thread, wsPath, trigger string, tasks []store.VerifyTask) (report string, ok bool) {
 	if len(tasks) == 0 {
 		return "", true
 	}
@@ -360,7 +406,7 @@ func (m *Manager) VerifyWorkspace(ctx context.Context, th store.Thread, ch store
 	if err != nil {
 		return fmt.Sprintf("集成验证：无法获取工作区版本：%v", err), false
 	}
-	cfgHash := configHash(ch.VerifyTasks)
+	cfgHash := configHash(tasks)
 
 	// Reuse prior successes on the identical tree+config — the same
 	// version is never verified twice.

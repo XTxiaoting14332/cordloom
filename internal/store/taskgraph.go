@@ -14,14 +14,16 @@ import (
 // store layer enforces them only through guarded UPDATEs so concurrent or
 // replayed transitions fail instead of corrupting state.
 
-const taskGraphCols = `id, thread_id, coordinator_agent_id, status, summary, base_sha, auto_report, created_at, updated_at, aggregated_at`
+const taskGraphCols = `id, thread_id, coordinator_agent_id, status, summary, base_sha, auto_report, verify_tasks, created_at, updated_at, aggregated_at`
 
 func scanTaskGraph(row rowScanner) (TaskGraph, error) {
 	var g TaskGraph
 	var autoReport int
+	var verifyJSON string
 	err := row.Scan(&g.ID, &g.ThreadID, &g.CoordinatorAgentID, &g.Status,
-		&g.Summary, &g.BaseSHA, &autoReport, &g.CreatedAt, &g.UpdatedAt, &g.AggregatedAt)
+		&g.Summary, &g.BaseSHA, &autoReport, &verifyJSON, &g.CreatedAt, &g.UpdatedAt, &g.AggregatedAt)
 	g.AutoReport = autoReport != 0
+	g.VerifyTasks = decodeVerifyTasks(verifyJSON)
 	return g, err
 }
 
@@ -81,10 +83,14 @@ func (s *Store) CreateTaskGraph(ctx context.Context, g TaskGraph, tasks []DagTas
 			return err
 		}
 	}
+	verifyJSON, err := marshalVerifyTasks(g.VerifyTasks)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO task_graphs(id, thread_id, coordinator_agent_id, status, summary, auto_report, created_at, updated_at, aggregated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, g.ID, g.ThreadID, g.CoordinatorAgentID, g.Status, g.Summary, boolToInt(g.AutoReport), g.CreatedAt, g.UpdatedAt, g.AggregatedAt); err != nil {
+		INSERT INTO task_graphs(id, thread_id, coordinator_agent_id, status, summary, auto_report, verify_tasks, created_at, updated_at, aggregated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, g.ID, g.ThreadID, g.CoordinatorAgentID, g.Status, g.Summary, boolToInt(g.AutoReport), verifyJSON, g.CreatedAt, g.UpdatedAt, g.AggregatedAt); err != nil {
 		return err
 	}
 	for _, t := range tasks {
@@ -123,6 +129,24 @@ func (s *Store) GetTaskGraph(ctx context.Context, id string) (TaskGraph, error) 
 		return g, ErrNotFound
 	}
 	return g, err
+}
+
+// UpdateTaskGraphVerifyTasks replaces a graph's dynamic verification task list.
+func (s *Store) UpdateTaskGraphVerifyTasks(ctx context.Context, graphID string, tasks []VerifyTask) error {
+	raw, err := marshalVerifyTasks(tasks)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE task_graphs SET verify_tasks = ?, updated_at = ? WHERE id = ?`,
+		raw, time.Now().Unix(), graphID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // ActiveTaskGraph returns the most recently created 'active' graph of the

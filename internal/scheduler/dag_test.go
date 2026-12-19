@@ -2882,3 +2882,98 @@ func TestSubmitBoardTasksAppendToActiveGraph(t *testing.T) {
 		t.Fatalf("unexpected tasks after append: %+v", tasks)
 	}
 }
+
+func TestDagDynamicVerifyPassAndFail(t *testing.T) {
+	ctx := context.Background()
+
+	runCase := func(t *testing.T, name, verifyCmd string, wantOK bool) {
+		t.Helper()
+		repo, git := gitRepoForDagTest(t)
+		baseSHA := git("rev-parse", "HEAD")
+		rt := newRecRuntime(func(_ context.Context, _ store.Agent, th store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+			if err := os.WriteFile(filepath.Join(th.WorkspacePath, name+".txt"), []byte("change\n"), 0o644); err != nil {
+				return "", err
+			}
+			return "done " + name, nil
+		})
+		st, sched, _ := setupContextLayerTest(t, rt)
+		if err := st.SetSetting(ctx, "max_concurrent_runs", "4"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Channel has NO configured VerifyTasks.
+		ch, err := st.GetChannel(ctx, "ch-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch.VerifyTasks = nil
+		if err := st.UpdateChannel(ctx, ch); err != nil {
+			t.Fatal(err)
+		}
+		thID := "th-dyn-" + name
+		if err := st.CreateThread(ctx, store.Thread{
+			ID:              thID,
+			ChannelID:       "ch-1",
+			DiscordThreadID: "dth-dyn-" + name,
+			Title:           "dyn " + name,
+			WorkspacePath:   repo,
+			WorkspaceType:   "worktree",
+			BranchName:      "main",
+			BaseRef:         baseSHA,
+			NodeID:          "local",
+			Status:          "open",
+			TurnBudget:      12,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := sched.SubmitBoardTasks(ctx, thID, SubmitBoardRequest{
+			AutoReport: true,
+			Tasks:      []BoardTaskInput{{ID: "t1", Agent: "executor", Goal: "write file"}},
+			Verify:     []store.VerifyTask{{Name: "dyn-check", Command: verifyCmd, Enabled: true, Required: true, Trigger: "always"}},
+		})
+		if err != nil {
+			t.Fatalf("SubmitBoardTasks: %v", err)
+		}
+		g := waitDagSettled(t, sched, st, thID, res.GraphID)
+		tasks := graphTasks(t, st, res.GraphID)
+		head := git("rev-parse", "HEAD")
+
+		if wantOK {
+			if g.Status != "done" {
+				t.Fatalf("graph=%q summary=%s, want done", g.Status, g.Summary)
+			}
+			if head == baseSHA {
+				t.Fatal("expected parent HEAD to fast-forward on passing dynamic verify")
+			}
+			runs, err := st.ListWorkflowRuns(ctx, thID, 10)
+			if err != nil || len(runs) == 0 || runs[0].TaskName != "dyn-check" || runs[0].Status != "success" {
+				t.Fatalf("expected persisted dyn-check success run, got %+v err=%v", runs, err)
+			}
+			thAfter, _ := st.GetThread(ctx, thID)
+			if thAfter.Status != "done" {
+				t.Fatalf("expected auto_report thread done, got %q", thAfter.Status)
+			}
+		} else {
+			if g.Status != "failed" {
+				t.Fatalf("graph=%q summary=%s, want failed", g.Status, g.Summary)
+			}
+			if tasks["t1"].IntegrationStatus != "verify_failed" {
+				t.Fatalf("integration=%q, want verify_failed", tasks["t1"].IntegrationStatus)
+			}
+			if head != baseSHA {
+				t.Fatalf("parent HEAD moved despite dynamic verify failure: %s != %s", head, baseSHA)
+			}
+			if !strings.Contains(g.Summary, "dyn-check") {
+				t.Fatalf("expected summary to mention dyn-check, got %q", g.Summary)
+			}
+			thAfter, _ := st.GetThread(ctx, thID)
+			if thAfter.Status == "done" {
+				t.Fatal("auto_report must not mark thread done when dynamic verify fails")
+			}
+		}
+	}
+
+	t.Run("pass", func(t *testing.T) { runCase(t, "pass", "true", true) })
+	t.Run("fail", func(t *testing.T) { runCase(t, "fail", "false", false) })
+}

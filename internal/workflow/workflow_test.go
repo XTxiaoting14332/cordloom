@@ -877,3 +877,89 @@ func TestVerifyWorkspaceTreeMutationInvalidatesSuccess(t *testing.T) {
 		t.Fatalf("poisoned success was reused: commands %d -> %d", before, n)
 	}
 }
+
+func TestVerifyWorkspaceExtra(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Channel with NO VerifyTasks still executes dynamic tasks and blocks on required failure.
+	exec1 := &fakeExec{
+		version: "v1",
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			if strings.Contains(cmd, "fail") {
+				return workspace.CommandResult{ExitCode: 1, DurationMs: 5, OutputTail: "boom"}, nil
+			}
+			return workspace.CommandResult{ExitCode: 0, DurationMs: 5, OutputTail: "ok"}, nil
+		},
+	}
+	m1, _, th1, ch1, _ := verifyFixture(t, exec1)
+	ch1.VerifyTasks = nil
+	extraFail := []store.VerifyTask{{Name: "dyn-fail", Command: "fail-cmd", Enabled: true, Required: true, Trigger: "always"}}
+	report, ok := m1.VerifyWorkspaceExtra(ctx, th1, ch1, "/repo", "dag_integration", extraFail)
+	if ok || !strings.Contains(report, "dyn-fail") {
+		t.Fatalf("expected dynamic required failure to block, ok=%v report=%q", ok, report)
+	}
+
+	// 2. Channel WITH VerifyTasks + dynamic tasks: both run under separate configHashes
+	//    and RequiredGate still sees the channel tasks as passing.
+	exec2 := &fakeExec{version: "v1", diff: changedDiff()}
+	m2, st2, th2, ch2, _ := verifyFixture(t, exec2)
+	extraPass := []store.VerifyTask{{Name: "dyn-ok", Command: "echo ok", Enabled: true, Required: true, Trigger: "always"}}
+	report2, ok2 := m2.VerifyWorkspaceExtra(ctx, th2, ch2, "/repo", "dag_integration", extraPass)
+	if !ok2 || !strings.Contains(report2, "dyn-ok") {
+		t.Fatalf("expected both channel and dynamic tasks to pass, ok=%v report=%q", ok2, report2)
+	}
+	if passed, detail := m2.RequiredGate(ctx, th2, ch2); !passed {
+		t.Fatalf("RequiredGate should pass after VerifyWorkspaceExtra: %s", detail)
+	}
+	runs, err := st2.ListWorkflowRuns(ctx, th2.ID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chHash := configHash(ch2.VerifyTasks)
+	dynHash := configHash(extraPass)
+	if chHash == dynHash {
+		t.Fatal("channel and dynamic configHash must differ")
+	}
+	var sawCh, sawDyn bool
+	for _, r := range runs {
+		if r.TaskName == "tests" && r.ConfigHash == chHash && r.Status == "success" {
+			sawCh = true
+		}
+		if r.TaskName == "dyn-ok" && r.ConfigHash == dynHash && r.Status == "success" {
+			sawDyn = true
+		}
+	}
+	if !sawCh || !sawDyn {
+		t.Fatalf("expected separate configHash runs, sawCh=%v sawDyn=%v runs=%+v", sawCh, sawDyn, runs)
+	}
+
+	// 3. Dynamic task mutating the tree invalidates its success and fails.
+	exec3 := &fakeExec{version: "v1"}
+	exec3.runFn = func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+		exec3.version = "v2"
+		return workspace.CommandResult{ExitCode: 0, DurationMs: 5, OutputTail: "ok"}, nil
+	}
+	m3, _, th3, ch3, _ := verifyFixture(t, exec3)
+	ch3.VerifyTasks = nil
+	report3, ok3 := m3.VerifyWorkspaceExtra(ctx, th3, ch3, "/repo", "dag_integration", extraPass)
+	if ok3 || !strings.Contains(report3, "改写") {
+		t.Fatalf("expected tree mutation failure, ok=%v report=%q", ok3, report3)
+	}
+}
+
+func TestTriggerExtra(t *testing.T) {
+	ctx := context.Background()
+	exec := &fakeExec{version: "v1", diff: changedDiff()}
+	m, st, th, ch := wfFixture(t, exec)
+	ch.VerifyTasks = nil
+
+	extra := []store.VerifyTask{{Name: "dyn-async", Command: "echo async", Enabled: true, Required: true, Trigger: "always"}}
+	res := m.TriggerExtra(ctx, th, ch, "run-1", "agent_verify", extra)
+	if res.Failed != "" || res.Started != 1 {
+		t.Fatalf("unexpected TriggerExtra result: %+v", res)
+	}
+	runs := waitRuns(t, st, th.ID, 1)
+	if len(runs) != 1 || runs[0].TaskName != "dyn-async" || runs[0].Status != "success" {
+		t.Fatalf("unexpected async dynamic runs: %+v", runs)
+	}
+}
