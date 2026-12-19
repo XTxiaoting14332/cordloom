@@ -214,3 +214,99 @@ describe('SettingsView update section', () => {
     await waitFor(() => expect(mockApi.updateRollNodes).toHaveBeenCalledTimes(1))
   })
 })
+
+describe('SettingsView git co-author setting', () => {
+  const CO_AUTHOR_TRAILER = 'Co-Authored-By: Cordloom <371207117+Cordloom-Bot@users.noreply.github.com>'
+
+  it('defaults to disabled when git_co_author_enabled is missing and shows required guidance', async () => {
+    mockApi.settings.mockResolvedValue({})
+    renderView({ updateStatus: upd() })
+
+    const sw = await screen.findByRole('switch', { name: '将 Cordloom 添加为共同作者' })
+    expect(sw.getAttribute('aria-checked')).toBe('false')
+    expect(screen.getByText(CO_AUTHOR_TRAILER)).toBeTruthy()
+    expect(screen.getByText(/仅影响新提交/)).toBeTruthy()
+    expect(screen.getByText(/保留原作者/)).toBeTruthy()
+    expect(screen.getByText(/无需用户填写邮箱或 Token/)).toBeTruthy()
+    expect(screen.getByText(/不承诺 Contributors 统计/)).toBeTruthy()
+  })
+
+  it('enables, disables, and echoes persisted state after remount', async () => {
+    const toast = vi.fn()
+    mockApi.settings.mockResolvedValueOnce({ git_co_author_enabled: '0' })
+    mockApi.saveSettings
+      .mockResolvedValueOnce({ git_co_author_enabled: '1' })
+      .mockResolvedValueOnce({ git_co_author_enabled: '0' })
+
+    const { unmount } = renderView({ updateStatus: upd(), toast })
+    const sw = await screen.findByRole('switch', { name: '将 Cordloom 添加为共同作者' })
+    expect(sw.getAttribute('aria-checked')).toBe('false')
+
+    // Enable -> sends "1"
+    fireEvent.click(sw)
+    await waitFor(() => expect(mockApi.saveSettings).toHaveBeenCalledWith({ git_co_author_enabled: '1' }))
+    await waitFor(() => expect(sw.getAttribute('aria-checked')).toBe('true'))
+    expect(toast).toHaveBeenCalledWith('已开启共同作者署名', 'ok')
+
+    // Remount simulates refresh reading persisted "1"
+    unmount()
+    mockApi.settings.mockResolvedValueOnce({ git_co_author_enabled: '1' })
+    renderView({ updateStatus: upd(), toast })
+    const refreshedSw = await screen.findByRole('switch', { name: '将 Cordloom 添加为共同作者' })
+    expect(refreshedSw.getAttribute('aria-checked')).toBe('true')
+
+    // Disable -> sends "0"
+    fireEvent.click(refreshedSw)
+    await waitFor(() => expect(mockApi.saveSettings).toHaveBeenCalledWith({ git_co_author_enabled: '0' }))
+    await waitFor(() => expect(refreshedSw.getAttribute('aria-checked')).toBe('false'))
+    expect(toast).toHaveBeenCalledWith('已关闭共同作者署名', 'ok')
+  })
+
+  it('keeps switch state and shows error feedback when saving fails', async () => {
+    const toast = vi.fn()
+    mockApi.settings.mockResolvedValueOnce({ git_co_author_enabled: '0' })
+    mockApi.saveSettings.mockRejectedValueOnce(new Error('unknown setting keys: git_co_author_enabled'))
+
+    renderView({ updateStatus: upd(), toast })
+    const sw = await screen.findByRole('switch', { name: '将 Cordloom 添加为共同作者' })
+    expect(sw.getAttribute('aria-checked')).toBe('false')
+
+    fireEvent.click(sw)
+    await waitFor(() => expect(mockApi.saveSettings).toHaveBeenCalledWith({ git_co_author_enabled: '1' }))
+    expect(sw.getAttribute('aria-checked')).toBe('false')
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    expect(screen.getByText('unknown setting keys: git_co_author_enabled')).toBeTruthy()
+    expect(toast).toHaveBeenCalledWith('unknown setting keys: git_co_author_enabled', 'err')
+  })
+
+  it('keeps enabled state when disabling fails and clears error on retry success', async () => {
+    const toast = vi.fn()
+    mockApi.settings.mockResolvedValueOnce({ git_co_author_enabled: '1' })
+    mockApi.saveSettings
+      .mockRejectedValueOnce(new Error('save failed'))
+      .mockResolvedValueOnce({ git_co_author_enabled: '0' })
+
+    renderView({ updateStatus: upd(), toast })
+    const sw = await screen.findByRole('switch', { name: '将 Cordloom 添加为共同作者' })
+    expect(sw.getAttribute('aria-checked')).toBe('true')
+
+    fireEvent.click(sw)
+    await waitFor(() => expect(screen.getByText('save failed')).toBeTruthy())
+    expect(sw.getAttribute('aria-checked')).toBe('true')
+
+    fireEvent.click(sw)
+    await waitFor(() => expect(sw.getAttribute('aria-checked')).toBe('false'))
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('shows load error feedback when initial settings fetch fails', async () => {
+    const toast = vi.fn()
+    mockApi.settings.mockRejectedValueOnce(new Error('network error'))
+
+    renderView({ updateStatus: upd(), toast })
+    const sw = await screen.findByRole('switch', { name: '将 Cordloom 添加为共同作者' })
+    expect(sw.getAttribute('aria-checked')).toBe('false')
+    expect(await screen.findByText('network error')).toBeTruthy()
+    expect(toast).toHaveBeenCalledWith('network error', 'err')
+  })
+})
