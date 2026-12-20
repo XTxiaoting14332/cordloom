@@ -1361,7 +1361,7 @@ func commitReportFileForSchedulerTest(t *testing.T, wsPath, name, content, messa
 		t.Fatal(err)
 	}
 	gitOutputForSchedulerTest(t, wsPath, "add", name)
-	gitOutputForSchedulerTest(t, wsPath, "commit", "-m", message)
+	gitOutputForSchedulerTest(t, wsPath, "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", message)
 	return gitOutputForSchedulerTest(t, wsPath, "rev-parse", "--short", "HEAD")
 }
 

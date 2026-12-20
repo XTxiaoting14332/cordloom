@@ -134,7 +134,8 @@ func (m *Manager) IntegrateTaskGraph(ctx context.Context, req IntegrationRequest
 		if _, err := runGit(ctx, wsPath, "merge-base", "--is-ancestor", mergeRef, "HEAD"); err == nil {
 			continue
 		}
-		if _, err := runGit(ctx, wsPath, "merge", "--no-ff", "--no-edit", mergeRef); err != nil {
+		if _, err := runGit(ctx, wsPath, "-c", "user.name=cordloom-dag", "-c", "user.email=dag@cordloom.local",
+			"merge", "--no-ff", "--no-edit", mergeRef); err != nil {
 			// Collect conflicted files BEFORE aborting — abort clears them.
 			conflicts, _ := runGit(ctx, wsPath, "diff", "--name-only", "--diff-filter=U")
 			_, _ = runGit(ctx, wsPath, "merge", "--abort")

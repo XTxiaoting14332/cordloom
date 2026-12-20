@@ -220,7 +220,8 @@ func (m *Manager) PrepareTaskWorktree(ctx context.Context, req TaskWorktreeReque
 			}
 			mergeRef = want
 		}
-		if _, err := runGit(ctx, wsPath, "merge", "--no-ff", "--no-edit", mergeRef); err != nil {
+		if _, err := runGit(ctx, wsPath, "-c", "user.name=cordloom-dag", "-c", "user.email=dag@cordloom.local",
+			"merge", "--no-ff", "--no-edit", mergeRef); err != nil {
 			_, _ = runGit(ctx, wsPath, "merge", "--abort")
 			m.rollbackTaskWorktree(ctx, repoDir, wsPath, branch)
 			return nil, fmt.Errorf("%w: merge %s: %v", ErrTaskMergeConflict, dep, err)
