@@ -227,8 +227,6 @@ describe('SettingsView git co-author setting', () => {
     expect(screen.getByText(CO_AUTHOR_TRAILER)).toBeTruthy()
     expect(screen.getByText(/仅影响新提交/)).toBeTruthy()
     expect(screen.getByText(/保留原作者/)).toBeTruthy()
-    expect(screen.getByText(/无需用户填写邮箱或 Token/)).toBeTruthy()
-    expect(screen.getByText(/不承诺 Contributors 统计/)).toBeTruthy()
   })
 
   it('enables, disables, and echoes persisted state after remount', async () => {

@@ -92,8 +92,8 @@ describe('ChannelsView local_worktree_enabled toggle', () => {
     expect(sw.getAttribute('aria-checked')).toBe('false')
     expect(screen.getByText('普通目录直连（默认）')).toBeTruthy()
     expect(screen.getAllByText('托管隔离').length).toBeGreaterThan(0)
-    expect(screen.getByText(/原目录保护与本地无推送说明/)).toBeTruthy()
-    expect(screen.getByText(/不会自动推送分支/)).toBeTruthy()
+    expect(screen.getByText(/改动仅作用于隔离目录，不自动推送/)).toBeTruthy()
+    expect(screen.getByText(/「存储管理」手动回源/)).toBeTruthy()
   })
 
   it('toggles local_worktree_enabled on, disables auto_push_branch, and submits boolean in updateChannel', async () => {

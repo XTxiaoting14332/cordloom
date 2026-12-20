@@ -753,7 +753,6 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                         ? 'text-[#94A3B8] dark:text-[#64748B] cursor-not-allowed'
                         : 'text-[#4F5B76] dark:text-[#A3ADB9] cursor-pointer'
                     }`}
-                    title={draft.local_worktree_enabled ? '托管本地工作树默认不执行远程推送' : undefined}
                   >
                     <input
                       type="checkbox"
@@ -778,7 +777,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                         </Badge>
                       </div>
                       <p className="text-[11px] leading-relaxed text-[#697386] dark:text-[#768191]">
-                        默认关闭，仅对普通本地目录和尚无提交的空仓库生效（已有提交的仓库默认使用独立工作树）。开启后每个会话在独立托管目录中运行。
+                        默认关闭，仅对普通本地目录和尚无提交的空仓库生效（已有提交的仓库默认使用独立工作树）。
                       </p>
                     </div>
                     <Switch
@@ -797,7 +796,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                       }`}
                     >
                       <div className="font-medium mb-0.5">普通目录直连（默认）</div>
-                      <div>直接在原目录中读写文件，修改立即作用于原仓库工作区，清理时不会删除原目录。</div>
+                      <div>直接在原目录中读写文件，修改立即生效。</div>
                     </div>
                     <div
                       className={`rounded-md border px-2.5 py-2 ${
@@ -807,13 +806,12 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                       }`}
                     >
                       <div className="font-medium mb-0.5">托管隔离</div>
-                      <div>为每个会话创建独立本地工作树，与原目录隔离，保护原目录不被直接改动或误删。</div>
+                      <div>为每个会话创建独立本地工作树，与原目录隔离。</div>
                     </div>
                   </div>
 
                   <div className="rounded-md border border-amber-200/70 dark:border-amber-500/25 bg-amber-50/60 dark:bg-amber-500/[0.08] px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
-                    <span className="font-medium">原目录保护与本地无推送说明：</span>
-                    托管隔离模式下，任务改动与依赖清理均仅在隔离目录中发生；本地工作树不依赖远端，也不会自动推送分支，如需将改动应用回原目录，请前往「存储管理」执行手动回源预览与确认。
+                    改动仅作用于隔离目录，不自动推送；如需应用回原目录，请到「存储管理」手动回源。
                   </div>
 
                   {!draft.repo_path.trim() && draft.repo_url.trim() && (

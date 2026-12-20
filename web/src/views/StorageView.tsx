@@ -1043,7 +1043,7 @@ export function StorageView({ channels = [], nodes: knownNodes = [], toast }: St
                   依赖清理预览与确认
                 </Dialog.Title>
                 <Dialog.Description className="mt-1 text-xs text-[#697386] dark:text-[#768191]">
-                  仅删除可重建的依赖目录，不会删除源代码或原仓库目录。
+                  仅删除可重建的依赖目录，源码与原仓库目录保留。
                 </Dialog.Description>
               </div>
               <Dialog.Close asChild>

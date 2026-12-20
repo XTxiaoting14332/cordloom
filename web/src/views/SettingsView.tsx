@@ -543,7 +543,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                     {upd.checking ? '检查中…' : upd.latest ? fmtVer(upd.latest.version) : '已是最新'}
                   </div>
                   {upd.latest?.unsigned && (
-                    <div className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">无可信签名，不会自动安装</div>
+                    <div className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">无可信签名，已拒绝自动安装</div>
                   )}
                 </div>
                 <div>
@@ -602,7 +602,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                   ) : upd.latest && isNewerVersion(upd.latest.version, upd.current_version) ? (
                     <div>
                       发现新版本 <span className="font-mono font-semibold">{fmtVer(upd.latest.version)}</span>
-                      {upd.latest.unsigned ? '（无可信签名，不会自动安装）' : ''}
+                      {upd.latest.unsigned ? '（无可信签名，已拒绝自动安装）' : ''}
                       {upd.latest.name ? ` ${upd.latest.name}` : ''}
                       {upd.latest.published_at ? `（${upd.latest.published_at.slice(0, 10)}）` : ''}
                     </div>
@@ -827,7 +827,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                     将 Cordloom 添加为共同作者
                   </div>
                   <p className="text-xs leading-relaxed text-[#697386] dark:text-[#768191]">
-                    开启后仅影响新提交，并保留原作者信息，在提交说明末尾自动附加以下固定署名。无需用户填写邮箱或 Token，不承诺 Contributors 统计。
+                    开启后仅影响新提交，并保留原作者信息，在提交说明末尾自动附加以下固定署名。
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0 pt-0.5">
