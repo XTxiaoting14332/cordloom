@@ -218,15 +218,17 @@ describe('SettingsView update section', () => {
 describe('SettingsView git co-author setting', () => {
   const CO_AUTHOR_TRAILER = 'Co-Authored-By: Cordloom <371207117+Cordloom-Bot@users.noreply.github.com>'
 
-  it('defaults to disabled when git_co_author_enabled is missing and shows required guidance', async () => {
+  it('defaults to disabled when git_co_author_enabled is missing and shows the fixed trailer', async () => {
     mockApi.settings.mockResolvedValue({})
     renderView({ updateStatus: upd() })
 
     const sw = await screen.findByRole('switch', { name: '将 Cordloom 添加为共同作者' })
     expect(sw.getAttribute('aria-checked')).toBe('false')
     expect(screen.getByText(CO_AUTHOR_TRAILER)).toBeTruthy()
-    expect(screen.getByText(/仅影响新提交/)).toBeTruthy()
-    expect(screen.getByText(/保留原作者/)).toBeTruthy()
+    expect(screen.queryByText(/仅影响新提交/)).toBeNull()
+    expect(screen.queryByText(/不承诺 Contributors 统计/)).toBeNull()
+    expect(screen.queryByText('已开启')).toBeNull()
+    expect(screen.queryByText('已关闭')).toBeNull()
   })
 
   it('enables, disables, and echoes persisted state after remount', async () => {
