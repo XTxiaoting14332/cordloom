@@ -3,6 +3,7 @@
 package workspace
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
@@ -34,4 +35,8 @@ func storageDiskSpace(path string) (total, free, avail uint64, ok bool) {
 	}
 	bsize := uint64(st.Bsize)
 	return uint64(st.Blocks) * bsize, uint64(st.Bfree) * bsize, uint64(st.Bavail) * bsize, true
+}
+
+func isBrokenSymlinkErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }

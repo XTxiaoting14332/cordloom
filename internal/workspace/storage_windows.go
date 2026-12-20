@@ -2,7 +2,10 @@
 
 package workspace
 
-import "os"
+import (
+	"errors"
+	"os"
+)
 
 type storageFileKey struct {
 	dev uint64
@@ -19,4 +22,8 @@ func storagePlatformAccounting() (allocatedSupported, hardlinkDedupSupported boo
 
 func storageDiskSpace(path string) (total, free, avail uint64, ok bool) {
 	return 0, 0, 0, false
+}
+
+func isBrokenSymlinkErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist)
 }

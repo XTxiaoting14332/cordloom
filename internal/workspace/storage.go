@@ -390,8 +390,8 @@ func (m *Manager) InspectStorage(ctx context.Context, req StorageStatsRequest) (
 		}
 		report.Workspaces = append(report.Workspaces, ws.entry)
 		if req.IncludeCandidates {
-			cands, cerrs := m.evaluateWorkspaceCandidates(ctx, rootReal, ws, scan.symlinkRefs)
-			report.Errors = append(report.Errors, cerrs...)
+			cands, cerrs := m.evaluateWorkspaceCandidates(ctx, rootReal, ws, scan.symlinkScan())
+			report.Errors = appendUniqueStorageErrors(report.Errors, cerrs...)
 			for _, c := range cands {
 				report.CleanupCandidates = append(report.CleanupCandidates, c)
 				if c.Eligible {
@@ -436,7 +436,7 @@ func (m *Manager) PreviewDepCleanup(ctx context.Context, req DepCleanupPreviewRe
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			c := m.evaluateExplicitTarget(ctx, rootReal, t, scan.symlinkRefs)
+			c := m.evaluateExplicitTarget(ctx, rootReal, t, scan.symlinkScan())
 			preview.Candidates = append(preview.Candidates, c)
 			if c.Eligible {
 				preview.EligibleCount++
@@ -444,7 +444,7 @@ func (m *Manager) PreviewDepCleanup(ctx context.Context, req DepCleanupPreviewRe
 				preview.ReclaimableAlloc += c.AllocatedBytes
 			} else {
 				preview.SkippedCount++
-				preview.Errors = append(preview.Errors, StorageError{
+				preview.Errors = appendUniqueStorageErrors(preview.Errors, StorageError{
 					Path:    c.DepPath,
 					RelPath: joinRelDisplay(c.WorkspaceRelPath, c.DepRelPath),
 					Code:    c.ReasonCode,
@@ -467,8 +467,8 @@ func (m *Manager) PreviewDepCleanup(ctx context.Context, req DepCleanupPreviewRe
 				continue
 			}
 		}
-		cands, cerrs := m.evaluateWorkspaceCandidates(ctx, rootReal, ws, scan.symlinkRefs)
-		preview.Errors = append(preview.Errors, cerrs...)
+		cands, cerrs := m.evaluateWorkspaceCandidates(ctx, rootReal, ws, scan.symlinkScan())
+		preview.Errors = appendUniqueStorageErrors(preview.Errors, cerrs...)
 		for _, c := range cands {
 			preview.Candidates = append(preview.Candidates, c)
 			if c.Eligible {
@@ -487,6 +487,10 @@ func (m *Manager) PreviewDepCleanup(ctx context.Context, req DepCleanupPreviewRe
 // removes only eligible Phase 1 independent dependency directories without
 // following symlinks, and returns before/after space evidence and item results.
 func (m *Manager) CleanDeps(ctx context.Context, req DepCleanupRequest) (*CleanupResult, error) {
+	return m.cleanDepsWithHook(ctx, req, nil)
+}
+
+func (m *Manager) cleanDepsWithHook(ctx context.Context, req DepCleanupRequest, beforeRemove func(DepCleanupCandidate)) (*CleanupResult, error) {
 	if m == nil || strings.TrimSpace(m.root) == "" {
 		return nil, fmt.Errorf("workspace root is not configured")
 	}
@@ -598,7 +602,11 @@ func (m *Manager) CleanDeps(ctx context.Context, req DepCleanupRequest) (*Cleanu
 
 	// Re-scan shared target references once under locks so a concurrent symlink
 	// creation cannot trick us into deleting a newly shared dependency dir.
-	symlinkRefs := m.collectSymlinkRefs(ctx, rootReal)
+	symlinkScan := m.collectSymlinkRefs(ctx, rootReal)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	res.Errors = appendUniqueStorageErrors(res.Errors, symlinkScan.errors...)
 	explicitTargets := len(req.Targets) > 0
 
 	for _, it := range planned {
@@ -619,7 +627,8 @@ func (m *Manager) CleanDeps(ctx context.Context, req DepCleanupRequest) (*Cleanu
 			continue
 		}
 
-		cand := m.evaluateExplicitTarget(ctx, rootReal, t, symlinkRefs)
+		eval := m.evaluateExplicitTargetWithIdentity(ctx, rootReal, t, symlinkScan)
+		cand := eval.candidate
 		item := DepCleanupItemResult{
 			ID:               cand.ID,
 			WorkspacePath:    cand.WorkspacePath,
@@ -636,8 +645,8 @@ func (m *Manager) CleanDeps(ctx context.Context, req DepCleanupRequest) (*Cleanu
 			item.Status = StorageCleanStatusSkipped
 			res.SkippedCount++
 			res.Items = append(res.Items, item)
-			if explicitTargets || cand.ReasonCode == StorageReasonGitCheckFailed {
-				res.Errors = append(res.Errors, StorageError{
+			if explicitTargets || cand.ReasonCode == StorageReasonGitCheckFailed || cand.ReasonCode == StorageReasonScanError {
+				res.Errors = appendUniqueStorageErrors(res.Errors, StorageError{
 					Path:    cand.DepPath,
 					RelPath: joinRelDisplay(cand.WorkspaceRelPath, cand.DepRelPath),
 					Code:    cand.ReasonCode,
@@ -686,8 +695,46 @@ func (m *Manager) CleanDeps(ctx context.Context, req DepCleanupRequest) (*Cleanu
 			continue
 		}
 
-		// Capture directory identity immediately before removal and re-verify
-		// no symlink exists anywhere along workspace -> depPath via os.OpenRoot.
+		if beforeRemove != nil {
+			beforeRemove(cand)
+		}
+
+		// Re-verify no symlinks exist along rootReal -> wsPath and directly
+		// compare workspace directory identity against evaluation identity.
+		wsPathInfo, wsPathKey, wsPathHasKey, wsVerifyErr := verifyNoSymlinkSegments(rootReal, filepath.FromSlash(cand.WorkspaceRelPath))
+		if wsVerifyErr != nil {
+			code := classifyVerifyErrCode(wsVerifyErr)
+			item.Status = StorageCleanStatusSkipped
+			item.ReasonCode = code
+			item.Reason = wsVerifyErr.Error()
+			res.SkippedCount++
+			res.Items = append(res.Items, item)
+			res.Errors = appendUniqueStorageErrors(res.Errors, StorageError{
+				Path:    cand.WorkspacePath,
+				RelPath: cand.WorkspaceRelPath,
+				Code:    code,
+				Message: wsVerifyErr.Error(),
+			})
+			continue
+		}
+		if !sameDirIdentity(eval.wsInfo, eval.wsKey, eval.wsHasKey, wsPathInfo, wsPathKey, wsPathHasKey) {
+			item.Status = StorageCleanStatusSkipped
+			item.ReasonCode = StorageReasonIdentityMismatch
+			item.Reason = "workspace directory identity changed since evaluation"
+			res.SkippedCount++
+			res.Items = append(res.Items, item)
+			res.Errors = appendUniqueStorageErrors(res.Errors, StorageError{
+				Path:    cand.WorkspacePath,
+				RelPath: cand.WorkspaceRelPath,
+				Code:    item.ReasonCode,
+				Message: item.Reason,
+			})
+			continue
+		}
+
+		// Open workspace root and confirm its actual directory identity matches
+		// the identity captured during evaluation, then re-verify no symlink
+		// exists anywhere along workspace -> depPath via os.OpenRoot.
 		wsRoot, openErr := os.OpenRoot(cand.WorkspacePath)
 		if openErr != nil {
 			item.Status = StorageCleanStatusFailed
@@ -696,11 +743,44 @@ func (m *Manager) CleanDeps(ctx context.Context, req DepCleanupRequest) (*Cleanu
 			item.Error = openErr.Error()
 			res.FailedCount++
 			res.Items = append(res.Items, item)
-			res.Errors = append(res.Errors, StorageError{
+			res.Errors = appendUniqueStorageErrors(res.Errors, StorageError{
 				Path:    cand.DepPath,
 				RelPath: joinRelDisplay(cand.WorkspaceRelPath, cand.DepRelPath),
 				Code:    item.ReasonCode,
 				Message: item.Error,
+			})
+			continue
+		}
+		openedWSInfo, openStatErr := wsRoot.Stat(".")
+		if openStatErr != nil {
+			_ = wsRoot.Close()
+			code := classifyVerifyErrCode(openStatErr)
+			item.Status = StorageCleanStatusSkipped
+			item.ReasonCode = code
+			item.Reason = openStatErr.Error()
+			res.SkippedCount++
+			res.Items = append(res.Items, item)
+			res.Errors = appendUniqueStorageErrors(res.Errors, StorageError{
+				Path:    cand.WorkspacePath,
+				RelPath: cand.WorkspaceRelPath,
+				Code:    code,
+				Message: openStatErr.Error(),
+			})
+			continue
+		}
+		openedWSKey, openedWSHasKey, _, _ := storageFileStats(openedWSInfo)
+		if !sameDirIdentity(eval.wsInfo, eval.wsKey, eval.wsHasKey, openedWSInfo, openedWSKey, openedWSHasKey) {
+			_ = wsRoot.Close()
+			item.Status = StorageCleanStatusSkipped
+			item.ReasonCode = StorageReasonIdentityMismatch
+			item.Reason = "workspace directory identity changed before removal"
+			res.SkippedCount++
+			res.Items = append(res.Items, item)
+			res.Errors = appendUniqueStorageErrors(res.Errors, StorageError{
+				Path:    cand.WorkspacePath,
+				RelPath: cand.WorkspaceRelPath,
+				Code:    item.ReasonCode,
+				Message: item.Reason,
 			})
 			continue
 		}
@@ -709,20 +789,13 @@ func (m *Manager) CleanDeps(ctx context.Context, req DepCleanupRequest) (*Cleanu
 		preInfo, preKey, preHasKey, verifyErr := verifyNoSymlinkDirInRoot(wsRoot, depOSRel)
 		if verifyErr != nil {
 			_ = wsRoot.Close()
-			code := StorageReasonStateChanged
-			if errors.Is(verifyErr, errStorageSymlink) {
-				code = StorageReasonSymlink
-			} else if os.IsNotExist(verifyErr) {
-				code = StorageReasonNotFound
-			} else if errors.Is(verifyErr, os.ErrPermission) {
-				code = StorageReasonPermissionDenied
-			}
+			code := classifyVerifyErrCode(verifyErr)
 			item.Status = StorageCleanStatusSkipped
 			item.ReasonCode = code
 			item.Reason = verifyErr.Error()
 			res.SkippedCount++
 			res.Items = append(res.Items, item)
-			res.Errors = append(res.Errors, StorageError{
+			res.Errors = appendUniqueStorageErrors(res.Errors, StorageError{
 				Path:    cand.DepPath,
 				RelPath: joinRelDisplay(cand.WorkspaceRelPath, cand.DepRelPath),
 				Code:    code,
@@ -731,38 +804,71 @@ func (m *Manager) CleanDeps(ctx context.Context, req DepCleanupRequest) (*Cleanu
 			continue
 		}
 
-		// Re-check against the identity captured during evaluation.
-		if postInfo, statErr := os.Lstat(cand.DepPath); statErr != nil || !postInfo.IsDir() || postInfo.Mode()&os.ModeSymlink != 0 {
+		// Directly compare the directory identity captured during candidate
+		// evaluation with the actual directory identity immediately before removal.
+		if !sameDirIdentity(eval.depInfo, eval.depKey, eval.depHasKey, preInfo, preKey, preHasKey) {
 			_ = wsRoot.Close()
 			item.Status = StorageCleanStatusSkipped
-			item.ReasonCode = StorageReasonStateChanged
-			item.Reason = "dependency directory changed before removal"
+			item.ReasonCode = StorageReasonIdentityMismatch
+			item.Reason = "dependency directory identity changed since evaluation"
 			res.SkippedCount++
 			res.Items = append(res.Items, item)
-			res.Errors = append(res.Errors, StorageError{
+			res.Errors = appendUniqueStorageErrors(res.Errors, StorageError{
 				Path:    cand.DepPath,
 				RelPath: joinRelDisplay(cand.WorkspaceRelPath, cand.DepRelPath),
 				Code:    item.ReasonCode,
 				Message: item.Reason,
 			})
 			continue
-		} else {
-			postKey, postHasKey, _, _ := storageFileStats(postInfo)
-			if !os.SameFile(preInfo, postInfo) || (preHasKey && postHasKey && preKey != postKey) {
-				_ = wsRoot.Close()
-				item.Status = StorageCleanStatusSkipped
-				item.ReasonCode = StorageReasonIdentityMismatch
-				item.Reason = "dependency directory identity changed before removal"
-				res.SkippedCount++
-				res.Items = append(res.Items, item)
-				res.Errors = append(res.Errors, StorageError{
-					Path:    cand.DepPath,
-					RelPath: joinRelDisplay(cand.WorkspaceRelPath, cand.DepRelPath),
-					Code:    item.ReasonCode,
-					Message: item.Reason,
-				})
-				continue
-			}
+		}
+
+		postInfo, statErr := os.Lstat(cand.DepPath)
+		if statErr != nil {
+			_ = wsRoot.Close()
+			code := classifyVerifyErrCode(statErr)
+			item.Status = StorageCleanStatusSkipped
+			item.ReasonCode = code
+			item.Reason = "dependency directory changed before removal"
+			res.SkippedCount++
+			res.Items = append(res.Items, item)
+			res.Errors = appendUniqueStorageErrors(res.Errors, StorageError{
+				Path:    cand.DepPath,
+				RelPath: joinRelDisplay(cand.WorkspaceRelPath, cand.DepRelPath),
+				Code:    code,
+				Message: item.Reason,
+			})
+			continue
+		}
+		if postInfo.Mode()&os.ModeSymlink != 0 {
+			_ = wsRoot.Close()
+			item.Status = StorageCleanStatusSkipped
+			item.ReasonCode = StorageReasonSymlink
+			item.Reason = "dependency directory was replaced by a symlink before removal"
+			res.SkippedCount++
+			res.Items = append(res.Items, item)
+			res.Errors = appendUniqueStorageErrors(res.Errors, StorageError{
+				Path:    cand.DepPath,
+				RelPath: joinRelDisplay(cand.WorkspaceRelPath, cand.DepRelPath),
+				Code:    item.ReasonCode,
+				Message: item.Reason,
+			})
+			continue
+		}
+		postKey, postHasKey, _, _ := storageFileStats(postInfo)
+		if !sameDirIdentity(eval.depInfo, eval.depKey, eval.depHasKey, postInfo, postKey, postHasKey) {
+			_ = wsRoot.Close()
+			item.Status = StorageCleanStatusSkipped
+			item.ReasonCode = StorageReasonIdentityMismatch
+			item.Reason = "dependency directory identity changed before removal"
+			res.SkippedCount++
+			res.Items = append(res.Items, item)
+			res.Errors = appendUniqueStorageErrors(res.Errors, StorageError{
+				Path:    cand.DepPath,
+				RelPath: joinRelDisplay(cand.WorkspaceRelPath, cand.DepRelPath),
+				Code:    item.ReasonCode,
+				Message: item.Reason,
+			})
+			continue
 		}
 
 		rmErr := wsRoot.RemoveAll(depOSRel)
@@ -821,6 +927,21 @@ type symlinkRef struct {
 	resolvedPath string
 }
 
+type symlinkScanResult struct {
+	refs   []symlinkRef
+	errors []StorageError
+}
+
+type evaluatedTarget struct {
+	candidate DepCleanupCandidate
+	wsInfo    os.FileInfo
+	wsKey     storageFileKey
+	wsHasKey  bool
+	depInfo   os.FileInfo
+	depKey    storageFileKey
+	depHasKey bool
+}
+
 type sharedRefAcc struct {
 	targetPath    string
 	resolvedPath  string
@@ -837,10 +958,18 @@ type scanAccumulator struct {
 	workspaces       []scannedWorkspace
 	sharedRefs       map[string]*sharedRefAcc
 	symlinkRefs      []symlinkRef
+	symlinkErrors    []StorageError
 	attachmentsBytes int64
 	attachmentsAlloc int64
 	attachmentsFiles int64
 	errors           []StorageError
+}
+
+func (acc *scanAccumulator) symlinkScan() symlinkScanResult {
+	return symlinkScanResult{
+		refs:   acc.symlinkRefs,
+		errors: acc.symlinkErrors,
+	}
 }
 
 func resolveManagedRoot(root string) (string, bool, error) {
@@ -947,6 +1076,7 @@ func (acc *scanAccumulator) scanDAGBase(ctx context.Context, baseDir, baseRel st
 	sort.Slice(graphs, func(i, j int) bool { return graphs[i].Name() < graphs[j].Name() })
 	for _, g := range graphs {
 		if ctx.Err() != nil {
+			acc.addError(baseDir, baseRel, StorageReasonScanError, ctx.Err().Error())
 			return
 		}
 		gPath := filepath.Join(baseDir, g.Name())
@@ -981,6 +1111,7 @@ func (acc *scanAccumulator) scanDAGBase(ctx context.Context, baseDir, baseRel st
 		sort.Slice(tasks, func(i, j int) bool { return tasks[i].Name() < tasks[j].Name() })
 		for _, t := range tasks {
 			if ctx.Err() != nil {
+				acc.addError(gPath, gRel, StorageReasonScanError, ctx.Err().Error())
 				return
 			}
 			tPath := filepath.Join(gPath, t.Name())
@@ -1016,6 +1147,7 @@ func (acc *scanAccumulator) scanDAGMergeBase(ctx context.Context, baseDir, baseR
 	sort.Slice(graphs, func(i, j int) bool { return graphs[i].Name() < graphs[j].Name() })
 	for _, g := range graphs {
 		if ctx.Err() != nil {
+			acc.addError(baseDir, baseRel, StorageReasonScanError, ctx.Err().Error())
 			return
 		}
 		gPath := filepath.Join(baseDir, g.Name())
@@ -1065,7 +1197,7 @@ func (acc *scanAccumulator) scanWorkspace(ctx context.Context, wsPath, wsRel, ki
 				ws.entry.IsLocalSnapshot = true
 				ws.entry.SourcePath = meta.SourcePath
 			}
-			dirty, _, derr := CheckDirty(ctx, wsPath)
+			dirty, _, derr := checkWorktreeDirty(ctx, wsPath)
 			if derr != nil {
 				ws.entry.DirtyCheckError = derr.Error()
 			} else {
@@ -1088,6 +1220,7 @@ func (acc *scanAccumulator) scanWorkspace(ctx context.Context, wsPath, wsRel, ki
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 		for _, entry := range entries {
 			if ctx.Err() != nil {
+				acc.addWorkspaceError(&ws.entry, dir, joinRelDisplay(wsRel, rel), StorageReasonScanError, ctx.Err().Error())
 				return
 			}
 			name := entry.Name()
@@ -1161,6 +1294,7 @@ func (acc *scanAccumulator) walkRawTree(ctx context.Context, rootDir, rootRel, c
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 		for _, entry := range entries {
 			if ctx.Err() != nil {
+				acc.addError(dir, rel, StorageReasonScanError, ctx.Err().Error())
 				return
 			}
 			name := entry.Name()
@@ -1278,6 +1412,14 @@ func (acc *scanAccumulator) recordSymlink(category string, ws *WorkspaceStorageE
 
 	target, err := os.Readlink(fullPath)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			msg := "readlink for symlink scan: " + err.Error()
+			if ws != nil {
+				acc.addWorkspaceError(ws, fullPath, relPath, classifyScanErrCode(err), msg)
+			} else {
+				acc.addError(fullPath, relPath, classifyScanErrCode(err), msg)
+			}
+		}
 		return
 	}
 	targetAbs := target
@@ -1290,8 +1432,15 @@ func (acc *scanAccumulator) recordSymlink(category string, ws *WorkspaceStorageE
 	broken := false
 	if r, rerr := filepath.EvalSymlinks(fullPath); rerr == nil {
 		resolved = filepath.Clean(r)
-	} else {
+	} else if isBrokenSymlinkErr(rerr) {
 		broken = true
+	} else {
+		msg := "resolve symlink for reference scan: " + rerr.Error()
+		if ws != nil {
+			acc.addWorkspaceError(ws, fullPath, relPath, classifyScanErrCode(rerr), msg)
+		} else {
+			acc.addError(fullPath, relPath, classifyScanErrCode(rerr), msg)
+		}
 	}
 	acc.symlinkRefs = append(acc.symlinkRefs, symlinkRef{
 		linkPath:     filepath.Clean(fullPath),
@@ -1321,12 +1470,14 @@ func (acc *scanAccumulator) recordSymlink(category string, ws *WorkspaceStorageE
 }
 
 func (acc *scanAccumulator) addError(path, rel, code, msg string) {
-	acc.errors = append(acc.errors, StorageError{
+	se := StorageError{
 		Path:    path,
 		RelPath: rel,
 		Code:    code,
 		Message: msg,
-	})
+	}
+	acc.errors = append(acc.errors, se)
+	acc.symlinkErrors = append(acc.symlinkErrors, se)
 }
 
 func (acc *scanAccumulator) addWorkspaceError(ws *WorkspaceStorageEntry, path, rel, code, msg string) {
@@ -1338,38 +1489,65 @@ func (acc *scanAccumulator) addWorkspaceError(ws *WorkspaceStorageEntry, path, r
 	}
 	ws.Errors = append(ws.Errors, se)
 	acc.errors = append(acc.errors, se)
+	acc.symlinkErrors = append(acc.symlinkErrors, se)
 }
 
-func (m *Manager) collectSymlinkRefs(ctx context.Context, rootReal string) []symlinkRef {
-	var refs []symlinkRef
+func (m *Manager) collectSymlinkRefs(ctx context.Context, rootReal string) symlinkScanResult {
+	var res symlinkScanResult
+	addErr := func(path, code, msg string) {
+		res.errors = append(res.errors, StorageError{
+			Path:    filepath.Clean(path),
+			RelPath: relToRoot(rootReal, path),
+			Code:    code,
+			Message: msg,
+		})
+	}
 	var walk func(dir string)
 	walk = func(dir string) {
+		if ctx.Err() != nil {
+			addErr(dir, StorageReasonScanError, "symlink reference scan canceled: "+ctx.Err().Error())
+			return
+		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
+			if dir == rootReal || !os.IsNotExist(err) {
+				addErr(dir, classifyScanErrCode(err), "read directory for symlink reference scan: "+err.Error())
+			}
 			return
 		}
 		for _, entry := range entries {
 			if ctx.Err() != nil {
+				addErr(dir, StorageReasonScanError, "symlink reference scan canceled: "+ctx.Err().Error())
 				return
 			}
 			full := filepath.Join(dir, entry.Name())
 			info, lerr := os.Lstat(full)
 			if lerr != nil {
+				if !os.IsNotExist(lerr) {
+					addErr(full, classifyScanErrCode(lerr), "stat entry for symlink reference scan: "+lerr.Error())
+				}
 				continue
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
 				ref := symlinkRef{linkPath: filepath.Clean(full)}
-				if target, rerr := os.Readlink(full); rerr == nil {
-					abs := target
-					if !filepath.IsAbs(abs) {
-						abs = filepath.Join(dir, abs)
+				target, rerr := os.Readlink(full)
+				if rerr != nil {
+					if !os.IsNotExist(rerr) {
+						addErr(full, classifyScanErrCode(rerr), "readlink for symlink reference scan: "+rerr.Error())
 					}
-					ref.targetPath = filepath.Clean(abs)
+					continue
 				}
-				if resolved, rerr := filepath.EvalSymlinks(full); rerr == nil {
+				abs := target
+				if !filepath.IsAbs(abs) {
+					abs = filepath.Join(dir, abs)
+				}
+				ref.targetPath = filepath.Clean(abs)
+				if resolved, eerr := filepath.EvalSymlinks(full); eerr == nil {
 					ref.resolvedPath = filepath.Clean(resolved)
+				} else if !isBrokenSymlinkErr(eerr) {
+					addErr(full, classifyScanErrCode(eerr), "resolve symlink for reference scan: "+eerr.Error())
 				}
-				refs = append(refs, ref)
+				res.refs = append(res.refs, ref)
 				continue
 			}
 			if info.IsDir() {
@@ -1381,7 +1559,7 @@ func (m *Manager) collectSymlinkRefs(ctx context.Context, rootReal string) []sym
 		}
 	}
 	walk(rootReal)
-	return refs
+	return res
 }
 
 func buildSharedTargets(ctx context.Context, _ string, refs map[string]*sharedRefAcc, measure bool) []SharedTargetInfo {
@@ -1578,17 +1756,17 @@ func inspectManagedWorktree(ctx context.Context, wsPath string) (managedWorktree
 	return managedWorktreeInfo{commonDir: commonDir, branch: branch}, nil
 }
 
-func (m *Manager) evaluateWorkspaceCandidates(ctx context.Context, rootReal string, ws scannedWorkspace, refs []symlinkRef) ([]DepCleanupCandidate, []StorageError) {
+func (m *Manager) evaluateWorkspaceCandidates(ctx context.Context, rootReal string, ws scannedWorkspace, scan symlinkScanResult) ([]DepCleanupCandidate, []StorageError) {
 	var out []DepCleanupCandidate
 	var errs []StorageError
 	for _, depRel := range ws.depRels {
 		c := m.evaluateExplicitTarget(ctx, rootReal, DepCleanupTarget{
 			WorkspaceRelPath: ws.relPath,
 			DepRelPath:       depRel,
-		}, refs)
+		}, scan)
 		out = append(out, c)
-		if !c.Eligible && c.ReasonCode == StorageReasonGitCheckFailed {
-			errs = append(errs, StorageError{
+		if !c.Eligible && (c.ReasonCode == StorageReasonGitCheckFailed || c.ReasonCode == StorageReasonScanError) {
+			errs = appendUniqueStorageErrors(errs, StorageError{
 				Path:    c.DepPath,
 				RelPath: joinRelDisplay(c.WorkspaceRelPath, c.DepRelPath),
 				Code:    c.ReasonCode,
@@ -1599,22 +1777,26 @@ func (m *Manager) evaluateWorkspaceCandidates(ctx context.Context, rootReal stri
 	return out, errs
 }
 
-func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, target DepCleanupTarget, refs []symlinkRef) DepCleanupCandidate {
+func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, target DepCleanupTarget, scan symlinkScanResult) DepCleanupCandidate {
+	return m.evaluateExplicitTargetWithIdentity(ctx, rootReal, target, scan).candidate
+}
+
+func (m *Manager) evaluateExplicitTargetWithIdentity(ctx context.Context, rootReal string, target DepCleanupTarget, scan symlinkScanResult) evaluatedTarget {
 	wsRelRaw := strings.TrimSpace(target.WorkspaceRelPath)
 	depRelRaw := strings.TrimSpace(target.DepRelPath)
 
 	wsRel, err := normalizeRelativeManagedPath(wsRelRaw)
 	if err != nil {
-		return rejectedCandidate(wsRelRaw, depRelRaw, StorageReasonOutsideRoot, "invalid workspace path: "+err.Error())
+		return evaluatedTarget{candidate: rejectedCandidate(wsRelRaw, depRelRaw, StorageReasonOutsideRoot, "invalid workspace path: "+err.Error())}
 	}
 	depRel, err := normalizeRelativeManagedPath(depRelRaw)
 	if err != nil {
-		return rejectedCandidate(wsRel, depRelRaw, StorageReasonOutsideRoot, "invalid dependency path: "+err.Error())
+		return evaluatedTarget{candidate: rejectedCandidate(wsRel, depRelRaw, StorageReasonOutsideRoot, "invalid dependency path: "+err.Error())}
 	}
 
 	kind, ok := classifyManagedWorkspaceRel(wsRel)
 	if !ok {
-		return rejectedCandidate(wsRel, depRel, StorageReasonProtectedPath, "path is not a managed worktree location")
+		return evaluatedTarget{candidate: rejectedCandidate(wsRel, depRel, StorageReasonProtectedPath, "path is not a managed worktree location")}
 	}
 
 	wsPath := filepath.Clean(filepath.Join(rootReal, filepath.FromSlash(wsRel)))
@@ -1637,7 +1819,7 @@ func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, t
 	if !pathWithinBaseStrict(rootReal, wsPath) || !pathWithinBaseStrict(wsPath, depPath) {
 		c.ReasonCode = StorageReasonOutsideRoot
 		c.Reason = "path escapes managed workspace root"
-		return c
+		return evaluatedTarget{candidate: c}
 	}
 
 	// Refuse protected segments anywhere in depRel (.git, .agent-channel-inbox).
@@ -1645,30 +1827,31 @@ func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, t
 		if seg == ".git" || seg == InboxDirName {
 			c.ReasonCode = StorageReasonProtectedPath
 			c.Reason = "protected directory cannot be cleaned"
-			return c
+			return evaluatedTarget{candidate: c}
 		}
 	}
 	// Only top-level supported dependency dirs (never nested inside another dep dir).
 	if !sharedDepDirNames[depName] {
 		c.ReasonCode = StorageReasonUnsupportedDepDir
 		c.Reason = fmt.Sprintf("directory %q is not an allowed phase-1 dependency directory", depName)
-		return c
+		return evaluatedTarget{candidate: c}
 	}
 	for _, seg := range parts[:len(parts)-1] {
 		if sharedDepDirNames[seg] {
 			c.ReasonCode = StorageReasonUnsupportedDepDir
 			c.Reason = "nested dependency directory inside another dependency directory is not cleaned separately"
-			return c
+			return evaluatedTarget{candidate: c}
 		}
 	}
 	if depth > maxSharedDepDepth {
 		c.ReasonCode = StorageReasonDepDepthExceeded
 		c.Reason = fmt.Sprintf("dependency depth %d exceeds limit %d", depth, maxSharedDepDepth)
-		return c
+		return evaluatedTarget{candidate: c}
 	}
 
-	// Strictly ensure no symlinks along rootReal -> wsPath.
-	if _, _, _, verr := verifyNoSymlinkSegments(rootReal, filepath.FromSlash(wsRel)); verr != nil {
+	// Strictly ensure no symlinks along rootReal -> wsPath and capture workspace identity.
+	wsInfo, wsKey, wsHasKey, verr := verifyNoSymlinkSegments(rootReal, filepath.FromSlash(wsRel))
+	if verr != nil {
 		if errors.Is(verr, errStorageSymlink) {
 			c.ReasonCode = StorageReasonSymlink
 			c.Reason = "workspace path traverses a symlink"
@@ -1682,7 +1865,7 @@ func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, t
 			c.ReasonCode = StorageReasonNotManagedWorktree
 			c.Reason = verr.Error()
 		}
-		return c
+		return evaluatedTarget{candidate: c}
 	}
 
 	// Verify ownership: linked managed Git worktree.
@@ -1690,7 +1873,7 @@ func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, t
 	if wtErr != nil {
 		c.ReasonCode = StorageReasonNotManagedWorktree
 		c.Reason = wtErr.Error()
-		return c
+		return evaluatedTarget{candidate: c, wsInfo: wsInfo, wsKey: wsKey, wsHasKey: wsHasKey}
 	}
 	c.RepoCommonDir = wtInfo.commonDir
 	c.Branch = wtInfo.branch
@@ -1713,7 +1896,7 @@ func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, t
 				c.ReasonCode = StorageReasonNotDirectory
 				c.Reason = verr.Error()
 			}
-			return c
+			return evaluatedTarget{candidate: c, wsInfo: wsInfo, wsKey: wsKey, wsHasKey: wsHasKey}
 		}
 	}
 
@@ -1729,18 +1912,18 @@ func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, t
 			c.ReasonCode = StorageReasonScanError
 			c.Reason = lerr.Error()
 		}
-		return c
+		return evaluatedTarget{candidate: c, wsInfo: wsInfo, wsKey: wsKey, wsHasKey: wsHasKey}
 	}
 	if depInfo.Mode()&os.ModeSymlink != 0 {
 		c.IsSymlink = true
 		c.ReasonCode = StorageReasonSymlink
 		c.Reason = "shared dependency symlink is never removed by dependency cleanup"
-		return c
+		return evaluatedTarget{candidate: c, wsInfo: wsInfo, wsKey: wsKey, wsHasKey: wsHasKey}
 	}
 	if !depInfo.IsDir() {
 		c.ReasonCode = StorageReasonNotDirectory
 		c.Reason = "target is not a directory"
-		return c
+		return evaluatedTarget{candidate: c, wsInfo: wsInfo, wsKey: wsKey, wsHasKey: wsHasKey}
 	}
 
 	// Measure candidate internal size without following symlinks.
@@ -1751,14 +1934,33 @@ func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, t
 	c.UniqueFiles = dm.uniqueFiles
 
 	depKey, depHasKey, _, _ := storageFileStats(depInfo)
+	evalRes := evaluatedTarget{
+		wsInfo:    wsInfo,
+		wsKey:     wsKey,
+		wsHasKey:  wsHasKey,
+		depInfo:   depInfo,
+		depKey:    depKey,
+		depHasKey: depHasKey,
+	}
 
 	// Protect against deleting a real dir referenced by any external symlink in managed workspaces.
-	if isProtectedTarget(depPath, refs) {
+	if isProtectedTarget(depPath, scan.refs) {
 		c.SharedTargetRef = true
 		c.ReasonCode = StorageReasonSharedTarget
 		c.Reason = "directory is referenced as a shared symlink target"
 		c.Fingerprint = candidateFingerprint(c, depKey, depHasKey)
-		return c
+		evalRes.candidate = c
+		return evalRes
+	}
+
+	// Refuse cleanup when symlink reference scanning was incomplete anywhere
+	// outside this candidate directory.
+	if scanErr, blocked := affectingSymlinkScanError(depPath, scan.errors); blocked {
+		c.ReasonCode = StorageReasonScanError
+		c.Reason = fmt.Sprintf("symlink reference scan incomplete (%s): %s", scanErrLabel(scanErr), scanErr.Message)
+		c.Fingerprint = candidateFingerprint(c, depKey, depHasKey)
+		evalRes.candidate = c
+		return evalRes
 	}
 
 	// Require confirmed rebuildability manifest in parent directory.
@@ -1768,16 +1970,19 @@ func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, t
 		c.ReasonCode = StorageReasonNotRebuildable
 		c.Reason = fmt.Sprintf("missing rebuild manifest for %s in %s", depName, filepath.Dir(depRel))
 		c.Fingerprint = candidateFingerprint(c, depKey, depHasKey)
-		return c
+		evalRes.candidate = c
+		return evalRes
 	}
 
-	// Check worktree dirty state (conservative Phase 1: keep dirty worktrees untouched).
-	dirty, _, derr := CheckDirty(ctx, wsPath)
+	// Check worktree dirty state (conservative Phase 1: keep dirty worktrees untouched),
+	// explicitly checking untracked files regardless of status.showUntrackedFiles.
+	dirty, _, derr := checkWorktreeDirty(ctx, wsPath)
 	if derr != nil {
 		c.ReasonCode = StorageReasonGitCheckFailed
 		c.Reason = "check workspace dirty state: " + derr.Error()
 		c.Fingerprint = candidateFingerprint(c, depKey, depHasKey)
-		return c
+		evalRes.candidate = c
+		return evalRes
 	}
 	c.WorkspaceDirty = dirty
 
@@ -1787,7 +1992,8 @@ func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, t
 		c.ReasonCode = StorageReasonGitCheckFailed
 		c.Reason = "git check-ignore failed: " + igErr.Error()
 		c.Fingerprint = candidateFingerprint(c, depKey, depHasKey)
-		return c
+		evalRes.candidate = c
+		return evalRes
 	}
 	c.GitIgnored = ignored
 
@@ -1796,7 +2002,8 @@ func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, t
 		c.ReasonCode = StorageReasonGitCheckFailed
 		c.Reason = "git ls-files failed: " + trErr.Error()
 		c.Fingerprint = candidateFingerprint(c, depKey, depHasKey)
-		return c
+		evalRes.candidate = c
+		return evalRes
 	}
 	c.HasTrackedFiles = strings.Trim(trackedOut, "\x00") != ""
 
@@ -1805,7 +2012,8 @@ func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, t
 		c.ReasonCode = StorageReasonGitCheckFailed
 		c.Reason = "git ls-files --others failed: " + uiErr.Error()
 		c.Fingerprint = candidateFingerprint(c, depKey, depHasKey)
-		return c
+		evalRes.candidate = c
+		return evalRes
 	}
 	c.HasUnignoredFiles = strings.Trim(unignoredOut, "\x00") != ""
 
@@ -1829,7 +2037,20 @@ func (m *Manager) evaluateExplicitTarget(ctx context.Context, rootReal string, t
 		c.ReasonCode = StorageReasonEligible
 		c.Reason = "confirmed rebuildable, git-ignored, untracked, and unshared"
 	}
-	return c
+	evalRes.candidate = c
+	return evalRes
+}
+
+// checkWorktreeDirty checks for any staged, unstaged, or untracked changes
+// while explicitly overriding Git's status.showUntrackedFiles config so hidden
+// untracked files cannot bypass cleanup safety checks.
+func checkWorktreeDirty(ctx context.Context, wsPath string) (bool, string, error) {
+	out, err := runGit(ctx, wsPath, "status", "--porcelain", "--untracked-files=normal")
+	if err != nil {
+		return false, "", err
+	}
+	trimmed := strings.TrimSpace(out)
+	return trimmed != "", trimmed, nil
 }
 
 func checkGitIgnored(ctx context.Context, wsPath, relSlash string) (bool, error) {
@@ -2123,4 +2344,94 @@ func classifyRemoveErrCode(err error) string {
 		return StorageReasonNotFound
 	}
 	return StorageReasonRemoveFailed
+}
+
+func classifyScanErrCode(err error) string {
+	if errors.Is(err, os.ErrPermission) {
+		return StorageReasonPermissionDenied
+	}
+	return StorageReasonScanError
+}
+
+func classifyVerifyErrCode(err error) string {
+	if errors.Is(err, errStorageSymlink) {
+		return StorageReasonSymlink
+	}
+	if os.IsNotExist(err) {
+		return StorageReasonNotFound
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return StorageReasonPermissionDenied
+	}
+	return StorageReasonStateChanged
+}
+
+func sameDirIdentity(expectedInfo os.FileInfo, expectedKey storageFileKey, expectedHasKey bool, actualInfo os.FileInfo, actualKey storageFileKey, actualHasKey bool) bool {
+	if expectedInfo == nil || actualInfo == nil {
+		return false
+	}
+	if !actualInfo.IsDir() || actualInfo.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	if !os.SameFile(expectedInfo, actualInfo) {
+		return false
+	}
+	if expectedHasKey != actualHasKey {
+		return false
+	}
+	if expectedHasKey && expectedKey != actualKey {
+		return false
+	}
+	return true
+}
+
+func affectingSymlinkScanError(depPath string, scanErrs []StorageError) (StorageError, bool) {
+	if len(scanErrs) == 0 {
+		return StorageError{}, false
+	}
+	cleanDep := filepath.Clean(depPath)
+	for _, se := range scanErrs {
+		if se.Path == "" {
+			return se, true
+		}
+		if pathWithinBaseStrict(cleanDep, se.Path) {
+			continue
+		}
+		return se, true
+	}
+	return StorageError{}, false
+}
+
+func scanErrLabel(se StorageError) string {
+	if se.RelPath != "" {
+		return se.RelPath
+	}
+	if se.Path != "" {
+		return se.Path
+	}
+	return "managed root"
+}
+
+func relToRoot(rootReal, target string) string {
+	rel, err := filepath.Rel(filepath.Clean(rootReal), filepath.Clean(target))
+	if err != nil || rel == "." {
+		return ""
+	}
+	return filepath.ToSlash(rel)
+}
+
+func appendUniqueStorageErrors(dst []StorageError, more ...StorageError) []StorageError {
+	for _, se := range more {
+		dup := false
+		for _, existing := range dst {
+			if existing.Path == se.Path && existing.RelPath == se.RelPath && existing.Code == se.Code && existing.Message == se.Message {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			dst = append(dst, se)
+		}
+	}
+	return dst
 }
