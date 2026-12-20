@@ -1072,7 +1072,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
         open={confirmDelete}
         onOpenChange={setConfirmDelete}
         title="删除频道绑定"
-        description={`确定要解绑频道「${editingChannel?.name || editingChannel?.discord_channel_id}」吗？关联的历史 Thread 与日志不会自动清理。`}
+        description={`确定要解绑频道「${editingChannel?.name || editingChannel?.discord_channel_id}」吗？关联的历史 Thread 与日志会被保留。`}
         confirmText="确认删除"
         danger
         busy={saving}
