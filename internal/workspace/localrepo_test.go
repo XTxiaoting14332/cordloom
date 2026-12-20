@@ -470,7 +470,10 @@ func TestLocalSnapshotApplyPreviewConfirmConflictAndRollback(t *testing.T) {
 	mgr := NewManager(wsRoot)
 	src := t.TempDir()
 
-	mustWriteFile(t, filepath.Join(src, "mod.txt"), "orig\n", 0o644)
+	mustWriteFile(t, filepath.Join(src, "mod.txt"), "orig\n", 0o600)
+	if err := os.Chmod(filepath.Join(src, "mod.txt"), 0o600); err != nil {
+		t.Fatalf("chmod mod.txt: %v", err)
+	}
 	mustWriteFile(t, filepath.Join(src, "del.txt"), "bye\n", 0o644)
 	mustWriteFile(t, filepath.Join(src, "untouched.txt"), "stay\n", 0o644)
 
@@ -559,7 +562,7 @@ func TestLocalSnapshotApplyPreviewConfirmConflictAndRollback(t *testing.T) {
 	}
 
 	// External conflict: edit mod.txt in source -> must refuse overwrite!
-	mustWriteFile(t, filepath.Join(src, "mod.txt"), "external-edit\n", 0o644)
+	mustWriteFile(t, filepath.Join(src, "mod.txt"), "external-edit\n", 0o600)
 	confRes, err := mgr.ApplyLocalChanges(ctx, ApplyLocalChangesRequest{
 		WorkspacePath: prep.WorkspacePath,
 		BaseRef:       prep.BaseRef,
@@ -572,8 +575,11 @@ func TestLocalSnapshotApplyPreviewConfirmConflictAndRollback(t *testing.T) {
 		t.Fatalf("external edit was overwritten!")
 	}
 
-	// Revert external edit and apply cleanly!
-	mustWriteFile(t, filepath.Join(src, "mod.txt"), "orig\n", 0o644)
+	// Revert external edit (preserving 0600) and apply cleanly!
+	mustWriteFile(t, filepath.Join(src, "mod.txt"), "orig\n", 0o600)
+	if err := os.Chmod(filepath.Join(src, "mod.txt"), 0o600); err != nil {
+		t.Fatalf("chmod mod.txt: %v", err)
+	}
 	applied, err := mgr.ApplyLocalChanges(ctx, ApplyLocalChangesRequest{
 		WorkspacePath:  prep.WorkspacePath,
 		BaseRef:        prep.BaseRef,
@@ -585,6 +591,9 @@ func TestLocalSnapshotApplyPreviewConfirmConflictAndRollback(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(src, "mod.txt")); err != nil || string(b) != "updated\n" {
 		t.Fatalf("mod.txt not updated: %q err=%v", b, err)
+	}
+	if info, err := os.Stat(filepath.Join(src, "mod.txt")); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("mod.txt lost 0600 permission: %v err=%v", info, err)
 	}
 	if info, err := os.Stat(filepath.Join(src, "added", "new.sh")); err != nil || info.Mode().Perm()&0o111 == 0 {
 		t.Fatalf("added/new.sh missing or lost exec bit: %v err=%v", info, err)
