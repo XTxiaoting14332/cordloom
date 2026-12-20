@@ -402,6 +402,9 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 					if berr != nil {
 						return PrepareResult{}, berr
 					}
+					if _, serr := sanitizeLocalSnapshotDepLinks(ctx, wsPath, sourceReal); serr != nil {
+						return PrepareResult{}, fmt.Errorf("sanitize managed snapshot dependency links: %w", serr)
+					}
 					return PrepareResult{
 						WorkspacePath: wsPath,
 						WorkspaceType: "worktree",
@@ -539,7 +542,9 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 				return PrepareResult{}, fmt.Errorf("sync copy_files: %w", err)
 			}
 		}
-		linkSharedDeps(ctx, copySrc, wsPath)
+		if !localSnapshot && !m.isLocalSnapshotRepoDir(worktreeRepoDir) {
+			linkSharedDeps(ctx, copySrc, wsPath)
+		}
 	}
 	if err := runSetupCmd(ctx, wsPath, ch.SetupCmd); err != nil {
 		rollbackWorktree()

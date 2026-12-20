@@ -179,6 +179,7 @@ func (m *Manager) PrepareTaskWorktree(ctx context.Context, req TaskWorktreeReque
 		}
 		if dirty, _, derr := CheckDirty(ctx, wsPath); derr == nil && !dirty {
 			m.worktreeMu.Lock()
+			unlinkSharedDeps(wsPath)
 			_, _ = runGit(ctx, repoDir, "worktree", "remove", wsPath)
 			_ = os.RemoveAll(wsPath)
 			_, _ = runGit(ctx, repoDir, "worktree", "prune")
@@ -225,7 +226,9 @@ func (m *Manager) PrepareTaskWorktree(ctx context.Context, req TaskWorktreeReque
 			return nil, fmt.Errorf("%w: merge %s: %v", ErrTaskMergeConflict, dep, err)
 		}
 	}
-	linkSharedDeps(ctx, parentWS, wsPath)
+	if !m.isLocalSnapshotRepoDir(repoDir) {
+		linkSharedDeps(ctx, parentWS, wsPath)
+	}
 	return &TaskWorktree{Path: wsPath, Branch: branch, BaseSHA: baseSHA, RepoDir: repoDir}, nil
 }
 

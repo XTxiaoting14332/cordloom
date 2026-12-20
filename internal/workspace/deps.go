@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,14 +32,31 @@ var skipWalkDirNames = map[string]bool{
 	".agent-channel-inbox": true,
 }
 
+func (m *Manager) isLocalSnapshotRepoDir(commonDir string) bool {
+	if _, ok := readLocalRepoMeta(commonDir); ok {
+		return true
+	}
+	return m != nil && m.isManagedLocalSnapshotCommonDir(commonDir)
+}
+
+func isLocalSnapshotWorkspace(ctx context.Context, wsPath string) bool {
+	_, _, ok := detectLocalSnapshotRepo(ctx, wsPath)
+	return ok
+}
+
 // linkSharedDeps best-effort symlinks gitignored dependency directories
 // (node_modules, .venv, venv) from srcRoot into dstRoot up to depth 2 so
 // newly created worktrees can run tests/builds immediately without reinstalling
 // heavy dependencies. Never modifies tracked paths or fails worktree setup.
+// Managed local snapshot worktrees are excluded so writable dependency symlinks
+// never expose the source directory; they use independent dependencies instead.
 func linkSharedDeps(ctx context.Context, srcRoot, dstRoot string) int {
 	srcClean := filepath.Clean(strings.TrimSpace(srcRoot))
 	dstClean := filepath.Clean(strings.TrimSpace(dstRoot))
 	if srcClean == "" || dstClean == "" || srcClean == "." || dstClean == "." || srcClean == dstClean {
+		return 0
+	}
+	if isLocalSnapshotWorkspace(ctx, dstClean) || isLocalSnapshotWorkspace(ctx, srcClean) {
 		return 0
 	}
 	srcInfo, err := os.Stat(srcClean)
@@ -152,6 +170,132 @@ func ensureGitExcludeEntry(ctx context.Context, wsPath, entry string) error {
 	}
 	_, err = f.WriteString(entry + "\n")
 	return err
+}
+
+// sanitizeLocalSnapshotDepLinks inspects an existing managed local snapshot
+// worktree for historical dependency symlinks (node_modules, .venv, venv)
+// that point to the source directory or anywhere outside the worktree.
+// Only untracked symlink entries themselves are unlinked; link targets and
+// independent real directories are never deleted or modified. A tracked unsafe
+// symlink causes an error instead of being deleted.
+func sanitizeLocalSnapshotDepLinks(ctx context.Context, wsPath, sourcePath string) (int, error) {
+	wsReal, err := filepath.EvalSymlinks(filepath.Clean(strings.TrimSpace(wsPath)))
+	if err != nil {
+		return 0, fmt.Errorf("eval worktree path %s: %w", wsPath, err)
+	}
+	wsReal = filepath.Clean(wsReal)
+
+	var srcReal string
+	if trimmed := strings.TrimSpace(sourcePath); trimmed != "" {
+		resolved, serr := evalDeepestPath(trimmed)
+		if serr != nil {
+			return 0, fmt.Errorf("eval source path %s: %w", sourcePath, serr)
+		}
+		srcReal = resolved
+	}
+
+	type unsafeLink struct {
+		full     string
+		relSlash string
+		target   string
+	}
+	var toUnlink []unsafeLink
+	var walkErr error
+	var walk func(dir, rel string)
+	walk = func(dir, rel string) {
+		if walkErr != nil {
+			return
+		}
+		entries, rerr := os.ReadDir(dir)
+		if rerr != nil {
+			walkErr = fmt.Errorf("read dir %s: %w", dir, rerr)
+			return
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == ".git" || name == InboxDirName {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			entryRel := name
+			if rel != "" {
+				entryRel = rel + "/" + name
+			}
+			linfo, lerr := os.Lstat(full)
+			if lerr != nil {
+				if os.IsNotExist(lerr) {
+					continue
+				}
+				walkErr = fmt.Errorf("lstat %s: %w", full, lerr)
+				return
+			}
+			if sharedDepDirNames[name] {
+				if linfo.Mode()&os.ModeSymlink == 0 {
+					continue
+				}
+				target, rlinkErr := os.Readlink(full)
+				if rlinkErr != nil {
+					walkErr = fmt.Errorf("readlink %s: %w", full, rlinkErr)
+					return
+				}
+				targetAbs := target
+				if !filepath.IsAbs(targetAbs) {
+					targetAbs = filepath.Join(filepath.Dir(full), targetAbs)
+				}
+				targetAbs = filepath.Clean(targetAbs)
+
+				unsafe := false
+				resolvedTarget, evalErr := evalDeepestPath(targetAbs)
+				if evalErr != nil {
+					unsafe = true
+				} else if !isSameOrUnder(resolvedTarget, wsReal) || (srcReal != "" && isSameOrUnder(resolvedTarget, srcReal)) {
+					unsafe = true
+				}
+				if unsafe {
+					toUnlink = append(toUnlink, unsafeLink{
+						full:     full,
+						relSlash: filepath.ToSlash(entryRel),
+						target:   target,
+					})
+				}
+				continue
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
+				continue
+			}
+			walk(full, entryRel)
+		}
+	}
+	walk(wsReal, "")
+	if walkErr != nil {
+		return 0, walkErr
+	}
+
+	removed := 0
+	for _, item := range toUnlink {
+		tracked, gerr := runGit(ctx, wsReal, "ls-files", "--", item.relSlash)
+		if gerr != nil {
+			return removed, fmt.Errorf("check tracked status for %s: %w", item.relSlash, gerr)
+		}
+		if strings.TrimSpace(tracked) != "" {
+			return removed, fmt.Errorf("refusing to reuse managed local snapshot worktree %s: tracked dependency symlink %s -> %s", wsReal, item.relSlash, item.target)
+		}
+		linfo, lerr := os.Lstat(item.full)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				continue
+			}
+			return removed, fmt.Errorf("lstat %s: %w", item.full, lerr)
+		}
+		if linfo.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		if rerr := os.Remove(item.full); rerr != nil && !os.IsNotExist(rerr) {
+			return removed, fmt.Errorf("remove unsafe dependency symlink %s: %w", item.relSlash, rerr)
+		}
+		removed++
+	}
+	return removed, nil
 }
 
 // unlinkSharedDeps removes symlinks created for shared dependency directories
