@@ -160,7 +160,9 @@ func (m *Manager) IntegrateTaskGraph(ctx context.Context, req IntegrationRequest
 		res.Status = "no_changes"
 	} else {
 		res.Status = "integrated"
-		linkSharedDeps(ctx, req.ParentWS, wsPath)
+		if !m.isLocalSnapshotRepoDir(repoDir) {
+			linkSharedDeps(ctx, req.ParentWS, wsPath)
+		}
 	}
 	return res, nil
 }
