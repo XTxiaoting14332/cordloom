@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AlertTriangle, AtSign, Bot, FolderGit2, Layers, LogOut, Moon, RefreshCw, Settings, Sun } from 'lucide-react'
+import { AlertTriangle, AtSign, Bot, FolderGit2, HardDrive, Layers, LogOut, Moon, RefreshCw, Settings, Sun } from 'lucide-react'
 import { api, ApiError, setOnUnauthorized } from './api'
 import { isNewerVersion } from './utils'
 import { Badge, ToastContainer } from './components/ui'
@@ -21,11 +21,12 @@ import { ChannelsView } from './views/ChannelsView'
 import { DiscordRolesView } from './views/DiscordRolesView'
 import { LoginView } from './views/LoginView'
 import { SettingsView } from './views/SettingsView'
+import { StorageView } from './views/StorageView'
 import { WorkbenchView, type ThreadFilter, type WorkbenchSubTab } from './views/WorkbenchView'
 
-type MainTab = 'workbench' | 'channels' | 'agents' | 'roles' | 'settings'
+type MainTab = 'workbench' | 'channels' | 'storage' | 'agents' | 'roles' | 'settings'
 
-const MAIN_TABS: readonly string[] = ['workbench', 'channels', 'agents', 'roles', 'settings']
+const MAIN_TABS: readonly string[] = ['workbench', 'channels', 'storage', 'agents', 'roles', 'settings']
 const SUB_TABS: readonly string[] = ['messages', 'runs', 'diff', 'approvals']
 const THREAD_FILTERS: readonly string[] = ['all', 'running', 'pending']
 
@@ -455,6 +456,7 @@ export default function App() {
   const navItems = [
     { id: 'workbench', label: '工作台', icon: Layers, badge: pendingCount > 0 ? pendingCount : 0 },
     { id: 'channels', label: '频道绑定', icon: FolderGit2, badge: 0 },
+    { id: 'storage', label: '存储管理', icon: HardDrive, badge: 0 },
     { id: 'agents', label: 'Agent 名册', icon: Bot, badge: 0 },
     { id: 'roles', label: '身份组', icon: AtSign, badge: 0 },
     { id: 'settings', label: '系统设置', icon: Settings, badge: authErrorCount },
@@ -759,6 +761,9 @@ export default function App() {
         )}
         {tab === 'channels' && (
           <ChannelsView channels={channels} agents={agents} onRefresh={() => refreshAll(false)} toast={toast} />
+        )}
+        {tab === 'storage' && (
+          <StorageView channels={channels} nodes={nodes} toast={toast} />
         )}
         {tab === 'agents' && (
           <AgentsView
