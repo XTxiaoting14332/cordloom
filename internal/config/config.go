@@ -228,8 +228,9 @@ type SeedChannel struct {
 	DefaultAgentID      string       `toml:"default_agent_id"`
 	NodeID              string       `toml:"node_id"`
 	RepoURL             string       `toml:"repo_url"`
-	RepoPath            string       `toml:"repo_path"`
-	CopyFiles           string       `toml:"copy_files"`
+	RepoPath             string       `toml:"repo_path"`
+	LocalWorktreeEnabled bool         `toml:"local_worktree_enabled"`
+	CopyFiles            string       `toml:"copy_files"`
 	SetupCmd            string       `toml:"setup_cmd"`
 	AutoPushBranch      bool         `toml:"auto_push_branch"`
 	ChannelPrompt       string       `toml:"channel_prompt"`

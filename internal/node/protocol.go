@@ -49,7 +49,9 @@ const (
 	methodWorkspaceTaskRel    = "workspace.task_release"
 	methodWorkspaceIntegrate  = "workspace.integrate"
 	methodWorkspaceParentUpd  = "workspace.parent_update"
-	methodWorkspaceIntRelease = "workspace.int_release"
+	methodWorkspaceIntRelease   = "workspace.int_release"
+	methodWorkspaceLocalPreview = "workspace.local_preview"
+	methodWorkspaceLocalApply   = "workspace.local_apply"
 
 	methodRuntimeEnsureSession = "runtime.ensure_session"
 	methodRuntimeResumeSession = "runtime.resume_session"
@@ -76,6 +78,8 @@ const errCodeOutcomeUnknown = "outcome_unknown"
 // workspace.ErrTaskWorktreeUnsupported so callers degrade explicitly —
 // a plain error string would be indistinguishable from a real failure.
 const errCodeTaskWorktree = "task_worktree_unsupported"
+const errCodeApplyConfirm = "apply_confirm_required"
+const errCodeNotLocalSnapshot = "not_local_snapshot_workspace"
 
 // Envelope is the single JSON frame exchanged over the Hub <-> Worker WebSocket.
 type Envelope struct {
@@ -90,7 +94,8 @@ type Envelope struct {
 }
 
 type inspectReq struct {
-	RepoPath string `json:"repo_path"`
+	RepoPath             string `json:"repo_path"`
+	LocalWorktreeEnabled bool   `json:"local_worktree_enabled,omitempty"`
 }
 
 type prepareReq struct {

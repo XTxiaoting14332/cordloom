@@ -2622,6 +2622,9 @@ func (s *Scheduler) handleGitReportPush(ctx context.Context, th store.Thread, ch
 	if diffErr != nil {
 		return
 	}
+	if diff.LocalSnapshot {
+		return
+	}
 	if diff.Dirty {
 		if m := s.getMessenger(); m != nil {
 			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("提醒：工作区仍有未提交改动，已跳过推送：\n```\n%s\n```", diff.DirtyStatus))

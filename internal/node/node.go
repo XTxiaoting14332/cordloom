@@ -130,11 +130,14 @@ type NodeUpdateInfo struct {
 type Executor interface {
 	Info() NodeInfo
 	InspectLocalPath(ctx context.Context, repoPath string) (workspace.LocalPathInfo, error)
+	InspectLocalPathWithOptions(ctx context.Context, repoPath string, localWorktreeEnabled bool) (workspace.LocalPathInfo, error)
 	PrepareWorkspace(ctx context.Context, threadID string, ch store.Channel) (workspace.PrepareResult, error)
 	CollectDiff(ctx context.Context, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error)
 	CollectDiffSummary(ctx context.Context, wsPath, baseRef string) (workspace.DiffSummary, error)
 	PushBranch(ctx context.Context, wsPath, branchName string) error
 	CleanupWorkspace(ctx context.Context, wsPath, wsType string) error
+	PreviewApplyLocalChanges(ctx context.Context, req workspace.ApplyLocalChangesRequest) (workspace.ApplyLocalChangesResult, error)
+	ApplyLocalChanges(ctx context.Context, req workspace.ApplyLocalChangesRequest) (workspace.ApplyLocalChangesResult, error)
 	PrepareTaskWorktree(ctx context.Context, req workspace.TaskWorktreeRequest) (workspace.TaskWorktree, error)
 	CommitTaskWorktree(ctx context.Context, tw workspace.TaskWorktree, message string) (workspace.TaskCommitResult, error)
 	ReleaseTaskWorktree(ctx context.Context, tw workspace.TaskWorktree) (workspace.TaskWorktreeRelease, error)
@@ -233,6 +236,24 @@ func (l *LocalNode) Info() NodeInfo {
 
 func (l *LocalNode) InspectLocalPath(ctx context.Context, repoPath string) (workspace.LocalPathInfo, error) {
 	return workspace.InspectLocalPath(ctx, repoPath), nil
+}
+
+func (l *LocalNode) InspectLocalPathWithOptions(ctx context.Context, repoPath string, localWorktreeEnabled bool) (workspace.LocalPathInfo, error) {
+	return workspace.InspectLocalPathWithOptions(ctx, repoPath, localWorktreeEnabled), nil
+}
+
+func (l *LocalNode) PreviewApplyLocalChanges(ctx context.Context, req workspace.ApplyLocalChangesRequest) (workspace.ApplyLocalChangesResult, error) {
+	if l.wsMgr == nil {
+		return workspace.ApplyLocalChangesResult{}, errors.New("workspace manager not configured")
+	}
+	return l.wsMgr.PreviewApplyLocalChanges(ctx, req)
+}
+
+func (l *LocalNode) ApplyLocalChanges(ctx context.Context, req workspace.ApplyLocalChangesRequest) (workspace.ApplyLocalChangesResult, error) {
+	if l.wsMgr == nil {
+		return workspace.ApplyLocalChangesResult{}, errors.New("workspace manager not configured")
+	}
+	return l.wsMgr.ApplyLocalChanges(ctx, req)
 }
 
 func (l *LocalNode) PrepareWorkspace(ctx context.Context, threadID string, ch store.Channel) (workspace.PrepareResult, error) {
