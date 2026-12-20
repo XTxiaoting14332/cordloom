@@ -49,6 +49,7 @@ default_agent_id = ""                   # Empty defaults to Planner
 node_id = "local"                       # Target execution node ("local" for Hub, or a Worker node ID)
 repo_url = ""
 repo_path = ""
+local_worktree_enabled = false          # Optional: true enables managed snapshot worktree isolation for non-git or unborn-git repo_path
 copy_files = ""                         # Optional: comma-separated files copied from repo_path into new worktrees (e.g. ".env,.env.local")
 setup_cmd = ""                          # Optional: warmup command run in new worktrees (e.g. "go mod download")
 auto_push_branch = false

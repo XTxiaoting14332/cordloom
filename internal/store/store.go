@@ -54,9 +54,10 @@ CREATE TABLE IF NOT EXISTS channels (
     default_agent_id   TEXT NOT NULL,
     node_id            TEXT NOT NULL DEFAULT 'local',
     webhook_url        TEXT NOT NULL DEFAULT '',
-    repo_url           TEXT NOT NULL DEFAULT '',
-    repo_path          TEXT NOT NULL DEFAULT '',
-    copy_files         TEXT NOT NULL DEFAULT '',
+    repo_url               TEXT NOT NULL DEFAULT '',
+    repo_path              TEXT NOT NULL DEFAULT '',
+    local_worktree_enabled INTEGER NOT NULL DEFAULT 0,
+    copy_files             TEXT NOT NULL DEFAULT '',
     setup_cmd          TEXT NOT NULL DEFAULT '',
     auto_push_branch   INTEGER NOT NULL DEFAULT 0,
     channel_prompt     TEXT NOT NULL DEFAULT '',
@@ -464,8 +465,9 @@ func (s *Store) SeedIfEmpty(ctx context.Context, cfg *config.Config, defaultRunt
 				DefaultAgentID:      defAgent,
 				NodeID:              normalizeNodeID(sc.NodeID),
 				RepoURL:             sc.RepoURL,
-				RepoPath:            sc.RepoPath,
-				CopyFiles:           sc.CopyFiles,
+				RepoPath:             sc.RepoPath,
+				LocalWorktreeEnabled: sc.LocalWorktreeEnabled,
+				CopyFiles:            sc.CopyFiles,
 				SetupCmd:            sc.SetupCmd,
 				AutoPushBranch:      sc.AutoPushBranch,
 				ChannelPrompt:       sc.ChannelPrompt,
@@ -1119,9 +1121,9 @@ func (s *Store) CreateChannel(ctx context.Context, c Channel) error {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO channels(id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget, verify_tasks, verify_max_concurrent)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, c.ID, c.DiscordChannelID, c.Name, c.DefaultAgentID, normalizeNodeID(c.NodeID), c.WebhookURL, c.RepoURL, c.RepoPath, c.CopyFiles, c.SetupCmd, boolToInt(c.AutoPushBranch), c.ChannelPrompt, c.TurnBudget, tasksJSON, c.VerifyMaxConcurrent)
+		INSERT INTO channels(id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, local_worktree_enabled, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget, verify_tasks, verify_max_concurrent)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, c.ID, c.DiscordChannelID, c.Name, c.DefaultAgentID, normalizeNodeID(c.NodeID), c.WebhookURL, c.RepoURL, c.RepoPath, boolToInt(c.LocalWorktreeEnabled), c.CopyFiles, c.SetupCmd, boolToInt(c.AutoPushBranch), c.ChannelPrompt, c.TurnBudget, tasksJSON, c.VerifyMaxConcurrent)
 	return err
 }
 
@@ -1132,9 +1134,9 @@ func (s *Store) UpdateChannel(ctx context.Context, c Channel) error {
 	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE channels
-		SET discord_channel_id=?, name=?, default_agent_id=?, node_id=?, repo_url=?, repo_path=?, copy_files=?, setup_cmd=?, auto_push_branch=?, channel_prompt=?, turn_budget=?, verify_tasks=?, verify_max_concurrent=?
+		SET discord_channel_id=?, name=?, default_agent_id=?, node_id=?, repo_url=?, repo_path=?, local_worktree_enabled=?, copy_files=?, setup_cmd=?, auto_push_branch=?, channel_prompt=?, turn_budget=?, verify_tasks=?, verify_max_concurrent=?
 		WHERE id=?
-	`, c.DiscordChannelID, c.Name, c.DefaultAgentID, normalizeNodeID(c.NodeID), c.RepoURL, c.RepoPath, c.CopyFiles, c.SetupCmd, boolToInt(c.AutoPushBranch), c.ChannelPrompt, c.TurnBudget, tasksJSON, c.VerifyMaxConcurrent, c.ID)
+	`, c.DiscordChannelID, c.Name, c.DefaultAgentID, normalizeNodeID(c.NodeID), c.RepoURL, c.RepoPath, boolToInt(c.LocalWorktreeEnabled), c.CopyFiles, c.SetupCmd, boolToInt(c.AutoPushBranch), c.ChannelPrompt, c.TurnBudget, tasksJSON, c.VerifyMaxConcurrent, c.ID)
 	if err != nil {
 		return err
 	}
@@ -1166,7 +1168,7 @@ func (s *Store) DeleteChannel(ctx context.Context, id string) error {
 	return nil
 }
 
-const channelColumns = `id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget, verify_tasks, verify_max_concurrent`
+const channelColumns = `id, discord_channel_id, name, default_agent_id, node_id, webhook_url, repo_url, repo_path, local_worktree_enabled, copy_files, setup_cmd, auto_push_branch, channel_prompt, turn_budget, verify_tasks, verify_max_concurrent`
 
 func (s *Store) GetChannel(ctx context.Context, id string) (Channel, error) {
 	return s.scanChannelRow(s.db.QueryRowContext(ctx, `
@@ -1194,12 +1196,14 @@ func (s *Store) ListChannels(ctx context.Context) ([]Channel, error) {
 	var out []Channel
 	for rows.Next() {
 		var c Channel
+		var localWT int
 		var autoPush int
 		var tasksJSON string
-		if err := rows.Scan(&c.ID, &c.DiscordChannelID, &c.Name, &c.DefaultAgentID, &c.NodeID, &c.WebhookURL, &c.RepoURL, &c.RepoPath, &c.CopyFiles, &c.SetupCmd, &autoPush, &c.ChannelPrompt, &c.TurnBudget, &tasksJSON, &c.VerifyMaxConcurrent); err != nil {
+		if err := rows.Scan(&c.ID, &c.DiscordChannelID, &c.Name, &c.DefaultAgentID, &c.NodeID, &c.WebhookURL, &c.RepoURL, &c.RepoPath, &localWT, &c.CopyFiles, &c.SetupCmd, &autoPush, &c.ChannelPrompt, &c.TurnBudget, &tasksJSON, &c.VerifyMaxConcurrent); err != nil {
 			return nil, err
 		}
 		c.NodeID = normalizeNodeID(c.NodeID)
+		c.LocalWorktreeEnabled = localWT != 0
 		c.AutoPushBranch = autoPush != 0
 		c.VerifyTasks = decodeVerifyTasks(tasksJSON)
 		out = append(out, c)
@@ -1209,13 +1213,15 @@ func (s *Store) ListChannels(ctx context.Context) ([]Channel, error) {
 
 func (s *Store) scanChannelRow(row *sql.Row) (Channel, error) {
 	var c Channel
+	var localWT int
 	var autoPush int
 	var tasksJSON string
-	err := row.Scan(&c.ID, &c.DiscordChannelID, &c.Name, &c.DefaultAgentID, &c.NodeID, &c.WebhookURL, &c.RepoURL, &c.RepoPath, &c.CopyFiles, &c.SetupCmd, &autoPush, &c.ChannelPrompt, &c.TurnBudget, &tasksJSON, &c.VerifyMaxConcurrent)
+	err := row.Scan(&c.ID, &c.DiscordChannelID, &c.Name, &c.DefaultAgentID, &c.NodeID, &c.WebhookURL, &c.RepoURL, &c.RepoPath, &localWT, &c.CopyFiles, &c.SetupCmd, &autoPush, &c.ChannelPrompt, &c.TurnBudget, &tasksJSON, &c.VerifyMaxConcurrent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, ErrNotFound
 	}
 	c.NodeID = normalizeNodeID(c.NodeID)
+	c.LocalWorktreeEnabled = localWT != 0
 	c.AutoPushBranch = autoPush != 0
 	c.VerifyTasks = decodeVerifyTasks(tasksJSON)
 	return c, err
@@ -2608,6 +2614,7 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		col   string
 		ddl   string
 	}{
+		{"channels", "local_worktree_enabled", "ALTER TABLE channels ADD COLUMN local_worktree_enabled INTEGER NOT NULL DEFAULT 0"},
 		{"channels", "copy_files", "ALTER TABLE channels ADD COLUMN copy_files TEXT NOT NULL DEFAULT ''"},
 		{"channels", "setup_cmd", "ALTER TABLE channels ADD COLUMN setup_cmd TEXT NOT NULL DEFAULT ''"},
 		{"channels", "node_id", "ALTER TABLE channels ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local'"},

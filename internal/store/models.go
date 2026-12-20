@@ -64,8 +64,9 @@ type Channel struct {
 	NodeID              string       `json:"node_id"`
 	WebhookURL          string       `json:"webhook_url"`
 	RepoURL             string       `json:"repo_url"`
-	RepoPath            string       `json:"repo_path"`
-	CopyFiles           string       `json:"copy_files"`
+	RepoPath             string       `json:"repo_path"`
+	LocalWorktreeEnabled bool         `json:"local_worktree_enabled"`
+	CopyFiles            string       `json:"copy_files"`
 	SetupCmd            string       `json:"setup_cmd"`
 	AutoPushBranch      bool         `json:"auto_push_branch"`
 	ChannelPrompt       string       `json:"channel_prompt"`

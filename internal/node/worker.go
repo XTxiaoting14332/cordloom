@@ -940,6 +940,10 @@ func (wc *workerConn) handleReq(env Envelope) {
 			code = errCodeOutcomeUnknown
 		} else if errors.Is(err, workspace.ErrTaskWorktreeUnsupported) {
 			code = errCodeTaskWorktree
+		} else if errors.Is(err, workspace.ErrApplyConfirmRequired) {
+			code = errCodeApplyConfirm
+		} else if errors.Is(err, workspace.ErrNotLocalSnapshotWorkspace) {
+			code = errCodeNotLocalSnapshot
 		}
 		_ = wc.writeEnvelope(Envelope{
 			Type:      msgTypeResp,
@@ -956,7 +960,33 @@ func (wc *workerConn) handleReq(env Envelope) {
 			replyErr(err)
 			return
 		}
-		replyOK(workspace.InspectLocalPath(ctx, req.RepoPath))
+		replyOK(workspace.InspectLocalPathWithOptions(ctx, req.RepoPath, req.LocalWorktreeEnabled))
+
+	case methodWorkspaceLocalPreview:
+		var req workspace.ApplyLocalChangesRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		res, err := w.wsMgr.PreviewApplyLocalChanges(ctx, req)
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(res)
+
+	case methodWorkspaceLocalApply:
+		var req workspace.ApplyLocalChangesRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		res, err := w.wsMgr.ApplyLocalChanges(ctx, req)
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(res)
 
 	case methodWorkspacePrepare:
 		var req prepareReq
