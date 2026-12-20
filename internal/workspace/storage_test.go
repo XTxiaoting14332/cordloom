@@ -798,3 +798,419 @@ func TestMissingManagedRootHandledCleanly(t *testing.T) {
 		t.Fatalf("expected empty cleanup result, got %+v", res)
 	}
 }
+
+func TestCollectSymlinkRefsIncompleteScanRejectsCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("permission test requires non-root Unix")
+	}
+	ctx := context.Background()
+	repo := initStorageTestRepo(t, "node_modules/\n")
+	commitFile(t, repo, "package.json", `{"name":"scan-incomplete"}`)
+
+	mgr := NewManager(t.TempDir())
+	wsClean, err := mgr.Prepare(ctx, "th-clean", store.Channel{ID: "c", RepoPath: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsOther, err := mgr.Prepare(ctx, "th-other", store.Channel{ID: "c", RepoPath: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nmClean := filepath.Join(wsClean.WorkspacePath, "node_modules")
+	writeSizedFile(t, filepath.Join(nmClean, "pkg", "index.js"), 1024)
+
+	// Subcase 1: unreadable directory hides a symlink pointing to th-clean/node_modules.
+	secretDir := filepath.Join(wsOther.WorkspacePath, "secret")
+	if err := os.MkdirAll(secretDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hiddenLink := filepath.Join(secretDir, "ref-to-clean")
+	if err := os.Symlink(nmClean, hiddenLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(secretDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(secretDir, 0o755)
+	})
+
+	rootReal, _, err := resolveManagedRoot(mgr.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanRes := mgr.collectSymlinkRefs(ctx, rootReal)
+	if len(scanRes.errors) == 0 {
+		t.Fatalf("expected collectSymlinkRefs to report permission error on %s", secretDir)
+	}
+
+	preview, err := mgr.PreviewDepCleanup(ctx, DepCleanupPreviewRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cand, ok := findCandidate(preview.Candidates, "th-clean", "node_modules")
+	if !ok {
+		t.Fatalf("expected th-clean/node_modules candidate in %+v", preview.Candidates)
+	}
+	if cand.Eligible || cand.ReasonCode != StorageReasonScanError {
+		t.Fatalf("expected preview rejection with scan_error, got %+v", cand)
+	}
+	if !strings.Contains(cand.Reason, "symlink reference scan incomplete") {
+		t.Fatalf("expected clear incomplete scan reason, got %q", cand.Reason)
+	}
+
+	resExplicit, err := mgr.CleanDeps(ctx, DepCleanupRequest{
+		Targets: []DepCleanupTarget{{WorkspaceRelPath: "th-clean", DepRelPath: "node_modules"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resExplicit.RemovedCount != 0 || resExplicit.SkippedCount != 1 || resExplicit.Items[0].ReasonCode != StorageReasonScanError {
+		t.Fatalf("expected explicit cleanup blocked by scan_error, got %+v", resExplicit)
+	}
+	if len(resExplicit.Errors) == 0 {
+		t.Fatalf("expected cleanup errors to include scan failure")
+	}
+
+	resAll, err := mgr.CleanDeps(ctx, DepCleanupRequest{AllEligible: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resAll.RemovedCount != 0 || len(resAll.Errors) == 0 {
+		t.Fatalf("expected all_eligible cleanup blocked with errors, got %+v", resAll)
+	}
+	if _, err := os.Stat(filepath.Join(nmClean, "pkg", "index.js")); err != nil {
+		t.Fatalf("th-clean/node_modules must survive incomplete scan: %v", err)
+	}
+
+	// Restore dir and remove hidden link; now introduce an unresolvable symlink loop.
+	if err := os.Chmod(secretDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(hiddenLink); err != nil {
+		t.Fatal(err)
+	}
+	loopLink := filepath.Join(secretDir, "loop")
+	if err := os.Symlink("loop", loopLink); err != nil {
+		t.Fatal(err)
+	}
+
+	loopScan := mgr.collectSymlinkRefs(ctx, rootReal)
+	if len(loopScan.errors) == 0 {
+		t.Fatalf("expected collectSymlinkRefs to report unresolvable symlink loop")
+	}
+	resLoop, err := mgr.CleanDeps(ctx, DepCleanupRequest{
+		Targets: []DepCleanupTarget{{WorkspaceRelPath: "th-clean", DepRelPath: "node_modules"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resLoop.RemovedCount != 0 || resLoop.Items[0].ReasonCode != StorageReasonScanError {
+		t.Fatalf("expected cleanup blocked on symlink loop scan error, got %+v", resLoop)
+	}
+
+	// Canceled context must also report incomplete scan rather than silently succeeding.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	canceledScan := mgr.collectSymlinkRefs(canceledCtx, rootReal)
+	if len(canceledScan.errors) == 0 {
+		t.Fatalf("expected collectSymlinkRefs to report error on canceled context")
+	}
+
+	// Remove loop symlink; scan is now complete and cleanup should succeed.
+	if err := os.Remove(loopLink); err != nil {
+		t.Fatal(err)
+	}
+	resOK, err := mgr.CleanDeps(ctx, DepCleanupRequest{
+		Targets: []DepCleanupTarget{{WorkspaceRelPath: "th-clean", DepRelPath: "node_modules"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resOK.RemovedCount != 1 {
+		t.Fatalf("expected cleanup to succeed once scan is complete, got %+v", resOK)
+	}
+}
+
+func TestCleanupDetectsReplacedCandidateDirectory(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("dep_replaced_with_new_dir", func(t *testing.T) {
+		repo := initStorageTestRepo(t, "node_modules/\n")
+		commitFile(t, repo, "package.json", `{"name":"replace-dir"}`)
+		mgr := NewManager(t.TempDir())
+		ws, err := mgr.Prepare(ctx, "th-replace-dir", store.Channel{ID: "c", RepoPath: repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nm := filepath.Join(ws.WorkspacePath, "node_modules")
+		writeSizedFile(t, filepath.Join(nm, "old.js"), 256)
+		moved := filepath.Join(ws.WorkspacePath, "node_modules.orig")
+		sentinel := filepath.Join(nm, "sentinel.txt")
+
+		res, err := mgr.cleanDepsWithHook(ctx, DepCleanupRequest{
+			Targets: []DepCleanupTarget{{WorkspaceRelPath: "th-replace-dir", DepRelPath: "node_modules"}},
+		}, func(cand DepCleanupCandidate) {
+			if rerr := os.Rename(cand.DepPath, moved); rerr != nil {
+				t.Fatalf("rename orig dep dir: %v", rerr)
+			}
+			writeSizedFile(t, sentinel, 64)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.RemovedCount != 0 || res.SkippedCount != 1 || res.FailedCount != 0 {
+			t.Fatalf("expected replaced dir skipped, got %+v", res)
+		}
+		if res.Items[0].ReasonCode != StorageReasonIdentityMismatch {
+			t.Fatalf("expected candidate_identity_mismatch, got %+v", res.Items[0])
+		}
+		if _, err := os.Stat(sentinel); err != nil {
+			t.Fatalf("replacement directory sentinel must survive: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(moved, "old.js")); err != nil {
+			t.Fatalf("original directory must survive: %v", err)
+		}
+	})
+
+	t.Run("dep_replaced_with_symlink", func(t *testing.T) {
+		repo := initStorageTestRepo(t, "node_modules/\n")
+		commitFile(t, repo, "package.json", `{"name":"replace-sym"}`)
+		outside := t.TempDir()
+		sharedFile := filepath.Join(outside, "shared.txt")
+		writeSizedFile(t, sharedFile, 128)
+
+		mgr := NewManager(t.TempDir())
+		ws, err := mgr.Prepare(ctx, "th-replace-sym", store.Channel{ID: "c", RepoPath: repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nm := filepath.Join(ws.WorkspacePath, "node_modules")
+		writeSizedFile(t, filepath.Join(nm, "old.js"), 256)
+		moved := filepath.Join(ws.WorkspacePath, "node_modules.orig")
+
+		res, err := mgr.cleanDepsWithHook(ctx, DepCleanupRequest{
+			Targets: []DepCleanupTarget{{WorkspaceRelPath: "th-replace-sym", DepRelPath: "node_modules"}},
+		}, func(cand DepCleanupCandidate) {
+			if rerr := os.Rename(cand.DepPath, moved); rerr != nil {
+				t.Fatalf("rename orig dep dir: %v", rerr)
+			}
+			if serr := os.Symlink(outside, cand.DepPath); serr != nil {
+				t.Fatalf("symlink replacement: %v", serr)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.RemovedCount != 0 || res.SkippedCount != 1 || res.Items[0].ReasonCode != StorageReasonSymlink {
+			t.Fatalf("expected symlink replacement rejected as is_symlink, got %+v", res)
+		}
+		if _, err := os.Stat(sharedFile); err != nil {
+			t.Fatalf("symlink target must survive: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(moved, "old.js")); err != nil {
+			t.Fatalf("original directory must survive: %v", err)
+		}
+	})
+
+	t.Run("workspace_replaced_with_new_dir", func(t *testing.T) {
+		repo := initStorageTestRepo(t, "node_modules/\n")
+		commitFile(t, repo, "package.json", `{"name":"replace-ws"}`)
+		mgr := NewManager(t.TempDir())
+		ws, err := mgr.Prepare(ctx, "th-replace-ws", store.Channel{ID: "c", RepoPath: repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeSizedFile(t, filepath.Join(ws.WorkspacePath, "node_modules", "old.js"), 256)
+		movedWS := ws.WorkspacePath + ".orig"
+		keepFile := filepath.Join(ws.WorkspacePath, "node_modules", "keep.txt")
+
+		res, err := mgr.cleanDepsWithHook(ctx, DepCleanupRequest{
+			Targets: []DepCleanupTarget{{WorkspaceRelPath: "th-replace-ws", DepRelPath: "node_modules"}},
+		}, func(cand DepCleanupCandidate) {
+			if rerr := os.Rename(cand.WorkspacePath, movedWS); rerr != nil {
+				t.Fatalf("rename orig ws: %v", rerr)
+			}
+			writeSizedFile(t, keepFile, 64)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.RemovedCount != 0 || res.SkippedCount != 1 || res.Items[0].ReasonCode != StorageReasonIdentityMismatch {
+			t.Fatalf("expected replaced workspace rejected as candidate_identity_mismatch, got %+v", res)
+		}
+		if _, err := os.Stat(keepFile); err != nil {
+			t.Fatalf("replacement workspace file must survive: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(movedWS, "node_modules", "old.js")); err != nil {
+			t.Fatalf("original workspace must survive: %v", err)
+		}
+	})
+}
+
+func TestSharedReferenceProtectionAcrossWorkspacesAndNonDepLinks(t *testing.T) {
+	ctx := context.Background()
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "node_modules", "orig.js")
+	writeSizedFile(t, outsideFile, 512)
+
+	repo := initStorageTestRepo(t, "node_modules/\n")
+	commitFile(t, repo, "package.json", `{"name":"shared-ref"}`)
+	mgr := NewManager(t.TempDir())
+
+	wsOrig, err := mgr.Prepare(ctx, "th-orig", store.Channel{ID: "c", RepoPath: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsRef, err := mgr.Prepare(ctx, "th-ref", store.Channel{ID: "c", RepoPath: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsRef2, err := mgr.Prepare(ctx, "th-ref2", store.Channel{ID: "c", RepoPath: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Real dir in th-orig.
+	origSub := filepath.Join(wsOrig.WorkspacePath, "node_modules", "pkg")
+	writeSizedFile(t, filepath.Join(origSub, "index.js"), 1024)
+
+	// Non-dep-named symlink pointing to subdirectory inside th-orig/node_modules.
+	if err := os.Symlink(origSub, filepath.Join(wsRef.WorkspacePath, "custom-link")); err != nil {
+		t.Fatal(err)
+	}
+	// Chained symlink pointing to th-orig/node_modules.
+	hop := filepath.Join(wsRef2.WorkspacePath, "hop")
+	if err := os.Symlink(filepath.Join("..", "th-orig", "node_modules"), hop); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("hop", filepath.Join(wsRef2.WorkspacePath, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	// Worktree symlink pointing to external original directory.
+	if err := os.Symlink(filepath.Join(outside, "node_modules"), filepath.Join(wsRef.WorkspacePath, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+
+	preview, err := mgr.PreviewDepCleanup(ctx, DepCleanupPreviewRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cOrig, ok := findCandidate(preview.Candidates, "th-orig", "node_modules")
+	if !ok || cOrig.Eligible || cOrig.ReasonCode != StorageReasonSharedTarget || !cOrig.SharedTargetRef {
+		t.Fatalf("expected th-orig/node_modules protected as shared target, got %+v", cOrig)
+	}
+	cExt, ok := findCandidate(preview.Candidates, "th-ref", "node_modules")
+	if !ok || cExt.Eligible || cExt.ReasonCode != StorageReasonSymlink {
+		t.Fatalf("expected th-ref/node_modules rejected as symlink, got %+v", cExt)
+	}
+
+	res, err := mgr.CleanDeps(ctx, DepCleanupRequest{
+		Targets: []DepCleanupTarget{
+			{WorkspaceRelPath: "th-orig", DepRelPath: "node_modules"},
+			{WorkspaceRelPath: "th-ref", DepRelPath: "node_modules"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RemovedCount != 0 || res.SkippedCount != 2 {
+		t.Fatalf("expected both protected targets skipped, got %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(origSub, "index.js")); err != nil {
+		t.Fatalf("shared target directory damaged: %v", err)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("external original directory damaged: %v", err)
+	}
+}
+
+func TestCleanupRespectsUntrackedFilesWhenGitStatusHidesThem(t *testing.T) {
+	ctx := context.Background()
+	repo := initStorageTestRepo(t, "node_modules/\n")
+	commitFile(t, repo, "package.json", `{"name":"hidden-untracked"}`)
+
+	cfgCmd := exec.Command("git", "config", "status.showUntrackedFiles", "no")
+	cfgCmd.Dir = repo
+	if out, err := cfgCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git config failed: %v %s", err, out)
+	}
+
+	mgr := NewManager(t.TempDir())
+	ws, err := mgr.Prepare(ctx, "th-hidden", store.Channel{ID: "c", RepoPath: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nm := filepath.Join(ws.WorkspacePath, "node_modules")
+	writeSizedFile(t, filepath.Join(nm, "pkg", "index.js"), 512)
+
+	// Subcase A: untracked file at worktree root.
+	rootUntracked := filepath.Join(ws.WorkspacePath, "draft.txt")
+	writeSizedFile(t, rootUntracked, 32)
+
+	// Confirm git status --porcelain alone really hides the untracked file.
+	statusCmd := exec.Command("git", "status", "--porcelain")
+	statusCmd.Dir = ws.WorkspacePath
+	statusOut, err := statusCmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(statusOut)) != "" {
+		t.Fatalf("expected status.showUntrackedFiles=no to hide untracked file, got %q", string(statusOut))
+	}
+
+	report, err := mgr.InspectStorage(ctx, StorageStatsRequest{IncludeCandidates: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Workspaces) != 1 || !report.Workspaces[0].Dirty {
+		t.Fatalf("expected workspace marked dirty despite showUntrackedFiles=no, got %+v", report.Workspaces)
+	}
+	cand, ok := findCandidate(report.CleanupCandidates, "th-hidden", "node_modules")
+	if !ok || cand.Eligible || cand.ReasonCode != StorageReasonWorkspaceDirty {
+		t.Fatalf("expected node_modules rejected as workspace_dirty, got %+v", cand)
+	}
+
+	resRoot, err := mgr.CleanDeps(ctx, DepCleanupRequest{
+		Targets: []DepCleanupTarget{{WorkspaceRelPath: "th-hidden", DepRelPath: "node_modules"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resRoot.RemovedCount != 0 || resRoot.Items[0].ReasonCode != StorageReasonWorkspaceDirty {
+		t.Fatalf("expected cleanup refused with hidden root untracked file, got %+v", resRoot)
+	}
+
+	// Subcase B: untracked file in a subdirectory.
+	if err := os.Remove(rootUntracked); err != nil {
+		t.Fatal(err)
+	}
+	subUntracked := filepath.Join(ws.WorkspacePath, "src", "new.go")
+	writeSizedFile(t, subUntracked, 32)
+
+	resSub, err := mgr.CleanDeps(ctx, DepCleanupRequest{AllEligible: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resSub.RemovedCount != 0 {
+		t.Fatalf("expected all_eligible cleanup refused with hidden subdir untracked file, got %+v", resSub)
+	}
+	if _, err := os.Stat(filepath.Join(nm, "pkg", "index.js")); err != nil {
+		t.Fatalf("node_modules must survive hidden untracked file: %v", err)
+	}
+
+	// Subcase C: remove untracked file while keeping showUntrackedFiles=no -> cleanup succeeds.
+	if err := os.Remove(subUntracked); err != nil {
+		t.Fatal(err)
+	}
+	resClean, err := mgr.CleanDeps(ctx, DepCleanupRequest{
+		Targets: []DepCleanupTarget{{WorkspaceRelPath: "th-hidden", DepRelPath: "node_modules"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resClean.RemovedCount != 1 {
+		t.Fatalf("expected cleanup to succeed when no untracked files remain, got %+v", resClean)
+	}
+}
