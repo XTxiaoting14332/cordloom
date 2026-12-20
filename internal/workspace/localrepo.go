@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -822,40 +823,6 @@ func writeGitBlobFromRegularFile(bareDir, fullPath string) (string, bool, error)
 	return sha, true, nil
 }
 
-func computeGitBlobSHA(fullPath string) (string, os.FileMode, error) {
-	linfo, err := os.Lstat(fullPath)
-	if err != nil {
-		return "", 0, err
-	}
-	if !linfo.Mode().IsRegular() {
-		return "", linfo.Mode(), fmt.Errorf("not a regular file")
-	}
-	f, err := os.Open(fullPath)
-	if err != nil {
-		return "", 0, err
-	}
-	defer f.Close()
-	finfo, err := f.Stat()
-	if err != nil {
-		return "", 0, err
-	}
-	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
-		return "", finfo.Mode(), fmt.Errorf("file changed during inspection")
-	}
-	h := sha1.New()
-	if _, err := fmt.Fprintf(h, "blob %d\x00", finfo.Size()); err != nil {
-		return "", 0, err
-	}
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return "", 0, err
-	}
-	if n != finfo.Size() {
-		return "", 0, fmt.Errorf("file size changed during inspection")
-	}
-	return hex.EncodeToString(h.Sum(nil)), finfo.Mode().Perm(), nil
-}
-
 func pinThreadBaseRef(ctx context.Context, bareDir, threadID, commitSHA string) error {
 	_, err := runGit(ctx, bareDir, "update-ref", threadBaseRefName(threadID), commitSHA)
 	return err
@@ -872,13 +839,18 @@ func getThreadBaseRef(ctx context.Context, bareDir, threadID string) (string, er
 func resolvePinnedBaseRefForWorktree(ctx context.Context, bareDir, wsPath string) (string, error) {
 	// Derive thread ID from workspace directory basename (root/<threadID>).
 	threadID := filepath.Base(filepath.Clean(wsPath))
-	if sha, err := getThreadBaseRef(ctx, bareDir, threadID); err == nil && sha != "" {
-		return sha, nil
+	if threadID == "" || threadID == "." || threadID == string(filepath.Separator) {
+		return "", fmt.Errorf("cannot derive thread ID from workspace path %s", wsPath)
 	}
-	if out, err := runGit(ctx, bareDir, "rev-parse", "--verify", localSnapshotLatestRef+"^{commit}"); err == nil {
-		return strings.TrimSpace(out), nil
+	ref := threadBaseRefName(threadID)
+	sha, err := getThreadBaseRef(ctx, bareDir, threadID)
+	if err != nil || sha == "" {
+		if err != nil {
+			return "", fmt.Errorf("pinned base ref %s missing for %s: %w", ref, wsPath, err)
+		}
+		return "", fmt.Errorf("pinned base ref %s is empty for %s", ref, wsPath)
 	}
-	return "", fmt.Errorf("cannot resolve pinned base ref for %s", wsPath)
+	return sha, nil
 }
 
 func runGitEnv(ctx context.Context, dir string, extraEnv []string, stdin []byte, args ...string) (string, error) {
@@ -901,45 +873,242 @@ func runGitEnv(ctx context.Context, dir string, extraEnv []string, stdin []byte,
 	return stdout.String(), nil
 }
 
-func checkNoSymlinkPathComponents(rootReal, relSlash string) error {
-	cur := filepath.Clean(rootReal)
+func openVerifiedSourceRoot(sourceReal string) (*os.Root, error) {
+	expected, err := os.Stat(sourceReal)
+	if err != nil {
+		return nil, err
+	}
+	if !expected.IsDir() {
+		return nil, fmt.Errorf("source path %q is not a directory", sourceReal)
+	}
+	root, err := os.OpenRoot(sourceReal)
+	if err != nil {
+		return nil, err
+	}
+	actual, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	if !actual.IsDir() || !os.SameFile(expected, actual) {
+		_ = root.Close()
+		return nil, fmt.Errorf("source directory %q changed during open", sourceReal)
+	}
+	return root, nil
+}
+
+func openVerifiedSubRoot(parent *os.Root, name string) (*os.Root, error) {
+	linfo, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("path component %q is a symlink", name)
+	}
+	if !linfo.IsDir() {
+		return nil, fmt.Errorf("path component %q is not a directory", name)
+	}
+	sub, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	sinfo, err := sub.Stat(".")
+	if err != nil {
+		_ = sub.Close()
+		return nil, err
+	}
+	if !sinfo.IsDir() || !os.SameFile(linfo, sinfo) {
+		_ = sub.Close()
+		return nil, fmt.Errorf("directory component %q changed concurrently", name)
+	}
+	return sub, nil
+}
+
+func openNoSymlinkParentRoot(srcRoot *os.Root, relSlash string) (*os.Root, string, func(), error) {
+	if !isSafeRelativeLocalPath(relSlash) {
+		return nil, "", nil, fmt.Errorf("unsafe relative path %q", relSlash)
+	}
 	parts := strings.Split(relSlash, "/")
-	for _, part := range parts {
-		cur = filepath.Join(cur, part)
-		linfo, err := os.Lstat(cur)
+	if len(parts) == 1 {
+		return srcRoot, parts[0], func() {}, nil
+	}
+	cur := srcRoot
+	for i := 0; i < len(parts)-1; i++ {
+		next, err := openVerifiedSubRoot(cur, parts[i])
+		if cur != srcRoot {
+			_ = cur.Close()
+		}
 		if err != nil {
-			if os.IsNotExist(err) {
-				break
+			return nil, "", nil, fmt.Errorf("ancestor directory of %q: %w", relSlash, err)
+		}
+		cur = next
+	}
+	closeFn := func() {
+		if cur != srcRoot {
+			_ = cur.Close()
+		}
+	}
+	return cur, parts[len(parts)-1], closeFn, nil
+}
+
+func checkNoSymlinkAncestorsInRoot(srcRoot *os.Root, relSlash string) error {
+	if !isSafeRelativeLocalPath(relSlash) {
+		return fmt.Errorf("unsafe relative path %q", relSlash)
+	}
+	parts := strings.Split(relSlash, "/")
+	if len(parts) <= 1 {
+		return nil
+	}
+	cur := srcRoot
+	defer func() {
+		if cur != srcRoot {
+			_ = cur.Close()
+		}
+	}()
+	for i := 0; i < len(parts)-1; i++ {
+		next, err := openVerifiedSubRoot(cur, parts[i])
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
 			}
-			return err
+			return fmt.Errorf("ancestor directory of %q: %w", relSlash, err)
 		}
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("path component %q is a symlink", relSlash)
+		if cur != srcRoot {
+			_ = cur.Close()
 		}
+		cur = next
 	}
 	return nil
 }
 
-func checkNoSymlinkAncestors(rootReal, relSlash string) error {
-	parts := strings.Split(relSlash, "/")
-	cur := filepath.Clean(rootReal)
-	for i := 0; i < len(parts)-1; i++ {
-		cur = filepath.Join(cur, parts[i])
-		linfo, err := os.Lstat(cur)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
+func inspectRegularFileInRoot(parent *os.Root, base string) (string, os.FileMode, os.FileInfo, error) {
+	linfo, err := parent.Lstat(base)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return "", linfo.Mode(), nil, fmt.Errorf("target %q is a symlink", base)
+	}
+	if !linfo.Mode().IsRegular() {
+		return "", linfo.Mode(), nil, fmt.Errorf("target %q is not a regular file", base)
+	}
+	f, err := parent.Open(base)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return "", 0, nil, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		return "", finfo.Mode(), nil, fmt.Errorf("file %q changed during inspection", base)
+	}
+	h := sha1.New()
+	if _, err := fmt.Fprintf(h, "blob %d\x00", finfo.Size()); err != nil {
+		return "", 0, nil, err
+	}
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	if n != finfo.Size() {
+		return "", 0, nil, fmt.Errorf("file %q size changed during inspection", base)
+	}
+	return hex.EncodeToString(h.Sum(nil)), finfo.Mode().Perm(), finfo, nil
+}
+
+func readRegularFileInRoot(parent *os.Root, base string) ([]byte, string, os.FileMode, os.FileInfo, error) {
+	linfo, err := parent.Lstat(base)
+	if err != nil {
+		return nil, "", 0, nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, "", linfo.Mode(), nil, fmt.Errorf("target %q is a symlink", base)
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, "", linfo.Mode(), nil, fmt.Errorf("target %q is not a regular file", base)
+	}
+	f, err := parent.Open(base)
+	if err != nil {
+		return nil, "", 0, nil, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, "", 0, nil, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		return nil, "", finfo.Mode(), nil, fmt.Errorf("file %q changed during read", base)
+	}
+	var buf bytes.Buffer
+	h := sha1.New()
+	if _, err := fmt.Fprintf(h, "blob %d\x00", finfo.Size()); err != nil {
+		return nil, "", 0, nil, err
+	}
+	n, err := io.Copy(io.MultiWriter(&buf, h), f)
+	if err != nil {
+		return nil, "", 0, nil, err
+	}
+	if n != finfo.Size() {
+		return nil, "", 0, nil, fmt.Errorf("file %q size changed during read", base)
+	}
+	return buf.Bytes(), hex.EncodeToString(h.Sum(nil)), finfo.Mode().Perm(), finfo, nil
+}
+
+func mkdirTrackedInRoot(srcRoot *os.Root, relDirSlash string, createdDirs *[]string) error {
+	if relDirSlash == "" || relDirSlash == "." {
+		return nil
+	}
+	if !isSafeRelativeLocalPath(relDirSlash) {
+		return fmt.Errorf("unsafe directory path %q", relDirSlash)
+	}
+	parts := strings.Split(relDirSlash, "/")
+	cur := srcRoot
+	defer func() {
+		if cur != srcRoot {
+			_ = cur.Close()
+		}
+	}()
+	relSoFar := ""
+	for _, seg := range parts {
+		if relSoFar == "" {
+			relSoFar = seg
+		} else {
+			relSoFar = relSoFar + "/" + seg
+		}
+		_, lerr := cur.Lstat(seg)
+		if os.IsNotExist(lerr) {
+			if err := cur.Mkdir(seg, 0o755); err != nil {
+				return err
 			}
-			return err
+			*createdDirs = append(*createdDirs, relSoFar)
+		} else if lerr != nil {
+			return lerr
 		}
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("ancestor directory of %q is a symlink", relSlash)
+		next, err := openVerifiedSubRoot(cur, seg)
+		if err != nil {
+			return fmt.Errorf("directory %q: %w", relSoFar, err)
 		}
-		if !linfo.IsDir() {
-			return fmt.Errorf("ancestor path of %q is not a directory", relSlash)
+		if cur != srcRoot {
+			_ = cur.Close()
 		}
+		cur = next
 	}
 	return nil
+}
+
+func removeEmptyDirsInRoot(srcRoot *os.Root, createdDirs []string) {
+	for i := len(createdDirs) - 1; i >= 0; i-- {
+		parent, base, closeParent, err := openNoSymlinkParentRoot(srcRoot, createdDirs[i])
+		if err != nil {
+			continue
+		}
+		if linfo, lerr := parent.Lstat(base); lerr == nil && linfo.IsDir() && linfo.Mode()&os.ModeSymlink == 0 {
+			_ = parent.Remove(base) // only removes if empty
+		}
+		closeParent()
+	}
 }
 
 type rawDiffEntry struct {
@@ -989,65 +1158,100 @@ func parseRawDiffZ(raw string) ([]rawDiffEntry, error) {
 	return out, nil
 }
 
-func (m *Manager) inspectApplyPlan(ctx context.Context, req ApplyLocalChangesRequest) (ApplyLocalChangesResult, string, string, error) {
+type applyPlanItem struct {
+	entry      LocalChangeEntry
+	oldGitMode string
+	newGitMode string
+	origPerm   os.FileMode
+	targetPerm os.FileMode
+	origInfo   os.FileInfo
+	hasOrig    bool
+}
+
+type applyPlan struct {
+	result     ApplyLocalChangesResult
+	commonDir  string
+	sourceReal string
+	items      []applyPlanItem
+}
+
+func isRegularGitFileMode(mode string) bool {
+	return mode == "100644" || mode == "100755"
+}
+
+func (m *Manager) inspectApplyPlan(ctx context.Context, req ApplyLocalChangesRequest) (applyPlan, *os.Root, error) {
 	wsPath := filepath.Clean(strings.TrimSpace(req.WorkspacePath))
 	if wsPath == "" || wsPath == "." {
-		return ApplyLocalChangesResult{}, "", "", fmt.Errorf("%w: empty workspace path", ErrNotLocalSnapshotWorkspace)
+		return applyPlan{}, nil, fmt.Errorf("%w: empty workspace path", ErrNotLocalSnapshotWorkspace)
 	}
 	meta, commonDir, ok := detectLocalSnapshotRepo(ctx, wsPath)
 	if !ok {
-		return ApplyLocalChangesResult{}, "", "", ErrNotLocalSnapshotWorkspace
+		return applyPlan{}, nil, ErrNotLocalSnapshotWorkspace
 	}
 	if !m.isManagedLocalSnapshotCommonDir(commonDir) {
-		return ApplyLocalChangesResult{}, "", "", fmt.Errorf("%w: repository %s is outside managed _local_repos", ErrNotLocalSnapshotWorkspace, commonDir)
+		return applyPlan{}, nil, fmt.Errorf("%w: repository %s is outside managed _local_repos", ErrNotLocalSnapshotWorkspace, commonDir)
 	}
 	sourceReal, err := canonicalLocalSourcePath(meta.SourcePath, m.root)
 	if err != nil {
-		return ApplyLocalChangesResult{}, "", "", fmt.Errorf("validate source path: %w", err)
+		return applyPlan{}, nil, fmt.Errorf("validate source path: %w", err)
 	}
 	if strings.TrimSpace(req.SourcePath) != "" {
 		reqSourceReal, serr := canonicalLocalSourcePath(req.SourcePath, m.root)
 		if serr != nil {
-			return ApplyLocalChangesResult{}, "", "", fmt.Errorf("validate requested source path: %w", serr)
+			return applyPlan{}, nil, fmt.Errorf("validate requested source path: %w", serr)
 		}
 		if reqSourceReal != sourceReal {
-			return ApplyLocalChangesResult{}, "", "", fmt.Errorf("source path mismatch: workspace belongs to %s, got %s", sourceReal, reqSourceReal)
+			return applyPlan{}, nil, fmt.Errorf("source path mismatch: workspace belongs to %s, got %s", sourceReal, reqSourceReal)
 		}
 	}
 
 	pinnedBase, pinnedErr := resolvePinnedBaseRefForWorktree(ctx, commonDir, wsPath)
+	if pinnedErr != nil {
+		return applyPlan{}, nil, fmt.Errorf("初始快照基准缺失，拒绝回源：%w", pinnedErr)
+	}
 	baseRef := strings.TrimSpace(req.BaseRef)
 	if baseRef == "" {
-		if pinnedErr != nil {
-			return ApplyLocalChangesResult{}, "", "", pinnedErr
-		}
 		baseRef = pinnedBase
 	} else {
 		resolved, err := runGit(ctx, commonDir, "rev-parse", "--verify", baseRef+"^{commit}")
 		if err != nil {
-			return ApplyLocalChangesResult{}, "", "", fmt.Errorf("resolve base_ref %q: %w", baseRef, err)
+			return applyPlan{}, nil, fmt.Errorf("resolve base_ref %q: %w", baseRef, err)
 		}
 		baseRef = strings.TrimSpace(resolved)
-		if pinnedErr == nil && baseRef != pinnedBase {
-			res := ApplyLocalChangesResult{
-				Status:     "conflict",
-				SourcePath: sourceReal,
-				BaseRef:    pinnedBase,
-				Reason:     fmt.Sprintf("初始快照基准不匹配：工作区基准为 %s，请求基准为 %s", pinnedBase, baseRef),
-			}
-			return res, commonDir, sourceReal, nil
+		if baseRef != pinnedBase {
+			return applyPlan{
+				result: ApplyLocalChangesResult{
+					Status:     "conflict",
+					SourcePath: sourceReal,
+					BaseRef:    pinnedBase,
+					Reason:     fmt.Sprintf("初始快照基准不匹配：工作区基准为 %s，请求基准为 %s", pinnedBase, baseRef),
+				},
+				commonDir:  commonDir,
+				sourceReal: sourceReal,
+			}, nil, nil
 		}
 	}
 
+	srcRoot, err := openVerifiedSourceRoot(sourceReal)
+	if err != nil {
+		return applyPlan{}, nil, fmt.Errorf("open source directory: %w", err)
+	}
+	keepSrcRoot := false
+	defer func() {
+		if !keepSrcRoot {
+			_ = srcRoot.Close()
+		}
+	}()
+
 	headOut, err := runGit(ctx, wsPath, "rev-parse", "HEAD")
 	if err != nil {
-		return ApplyLocalChangesResult{}, "", "", fmt.Errorf("resolve workspace HEAD: %w", err)
+		return applyPlan{}, nil, fmt.Errorf("resolve workspace HEAD: %w", err)
 	}
 	headSHA := strings.TrimSpace(headOut)
 
 	dirty, dirtyStatus, err := CheckDirty(ctx, wsPath)
 	if err != nil {
-		return ApplyLocalChangesResult{}, "", "", fmt.Errorf("check workspace status: %w", err)
+		return applyPlan{}, nil, fmt.Errorf("check workspace status: %w", err)
 	}
 
 	res := ApplyLocalChangesResult{
@@ -1060,16 +1264,17 @@ func (m *Manager) inspectApplyPlan(ctx context.Context, req ApplyLocalChangesReq
 
 	rawDiff, err := runGit(ctx, commonDir, "diff", "--raw", "--no-abbrev", "--no-renames", "-z", baseRef, headSHA)
 	if err != nil {
-		return ApplyLocalChangesResult{}, "", "", fmt.Errorf("diff snapshot against HEAD: %w", err)
+		return applyPlan{}, nil, fmt.Errorf("diff snapshot against HEAD: %w", err)
 	}
 	rawEntries, err := parseRawDiffZ(rawDiff)
 	if err != nil {
-		return ApplyLocalChangesResult{}, "", "", err
+		return applyPlan{}, nil, err
 	}
 
 	totalPatchBytes := 0
 	var planHash bytes.Buffer
 	planHash.WriteString(sourceReal + "\x00" + baseRef + "\x00" + headSHA + "\x00")
+	items := make([]applyPlanItem, 0, len(rawEntries))
 
 	for _, re := range rawEntries {
 		entry := LocalChangeEntry{
@@ -1083,6 +1288,10 @@ func (m *Manager) inspectApplyPlan(ctx context.Context, req ApplyLocalChangesReq
 		}
 		if entry.NewSHA == zeroGitSHA {
 			entry.NewSHA = ""
+		}
+		item := applyPlanItem{
+			oldGitMode: re.oldMode,
+			newGitMode: re.newMode,
 		}
 
 		switch re.status {
@@ -1121,11 +1330,20 @@ func (m *Manager) inspectApplyPlan(ctx context.Context, req ApplyLocalChangesReq
 			case re.newMode == "160000" || re.oldMode == "160000":
 				entry.Conflict = true
 				entry.Reason = "禁止应用子模块到源目录"
+			case entry.Action == LocalChangeAdd && !isRegularGitFileMode(re.newMode):
+				entry.Conflict = true
+				entry.Reason = fmt.Sprintf("不支持的新文件模式 %q", re.newMode)
+			case entry.Action == LocalChangeModify && (!isRegularGitFileMode(re.oldMode) || !isRegularGitFileMode(re.newMode)):
+				entry.Conflict = true
+				entry.Reason = fmt.Sprintf("不支持的文件模式变更 %q -> %q", re.oldMode, re.newMode)
+			case entry.Action == LocalChangeDelete && !isRegularGitFileMode(re.oldMode):
+				entry.Conflict = true
+				entry.Reason = fmt.Sprintf("不支持的删除文件模式 %q", re.oldMode)
 			}
 		}
 
 		if !entry.Conflict {
-			if err := checkNoSymlinkAncestors(sourceReal, re.path); err != nil {
+			if err := checkNoSymlinkAncestorsInRoot(srcRoot, re.path); err != nil {
 				entry.Conflict = true
 				entry.Reason = "源目录父路径包含符号链接或非目录：" + err.Error()
 			} else if _, verr := ValidatePathInWorkspace(sourceReal, re.path); verr != nil {
@@ -1135,67 +1353,105 @@ func (m *Manager) inspectApplyPlan(ctx context.Context, req ApplyLocalChangesReq
 		}
 
 		if !entry.Conflict {
-			target := filepath.Join(sourceReal, filepath.FromSlash(re.path))
-			linfo, lerr := os.Lstat(target)
+			parent, base, closeParent, perr := openNoSymlinkParentRoot(srcRoot, re.path)
 			switch entry.Action {
 			case LocalChangeAdd:
-				if lerr == nil {
-					entry.Conflict = true
-					if linfo.Mode()&os.ModeSymlink != 0 {
-						entry.Reason = "源目录已存在同名符号链接，禁止写入"
-					} else {
-						entry.Reason = "源目录已存在外部新建的同名文件或目录，禁止覆盖"
+				item.targetPerm = gitModeToPerm(re.newMode)
+				if perr != nil {
+					if !errors.Is(perr, os.ErrNotExist) {
+						entry.Conflict = true
+						entry.Reason = "无法检查源目录父路径：" + perr.Error()
 					}
-				} else if !os.IsNotExist(lerr) {
-					entry.Conflict = true
-					entry.Reason = "无法检查源目录目标状态：" + lerr.Error()
-				}
-			case LocalChangeModify:
-				if lerr != nil {
-					entry.Conflict = true
-					if os.IsNotExist(lerr) {
-						entry.Reason = "源目录中的文件已被外部删除，禁止覆盖"
-					} else {
+				} else {
+					linfo, lerr := parent.Lstat(base)
+					closeParent()
+					if lerr == nil {
+						entry.Conflict = true
+						if linfo.Mode()&os.ModeSymlink != 0 {
+							entry.Reason = "源目录已存在同名符号链接，禁止写入"
+						} else {
+							entry.Reason = "源目录已存在外部新建的同名文件或目录，禁止覆盖"
+						}
+					} else if !errors.Is(lerr, os.ErrNotExist) {
+						entry.Conflict = true
 						entry.Reason = "无法检查源目录目标状态：" + lerr.Error()
 					}
-				} else if linfo.Mode()&os.ModeSymlink != 0 {
+				}
+			case LocalChangeModify:
+				if perr != nil {
 					entry.Conflict = true
-					entry.Reason = "源目录中的目标已变为符号链接，禁止写入"
-				} else if !linfo.Mode().IsRegular() {
-					entry.Conflict = true
-					entry.Reason = "源目录中的目标不是普通文件，禁止覆盖"
+					if errors.Is(perr, os.ErrNotExist) {
+						entry.Reason = "源目录中的文件已被外部删除，禁止覆盖"
+					} else {
+						entry.Reason = "无法检查源目录父路径：" + perr.Error()
+					}
 				} else {
-					curSHA, _, serr := computeGitBlobSHA(target)
+					curSHA, curPerm, curInfo, serr := inspectRegularFileInRoot(parent, base)
+					closeParent()
 					if serr != nil {
 						entry.Conflict = true
-						entry.Reason = "无法校验源目录文件哈希：" + serr.Error()
-					} else if curSHA != entry.OldSHA {
-						entry.Conflict = true
-						entry.Reason = "源目录中的文件已在初始快照后被外部修改，禁止覆盖"
+						switch {
+						case errors.Is(serr, os.ErrNotExist):
+							entry.Reason = "源目录中的文件已被外部删除，禁止覆盖"
+						case strings.Contains(serr.Error(), "symlink"):
+							entry.Reason = "源目录中的目标已变为符号链接，禁止写入"
+						case strings.Contains(serr.Error(), "not a regular file"):
+							entry.Reason = "源目录中的目标不是普通文件，禁止覆盖"
+						default:
+							entry.Reason = "无法校验源目录文件状态：" + serr.Error()
+						}
+					} else {
+						item.origPerm = curPerm
+						item.origInfo = curInfo
+						item.hasOrig = true
+						item.targetPerm = resolveTargetPerm(curPerm, re.oldMode, re.newMode)
+						oldExec := re.oldMode == "100755"
+						curExec := curPerm&0o111 != 0
+						if curSHA != entry.OldSHA {
+							entry.Conflict = true
+							entry.Reason = "源目录中的文件已在初始快照后被外部修改，禁止覆盖"
+						} else if curExec != oldExec {
+							entry.Conflict = true
+							entry.Reason = "源目录中的文件权限已在初始快照后被外部修改，禁止覆盖"
+						}
 					}
 				}
 			case LocalChangeDelete:
-				if lerr != nil {
+				if perr != nil {
 					entry.Conflict = true
-					if os.IsNotExist(lerr) {
+					if errors.Is(perr, os.ErrNotExist) {
 						entry.Reason = "源目录中的文件已被外部删除，请核对后重试"
 					} else {
-						entry.Reason = "无法检查源目录目标状态：" + lerr.Error()
+						entry.Reason = "无法检查源目录父路径：" + perr.Error()
 					}
-				} else if linfo.Mode()&os.ModeSymlink != 0 {
-					entry.Conflict = true
-					entry.Reason = "源目录中的目标已变为符号链接，禁止删除"
-				} else if !linfo.Mode().IsRegular() {
-					entry.Conflict = true
-					entry.Reason = "源目录中的目标不是普通文件，禁止删除"
 				} else {
-					curSHA, _, serr := computeGitBlobSHA(target)
+					curSHA, curPerm, curInfo, serr := inspectRegularFileInRoot(parent, base)
+					closeParent()
 					if serr != nil {
 						entry.Conflict = true
-						entry.Reason = "无法校验源目录文件哈希：" + serr.Error()
-					} else if curSHA != entry.OldSHA {
-						entry.Conflict = true
-						entry.Reason = "源目录中的文件已在初始快照后被外部修改，禁止删除"
+						switch {
+						case errors.Is(serr, os.ErrNotExist):
+							entry.Reason = "源目录中的文件已被外部删除，请核对后重试"
+						case strings.Contains(serr.Error(), "symlink"):
+							entry.Reason = "源目录中的目标已变为符号链接，禁止删除"
+						case strings.Contains(serr.Error(), "not a regular file"):
+							entry.Reason = "源目录中的目标不是普通文件，禁止删除"
+						default:
+							entry.Reason = "无法校验源目录文件状态：" + serr.Error()
+						}
+					} else {
+						item.origPerm = curPerm
+						item.origInfo = curInfo
+						item.hasOrig = true
+						oldExec := re.oldMode == "100755"
+						curExec := curPerm&0o111 != 0
+						if curSHA != entry.OldSHA {
+							entry.Conflict = true
+							entry.Reason = "源目录中的文件已在初始快照后被外部修改，禁止删除"
+						} else if curExec != oldExec {
+							entry.Conflict = true
+							entry.Reason = "源目录中的文件权限已在初始快照后被外部修改，禁止删除"
+						}
 					}
 				}
 			}
@@ -1221,11 +1477,14 @@ func (m *Manager) inspectApplyPlan(ctx context.Context, req ApplyLocalChangesReq
 			}
 		}
 
-		fmt.Fprintf(&planHash, "%s\x00%s\x00%s\x00%s\x00%s\x00%t\n", entry.Path, entry.Action, entry.Mode, entry.OldSHA, entry.NewSHA, entry.Conflict)
+		item.entry = entry
+		fmt.Fprintf(&planHash, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%04o\x00%04o\x00%t\n",
+			entry.Path, entry.Action, re.oldMode, re.newMode, entry.OldSHA, entry.NewSHA, item.origPerm, item.targetPerm, entry.Conflict)
 		res.Changes = append(res.Changes, entry)
 		if entry.Conflict {
 			res.Conflicts = append(res.Conflicts, entry)
 		}
+		items = append(items, item)
 	}
 
 	sum := sha256.Sum256(planHash.Bytes())
@@ -1245,14 +1504,23 @@ func (m *Manager) inspectApplyPlan(ctx context.Context, req ApplyLocalChangesReq
 		res.Status = "preview"
 		res.Reason = fmt.Sprintf("预览就绪：共 %d 个文件可安全应用回源", len(res.Changes))
 	}
-	return res, commonDir, sourceReal, nil
+	keepSrcRoot = true
+	return applyPlan{
+		result:     res,
+		commonDir:  commonDir,
+		sourceReal: sourceReal,
+		items:      items,
+	}, srcRoot, nil
 }
 
 // PreviewApplyLocalChanges inspects committed thread changes relative to its fixed initial snapshot
 // and checks the source directory for conflicts without modifying anything.
 func (m *Manager) PreviewApplyLocalChanges(ctx context.Context, req ApplyLocalChangesRequest) (ApplyLocalChangesResult, error) {
-	res, _, _, err := m.inspectApplyPlan(ctx, req)
-	return res, err
+	plan, srcRoot, err := m.inspectApplyPlan(ctx, req)
+	if srcRoot != nil {
+		_ = srcRoot.Close()
+	}
+	return plan.result, err
 }
 
 // ApplyLocalChanges applies committed thread changes back to the canonical source directory after
@@ -1275,10 +1543,16 @@ func (m *Manager) ApplyLocalChanges(ctx context.Context, req ApplyLocalChangesRe
 	unlock := m.lockRepo("localrepo:" + sourceKey)
 	defer unlock()
 
-	plan, commonDir, sourceReal, err := m.inspectApplyPlan(ctx, req)
+	ap, srcRoot, err := m.inspectApplyPlan(ctx, req)
+	if srcRoot != nil {
+		defer func() { _ = srcRoot.Close() }()
+	}
 	if err != nil {
 		return ApplyLocalChangesResult{}, err
 	}
+	plan := ap.result
+	commonDir := ap.commonDir
+	sourceReal := ap.sourceReal
 	if req.ExpectedPlanID != "" && plan.PlanID != strings.TrimSpace(req.ExpectedPlanID) {
 		plan.Status = "conflict"
 		plan.Reason = "预览结果已过期（源目录或工作区状态已变化），请重新预览后再应用"
@@ -1304,38 +1578,54 @@ func (m *Manager) ApplyLocalChanges(ctx context.Context, req ApplyLocalChangesRe
 	}
 
 	type stagedFile struct {
-		entry      LocalChangeEntry
-		targetPath string
-		backupPath string
-		origMode   os.FileMode
-		newMode    os.FileMode
-		newData    []byte
+		entry       LocalChangeEntry
+		oldGitMode  string
+		newGitMode  string
+		backupPath  string
+		origMode    os.FileMode
+		origInfo    os.FileInfo
+		newMode     os.FileMode
+		newData     []byte
+		appliedSHA  string
+		appliedMode os.FileMode
+		appliedInfo os.FileInfo
 	}
 
-	staged := make([]stagedFile, 0, len(plan.Changes))
-	for i, ch := range plan.Changes {
-		target := filepath.Join(sourceReal, filepath.FromSlash(ch.Path))
+	staged := make([]stagedFile, 0, len(ap.items))
+	for i, item := range ap.items {
+		ch := item.entry
 		sf := stagedFile{
 			entry:      ch,
-			targetPath: target,
-			newMode:    gitModeToPerm(ch.Mode),
+			oldGitMode: item.oldGitMode,
+			newGitMode: item.newGitMode,
+			origMode:   item.origPerm,
+			origInfo:   item.origInfo,
+			newMode:    item.targetPerm,
 		}
 		if ch.Action == LocalChangeModify || ch.Action == LocalChangeDelete {
-			data, err := os.ReadFile(target)
-			if err != nil {
+			parent, base, closeParent, perr := openNoSymlinkParentRoot(srcRoot, ch.Path)
+			if perr != nil {
 				_ = os.RemoveAll(backupDir)
 				plan.Status = "failed"
-				plan.Reason = fmt.Sprintf("备份原文件 %s 失败：%v", ch.Path, err)
+				plan.Reason = fmt.Sprintf("备份原文件 %s 失败：%v", ch.Path, perr)
 				return plan, nil
 			}
-			linfo, lerr := os.Lstat(target)
-			if lerr != nil || !linfo.Mode().IsRegular() {
+			data, sha, perm, info, rerr := readRegularFileInRoot(parent, base)
+			closeParent()
+			if rerr != nil {
 				_ = os.RemoveAll(backupDir)
 				plan.Status = "failed"
-				plan.Reason = fmt.Sprintf("原文件 %s 状态异常，已取消应用", ch.Path)
+				plan.Reason = fmt.Sprintf("备份原文件 %s 失败：%v", ch.Path, rerr)
 				return plan, nil
 			}
-			sf.origMode = linfo.Mode().Perm()
+			if sha != ch.OldSHA || perm != item.origPerm || (item.hasOrig && !os.SameFile(item.origInfo, info)) {
+				_ = os.RemoveAll(backupDir)
+				plan.Status = "conflict"
+				plan.Reason = fmt.Sprintf("原文件 %s 内容或权限在应用前发生变化，请重新预览后再应用", ch.Path)
+				return plan, nil
+			}
+			sf.origMode = perm
+			sf.origInfo = info
 			sf.backupPath = filepath.Join(backupDir, strconv.Itoa(i)+".bak")
 			if err := os.WriteFile(sf.backupPath, data, 0o600); err != nil {
 				_ = os.RemoveAll(backupDir)
@@ -1359,31 +1649,6 @@ func (m *Manager) ApplyLocalChanges(ctx context.Context, req ApplyLocalChangesRe
 
 	var applied []stagedFile
 	var createdDirs []string
-	mkdirTracked := func(dir string) error {
-		var toCreate []string
-		cur := filepath.Clean(dir)
-		rootClean := filepath.Clean(sourceReal)
-		for cur != rootClean {
-			if _, err := os.Lstat(cur); err == nil {
-				break
-			} else if !os.IsNotExist(err) {
-				return err
-			}
-			toCreate = append(toCreate, cur)
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				break
-			}
-			cur = parent
-		}
-		for i := len(toCreate) - 1; i >= 0; i-- {
-			if err := os.Mkdir(toCreate[i], 0o755); err != nil {
-				return err
-			}
-			createdDirs = append(createdDirs, toCreate[i])
-		}
-		return nil
-	}
 
 	rollback := func() []string {
 		var errs []string
@@ -1391,23 +1656,85 @@ func (m *Manager) ApplyLocalChanges(ctx context.Context, req ApplyLocalChangesRe
 			sf := applied[i]
 			switch sf.entry.Action {
 			case LocalChangeAdd:
-				if err := os.Remove(sf.targetPath); err != nil && !os.IsNotExist(err) {
+				parent, base, closeParent, err := openNoSymlinkParentRoot(srcRoot, sf.entry.Path)
+				if err != nil {
+					errs = append(errs, fmt.Sprintf("remove %s: %v", sf.entry.Path, err))
+					continue
+				}
+				curSHA, curPerm, curInfo, ierr := inspectRegularFileInRoot(parent, base)
+				if errors.Is(ierr, os.ErrNotExist) {
+					closeParent()
+					continue
+				}
+				if ierr != nil {
+					closeParent()
+					errs = append(errs, fmt.Sprintf("verify %s before rollback remove: %v (refusing to remove)", sf.entry.Path, ierr))
+					continue
+				}
+				if curSHA != sf.appliedSHA || curPerm != sf.appliedMode || (sf.appliedInfo != nil && !os.SameFile(sf.appliedInfo, curInfo)) {
+					closeParent()
+					errs = append(errs, fmt.Sprintf("conflict rolling back %s: target modified externally after write (refusing to remove)", sf.entry.Path))
+					continue
+				}
+				if err := parent.Remove(base); err != nil && !errors.Is(err, os.ErrNotExist) {
 					errs = append(errs, fmt.Sprintf("remove %s: %v", sf.entry.Path, err))
 				}
-			case LocalChangeModify, LocalChangeDelete:
+				closeParent()
+			case LocalChangeModify:
+				parent, base, closeParent, err := openNoSymlinkParentRoot(srcRoot, sf.entry.Path)
+				if err != nil {
+					errs = append(errs, fmt.Sprintf("restore %s: %v", sf.entry.Path, err))
+					continue
+				}
+				curSHA, curPerm, curInfo, ierr := inspectRegularFileInRoot(parent, base)
+				if ierr != nil {
+					closeParent()
+					errs = append(errs, fmt.Sprintf("verify %s before rollback restore: %v (refusing to overwrite)", sf.entry.Path, ierr))
+					continue
+				}
+				if curSHA != sf.appliedSHA || curPerm != sf.appliedMode || (sf.appliedInfo != nil && !os.SameFile(sf.appliedInfo, curInfo)) {
+					closeParent()
+					errs = append(errs, fmt.Sprintf("conflict rolling back %s: target modified externally after write (refusing to overwrite)", sf.entry.Path))
+					continue
+				}
 				origData, err := os.ReadFile(sf.backupPath)
 				if err != nil {
+					closeParent()
 					errs = append(errs, fmt.Sprintf("read backup %s: %v", sf.entry.Path, err))
 					continue
 				}
-				if err := atomicReplaceRegularFile(sf.targetPath, origData, sf.origMode); err != nil {
+				if _, err := atomicReplaceRegularFileInRoot(parent, base, origData, sf.origMode); err != nil {
 					errs = append(errs, fmt.Sprintf("restore %s: %v", sf.entry.Path, err))
 				}
+				closeParent()
+			case LocalChangeDelete:
+				parent, base, closeParent, err := openNoSymlinkParentRoot(srcRoot, sf.entry.Path)
+				if err != nil {
+					errs = append(errs, fmt.Sprintf("restore %s: %v", sf.entry.Path, err))
+					continue
+				}
+				if _, lerr := parent.Lstat(base); lerr == nil {
+					closeParent()
+					errs = append(errs, fmt.Sprintf("conflict rolling back %s: target recreated externally after delete (refusing to overwrite)", sf.entry.Path))
+					continue
+				} else if !errors.Is(lerr, os.ErrNotExist) {
+					closeParent()
+					errs = append(errs, fmt.Sprintf("verify %s before rollback restore: %v", sf.entry.Path, lerr))
+					continue
+				}
+				origData, err := os.ReadFile(sf.backupPath)
+				if err != nil {
+					closeParent()
+					errs = append(errs, fmt.Sprintf("read backup %s: %v", sf.entry.Path, err))
+					continue
+				}
+				if _, err := atomicCreateNewRegularFileInRoot(parent, base, origData, sf.origMode); err != nil {
+					errs = append(errs, fmt.Sprintf("restore %s: %v", sf.entry.Path, err))
+				}
+				closeParent()
 			}
 		}
-		for i := len(createdDirs) - 1; i >= 0; i-- {
-			_ = os.Remove(createdDirs[i]) // only removes if empty
-		}
+		removeEmptyDirsInRoot(srcRoot, createdDirs)
 		return errs
 	}
 
@@ -1418,44 +1745,75 @@ func (m *Manager) ApplyLocalChanges(ctx context.Context, req ApplyLocalChangesRe
 				return buildRollbackFailureResult(plan, backupDir, sf.entry.Path, err, rbErrs), nil
 			}
 		}
-		if err := checkNoSymlinkAncestors(sourceReal, sf.entry.Path); err != nil {
+		if err := checkNoSymlinkAncestorsInRoot(srcRoot, sf.entry.Path); err != nil {
 			rbErrs := rollback()
 			return buildRollbackFailureResult(plan, backupDir, sf.entry.Path, err, rbErrs), nil
 		}
 		switch sf.entry.Action {
 		case LocalChangeAdd:
-			if err := mkdirTracked(filepath.Dir(sf.targetPath)); err != nil {
+			dirRel := path.Dir(sf.entry.Path)
+			if err := mkdirTrackedInRoot(srcRoot, dirRel, &createdDirs); err != nil {
 				rbErrs := rollback()
 				return buildRollbackFailureResult(plan, backupDir, sf.entry.Path, err, rbErrs), nil
 			}
-			if err := atomicCreateNewRegularFile(sf.targetPath, sf.newData, sf.newMode); err != nil {
+			parent, base, closeParent, err := openNoSymlinkParentRoot(srcRoot, sf.entry.Path)
+			if err != nil {
 				rbErrs := rollback()
 				return buildRollbackFailureResult(plan, backupDir, sf.entry.Path, err, rbErrs), nil
 			}
+			appliedInfo, err := atomicCreateNewRegularFileInRoot(parent, base, sf.newData, sf.newMode)
+			closeParent()
+			if err != nil {
+				rbErrs := rollback()
+				return buildRollbackFailureResult(plan, backupDir, sf.entry.Path, err, rbErrs), nil
+			}
+			sf.appliedSHA = sf.entry.NewSHA
+			sf.appliedMode = sf.newMode
+			sf.appliedInfo = appliedInfo
 		case LocalChangeModify:
-			// Re-check right before replacing to narrow TOCTOU window.
-			curSHA, _, err := computeGitBlobSHA(sf.targetPath)
-			if err != nil || curSHA != sf.entry.OldSHA {
+			parent, base, closeParent, err := openNoSymlinkParentRoot(srcRoot, sf.entry.Path)
+			if err != nil {
+				rbErrs := rollback()
+				return buildRollbackFailureResult(plan, backupDir, sf.entry.Path, err, rbErrs), nil
+			}
+			// Re-check right before replacing to narrow TOCTOU window (content, permission, and inode).
+			curSHA, curPerm, curInfo, err := inspectRegularFileInRoot(parent, base)
+			if err != nil || curSHA != sf.entry.OldSHA || curPerm != sf.origMode || (sf.origInfo != nil && !os.SameFile(sf.origInfo, curInfo)) {
+				closeParent()
 				if err == nil {
-					err = fmt.Errorf("source file changed concurrently before write")
+					err = fmt.Errorf("source file content or permissions changed concurrently before write")
 				}
 				rbErrs := rollback()
 				return buildRollbackFailureResult(plan, backupDir, sf.entry.Path, err, rbErrs), nil
 			}
-			if err := atomicReplaceRegularFile(sf.targetPath, sf.newData, sf.newMode); err != nil {
+			targetPerm := resolveTargetPerm(curPerm, sf.oldGitMode, sf.newGitMode)
+			appliedInfo, err := atomicReplaceRegularFileInRoot(parent, base, sf.newData, targetPerm)
+			closeParent()
+			if err != nil {
 				rbErrs := rollback()
 				return buildRollbackFailureResult(plan, backupDir, sf.entry.Path, err, rbErrs), nil
 			}
+			sf.appliedSHA = sf.entry.NewSHA
+			sf.appliedMode = targetPerm
+			sf.appliedInfo = appliedInfo
 		case LocalChangeDelete:
-			curSHA, _, err := computeGitBlobSHA(sf.targetPath)
-			if err != nil || curSHA != sf.entry.OldSHA {
+			parent, base, closeParent, err := openNoSymlinkParentRoot(srcRoot, sf.entry.Path)
+			if err != nil {
+				rbErrs := rollback()
+				return buildRollbackFailureResult(plan, backupDir, sf.entry.Path, err, rbErrs), nil
+			}
+			curSHA, curPerm, curInfo, err := inspectRegularFileInRoot(parent, base)
+			if err != nil || curSHA != sf.entry.OldSHA || curPerm != sf.origMode || (sf.origInfo != nil && !os.SameFile(sf.origInfo, curInfo)) {
+				closeParent()
 				if err == nil {
-					err = fmt.Errorf("source file changed concurrently before delete")
+					err = fmt.Errorf("source file content or permissions changed concurrently before delete")
 				}
 				rbErrs := rollback()
 				return buildRollbackFailureResult(plan, backupDir, sf.entry.Path, err, rbErrs), nil
 			}
-			if err := os.Remove(sf.targetPath); err != nil {
+			err = parent.Remove(base)
+			closeParent()
+			if err != nil {
 				rbErrs := rollback()
 				return buildRollbackFailureResult(plan, backupDir, sf.entry.Path, err, rbErrs), nil
 			}
@@ -1489,6 +1847,26 @@ func gitModeToPerm(mode string) os.FileMode {
 	return 0o644
 }
 
+func resolveTargetPerm(origPerm os.FileMode, oldGitMode, newGitMode string) os.FileMode {
+	origPerm &= 0o777
+	oldExec := oldGitMode == "100755"
+	newExec := newGitMode == "100755"
+	if oldExec == newExec {
+		return origPerm
+	}
+	if newExec {
+		// Preserve original read/write bits; grant execute only where read is already permitted
+		// (fallback to owner execute if no read bit is set so Git's executable intent is kept).
+		addExec := (origPerm & 0o444) >> 2
+		if addExec == 0 {
+			addExec = 0o100
+		}
+		return origPerm | addExec
+	}
+	// Executable bit removed in thread: preserve original read/write bits and clear all exec bits.
+	return origPerm &^ 0o111
+}
+
 func readGitBlobBytes(ctx context.Context, bareDir, blobSHA string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", "cat-file", "blob", blobSHA)
 	cmd.Dir = bareDir
@@ -1501,59 +1879,83 @@ func readGitBlobBytes(ctx context.Context, bareDir, blobSHA string) ([]byte, err
 	return stdout.Bytes(), nil
 }
 
-func atomicCreateNewRegularFile(targetPath string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(targetPath)
-	tmp, err := os.CreateTemp(dir, ".cordloom-apply-*")
-	if err != nil {
-		return err
+func createTempInRoot(parent *os.Root, prefix string) (*os.File, string, error) {
+	var randBuf [8]byte
+	for attempt := 0; attempt < 32; attempt++ {
+		if _, err := rand.Read(randBuf[:]); err != nil {
+			return nil, "", err
+		}
+		name := prefix + hex.EncodeToString(randBuf[:])
+		f, err := parent.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, name, nil
+		}
+		if !os.IsExist(err) {
+			return nil, "", err
+		}
 	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
+	return nil, "", fmt.Errorf("failed to allocate temporary file in source directory")
+}
+
+func atomicCreateNewRegularFileInRoot(parent *os.Root, base string, data []byte, perm os.FileMode) (os.FileInfo, error) {
+	tmp, tmpName, err := createTempInRoot(parent, ".cordloom-apply-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = parent.Remove(tmpName) }()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
 	}
 	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		return nil, err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return nil, err
 	}
-	// os.Link is atomic and fails if targetPath already exists (never overwrites).
-	if err := os.Link(tmpName, targetPath); err != nil {
-		return err
+	// Link is atomic and fails if base already exists (never overwrites).
+	if err := parent.Link(tmpName, base); err != nil {
+		return nil, err
 	}
-	return nil
+	return info, nil
 }
 
-func atomicReplaceRegularFile(targetPath string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(targetPath)
-	tmp, err := os.CreateTemp(dir, ".cordloom-apply-*")
+func atomicReplaceRegularFileInRoot(parent *os.Root, base string, data []byte, perm os.FileMode) (os.FileInfo, error) {
+	tmp, tmpName, err := createTempInRoot(parent, ".cordloom-apply-")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	tmpName := tmp.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpName)
+			_ = parent.Remove(tmpName)
 		}
 	}()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
 	}
 	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		return nil, err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return nil, err
 	}
-	if err := os.Rename(tmpName, targetPath); err != nil {
-		return err
+	if err := parent.Rename(tmpName, base); err != nil {
+		return nil, err
 	}
 	cleanup = false
-	return nil
+	return info, nil
 }
