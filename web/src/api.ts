@@ -209,9 +209,10 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ content }),
     }),
-  inspectWorkspacePath: (path: string, nodeId?: string) => {
+  inspectWorkspacePath: (path: string, nodeId?: string, localWorktreeEnabled?: boolean) => {
     const qs = new URLSearchParams({ path })
     if (nodeId && nodeId !== 'local') qs.set('node_id', nodeId)
+    if (localWorktreeEnabled) qs.set('local_worktree_enabled', 'true')
     return request<WorkspaceInspectResult>(`/api/workspace/inspect?${qs.toString()}`)
   },
 

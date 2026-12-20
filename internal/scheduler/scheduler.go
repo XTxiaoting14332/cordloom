@@ -66,6 +66,131 @@ type threadCtrl struct {
 	humanPending       bool
 	pendingChain       *pendingChainTrigger
 	resetting          bool
+	cleaning           bool
+}
+
+// ThreadProtection describes whether a thread's workspace is currently
+// protected from dependency cleanup and why.
+type ThreadProtection struct {
+	Protected bool   `json:"protected"`
+	Code      string `json:"code,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// ThreadProtection evaluates live scheduler state and persisted store state
+// to decide whether a thread is safe for dependency cleanup. Any state read
+// error is treated as protected ("state_unknown") to fail closed.
+func (s *Scheduler) ThreadProtection(ctx context.Context, threadID string) ThreadProtection {
+	s.mu.Lock()
+	prot := s.threadProtectionMemoryLocked(threadID, false)
+	s.mu.Unlock()
+	if prot.Protected {
+		return prot
+	}
+	return s.threadProtectionStore(ctx, threadID)
+}
+
+func (s *Scheduler) threadProtectionMemoryLocked(threadID string, ignoreSelfCleaning bool) ThreadProtection {
+	if s.updateDraining || s.writesFrozen {
+		return ThreadProtection{Protected: true, Code: "system_updating", Reason: "系统正在升级或冻结写入，暂不可清理"}
+	}
+	if _, active := s.dagEngines[threadID]; active {
+		return ThreadProtection{Protected: true, Code: "dag_active", Reason: "会话存在活跃任务图，受保护不可清理"}
+	}
+	if tc, ok := s.threads[threadID]; ok {
+		if tc.cleaning && !ignoreSelfCleaning {
+			return ThreadProtection{Protected: true, Code: "cleanup_in_progress", Reason: "会话正在执行清理，请勿重复操作"}
+		}
+		if tc.running {
+			if tc.waitingApproval {
+				return ThreadProtection{Protected: true, Code: "waiting_approval", Reason: "会话正在等待审批，受保护不可清理"}
+			}
+			return ThreadProtection{Protected: true, Code: "thread_running", Reason: "会话正在运行中，受保护不可清理"}
+		}
+		if tc.waitingApproval {
+			return ThreadProtection{Protected: true, Code: "waiting_approval", Reason: "会话正在等待审批，受保护不可清理"}
+		}
+		if tc.resetting {
+			return ThreadProtection{Protected: true, Code: "thread_resetting", Reason: "会话正在重置中，受保护不可清理"}
+		}
+		if tc.humanPending || tc.waitReason != "" || tc.pendingChain != nil {
+			return ThreadProtection{Protected: true, Code: "thread_queued", Reason: "会话存在排队任务，受保护不可清理"}
+		}
+	}
+	return ThreadProtection{}
+}
+
+func (s *Scheduler) threadProtectionStore(ctx context.Context, threadID string) ThreadProtection {
+	if s.store == nil {
+		return ThreadProtection{Protected: true, Code: "state_unknown", Reason: "无法校验会话持久化状态，受保护不可清理"}
+	}
+	th, err := s.store.GetThread(ctx, threadID)
+	if err != nil {
+		return ThreadProtection{Protected: true, Code: "state_unknown", Reason: fmt.Sprintf("无法读取会话状态：%v", err)}
+	}
+	if th.Status == "outcome_unknown" {
+		return ThreadProtection{Protected: true, Code: "outcome_unknown", Reason: "会话存在未确认的未知回合结果，受保护不可清理"}
+	}
+	counts, err := s.store.ThreadActivityCounts(ctx, threadID)
+	if err != nil {
+		return ThreadProtection{Protected: true, Code: "state_unknown", Reason: fmt.Sprintf("无法校验会话运行与队列状态：%v", err)}
+	}
+	switch {
+	case counts.Runs > 0:
+		return ThreadProtection{Protected: true, Code: "thread_running", Reason: "会话存在运行中或排队中的任务，受保护不可清理"}
+	case counts.TaskGraphs > 0 || counts.DagTasks > 0:
+		return ThreadProtection{Protected: true, Code: "dag_active", Reason: "会话存在活跃任务图或未完成子任务，受保护不可清理"}
+	case counts.WorkflowRuns > 0:
+		return ThreadProtection{Protected: true, Code: "workflow_active", Reason: "会话存在运行中或排队中的自动化验证，受保护不可清理"}
+	case counts.PendingApprovals > 0:
+		return ThreadProtection{Protected: true, Code: "waiting_approval", Reason: "会话存在待处理审批，受保护不可清理"}
+	case counts.UnconsumedThreads > 0:
+		return ThreadProtection{Protected: true, Code: "thread_queued", Reason: "会话存在待处理的人类消息，受保护不可清理"}
+	}
+	unknownDAG, err := s.store.ThreadHasUnknownDagRuns(ctx, threadID)
+	if err != nil {
+		return ThreadProtection{Protected: true, Code: "state_unknown", Reason: fmt.Sprintf("无法校验任务图回合状态：%v", err)}
+	}
+	if unknownDAG {
+		return ThreadProtection{Protected: true, Code: "outcome_unknown", Reason: "会话存在未知结果的任务图回合，受保护不可清理"}
+	}
+	return ThreadProtection{}
+}
+
+// WithThreadCleanupLock acquires an exclusive per-thread cleanup gate,
+// re-checks both in-memory scheduler state and persisted store state to
+// prevent check-then-act races, and invokes fn only if the thread is idle.
+func (s *Scheduler) WithThreadCleanupLock(ctx context.Context, threadID string, fn func() error) (ThreadProtection, error) {
+	s.mu.Lock()
+	if prot := s.threadProtectionMemoryLocked(threadID, false); prot.Protected {
+		s.mu.Unlock()
+		return prot, nil
+	}
+	tc := s.getOrCreateThreadLocked(threadID)
+	tc.cleaning = true
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		tc.cleaning = false
+		wakeHuman := tc.humanPending
+		wakeChain := tc.pendingChain
+		s.mu.Unlock()
+		if wakeHuman {
+			go s.ResumeUnconsumedHumanWork(context.Background())
+		}
+		if wakeChain != nil {
+			go s.triggerChainForMessage(threadID, wakeChain.agentID, wakeChain.msgID)
+		}
+	}()
+
+	if prot := s.threadProtectionStore(ctx, threadID); prot.Protected {
+		return prot, nil
+	}
+	if err := fn(); err != nil {
+		return ThreadProtection{}, err
+	}
+	return ThreadProtection{}, nil
 }
 
 // pendingChainTrigger is a queued non-human chain continuation — today
@@ -573,6 +698,14 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 		return nil
 	}
 	tc := s.getOrCreateThreadLocked(threadID)
+	if tc.cleaning {
+		tc.humanPending = true
+		s.mu.Unlock()
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, "已收到，工作区正在执行依赖清理，完成后自动处理。")
+		}
+		return nil
+	}
 	if tc.running {
 		tc.humanPending = true
 		s.mu.Unlock()
@@ -870,6 +1003,10 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 		return errors.New("system is updating; retry after the update completes")
 	}
 	tc := s.getOrCreateThreadLocked(threadID)
+	if tc.cleaning {
+		s.mu.Unlock()
+		return errors.New("storage cleanup in progress; retry shortly")
+	}
 	if tc.running {
 		s.mu.Unlock()
 		return errors.New("thread is currently running")
@@ -1397,7 +1534,7 @@ func (s *Scheduler) startPendingHumanFollowup(threadID string, seenID int64) {
 		s.mu.Unlock()
 		return
 	}
-	if tc.running {
+	if tc.running || tc.cleaning {
 		tc.humanPending = true
 		s.mu.Unlock()
 		return

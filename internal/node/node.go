@@ -27,6 +27,15 @@ var ErrNodeOffline = errors.New("execution node is offline")
 // sent over WebSocket and the connection dropped before a response arrived.
 var ErrTurnOutcomeUnknown = errors.New("turn execution outcome unknown after disconnect")
 
+// ErrLocalWorktreeUnsupported is returned when a channel enables managed local
+// worktree isolation or requests local snapshot syncback on a node that does
+// not advertise the local_worktree capability.
+var ErrLocalWorktreeUnsupported = errors.New("execution node does not support managed local worktree isolation; upgrade worker")
+
+// ErrStorageRPCUnsupported is returned when storage inspection or cleanup is
+// requested on a node that does not advertise the storage_rpc capability.
+var ErrStorageRPCUnsupported = errors.New("execution node does not support storage management RPC; upgrade worker")
+
 // InFlightDisconnectError indicates a request was written to the worker WebSocket
 // and the connection closed before its response was received.
 type InFlightDisconnectError struct {
@@ -71,6 +80,14 @@ type NodeCapabilities struct {
 	// VerifyExec marks support for workspace.version/diff/exec — the
 	// automated verification path (P1-1/P2-2).
 	VerifyExec bool `json:"verify_exec"`
+	// LocalWorktree marks support for managed local snapshot worktree
+	// isolation (non-git / unborn-git) and preview/apply syncback RPCs.
+	// Old workers omit it (false) and MUST be rejected explicitly when
+	// local_worktree_enabled is true — never silently degraded to dir.
+	LocalWorktree bool `json:"local_worktree"`
+	// StorageRPC marks support for read-only storage inspection and
+	// Phase-1 dependency cleanup preview/execute RPCs.
+	StorageRPC bool `json:"storage_rpc"`
 	// MaxConcurrent is the node's own execution-slot ceiling advertised
 	// by the worker. 0 means "use hub default" — the Hub's global
 	// max_concurrent_runs remains the authoritative cap either way.
@@ -138,6 +155,9 @@ type Executor interface {
 	CleanupWorkspace(ctx context.Context, wsPath, wsType string) error
 	PreviewApplyLocalChanges(ctx context.Context, req workspace.ApplyLocalChangesRequest) (workspace.ApplyLocalChangesResult, error)
 	ApplyLocalChanges(ctx context.Context, req workspace.ApplyLocalChangesRequest) (workspace.ApplyLocalChangesResult, error)
+	InspectStorage(ctx context.Context, req workspace.StorageStatsRequest) (*workspace.StorageReport, error)
+	PreviewDepCleanup(ctx context.Context, req workspace.DepCleanupPreviewRequest) (*workspace.CleanupPreview, error)
+	CleanDeps(ctx context.Context, req workspace.DepCleanupRequest) (*workspace.CleanupResult, error)
 	PrepareTaskWorktree(ctx context.Context, req workspace.TaskWorktreeRequest) (workspace.TaskWorktree, error)
 	CommitTaskWorktree(ctx context.Context, tw workspace.TaskWorktree, message string) (workspace.TaskCommitResult, error)
 	ReleaseTaskWorktree(ctx context.Context, tw workspace.TaskWorktree) (workspace.TaskWorktreeRelease, error)
@@ -223,6 +243,8 @@ func NewLocalNode(wsMgr *workspace.Manager, runtimes map[string]runtime.Runtime)
 			Capabilities: NodeCapabilities{
 				WorkspaceTaskRPC: wsMgr != nil,
 				VerifyExec:       true,
+				LocalWorktree:    wsMgr != nil,
+				StorageRPC:       wsMgr != nil,
 			},
 		},
 	}
@@ -254,6 +276,27 @@ func (l *LocalNode) ApplyLocalChanges(ctx context.Context, req workspace.ApplyLo
 		return workspace.ApplyLocalChangesResult{}, errors.New("workspace manager not configured")
 	}
 	return l.wsMgr.ApplyLocalChanges(ctx, req)
+}
+
+func (l *LocalNode) InspectStorage(ctx context.Context, req workspace.StorageStatsRequest) (*workspace.StorageReport, error) {
+	if l.wsMgr == nil {
+		return nil, errors.New("workspace manager not configured")
+	}
+	return l.wsMgr.InspectStorage(ctx, req)
+}
+
+func (l *LocalNode) PreviewDepCleanup(ctx context.Context, req workspace.DepCleanupPreviewRequest) (*workspace.CleanupPreview, error) {
+	if l.wsMgr == nil {
+		return nil, errors.New("workspace manager not configured")
+	}
+	return l.wsMgr.PreviewDepCleanup(ctx, req)
+}
+
+func (l *LocalNode) CleanDeps(ctx context.Context, req workspace.DepCleanupRequest) (*workspace.CleanupResult, error) {
+	if l.wsMgr == nil {
+		return nil, errors.New("workspace manager not configured")
+	}
+	return l.wsMgr.CleanDeps(ctx, req)
 }
 
 func (l *LocalNode) PrepareWorkspace(ctx context.Context, threadID string, ch store.Channel) (workspace.PrepareResult, error) {

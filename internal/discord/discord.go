@@ -252,6 +252,10 @@ func (c *Client) processInbound(s *discordgo.Session, m *discordgo.MessageCreate
 			_, _ = s.ChannelMessageSend(m.ChannelID, fmt.Sprintf("⚠️ 该频道绑定的执行节点 `%s` 当前离线，请先在对应机器上启动 `agent-channel worker` 后重试。", node.NormalizeNodeID(ch.NodeID)))
 			return
 		}
+		if ch.LocalWorktreeEnabled && !exec.Info().Capabilities.LocalWorktree {
+			_, _ = s.ChannelMessageSend(m.ChannelID, fmt.Sprintf("⚠️ 执行节点 `%s` 版本较旧，不支持托管本地工作树隔离。请升级该 Worker 后重试，已拒绝静默降级为直连模式。", node.NormalizeNodeID(ch.NodeID)))
+			return
+		}
 	}
 
 	title := makeThreadTitle(m.Content)

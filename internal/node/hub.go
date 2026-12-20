@@ -801,6 +801,12 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 			if resp.ErrorCode == errCodeNotLocalSnapshot {
 				return fmt.Errorf("%w: %s", workspace.ErrNotLocalSnapshotWorkspace, resp.Error)
 			}
+			if resp.ErrorCode == errCodeLocalWorktreeUnsupported {
+				return fmt.Errorf("%w: %s", ErrLocalWorktreeUnsupported, resp.Error)
+			}
+			if resp.ErrorCode == errCodeStorageUnsupported {
+				return fmt.Errorf("%w: %s", ErrStorageRPCUnsupported, resp.Error)
+			}
 			return errors.New(resp.Error)
 		}
 		if out != nil && len(resp.Payload) > 0 {
@@ -841,24 +847,92 @@ func (rn *RemoteNode) InspectLocalPath(ctx context.Context, repoPath string) (wo
 }
 
 func (rn *RemoteNode) InspectLocalPathWithOptions(ctx context.Context, repoPath string, localWorktreeEnabled bool) (workspace.LocalPathInfo, error) {
+	if localWorktreeEnabled && !rn.info.Capabilities.LocalWorktree {
+		return workspace.LocalPathInfo{
+			Path:                 strings.TrimSpace(repoPath),
+			Mode:                 "unsupported",
+			Reason:               fmt.Sprintf("执行节点 %s 版本较旧，不支持托管本地工作树隔离，请升级 Worker 后再启用（禁止静默降级为直连）", rn.info.ID),
+			LocalWorktreeEnabled: true,
+		}, fmt.Errorf("%w: node %s", ErrLocalWorktreeUnsupported, rn.info.ID)
+	}
 	var out workspace.LocalPathInfo
 	err := rn.call(ctx, methodWorkspaceInspect, inspectReq{RepoPath: repoPath, LocalWorktreeEnabled: localWorktreeEnabled}, &out)
 	return out, err
 }
 
 func (rn *RemoteNode) PreviewApplyLocalChanges(ctx context.Context, req workspace.ApplyLocalChangesRequest) (workspace.ApplyLocalChangesResult, error) {
+	if !rn.info.Capabilities.LocalWorktree {
+		return workspace.ApplyLocalChangesResult{}, fmt.Errorf("%w: node %s", ErrLocalWorktreeUnsupported, rn.info.ID)
+	}
 	var out workspace.ApplyLocalChangesResult
 	err := rn.call(ctx, methodWorkspaceLocalPreview, req, &out)
+	if err != nil && strings.Contains(err.Error(), "unknown method") {
+		return out, fmt.Errorf("%w: %v", ErrLocalWorktreeUnsupported, err)
+	}
 	return out, err
 }
 
 func (rn *RemoteNode) ApplyLocalChanges(ctx context.Context, req workspace.ApplyLocalChangesRequest) (workspace.ApplyLocalChangesResult, error) {
+	if !rn.info.Capabilities.LocalWorktree {
+		return workspace.ApplyLocalChangesResult{}, fmt.Errorf("%w: node %s", ErrLocalWorktreeUnsupported, rn.info.ID)
+	}
 	var out workspace.ApplyLocalChangesResult
 	err := rn.call(ctx, methodWorkspaceLocalApply, req, &out)
+	if err != nil && strings.Contains(err.Error(), "unknown method") {
+		return out, fmt.Errorf("%w: %v", ErrLocalWorktreeUnsupported, err)
+	}
 	return out, err
 }
 
+func (rn *RemoteNode) InspectStorage(ctx context.Context, req workspace.StorageStatsRequest) (*workspace.StorageReport, error) {
+	if !rn.info.Capabilities.StorageRPC {
+		return nil, fmt.Errorf("%w: node %s", ErrStorageRPCUnsupported, rn.info.ID)
+	}
+	var out workspace.StorageReport
+	err := rn.call(ctx, methodWorkspaceStorageInspect, req, &out)
+	if err != nil && strings.Contains(err.Error(), "unknown method") {
+		return nil, fmt.Errorf("%w: %v", ErrStorageRPCUnsupported, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (rn *RemoteNode) PreviewDepCleanup(ctx context.Context, req workspace.DepCleanupPreviewRequest) (*workspace.CleanupPreview, error) {
+	if !rn.info.Capabilities.StorageRPC {
+		return nil, fmt.Errorf("%w: node %s", ErrStorageRPCUnsupported, rn.info.ID)
+	}
+	var out workspace.CleanupPreview
+	err := rn.call(ctx, methodWorkspaceStoragePreview, req, &out)
+	if err != nil && strings.Contains(err.Error(), "unknown method") {
+		return nil, fmt.Errorf("%w: %v", ErrStorageRPCUnsupported, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (rn *RemoteNode) CleanDeps(ctx context.Context, req workspace.DepCleanupRequest) (*workspace.CleanupResult, error) {
+	if !rn.info.Capabilities.StorageRPC {
+		return nil, fmt.Errorf("%w: node %s", ErrStorageRPCUnsupported, rn.info.ID)
+	}
+	var out workspace.CleanupResult
+	err := rn.call(ctx, methodWorkspaceStorageClean, req, &out)
+	if err != nil && strings.Contains(err.Error(), "unknown method") {
+		return nil, fmt.Errorf("%w: %v", ErrStorageRPCUnsupported, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func (rn *RemoteNode) PrepareWorkspace(ctx context.Context, threadID string, ch store.Channel) (workspace.PrepareResult, error) {
+	if ch.LocalWorktreeEnabled && !rn.info.Capabilities.LocalWorktree {
+		return workspace.PrepareResult{}, fmt.Errorf("%w: node %s", ErrLocalWorktreeUnsupported, rn.info.ID)
+	}
 	var out workspace.PrepareResult
 	err := rn.call(ctx, methodWorkspacePrepare, prepareReq{ThreadID: threadID, Channel: ch}, &out)
 	return out, err

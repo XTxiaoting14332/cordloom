@@ -158,4 +158,24 @@ describe('ChannelsView local_worktree_enabled toggle', () => {
       ),
     )
   })
+
+  it('passes local_worktree_enabled to path inspection and shows unsupported warning for legacy workers', async () => {
+    mockApi.inspectWorkspacePath.mockResolvedValue({
+      path: '/tmp/plain-dir',
+      exists: false,
+      is_dir: false,
+      mode: 'unsupported',
+      reason: '执行节点 old-w 版本较旧，不支持托管本地工作树隔离，请升级 Worker 后再启用',
+      local_worktree_enabled: true,
+    })
+
+    const ch = makeChannel({ name: '旧节点频道', repo_path: '/tmp/plain-dir', local_worktree_enabled: true, node_id: 'old-w' })
+    render(<ChannelsView channels={[ch]} agents={AGENTS} onRefresh={async () => {}} toast={() => {}} />)
+
+    fireEvent.click(screen.getByText('# 旧节点频道'))
+    await waitFor(() =>
+      expect(mockApi.inspectWorkspacePath).toHaveBeenCalledWith('/tmp/plain-dir', 'old-w', true),
+    )
+    expect(await screen.findByText('节点不支持托管隔离')).toBeTruthy()
+  })
 })
