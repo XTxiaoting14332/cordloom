@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isNewerVersion } from './utils'
+import { fmtBytes, isNewerVersion } from './utils'
 
 describe('isNewerVersion', () => {
   it('detects newer stable releases', () => {
@@ -21,5 +21,21 @@ describe('isNewerVersion', () => {
   it('rejects pre-release candidates like the backend', () => {
     expect(isNewerVersion('v0.4.1-rc.1', 'v0.4.0')).toBe(false)
     expect(isNewerVersion('v0.4.1-alpha', 'v0.4.0')).toBe(false)
+  })
+})
+
+describe('fmtBytes', () => {
+  it('formats zero, negative, and missing values as 0 B', () => {
+    expect(fmtBytes(0)).toBe('0 B')
+    expect(fmtBytes(-10)).toBe('0 B')
+    expect(fmtBytes(undefined)).toBe('0 B')
+  })
+
+  it('formats binary byte units cleanly', () => {
+    expect(fmtBytes(512)).toBe('512 B')
+    expect(fmtBytes(1024)).toBe('1.00 KB')
+    expect(fmtBytes(15 * 1024 * 1024)).toBe('15.0 MB')
+    expect(fmtBytes(256 * 1024 * 1024)).toBe('256 MB')
+    expect(fmtBytes(2.5 * 1024 * 1024 * 1024)).toBe('2.50 GB')
   })
 })

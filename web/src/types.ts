@@ -134,6 +134,7 @@ export interface Channel {
   copy_files: string
   setup_cmd: string
   auto_push_branch: boolean
+  local_worktree_enabled?: boolean
   channel_prompt: string
   turn_budget: number
   verify_tasks?: VerifyTask[]
@@ -521,4 +522,198 @@ export interface ToastItem {
   id: number
   message: string
   type: ToastType
+}
+
+// --- Storage Management & Managed Local Worktree Syncback ---------------
+
+export type StorageNodeStatus = 'ok' | 'offline' | 'error' | 'scanning' | string
+
+export type StorageCategoryKey =
+  | 'worktree'
+  | 'managed_local'
+  | 'deps'
+  | 'cache'
+  | 'logs'
+  | 'other'
+  | string
+
+export interface StorageCategoryUsage {
+  key: StorageCategoryKey
+  label: string
+  bytes: number
+  count?: number
+}
+
+export interface StorageNodeSummary {
+  node_id: string
+  node_name: string
+  is_local: boolean
+  online: boolean
+  status: StorageNodeStatus
+  disk_total_bytes: number
+  disk_used_bytes: number
+  disk_free_bytes: number
+  workspace_bytes: number
+  reclaimable_bytes: number
+  thread_count: number
+  categories: StorageCategoryUsage[]
+  scanned_at?: number
+  error?: string
+}
+
+export interface StorageCleanupTarget {
+  name: string
+  path?: string
+  bytes: number
+  kind?: string
+}
+
+export interface StorageThreadEntry {
+  thread_id: string
+  thread_title: string
+  channel_id: string
+  channel_name?: string
+  node_id: string
+  node_online: boolean
+  workspace_type: 'empty' | 'worktree' | 'managed_local' | 'dir' | string
+  workspace_path: string
+  source_repo_path?: string
+  branch_name?: string
+  base_ref?: string
+  total_bytes: number
+  reclaimable_bytes: number
+  deps_bytes?: number
+  cleanup_targets?: StorageCleanupTarget[]
+  protected: boolean
+  protected_code?: string
+  protected_reason?: string
+  can_clean_deps: boolean
+  syncback_available?: boolean
+  status: 'ok' | 'protected' | 'offline' | 'error' | string
+  error?: string
+  scanned_at?: number
+  updated_at?: number
+}
+
+export interface StorageOverviewResponse {
+  scanned_at?: number
+  nodes: StorageNodeSummary[]
+  categories: StorageCategoryUsage[]
+  threads: StorageThreadEntry[]
+  total_workspace_bytes: number
+  total_reclaimable_bytes: number
+}
+
+export interface StorageScanRequest {
+  node_id?: string
+}
+
+export interface StorageNodeScanResult {
+  node_id: string
+  ok: boolean
+  error?: string
+  scanned_at?: number
+}
+
+export interface StorageScanResponse extends StorageOverviewResponse {
+  node_results?: StorageNodeScanResult[]
+}
+
+export type StorageCleanupMode = 'deps'
+
+export interface StorageCleanupPreviewRequest {
+  thread_ids: string[]
+  mode?: StorageCleanupMode
+}
+
+export interface StorageCleanupPreviewItem {
+  thread_id: string
+  thread_title: string
+  node_id: string
+  workspace_path: string
+  can_clean: boolean
+  reclaimable_bytes: number
+  targets: StorageCleanupTarget[]
+  skip_reason?: string
+}
+
+export interface StorageCleanupPreviewResponse {
+  preview_id?: string
+  mode: StorageCleanupMode | string
+  total_reclaimable_bytes: number
+  cleanable_count: number
+  skipped_count: number
+  items: StorageCleanupPreviewItem[]
+  warnings?: string[]
+  created_at?: number
+}
+
+export interface StorageCleanupExecuteRequest {
+  preview_id?: string
+  thread_ids: string[]
+  mode?: StorageCleanupMode
+  confirm: true
+}
+
+export interface StorageCleanupExecuteItemResult {
+  thread_id: string
+  thread_title?: string
+  node_id?: string
+  status: 'cleaned' | 'skipped' | 'failed' | string
+  freed_bytes: number
+  removed_targets?: string[]
+  reason?: string
+  error?: string
+}
+
+export interface StorageCleanupExecuteResponse {
+  freed_bytes: number
+  succeeded_count: number
+  skipped_count: number
+  failed_count: number
+  results: StorageCleanupExecuteItemResult[]
+}
+
+export interface WorktreeSyncbackConflict {
+  path: string
+  type: 'content' | 'dirty_target' | 'both_modified' | 'delete_modify' | string
+  detail?: string
+}
+
+export interface WorktreeSyncbackPreviewResponse {
+  preview_id?: string
+  thread_id: string
+  thread_title?: string
+  node_id: string
+  source_path: string
+  source_branch?: string
+  target_path: string
+  target_ref?: string
+  source_dirty?: boolean
+  target_dirty?: boolean
+  ahead_commits?: number
+  changed_files: number
+  has_conflicts: boolean
+  can_apply: boolean
+  block_reason?: string
+  conflicts: WorktreeSyncbackConflict[]
+  stat?: string
+  patch?: string
+  truncated?: boolean
+  created_at?: number
+}
+
+export interface WorktreeSyncbackExecuteRequest {
+  preview_id?: string
+  confirm: true
+}
+
+export interface WorktreeSyncbackExecuteResponse {
+  ok: boolean
+  thread_id: string
+  applied_files?: number
+  commit_sha?: string
+  message?: string
+  conflicts?: WorktreeSyncbackConflict[]
+  error?: string
 }

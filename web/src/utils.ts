@@ -29,6 +29,19 @@ export function fmtDuration(ms?: number): string {
   return `${m}m ${s}s`
 }
 
+export function fmtBytes(bytes?: number): string {
+  if (bytes === undefined || bytes === null || !Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let val = bytes
+  let idx = 0
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx += 1
+  }
+  if (idx === 0) return `${Math.round(val)} B`
+  return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`
+}
+
 export function effortLabel(level: string): string {
   const map: Record<string, string> = {
     minimal: '极低 (Minimal)',

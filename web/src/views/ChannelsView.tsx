@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import * as Tabs from '@radix-ui/react-tabs'
-import { AlertCircle, Bot, CheckCircle2, Folder, FolderGit2, GitBranch, ListChecks, Plus, RefreshCw, RotateCcw, Save, Search, Server, Terminal, Trash2 } from 'lucide-react'
+import { AlertCircle, Bot, CheckCircle2, Folder, FolderGit2, GitBranch, ListChecks, Plus, RefreshCw, RotateCcw, Save, Search, Server, ShieldCheck, Terminal, Trash2 } from 'lucide-react'
 import { api } from '../api'
-import { Badge, ConfirmDialog, Drawer, SelectField, type BadgeTone } from '../components/ui'
+import { Badge, ConfirmDialog, Drawer, SelectField, Switch, type BadgeTone } from '../components/ui'
 import type { Agent, Channel, NodeInfo, ToastType, VerifyTask, WorkspaceInspectResult } from '../types'
 
 interface ChannelsViewProps {
@@ -20,6 +20,7 @@ interface ChannelDraft {
   repo_path: string
   repo_url: string
   auto_push_branch: boolean
+  local_worktree_enabled: boolean
   turn_budget: number
   setup_cmd: string
   copy_files: string
@@ -53,6 +54,7 @@ function emptyDraft(agents: Agent[]): ChannelDraft {
     repo_path: '',
     repo_url: '',
     auto_push_branch: false,
+    local_worktree_enabled: false,
     turn_budget: 0,
     setup_cmd: '',
     copy_files: '',
@@ -71,6 +73,7 @@ function draftFromChannel(ch: Channel): ChannelDraft {
     repo_path: ch.repo_path || '',
     repo_url: ch.repo_url || '',
     auto_push_branch: Boolean(ch.auto_push_branch),
+    local_worktree_enabled: Boolean(ch.local_worktree_enabled),
     turn_budget: ch.turn_budget || 0,
     setup_cmd: ch.setup_cmd || '',
     copy_files: ch.copy_files || '',
@@ -310,6 +313,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
         repo_path: draft.repo_path.trim(),
         repo_url: draft.repo_url.trim(),
         auto_push_branch: draft.auto_push_branch,
+        local_worktree_enabled: Boolean(draft.local_worktree_enabled),
         turn_budget: Number(draft.turn_budget) || 0,
         setup_cmd: draft.setup_cmd.trim(),
         copy_files: draft.copy_files.trim(),
@@ -526,7 +530,8 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
 
                   <div className="pt-3.5 border-t border-[#E3E8EE] dark:border-[#262B34] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#697386] dark:text-[#A3ADB9]">
                     <div className="flex items-center gap-1.5">
-                      {ch.auto_push_branch && <Badge tone="emerald">自动推送</Badge>}
+                      {ch.local_worktree_enabled && <Badge tone="sky">托管隔离</Badge>}
+                      {ch.auto_push_branch && !ch.local_worktree_enabled && <Badge tone="emerald">自动推送</Badge>}
                       {ch.setup_cmd && (
                         <Badge tone="indigo">
                           <Terminal className="w-2.5 h-2.5" />
@@ -538,7 +543,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                         const vt = (ch.verify_tasks || []).filter((t) => t.enabled).length
                         return vt > 0 ? <Badge tone="sky">验证×{vt}</Badge> : null
                       })()}
-                      {!ch.auto_push_branch && !ch.setup_cmd && !ch.copy_files && !(ch.verify_tasks || []).some((t) => t.enabled) && <span>无预热钩子</span>}
+                      {!ch.local_worktree_enabled && !ch.auto_push_branch && !ch.setup_cmd && !ch.copy_files && !(ch.verify_tasks || []).some((t) => t.enabled) && <span>无预热钩子</span>}
                     </div>
                     <span className="font-mono tabular-nums">
                       预算 {ch.turn_budget > 0 ? `${ch.turn_budget} 轮` : '全局默认'}
@@ -736,17 +741,82 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6] inline-flex items-center gap-1.5">
                     <GitBranch className="w-3.5 h-3.5 text-[#5469D4] dark:text-[#7A8CF0]" />
-                    Worktree 环境与预算
+                    工作区环境与预算
                   </span>
-                  <label className="inline-flex items-center gap-2 text-xs text-[#4F5B76] dark:text-[#A3ADB9] cursor-pointer select-none">
+                  <label
+                    className={`inline-flex items-center gap-2 text-xs select-none ${
+                      draft.local_worktree_enabled
+                        ? 'text-[#94A3B8] dark:text-[#64748B] cursor-not-allowed'
+                        : 'text-[#4F5B76] dark:text-[#A3ADB9] cursor-pointer'
+                    }`}
+                    title={draft.local_worktree_enabled ? '托管本地工作树默认不执行远程推送' : undefined}
+                  >
                     <input
                       type="checkbox"
                       checked={draft.auto_push_branch}
+                      disabled={draft.local_worktree_enabled}
                       onChange={(e) => setDraft({ ...draft, auto_push_branch: e.target.checked })}
-                      className="rounded border-[#CBD5E1] accent-[#5469D4]"
+                      className="rounded border-[#CBD5E1] accent-[#5469D4] disabled:cursor-not-allowed"
                     />
                     <span>自动推送分支</span>
                   </label>
+                </div>
+
+                {/* Local managed worktree isolation toggle */}
+                <div className="rounded-lg border border-[#E3E8EE] dark:border-[#323946]/80 bg-white dark:bg-[#14171C] p-3.5 space-y-2.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6] inline-flex items-center gap-1.5">
+                        <ShieldCheck className="w-3.5 h-3.5 text-[#5469D4] dark:text-[#7A8CF0] shrink-0" />
+                        <span>启用本地托管工作树隔离</span>
+                        <Badge tone={draft.local_worktree_enabled ? 'sky' : 'neutral'}>
+                          {draft.local_worktree_enabled ? '托管隔离' : '普通目录直连'}
+                        </Badge>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-[#697386] dark:text-[#768191]">
+                        默认关闭，仅对本地 Git 仓库生效。开启后每个会话在独立托管目录中运行。
+                      </p>
+                    </div>
+                    <Switch
+                      checked={draft.local_worktree_enabled}
+                      onCheckedChange={(next) => setDraft({ ...draft, local_worktree_enabled: next })}
+                      label="启用本地托管工作树隔离"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-[11px] leading-relaxed">
+                    <div
+                      className={`rounded-md border px-2.5 py-2 ${
+                        !draft.local_worktree_enabled
+                          ? 'border-[#5469D4]/30 bg-[#5469D4]/[0.05] text-[#1A1F36] dark:border-[#7A8CF0]/35 dark:bg-[#7A8CF0]/[0.1] dark:text-[#F1F3F6]'
+                          : 'border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA]/70 dark:bg-[#1A1E25]/40 text-[#697386] dark:text-[#768191]'
+                      }`}
+                    >
+                      <div className="font-medium mb-0.5">普通目录直连（默认）</div>
+                      <div>直接在原目录中读写文件，修改立即作用于原仓库工作区，清理时不会删除原目录。</div>
+                    </div>
+                    <div
+                      className={`rounded-md border px-2.5 py-2 ${
+                        draft.local_worktree_enabled
+                          ? 'border-sky-300/80 bg-sky-50/70 text-sky-900 dark:border-sky-500/35 dark:bg-sky-500/12 dark:text-sky-100'
+                          : 'border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA]/70 dark:bg-[#1A1E25]/40 text-[#697386] dark:text-[#768191]'
+                      }`}
+                    >
+                      <div className="font-medium mb-0.5">托管隔离</div>
+                      <div>为每个会话创建独立本地工作树，与原目录隔离，保护原目录不被直接改动或误删。</div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-md border border-amber-200/70 dark:border-amber-500/25 bg-amber-50/60 dark:bg-amber-500/[0.08] px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
+                    <span className="font-medium">原目录保护与本地无推送说明：</span>
+                    托管隔离模式下，任务改动与依赖清理均仅在隔离目录中发生；本地工作树不依赖远端，也不会自动推送分支，如需将改动应用回原目录，请前往「存储管理」执行手动回源预览与确认。
+                  </div>
+
+                  {!draft.repo_path.trim() && draft.repo_url.trim() && (
+                    <div className="text-[11px] text-[#697386] dark:text-[#768191]">
+                      当前仅填写了远程仓库地址；本地托管工作树开关仅在填写本地仓库路径时生效。
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

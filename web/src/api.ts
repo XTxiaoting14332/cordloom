@@ -85,7 +85,7 @@ async function requestRaw(path: string, init: RequestInit = {}): Promise<RawResp
   return { res, data }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const { data } = await requestRaw(path, init)
   return data as T
 }
