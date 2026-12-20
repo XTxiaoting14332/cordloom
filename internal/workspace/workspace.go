@@ -36,25 +36,36 @@ type PrepareResult struct {
 	WorkspaceType string // "empty" | "worktree" | "dir"
 	BranchName    string
 	BaseRef       string
+	LocalSnapshot bool   `json:"local_snapshot,omitempty"`
+	SourcePath    string `json:"source_path,omitempty"`
 }
 
 type LocalPathInfo struct {
-	Path    string `json:"path"`
-	Exists  bool   `json:"exists"`
-	IsDir   bool   `json:"is_dir"`
-	Mode    string `json:"mode"` // "empty" | "worktree" | "dir" | "invalid"
-	BaseRef string `json:"base_ref,omitempty"`
-	Reason  string `json:"reason,omitempty"`
+	Path                 string `json:"path"`
+	Exists               bool   `json:"exists"`
+	IsDir                bool   `json:"is_dir"`
+	Mode                 string `json:"mode"` // "empty" | "worktree" | "dir" | "invalid"
+	BaseRef              string `json:"base_ref,omitempty"`
+	Reason               string `json:"reason,omitempty"`
+	CanLocalWorktree     bool   `json:"can_local_worktree,omitempty"`
+	LocalWorktreeEnabled bool   `json:"local_worktree_enabled,omitempty"`
 }
 
 // InspectLocalPath checks whether rawPath is a valid local directory and whether it can run in
 // git worktree mode or should fall back to direct local directory ("dir") mode.
 func InspectLocalPath(ctx context.Context, rawPath string) LocalPathInfo {
+	return InspectLocalPathWithOptions(ctx, rawPath, false)
+}
+
+// InspectLocalPathWithOptions inspects rawPath and reflects whether managed local snapshot
+// worktree isolation is explicitly enabled for non-git or unborn-git directories.
+func InspectLocalPathWithOptions(ctx context.Context, rawPath string, localWorktreeEnabled bool) LocalPathInfo {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
 		return LocalPathInfo{
-			Mode:   "empty",
-			Reason: "未设置本地路径，将使用隔离空目录",
+			Mode:                 "empty",
+			Reason:               "未设置本地路径，将使用隔离空目录",
+			LocalWorktreeEnabled: localWorktreeEnabled,
 		}
 	}
 	cleaned := filepath.Clean(trimmed)
@@ -65,70 +76,103 @@ func InspectLocalPath(ctx context.Context, rawPath string) LocalPathInfo {
 			reason = "路径不存在"
 		}
 		return LocalPathInfo{
-			Path:   cleaned,
-			Exists: false,
-			IsDir:  false,
-			Mode:   "invalid",
-			Reason: reason,
+			Path:                 cleaned,
+			Exists:               false,
+			IsDir:                false,
+			Mode:                 "invalid",
+			Reason:               reason,
+			LocalWorktreeEnabled: localWorktreeEnabled,
 		}
 	}
 	if !info.IsDir() {
 		return LocalPathInfo{
-			Path:   cleaned,
-			Exists: true,
-			IsDir:  false,
-			Mode:   "invalid",
-			Reason: "路径不是目录",
+			Path:                 cleaned,
+			Exists:               true,
+			IsDir:                false,
+			Mode:                 "invalid",
+			Reason:               "路径不是目录",
+			LocalWorktreeEnabled: localWorktreeEnabled,
 		}
 	}
 	if ref, err := resolveLocalBaseRef(ctx, cleaned); err == nil {
 		return LocalPathInfo{
-			Path:    cleaned,
-			Exists:  true,
-			IsDir:   true,
-			Mode:    "worktree",
-			BaseRef: ref,
-			Reason:  fmt.Sprintf("Git 仓库（基准 %s），将以隔离 Worktree 模式运行，支持 Diff 与自动推送", ref),
+			Path:                 cleaned,
+			Exists:               true,
+			IsDir:                true,
+			Mode:                 "worktree",
+			BaseRef:              ref,
+			Reason:               fmt.Sprintf("Git 仓库（基准 %s），将以隔离 Worktree 模式运行，支持 Diff 与自动推送", ref),
+			CanLocalWorktree:     false,
+			LocalWorktreeEnabled: localWorktreeEnabled,
 		}
 	}
 	if _, err := runGit(ctx, cleaned, "rev-parse", "--is-inside-work-tree"); err == nil {
+		if localWorktreeEnabled {
+			return LocalPathInfo{
+				Path:                 cleaned,
+				Exists:               true,
+				IsDir:                true,
+				Mode:                 "worktree",
+				Reason:               "空 Git 仓库（尚无提交），已启用托管快照隔离模式（独立分支，支持 Diff/提交/DAG，不修改原目录或其 .git，不建立远程）",
+				CanLocalWorktree:     true,
+				LocalWorktreeEnabled: true,
+			}
+		}
 		return LocalPathInfo{
-			Path:   cleaned,
-			Exists: true,
-			IsDir:  true,
-			Mode:   "dir",
-			Reason: "空 Git 仓库（尚无提交），将自动降级为本地目录直连模式（无 Diff 与自动推送）",
+			Path:                 cleaned,
+			Exists:               true,
+			IsDir:                true,
+			Mode:                 "dir",
+			Reason:               "空 Git 仓库（尚无提交），将自动降级为本地目录直连模式（可显式开启托管快照隔离模式）",
+			CanLocalWorktree:     true,
+			LocalWorktreeEnabled: false,
+		}
+	}
+	if localWorktreeEnabled {
+		return LocalPathInfo{
+			Path:                 cleaned,
+			Exists:               true,
+			IsDir:                true,
+			Mode:                 "worktree",
+			Reason:               "普通本地目录（非 Git 仓库），已启用托管快照隔离模式（独立分支，支持 Diff/提交/DAG，不修改原目录，不建立远程）",
+			CanLocalWorktree:     true,
+			LocalWorktreeEnabled: true,
 		}
 	}
 	return LocalPathInfo{
-		Path:   cleaned,
-		Exists: true,
-		IsDir:  true,
-		Mode:   "dir",
-		Reason: "普通本地目录（非 Git 仓库），将以本地目录直连模式运行（无 Diff 与自动推送）",
+		Path:                 cleaned,
+		Exists:               true,
+		IsDir:                true,
+		Mode:                 "dir",
+		Reason:               "普通本地目录（非 Git 仓库），将以本地目录直连模式运行（可显式开启托管快照隔离模式）",
+		CanLocalWorktree:     true,
+		LocalWorktreeEnabled: false,
 	}
 }
 
 type DiffSummary struct {
-	Stat        string `json:"stat"`
-	Commits     string `json:"commits"`
-	HeadSHA     string `json:"head_sha"`
-	UpstreamSHA string `json:"upstream_sha,omitempty"`
-	Patch       string `json:"patch"`
-	LineCount   int    `json:"line_count"`
-	Truncated   bool   `json:"truncated"`
-	Dirty       bool   `json:"dirty"`
-	DirtyStatus string `json:"dirty_status"`
+	Stat          string `json:"stat"`
+	Commits       string `json:"commits"`
+	HeadSHA       string `json:"head_sha"`
+	UpstreamSHA   string `json:"upstream_sha,omitempty"`
+	Patch         string `json:"patch"`
+	LineCount     int    `json:"line_count"`
+	Truncated     bool   `json:"truncated"`
+	Dirty         bool   `json:"dirty"`
+	DirtyStatus   string `json:"dirty_status"`
+	LocalSnapshot bool   `json:"local_snapshot,omitempty"`
+	SourcePath    string `json:"source_path,omitempty"`
 }
 
 // Manager handles per-thread workspaces, git worktrees, setup hooks, diff collection, and channel memory.
 type Manager struct {
-	root       string
-	repoLocks  sync.Map // repoKey -> *sync.Mutex
-	pathLocks  sync.Map // wsPath -> *sync.Mutex: serializes check-then-create per target dir across repos
-	memMu      sync.Mutex
-	worktreeMu sync.Mutex
-	inflight   atomic.Int64 // mutating workspace ops in flight (update idle probe)
+	root             string
+	repoLocks        sync.Map // repoKey -> *sync.Mutex
+	pathLocks        sync.Map // wsPath -> *sync.Mutex: serializes check-then-create per target dir across repos
+	memMu            sync.Mutex
+	worktreeMu       sync.Mutex
+	inflight         atomic.Int64 // mutating workspace ops in flight (update idle probe)
+	beforeApplyWrite func(relPath string) error
 }
 
 func NewManager(root string) *Manager {
@@ -212,6 +256,9 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 	var baseRef string
 	worktreeAdded := false
 	worktreeRepoDir := ""
+	localSnapshot := false
+	sourcePath := ""
+	pinnedBaseCreated := false
 	// reuseExistingWorktree makes Prepare idempotent: a second call for
 	// the same thread (e.g. several DAG tasks scheduled to one node)
 	// returns the already-prepared worktree instead of failing on
@@ -282,11 +329,16 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		m.worktreeMu.Lock()
+		unlinkSharedDeps(wsPath)
 		_, _ = runGit(cleanupCtx, worktreeRepoDir, "worktree", "remove", "--force", wsPath)
 		_ = os.RemoveAll(wsPath)
 		_, _ = runGit(cleanupCtx, worktreeRepoDir, "worktree", "prune")
 		m.worktreeMu.Unlock()
 		_, _ = runGit(cleanupCtx, worktreeRepoDir, "branch", "-D", branchName)
+		if pinnedBaseCreated {
+			_, _ = runGit(cleanupCtx, worktreeRepoDir, "update-ref", "-d", threadBaseRefName(threadID))
+			pinnedBaseCreated = false
+		}
 		worktreeAdded = false
 	}
 
@@ -300,42 +352,133 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 			return PrepareResult{}, fmt.Errorf("repo_path %s is not a directory", repoPath)
 		}
 
-		unlock := m.lockRepo("path:" + repoPath)
-		defer unlock()
-
 		ref, err := resolveLocalBaseRef(ctx, repoPath)
 		if err != nil {
-			// Fallback to direct local directory mode when repo_path is not a Git repository
-			// or is an initialized repository without any commits yet.
-			if err := runSetupCmd(ctx, repoPath, ch.SetupCmd); err != nil {
+			if !ch.LocalWorktreeEnabled {
+				unlock := m.lockRepo("path:" + repoPath)
+				defer unlock()
+				// Fallback to direct local directory mode when repo_path is not a Git repository
+				// or is an initialized repository without any commits yet.
+				if err := runSetupCmd(ctx, repoPath, ch.SetupCmd); err != nil {
+					return PrepareResult{}, err
+				}
+				return PrepareResult{
+					WorkspacePath: repoPath,
+					WorkspaceType: "dir",
+				}, nil
+			}
+
+			// Managed local snapshot mode for plain directories and unborn git repositories.
+			sourceReal, serr := canonicalLocalSourcePath(repoPath, m.root)
+			if serr != nil {
+				return PrepareResult{}, fmt.Errorf("local worktree source path %s: %w", repoPath, serr)
+			}
+			unlock := m.lockRepo("localrepo:" + sourceReal)
+			defer unlock()
+
+			bareDir := m.localRepoBareDir(sourceReal)
+			if wsInfo, statErr := os.Stat(wsPath); statErr == nil {
+				if !wsInfo.IsDir() {
+					return PrepareResult{}, fmt.Errorf("workspace path %s exists and is not a directory", wsPath)
+				}
+				inside, _ := runGit(ctx, wsPath, "rev-parse", "--is-inside-work-tree")
+				if strings.TrimSpace(inside) == "true" {
+					head, _ := runGit(ctx, wsPath, "symbolic-ref", "--short", "HEAD")
+					if strings.TrimSpace(head) != branchName {
+						return PrepareResult{}, fmt.Errorf("workspace path %s is checked out on branch %q, expected %q; refusing to overwrite", wsPath, strings.TrimSpace(head), branchName)
+					}
+					commonDir, cerr := repoCommonDir(ctx, wsPath)
+					if cerr != nil {
+						return PrepareResult{}, fmt.Errorf("resolve workspace git dir: %w", cerr)
+					}
+					if !sameGitDir(commonDir, bareDir) {
+						return PrepareResult{}, fmt.Errorf("workspace path %s belongs to a different repository (%s != %s); refusing to reuse", wsPath, commonDir, bareDir)
+					}
+					meta, ok := readLocalRepoMeta(commonDir)
+					if !ok || filepath.Clean(meta.SourcePath) != filepath.Clean(sourceReal) {
+						return PrepareResult{}, fmt.Errorf("workspace path %s managed snapshot metadata mismatch; refusing to reuse", wsPath)
+					}
+					pinnedBase, berr := resolvePinnedBaseRefForWorktree(ctx, commonDir, wsPath)
+					if berr != nil {
+						return PrepareResult{}, berr
+					}
+					return PrepareResult{
+						WorkspacePath: wsPath,
+						WorkspaceType: "worktree",
+						BranchName:    branchName,
+						BaseRef:       pinnedBase,
+						LocalSnapshot: true,
+						SourcePath:    sourceReal,
+					}, nil
+				}
+				entries, rerr := os.ReadDir(wsPath)
+				if rerr != nil {
+					return PrepareResult{}, rerr
+				}
+				if len(entries) == 0 {
+					_ = os.RemoveAll(wsPath)
+				} else {
+					return PrepareResult{}, fmt.Errorf("workspace path %s exists and is not a managed git worktree; refusing to delete", wsPath)
+				}
+			} else if !os.IsNotExist(statErr) {
+				return PrepareResult{}, statErr
+			}
+
+			bareDir, err = m.ensureLocalSnapshotRepo(ctx, sourceReal)
+			if err != nil {
 				return PrepareResult{}, err
 			}
-			return PrepareResult{
-				WorkspacePath: repoPath,
-				WorkspaceType: "dir",
-			}, nil
+			snapshotSHA, err := m.snapshotLocalSource(ctx, bareDir, sourceReal)
+			if err != nil {
+				return PrepareResult{}, err
+			}
+			if err := pinThreadBaseRef(ctx, bareDir, threadID, snapshotSHA); err != nil {
+				return PrepareResult{}, fmt.Errorf("pin thread base ref: %w", err)
+			}
+			pinnedBaseCreated = true
+
+			m.worktreeMu.Lock()
+			_, addErr := runGit(ctx, bareDir, "worktree", "add", wsPath, "-b", branchName, snapshotSHA)
+			if addErr != nil {
+				_ = os.RemoveAll(wsPath)
+				_, _ = runGit(ctx, bareDir, "worktree", "prune")
+			}
+			m.worktreeMu.Unlock()
+			if addErr != nil {
+				_, _ = runGit(ctx, bareDir, "update-ref", "-d", threadBaseRefName(threadID))
+				pinnedBaseCreated = false
+				return PrepareResult{}, fmt.Errorf("git worktree add from local snapshot: %w", addErr)
+			}
+			worktreeAdded = true
+			worktreeRepoDir = bareDir
+			baseRef = snapshotSHA
+			localSnapshot = true
+			sourcePath = sourceReal
+		} else {
+			unlock := m.lockRepo("path:" + repoPath)
+			defer unlock()
+			if res, ok, err := reuseExistingWorktree(repoPath); err != nil {
+				return PrepareResult{}, err
+			} else if ok {
+				return res, nil
+			}
+			m.worktreeMu.Lock()
+			_, addErr := runGit(ctx, repoPath, "worktree", "add", wsPath, "-b", branchName, ref)
+			if addErr != nil {
+				// wsPath was absent or an empty dir removed above, and
+				// lockPath(wsPath) excludes every other Prepare of this
+				// target — anything here is a partial creation of THIS call.
+				_ = os.RemoveAll(wsPath)
+				_, _ = runGit(ctx, repoPath, "worktree", "prune")
+			}
+			m.worktreeMu.Unlock()
+			if addErr != nil {
+				return PrepareResult{}, fmt.Errorf("git worktree add from repo_path: %w", addErr)
+			}
+			worktreeAdded = true
+			worktreeRepoDir = repoPath
+			baseRef = normalizeBaseRef(ctx, repoPath, ref)
 		}
-		if res, ok, err := reuseExistingWorktree(repoPath); err != nil {
-			return PrepareResult{}, err
-		} else if ok {
-			return res, nil
-		}
-		m.worktreeMu.Lock()
-		_, addErr := runGit(ctx, repoPath, "worktree", "add", wsPath, "-b", branchName, ref)
-		if addErr != nil {
-			// wsPath was absent or an empty dir removed above, and
-			// lockPath(wsPath) excludes every other Prepare of this
-			// target — anything here is a partial creation of THIS call.
-			_ = os.RemoveAll(wsPath)
-			_, _ = runGit(ctx, repoPath, "worktree", "prune")
-		}
-		m.worktreeMu.Unlock()
-		if addErr != nil {
-			return PrepareResult{}, fmt.Errorf("git worktree add from repo_path: %w", addErr)
-		}
-		worktreeAdded = true
-		worktreeRepoDir = repoPath
-		baseRef = normalizeBaseRef(ctx, repoPath, ref)
 	} else {
 		unlock := m.lockRepo("url:" + ch.RepoURL)
 		defer unlock()
@@ -386,13 +529,17 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 		return PrepareResult{}, fmt.Errorf("exclude inbox in git: %w", err)
 	}
 	if strings.TrimSpace(ch.RepoPath) != "" {
+		copySrc := ch.RepoPath
+		if localSnapshot && sourcePath != "" {
+			copySrc = sourcePath
+		}
 		if strings.TrimSpace(ch.CopyFiles) != "" {
-			if err := syncCopyFiles(ch.RepoPath, wsPath, ch.CopyFiles); err != nil {
+			if err := syncCopyFiles(copySrc, wsPath, ch.CopyFiles); err != nil {
 				rollbackWorktree()
 				return PrepareResult{}, fmt.Errorf("sync copy_files: %w", err)
 			}
 		}
-		linkSharedDeps(ctx, ch.RepoPath, wsPath)
+		linkSharedDeps(ctx, copySrc, wsPath)
 	}
 	if err := runSetupCmd(ctx, wsPath, ch.SetupCmd); err != nil {
 		rollbackWorktree()
@@ -404,6 +551,8 @@ func (m *Manager) Prepare(ctx context.Context, threadID string, ch store.Channel
 		WorkspaceType: "worktree",
 		BranchName:    branchName,
 		BaseRef:       baseRef,
+		LocalSnapshot: localSnapshot,
+		SourcePath:    sourcePath,
 	}, nil
 }
 
@@ -516,6 +665,10 @@ func collectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int,
 		maxPatchBytes = 256 * 1024
 	}
 	var out DiffSummary
+	if meta, _, ok := detectLocalSnapshotRepo(ctx, wsPath); ok {
+		out.LocalSnapshot = true
+		out.SourcePath = meta.SourcePath
+	}
 	dirty, porcelain, err := CheckDirty(ctx, wsPath)
 	if err != nil {
 		return out, err
@@ -864,8 +1017,12 @@ func CheckTrackedDirty(ctx context.Context, wsPath string) (bool, string, error)
 	return trimmed != "", trimmed, nil
 }
 
-// PushBranch pushes an agent-thread-* branch to origin. Refuses non-thread branches.
+// PushBranch pushes an agent-thread-* branch to origin. Refuses non-thread branches
+// and managed local snapshot workspaces.
 func PushBranch(ctx context.Context, wsPath, branchName string) error {
+	if _, _, ok := detectLocalSnapshotRepo(ctx, wsPath); ok {
+		return ErrLocalSnapshotPushDisabled
+	}
 	if !strings.HasPrefix(branchName, "agent-thread-") {
 		return fmt.Errorf("refusing to push non-thread branch %q", branchName)
 	}
@@ -890,6 +1047,7 @@ func (m *Manager) Cleanup(ctx context.Context, wsPath, wsType string) error {
 	defer unlockPath()
 	if wsType == "worktree" {
 		m.worktreeMu.Lock()
+		unlinkSharedDeps(wsPath)
 		if commonDir, err := runGit(ctx, wsPath, "rev-parse", "--git-common-dir"); err == nil {
 			commonDir = strings.TrimSpace(commonDir)
 			if !filepath.IsAbs(commonDir) {

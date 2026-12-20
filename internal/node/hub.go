@@ -795,6 +795,12 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 			if resp.ErrorCode == errCodeTaskWorktree {
 				return fmt.Errorf("%w: %s", workspace.ErrTaskWorktreeUnsupported, resp.Error)
 			}
+			if resp.ErrorCode == errCodeApplyConfirm {
+				return fmt.Errorf("%w: %s", workspace.ErrApplyConfirmRequired, resp.Error)
+			}
+			if resp.ErrorCode == errCodeNotLocalSnapshot {
+				return fmt.Errorf("%w: %s", workspace.ErrNotLocalSnapshotWorkspace, resp.Error)
+			}
 			return errors.New(resp.Error)
 		}
 		if out != nil && len(resp.Payload) > 0 {
@@ -831,6 +837,24 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 func (rn *RemoteNode) InspectLocalPath(ctx context.Context, repoPath string) (workspace.LocalPathInfo, error) {
 	var out workspace.LocalPathInfo
 	err := rn.call(ctx, methodWorkspaceInspect, inspectReq{RepoPath: repoPath}, &out)
+	return out, err
+}
+
+func (rn *RemoteNode) InspectLocalPathWithOptions(ctx context.Context, repoPath string, localWorktreeEnabled bool) (workspace.LocalPathInfo, error) {
+	var out workspace.LocalPathInfo
+	err := rn.call(ctx, methodWorkspaceInspect, inspectReq{RepoPath: repoPath, LocalWorktreeEnabled: localWorktreeEnabled}, &out)
+	return out, err
+}
+
+func (rn *RemoteNode) PreviewApplyLocalChanges(ctx context.Context, req workspace.ApplyLocalChangesRequest) (workspace.ApplyLocalChangesResult, error) {
+	var out workspace.ApplyLocalChangesResult
+	err := rn.call(ctx, methodWorkspaceLocalPreview, req, &out)
+	return out, err
+}
+
+func (rn *RemoteNode) ApplyLocalChanges(ctx context.Context, req workspace.ApplyLocalChangesRequest) (workspace.ApplyLocalChangesResult, error) {
+	var out workspace.ApplyLocalChangesResult
+	err := rn.call(ctx, methodWorkspaceLocalApply, req, &out)
 	return out, err
 }
 
