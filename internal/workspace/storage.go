@@ -159,6 +159,8 @@ type WorkspaceStorageEntry struct {
 	RelPath           string                          `json:"rel_path"`
 	Kind              string                          `json:"kind"`
 	IsManagedWorktree bool                            `json:"is_managed_worktree"`
+	IsLocalSnapshot   bool                            `json:"is_local_snapshot,omitempty"`
+	SourcePath        string                          `json:"source_path,omitempty"`
 	Branch            string                          `json:"branch,omitempty"`
 	RepoCommonDir     string                          `json:"repo_common_dir,omitempty"`
 	Dirty             bool                            `json:"dirty"`
@@ -911,7 +913,7 @@ func (m *Manager) scanStorage(ctx context.Context, rootReal string) *scanAccumul
 			continue
 		}
 		switch name {
-		case "_repos":
+		case "_repos", LocalReposDirName:
 			acc.walkRawTree(ctx, full, name, StorageCategoryGitObjects)
 		case "_memory":
 			acc.walkRawTree(ctx, full, name, StorageCategoryOther)
@@ -1059,6 +1061,10 @@ func (acc *scanAccumulator) scanWorkspace(ctx context.Context, wsPath, wsRel, ki
 			ws.entry.IsManagedWorktree = true
 			ws.entry.Branch = info.branch
 			ws.entry.RepoCommonDir = info.commonDir
+			if meta, ok := readLocalRepoMeta(info.commonDir); ok {
+				ws.entry.IsLocalSnapshot = true
+				ws.entry.SourcePath = meta.SourcePath
+			}
 			dirty, _, derr := CheckDirty(ctx, wsPath)
 			if derr != nil {
 				ws.entry.DirtyCheckError = derr.Error()
@@ -1942,7 +1948,7 @@ func classifyManagedWorkspaceRel(relSlash string) (string, bool) {
 		return "", false
 	}
 	switch parts[0] {
-	case "_repos", "_memory":
+	case "_repos", LocalReposDirName, "_memory":
 		return "", false
 	case "_dag":
 		if len(parts) == 2 || len(parts) == 3 {

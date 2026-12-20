@@ -768,6 +768,36 @@ func (s *Store) ActivityCounts(ctx context.Context) (ActivityCounts, error) {
 	return c, err
 }
 
+// ThreadActivityCounts samples every persisted busy signal for a single thread
+// in one round trip. Used by storage cleanup guards to refuse deleting deps
+// when a thread has running/queued runs, active DAGs, active workflow runs,
+// pending approvals, or unconsumed human messages.
+func (s *Store) ThreadActivityCounts(ctx context.Context, threadID string) (ActivityCounts, error) {
+	var c ActivityCounts
+	err := s.db.QueryRowContext(ctx, `
+		SELECT
+		  (SELECT COUNT(*) FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting_approval')),
+		  (SELECT COUNT(*) FROM task_graphs WHERE thread_id = ? AND status = 'active'),
+		  (SELECT COUNT(*) FROM dag_tasks
+		     WHERE thread_id = ? AND status IN ('pending','ready','assigned','running','in_review')
+		       AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')),
+		  (SELECT COUNT(*) FROM workflow_runs WHERE thread_id = ? AND status IN ('queued','running')),
+		  (SELECT COUNT(*) FROM approvals WHERE thread_id = ? AND status = 'pending'),
+		  (SELECT COUNT(*) FROM threads t
+		     WHERE t.id = ? AND t.status != 'outcome_unknown' AND EXISTS (
+		       SELECT 1 FROM messages m
+		       WHERE m.thread_id = t.id
+		         AND m.author_type = 'human'
+		         AND m.id > t.reset_seq
+		         AND m.id > t.cancel_seq
+		         AND m.id > `+consumptionBoundarySQL+`
+		     ))
+	`, threadID, threadID, threadID, threadID, threadID, threadID).Scan(
+		&c.Runs, &c.TaskGraphs, &c.DagTasks, &c.WorkflowRuns, &c.PendingApprovals, &c.UnconsumedThreads,
+	)
+	return c, err
+}
+
 // --- Settings ---
 
 func (s *Store) GetAllSettings(ctx context.Context) (map[string]string, error) {

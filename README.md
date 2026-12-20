@@ -210,6 +210,27 @@ required = false      # true: blocks auto-push and final acceptance until green 
 
 Tasks run automatically on code handoffs and DAG integration, deduplicated by workspace version, with summaries posted to Discord and the WebUI.
 
+## Managed Local Worktrees & Storage Management
+
+### Managed Local Worktree Isolation (Optional)
+
+By default, plain local directories and commit-less Git repositories continue running in direct directory mode (`local_worktree_enabled = false`), while committed Git repositories use native Git worktree isolation.
+
+You can opt in to **managed local worktree isolation** per channel in **WebUI → Channels** (or `local_worktree_enabled = true` under `[[seed_channels]]` in `config.toml`):
+
+- Each thread works in an isolated local snapshot worktree sharing a managed local object store without touching the original directory or its `.git`.
+- Sensitive files, dependencies, caches, and build outputs are excluded automatically, and local managed worktrees never configure a remote or auto-push branches.
+- To apply committed changes back to the original folder, open **WebUI → Storage Management**, click **Preview Syncback**, review the diff and any conflict warnings, and explicitly confirm. External edits in the original directory are protected and block overwrite.
+- Older remote Workers that do not support managed local worktrees are explicitly rejected instead of silently falling back to direct mode; upgrade the Worker before enabling the toggle.
+
+### Storage Management & Safe Dependency Cleanup
+
+Open **WebUI → Storage Management** to view per-node disk capacity, category usage, and per-thread reclaimable space across the Hub and online Workers:
+
+- Dependency cleanup covers only confirmed rebuildable, Git-ignored, untracked independent dependency directories inside clean managed worktrees.
+- Shared dependency links, original project directories, running/queued threads, active task graphs, pending approvals, dirty workspaces, and unverifiable states are automatically protected.
+- Both cleanup and syncback require a server-generated preview and explicit confirmation, and re-check live status before executing to avoid races.
+
 ## Auto-update
 
 Cordloom watches official GitHub **Stable Releases** by default. Manage it under **WebUI → Settings → Version & Update**, or set cold-start defaults in `config.toml`:

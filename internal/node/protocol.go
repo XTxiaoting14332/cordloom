@@ -50,8 +50,11 @@ const (
 	methodWorkspaceIntegrate  = "workspace.integrate"
 	methodWorkspaceParentUpd  = "workspace.parent_update"
 	methodWorkspaceIntRelease   = "workspace.int_release"
-	methodWorkspaceLocalPreview = "workspace.local_preview"
-	methodWorkspaceLocalApply   = "workspace.local_apply"
+	methodWorkspaceLocalPreview   = "workspace.local_preview"
+	methodWorkspaceLocalApply     = "workspace.local_apply"
+	methodWorkspaceStorageInspect = "workspace.storage_inspect"
+	methodWorkspaceStoragePreview = "workspace.storage_preview"
+	methodWorkspaceStorageClean   = "workspace.storage_clean"
 
 	methodRuntimeEnsureSession = "runtime.ensure_session"
 	methodRuntimeResumeSession = "runtime.resume_session"
@@ -80,6 +83,8 @@ const errCodeOutcomeUnknown = "outcome_unknown"
 const errCodeTaskWorktree = "task_worktree_unsupported"
 const errCodeApplyConfirm = "apply_confirm_required"
 const errCodeNotLocalSnapshot = "not_local_snapshot_workspace"
+const errCodeLocalWorktreeUnsupported = "local_worktree_unsupported"
+const errCodeStorageUnsupported = "storage_unsupported"
 
 // Envelope is the single JSON frame exchanged over the Hub <-> Worker WebSocket.
 type Envelope struct {

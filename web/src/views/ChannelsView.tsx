@@ -238,7 +238,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
     setPathInspecting(true)
     const timer = window.setTimeout(() => {
       api
-        .inspectWorkspacePath(trimmed, draft.node_id || 'local')
+        .inspectWorkspacePath(trimmed, draft.node_id || 'local', draft.local_worktree_enabled)
         .then((res) => {
           if (!cancelled) setPathInspect(res)
         })
@@ -253,7 +253,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [drawerOpen, subTab, draft.repo_path, draft.node_id])
+  }, [drawerOpen, subTab, draft.repo_path, draft.node_id, draft.local_worktree_enabled])
 
   function openEdit(ch: Channel) {
     const d = draftFromChannel(ch)
@@ -702,7 +702,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                         ? 'border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/60 dark:bg-indigo-500/10 text-indigo-800 dark:text-indigo-200'
                         : pathInspect?.mode === 'dir'
                           ? 'border-amber-200/80 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 text-amber-800 dark:text-amber-200'
-                          : pathInspect?.mode === 'invalid'
+                          : pathInspect?.mode === 'invalid' || pathInspect?.mode === 'unsupported'
                             ? 'border-rose-200/80 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-500/10 text-rose-700 dark:text-rose-300'
                             : 'border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA] dark:bg-[#1A1E25]/50 text-[#697386] dark:text-[#A3ADB9]'
                   }`}
@@ -721,12 +721,16 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                       <>
                         <span className="font-semibold mr-1.5">
                           {pathInspect.mode === 'worktree'
-                            ? 'Git Worktree 模式'
+                            ? pathInspect.can_local_worktree && pathInspect.local_worktree_enabled
+                              ? '托管本地工作树模式'
+                              : 'Git 工作树模式'
                             : pathInspect.mode === 'dir'
                               ? '本地目录直连模式'
                               : pathInspect.mode === 'offline'
                                 ? '节点离线（暂跳过校验）'
-                                : '路径无效'}
+                                : pathInspect.mode === 'unsupported'
+                                  ? '节点不支持托管隔离'
+                                  : '路径无效'}
                         </span>
                         <span className="opacity-90">{pathInspect.reason}</span>
                       </>
@@ -774,7 +778,7 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
                         </Badge>
                       </div>
                       <p className="text-[11px] leading-relaxed text-[#697386] dark:text-[#768191]">
-                        默认关闭，仅对本地 Git 仓库生效。开启后每个会话在独立托管目录中运行。
+                        默认关闭，仅对普通本地目录和尚无提交的空仓库生效（已有提交的仓库默认使用独立工作树）。开启后每个会话在独立托管目录中运行。
                       </p>
                     </div>
                     <Switch

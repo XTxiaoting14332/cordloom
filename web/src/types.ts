@@ -70,6 +70,8 @@ export interface Agent {
 export interface NodeCapabilities {
   workspace_task_rpc?: boolean
   verify_exec?: boolean
+  local_worktree?: boolean
+  storage_rpc?: boolean
   max_concurrent?: number
 }
 
@@ -169,9 +171,11 @@ export interface WorkspaceInspectResult {
   path: string
   exists: boolean
   is_dir: boolean
-  mode: 'empty' | 'worktree' | 'dir' | 'invalid' | 'offline' | string
+  mode: 'empty' | 'worktree' | 'dir' | 'invalid' | 'offline' | 'unsupported' | string
   base_ref?: string
   reason?: string
+  can_local_worktree?: boolean
+  local_worktree_enabled?: boolean
 }
 
 export interface Thread {

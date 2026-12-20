@@ -429,6 +429,8 @@ func (w *Worker) nodeInfo() NodeInfo {
 		Capabilities: NodeCapabilities{
 			WorkspaceTaskRPC: true, // worker always runs a workspace.Manager
 			VerifyExec:       true,
+			LocalWorktree:    w.wsMgr != nil,
+			StorageRPC:       w.wsMgr != nil,
 			MaxConcurrent:    max(0, w.cfg.MaxConcurrent),
 		},
 	}
@@ -944,6 +946,10 @@ func (wc *workerConn) handleReq(env Envelope) {
 			code = errCodeApplyConfirm
 		} else if errors.Is(err, workspace.ErrNotLocalSnapshotWorkspace) {
 			code = errCodeNotLocalSnapshot
+		} else if errors.Is(err, ErrLocalWorktreeUnsupported) {
+			code = errCodeLocalWorktreeUnsupported
+		} else if errors.Is(err, ErrStorageRPCUnsupported) {
+			code = errCodeStorageUnsupported
 		}
 		_ = wc.writeEnvelope(Envelope{
 			Type:      msgTypeResp,
@@ -982,6 +988,45 @@ func (wc *workerConn) handleReq(env Envelope) {
 			return
 		}
 		res, err := w.wsMgr.ApplyLocalChanges(ctx, req)
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(res)
+
+	case methodWorkspaceStorageInspect:
+		var req workspace.StorageStatsRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		res, err := w.wsMgr.InspectStorage(ctx, req)
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(res)
+
+	case methodWorkspaceStoragePreview:
+		var req workspace.DepCleanupPreviewRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		res, err := w.wsMgr.PreviewDepCleanup(ctx, req)
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(res)
+
+	case methodWorkspaceStorageClean:
+		var req workspace.DepCleanupRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		res, err := w.wsMgr.CleanDeps(ctx, req)
 		if err != nil {
 			replyErr(err)
 			return

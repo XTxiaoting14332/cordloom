@@ -63,6 +63,8 @@ type Server struct {
 	// nodeRollFn triggers a manual catch-up roll of lagging workers; nil returns 503.
 	nodeRollFn func() (int, bool, error)
 
+	previews storagePreviewStore
+
 	httpSrv *http.Server
 	handler http.Handler
 }
@@ -270,6 +272,13 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /api/cleanups", s.requireAuth(http.HandlerFunc(s.handleListCleanups)))
 	mux.Handle("POST /api/cleanups/{id}/retry", s.requireAuth(s.drainGuard(http.HandlerFunc(s.handleRetryCleanup))))
 	mux.Handle("DELETE /api/cleanups/{id}", s.requireAuth(s.drainGuard(http.HandlerFunc(s.handleDeleteCleanup))))
+
+	mux.Handle("GET /api/storage/overview", s.requireAuth(http.HandlerFunc(s.handleStorageOverview)))
+	mux.Handle("POST /api/storage/scan", s.requireAuth(http.HandlerFunc(s.handleStorageScan)))
+	mux.Handle("POST /api/storage/cleanup/preview", s.requireAuth(http.HandlerFunc(s.handleStorageCleanupPreview)))
+	mux.Handle("POST /api/storage/cleanup/execute", s.requireAuth(s.drainGuard(http.HandlerFunc(s.handleStorageCleanupExecute))))
+	mux.Handle("POST /api/storage/worktrees/{id}/syncback/preview", s.requireAuth(http.HandlerFunc(s.handleSyncbackPreview)))
+	mux.Handle("POST /api/storage/worktrees/{id}/syncback/execute", s.requireAuth(s.drainGuard(http.HandlerFunc(s.handleSyncbackExecute))))
 
 	mux.Handle("GET /api/runs", s.requireAuth(http.HandlerFunc(s.handleListRuns)))
 	mux.Handle("GET /api/runs/{id}/log", s.requireAuth(http.HandlerFunc(s.handleRunLog)))
@@ -997,20 +1006,21 @@ func (s *Server) handleNodeLoad(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) inspectPathOnNode(ctx context.Context, nodeID, repoPath string) (workspace.LocalPathInfo, error) {
+func (s *Server) inspectPathOnNode(ctx context.Context, nodeID, repoPath string, localWorktreeEnabled bool) (workspace.LocalPathInfo, error) {
 	nid := node.NormalizeNodeID(nodeID)
 	if s.nodeMgr != nil && nid != node.LocalNodeID {
 		exec, err := s.nodeMgr.Get(nid)
 		if err != nil {
 			return workspace.LocalPathInfo{
-				Path:   strings.TrimSpace(repoPath),
-				Mode:   "offline",
-				Reason: fmt.Sprintf("执行节点 %s 当前离线，无法实时校验远端目录", nid),
+				Path:                 strings.TrimSpace(repoPath),
+				Mode:                 "offline",
+				Reason:               fmt.Sprintf("执行节点 %s 当前离线，无法实时校验远端目录", nid),
+				LocalWorktreeEnabled: localWorktreeEnabled,
 			}, err
 		}
-		return exec.InspectLocalPath(ctx, repoPath)
+		return exec.InspectLocalPathWithOptions(ctx, repoPath, localWorktreeEnabled)
 	}
-	return workspace.InspectLocalPath(ctx, repoPath), nil
+	return workspace.InspectLocalPathWithOptions(ctx, repoPath, localWorktreeEnabled), nil
 }
 
 func (s *Server) buildChannelResponse(_ context.Context, ch store.Channel) channelResponse {
@@ -1018,6 +1028,9 @@ func (s *Server) buildChannelResponse(_ context.Context, ch store.Channel) chann
 	ch.NodeID = node.NormalizeNodeID(ch.NodeID)
 	resp := channelResponse{Channel: ch}
 	switch {
+	case strings.TrimSpace(ch.RepoPath) != "" && ch.LocalWorktreeEnabled:
+		resp.WorkspaceMode = "local"
+		resp.WorkspaceNote = "本地路径（已启用托管隔离），不修改原目录且不自动推送"
 	case strings.TrimSpace(ch.RepoPath) != "":
 		resp.WorkspaceMode = "local"
 		resp.WorkspaceNote = "本地路径，打开频道配置时按需校验"
@@ -1031,14 +1044,26 @@ func (s *Server) buildChannelResponse(_ context.Context, ch store.Channel) chann
 	return resp
 }
 
-func (s *Server) validateChannelRepoPath(ctx context.Context, nodeID, repoPath string) error {
+func (s *Server) validateChannelRepoPath(ctx context.Context, nodeID, repoPath string, localWorktreeEnabled bool) error {
 	if strings.TrimSpace(repoPath) == "" {
 		return nil
 	}
-	info, err := s.inspectPathOnNode(ctx, nodeID, repoPath)
-	if err != nil && errors.Is(err, node.ErrNodeOffline) {
-		// Allow saving channel configuration while a remote worker is temporarily offline.
-		return nil
+	info, err := s.inspectPathOnNode(ctx, nodeID, repoPath, localWorktreeEnabled)
+	if err != nil {
+		if errors.Is(err, node.ErrNodeOffline) {
+			// Allow saving channel configuration while a remote worker is temporarily offline.
+			return nil
+		}
+		if errors.Is(err, node.ErrLocalWorktreeUnsupported) {
+			if info.Reason != "" {
+				return errors.New(info.Reason)
+			}
+			return fmt.Errorf("执行节点 %s 版本较旧，不支持托管本地工作树隔离，请升级 Worker 后再启用", node.NormalizeNodeID(nodeID))
+		}
+		return err
+	}
+	if info.Mode == "unsupported" {
+		return errors.New(info.Reason)
 	}
 	if info.Mode == "invalid" {
 		return fmt.Errorf("本地仓库路径无效：%s（%s）", info.Path, info.Reason)
@@ -1047,7 +1072,9 @@ func (s *Server) validateChannelRepoPath(ctx context.Context, nodeID, repoPath s
 }
 
 func (s *Server) handleInspectWorkspacePath(w http.ResponseWriter, r *http.Request) {
-	info, _ := s.inspectPathOnNode(r.Context(), r.URL.Query().Get("node_id"), r.URL.Query().Get("path"))
+	rawToggle := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("local_worktree_enabled")))
+	localWorktreeEnabled := rawToggle == "true" || rawToggle == "1"
+	info, _ := s.inspectPathOnNode(r.Context(), r.URL.Query().Get("node_id"), r.URL.Query().Get("path"), localWorktreeEnabled)
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -1082,7 +1109,7 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := s.validateChannelRepoPath(r.Context(), c.NodeID, c.RepoPath); err != nil {
+	if err := s.validateChannelRepoPath(r.Context(), c.NodeID, c.RepoPath, c.LocalWorktreeEnabled); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1106,7 +1133,7 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := s.validateChannelRepoPath(r.Context(), c.NodeID, c.RepoPath); err != nil {
+	if err := s.validateChannelRepoPath(r.Context(), c.NodeID, c.RepoPath, c.LocalWorktreeEnabled); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

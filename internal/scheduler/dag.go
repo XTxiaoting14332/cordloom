@@ -1743,7 +1743,7 @@ func (s *Scheduler) triggerChainForMessage(threadID, agentID string, msgID int64
 		return
 	}
 	tc := s.getOrCreateThreadLocked(threadID)
-	if tc.running || s.updateDraining || s.writesFrozen {
+	if tc.running || tc.cleaning || s.updateDraining || s.writesFrozen {
 		// The chain is mid-turn — or update entry protection is engaged —
 		// so queue an explicit continuation instead of humanPending: the
 		// followup path only scans human messages and would drop this
@@ -2248,9 +2248,16 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 	s.mu.Lock()
 	shuttingDown := s.shuttingDown
 	draining := s.updateDraining || s.writesFrozen
+	cleaning := false
+	if tc, ok := s.threads[threadID]; ok {
+		cleaning = tc.cleaning
+	}
 	s.mu.Unlock()
 	if shuttingDown || draining {
 		return SubmitBoardResult{}, fmt.Errorf("scheduler is draining or shutting down")
+	}
+	if cleaning {
+		return SubmitBoardResult{}, fmt.Errorf("storage cleanup in progress for thread %s; retry shortly", threadID)
 	}
 	th, err := s.store.GetThread(ctx, threadID)
 	if err != nil {
