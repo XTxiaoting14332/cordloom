@@ -102,6 +102,91 @@ func (s *Store) CreateTaskGraph(ctx context.Context, g TaskGraph, tasks []DagTas
 	if err != nil {
 		return err
 	}
+	if err := insertTaskGraphTx(ctx, tx, g, tasks, verifyJSON, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ReplacePausedTaskGraph atomically cancels pausedGraphID (only while it is
+// still paused on g.ThreadID) and inserts the replacement graph and its tasks
+// inside a single transaction. If pausedGraphID is no longer paused (for
+// example, concurrently resumed or cancelled), or if inserting the replacement
+// fails, the transaction rolls back so the paused graph and checkpoints stay intact.
+func (s *Store) ReplacePausedTaskGraph(ctx context.Context, pausedGraphID string, g TaskGraph, tasks []DagTask) error {
+	if strings.TrimSpace(pausedGraphID) == "" {
+		return errors.New("dag: empty paused graph id")
+	}
+	now := time.Now().Unix()
+	if g.CreatedAt == 0 {
+		g.CreatedAt = now
+	}
+	if g.UpdatedAt == 0 {
+		g.UpdatedAt = now
+	}
+	if g.Status == "" {
+		g.Status = "active"
+	}
+	verifyJSON, err := marshalVerifyTasks(g.VerifyTasks)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE task_graphs
+		SET status = 'cancelled', summary = '任务图已被新派发替代', updated_at = ?, aggregated_at = ?
+		WHERE id = ? AND thread_id = ? AND status = 'paused'
+	`, now, now, pausedGraphID, g.ThreadID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		var exists int
+		if qerr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_graphs WHERE id = ? AND thread_id = ?`, pausedGraphID, g.ThreadID).Scan(&exists); qerr == nil && exists == 0 {
+			return ErrNotFound
+		}
+		return ErrConflict
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE dag_tasks
+		SET status = 'cancelled', finished_at = ?, error = 'graph cancelled',
+		    lease_owner = '', lease_expires_at = 0
+		WHERE graph_id = ? AND status IN ('pending','ready','assigned','running','in_review')
+	`, now, pausedGraphID); err != nil {
+		return err
+	}
+	if g.Status == "active" {
+		var pausedCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM task_graphs WHERE thread_id = ? AND status = 'paused'
+		`, g.ThreadID).Scan(&pausedCount); err != nil {
+			return err
+		}
+		if pausedCount > 0 {
+			return ErrGraphPaused
+		}
+		var activeCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM task_graphs WHERE thread_id = ? AND status = 'active'
+		`, g.ThreadID).Scan(&activeCount); err != nil {
+			return err
+		}
+		if activeCount > 0 {
+			return ErrConflict
+		}
+	}
+	if err := insertTaskGraphTx(ctx, tx, g, tasks, verifyJSON, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func insertTaskGraphTx(ctx context.Context, tx sqlTx, g TaskGraph, tasks []DagTask, verifyJSON string, now int64) error {
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO task_graphs(id, thread_id, coordinator_agent_id, status, summary, auto_report, verify_tasks, created_at, updated_at, aggregated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -133,7 +218,7 @@ func (s *Store) CreateTaskGraph(ctx context.Context, g TaskGraph, tasks []DagTas
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // GetTaskGraph returns one graph row.

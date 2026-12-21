@@ -339,9 +339,192 @@ func TestReplacePausedGraphAndCommandConflicts(t *testing.T) {
 	if oldG.Status != "cancelled" {
 		t.Fatalf("old paused graph = %q, want cancelled", oldG.Status)
 	}
+	oldTasks := graphTasks(t, st, "g-paused-rep")
+	if oldTasks["a"].Status != "cancelled" {
+		t.Fatalf("old paused task = %q, want cancelled", oldTasks["a"].Status)
+	}
 	newG := waitDagSettled(t, sched, st, "th-1", res.GraphID)
 	if newG.Status != "done" {
 		t.Fatalf("new graph = %q, want done", newG.Status)
+	}
+}
+
+func TestReplacePausedValidationFailurePreservesPausedGraph(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{}, 1)
+	var firstRun atomic.Bool
+	handler := func(tctx context.Context, _ store.Agent, _ store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+		if strings.Contains(p, "original-work") {
+			if firstRun.CompareAndSwap(false, true) {
+				started <- struct{}{}
+				<-tctx.Done()
+				return "partial-orig", tctx.Err()
+			}
+			return "orig-done", nil
+		}
+		return "ok", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+
+	orig, err := sched.SubmitBoardTasks(ctx, "th-1", SubmitBoardRequest{
+		AutoReport: true,
+		Tasks:      []BoardTaskInput{{ID: "a", Agent: "executor", Goal: "original-work"}},
+	})
+	if err != nil {
+		t.Fatalf("SubmitBoardTasks orig: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("original task never started")
+	}
+	if _, err := sched.PauseTaskGraph(ctx, "th-1", "save checkpoint"); err != nil {
+		t.Fatalf("PauseTaskGraph: %v", err)
+	}
+	origTasks := graphTasks(t, st, orig.GraphID)
+	savedCP := origTasks["a"].PauseCheckpoint
+	if parseDagTaskCheckpoint(savedCP).Phase != "running" {
+		t.Fatalf("expected running checkpoint, got %q", savedCP)
+	}
+
+	invalidCases := []struct {
+		name string
+		req  SubmitBoardRequest
+	}{
+		{
+			name: "cycle",
+			req: SubmitBoardRequest{
+				ReplacePaused: true,
+				Tasks: []BoardTaskInput{
+					{ID: "x", Agent: "executor", Goal: "x", Deps: []string{"y"}},
+					{ID: "y", Agent: "executor", Goal: "y", Deps: []string{"x"}},
+				},
+			},
+		},
+		{
+			name: "unknown agent",
+			req: SubmitBoardRequest{
+				ReplacePaused: true,
+				Tasks:         []BoardTaskInput{{ID: "n1", Agent: "missing-agent", Goal: "bad"}},
+			},
+		},
+		{
+			name: "invalid verify",
+			req: SubmitBoardRequest{
+				ReplacePaused: true,
+				Tasks:         []BoardTaskInput{{ID: "n1", Agent: "executor", Goal: "ok"}},
+				Verify:        []store.VerifyTask{{Name: "", Command: "echo hi"}},
+			},
+		},
+	}
+	for _, tc := range invalidCases {
+		if _, err := sched.SubmitBoardTasks(ctx, "th-1", tc.req); err == nil {
+			t.Fatalf("%s: expected validation error", tc.name)
+		}
+		g, gerr := st.GetTaskGraph(ctx, orig.GraphID)
+		if gerr != nil || g.Status != "paused" {
+			t.Fatalf("%s: old graph = %+v err=%v, want paused", tc.name, g, gerr)
+		}
+		tks := graphTasks(t, st, orig.GraphID)
+		if tks["a"].Status != "pending" || tks["a"].PauseCheckpoint != savedCP {
+			t.Fatalf("%s: old task checkpoint altered: %+v", tc.name, tks["a"])
+		}
+	}
+
+	if _, err := sched.ResumeTaskGraph(ctx, "th-1"); err != nil {
+		t.Fatalf("ResumeTaskGraph after invalid replace: %v", err)
+	}
+	finalG := waitDagSettled(t, sched, st, "th-1", orig.GraphID)
+	if finalG.Status != "done" {
+		t.Fatalf("resumed graph = %+v, want done", finalG)
+	}
+}
+
+func TestReplacePausedConcurrentResumeDoesNotCancelResumed(t *testing.T) {
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		started := make(chan struct{}, 1)
+		releaseOrig := make(chan struct{})
+		var firstRun atomic.Bool
+		handler := func(tctx context.Context, _ store.Agent, _ store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+			if strings.Contains(p, "orig-race") {
+				if firstRun.CompareAndSwap(false, true) {
+					started <- struct{}{}
+					<-tctx.Done()
+					return "partial", tctx.Err()
+				}
+				select {
+				case <-releaseOrig:
+				case <-tctx.Done():
+					return "cancelled-unexpectedly", tctx.Err()
+				}
+				return "orig-finished", nil
+			}
+			return "rep-finished", nil
+		}
+		rt := newRecRuntime(handler)
+		st, sched, _ := setupContextLayerTest(t, rt)
+
+		orig, err := sched.SubmitBoardTasks(ctx, "th-1", SubmitBoardRequest{
+			AutoReport: true,
+			Tasks:      []BoardTaskInput{{ID: "a", Agent: "executor", Goal: "orig-race"}},
+		})
+		if err != nil {
+			t.Fatalf("iter %d SubmitBoardTasks: %v", i, err)
+		}
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iter %d orig task never started", i)
+		}
+		if _, err := sched.PauseTaskGraph(ctx, "th-1", "pause for race"); err != nil {
+			t.Fatalf("iter %d PauseTaskGraph: %v", i, err)
+		}
+
+		var (
+			wg      sync.WaitGroup
+			resErr  error
+			repRes  SubmitBoardResult
+			repErr  error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, resErr = sched.ResumeTaskGraph(ctx, "th-1")
+		}()
+		go func() {
+			defer wg.Done()
+			repRes, repErr = sched.SubmitBoardTasks(ctx, "th-1", SubmitBoardRequest{
+				ReplacePaused: true,
+				AutoReport:    true,
+				Tasks:         []BoardTaskInput{{ID: "n1", Agent: "executor", Goal: "rep-race"}},
+			})
+		}()
+		wg.Wait()
+		close(releaseOrig)
+
+		switch {
+		case resErr == nil && repErr != nil:
+			if !errors.Is(repErr, ErrTaskGraphConflict) {
+				t.Fatalf("iter %d expected ErrTaskGraphConflict when resume won, got %v", i, repErr)
+			}
+			finalG := waitDagSettled(t, sched, st, "th-1", orig.GraphID)
+			if finalG.Status != "done" {
+				t.Fatalf("iter %d resumed graph was cancelled or failed: %+v", i, finalG)
+			}
+		case repErr == nil && resErr != nil:
+			oldG, _ := st.GetTaskGraph(ctx, orig.GraphID)
+			if oldG.Status != "cancelled" {
+				t.Fatalf("iter %d replaced old graph = %q, want cancelled", i, oldG.Status)
+			}
+			newG := waitDagSettled(t, sched, st, "th-1", repRes.GraphID)
+			if newG.Status != "done" {
+				t.Fatalf("iter %d replacement graph = %+v, want done", i, newG)
+			}
+		default:
+			t.Fatalf("iter %d invalid race outcome: resErr=%v repErr=%v", i, resErr, repErr)
+		}
 	}
 }
 

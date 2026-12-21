@@ -625,3 +625,76 @@ func TestCancelActiveTaskGraphByIDProtectsPausedGraph(t *testing.T) {
 		t.Fatalf("unexpected statuses after active cancel: graph=%q s=%q p=%q u=%q", cg.Status, ts.Status, tp.Status, tu.Status)
 	}
 }
+
+func TestReplacePausedTaskGraphAtomicRollbackAndConflict(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-rep-paused")
+
+	gOld, tOld := dagTestGraph("g-rep-old", "th-rep-paused",
+		DagTask{ID: "a", Goal: "paused work", AgentID: "executor", Status: "running"},
+	)
+	if err := st.CreateTaskGraph(ctx, gOld, tOld); err != nil {
+		t.Fatal(err)
+	}
+	cpJSON := `{"phase":"running","session_id":"sid-rep","pause_count":1,"paused_at":123}`
+	if err := st.PauseDagTaskCheckpoint(ctx, "g-rep-old", "a", []string{"running"}, cpJSON, "sha-wip", "1 file", "paused"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetTaskGraphStatus(ctx, "g-rep-old", []string{"active"}, "paused", "paused"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Duplicate task ID forces insert failure; transaction must roll back completely.
+	gBad, tBad := dagTestGraph("g-rep-bad", "th-rep-paused",
+		DagTask{ID: "dup", Goal: "first", AgentID: "executor"},
+		DagTask{ID: "dup", Goal: "second", AgentID: "executor"},
+	)
+	if err := st.ReplacePausedTaskGraph(ctx, "g-rep-old", gBad, tBad); err == nil {
+		t.Fatal("expected duplicate task ID error")
+	}
+	gotOld, err := st.GetTaskGraph(ctx, "g-rep-old")
+	if err != nil || gotOld.Status != "paused" {
+		t.Fatalf("old graph after rollback = %+v err=%v, want paused", gotOld, err)
+	}
+	gotA, _ := st.GetDagTask(ctx, "g-rep-old", "a")
+	if gotA.Status != "pending" || gotA.PauseCheckpoint != cpJSON || gotA.ResultSHA != "sha-wip" {
+		t.Fatalf("old task checkpoint lost on rollback: %+v", gotA)
+	}
+	if _, err := st.GetTaskGraph(ctx, "g-rep-bad"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("failed replacement graph should not exist, got err=%v", err)
+	}
+
+	// Concurrent resume flips old graph to active; ReplacePausedTaskGraph must reject without cancelling it.
+	if err := st.SetTaskGraphStatus(ctx, "g-rep-old", []string{"paused"}, "active", "resumed"); err != nil {
+		t.Fatal(err)
+	}
+	gNew, tNew := dagTestGraph("g-rep-new", "th-rep-paused",
+		DagTask{ID: "n1", Goal: "replacement", AgentID: "executor"},
+	)
+	if err := st.ReplacePausedTaskGraph(ctx, "g-rep-old", gNew, tNew); !errors.Is(err, ErrConflict) {
+		t.Fatalf("replace resumed graph err=%v, want ErrConflict", err)
+	}
+	gotOld, _ = st.GetTaskGraph(ctx, "g-rep-old")
+	gotA, _ = st.GetDagTask(ctx, "g-rep-old", "a")
+	if gotOld.Status != "active" || gotA.Status != "pending" || gotA.PauseCheckpoint != cpJSON {
+		t.Fatalf("resumed graph must stay intact: graph=%+v task=%+v", gotOld, gotA)
+	}
+	if _, err := st.GetTaskGraph(ctx, "g-rep-new"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("conflicting replacement graph should not exist, got err=%v", err)
+	}
+
+	// Normal atomic replacement succeeds once graph is paused again.
+	if err := st.SetTaskGraphStatus(ctx, "g-rep-old", []string{"active"}, "paused", "paused again"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReplacePausedTaskGraph(ctx, "g-rep-old", gNew, tNew); err != nil {
+		t.Fatalf("ReplacePausedTaskGraph: %v", err)
+	}
+	gotOld, _ = st.GetTaskGraph(ctx, "g-rep-old")
+	gotA, _ = st.GetDagTask(ctx, "g-rep-old", "a")
+	gotNew, _ := st.GetTaskGraph(ctx, "g-rep-new")
+	if gotOld.Status != "cancelled" || gotA.Status != "cancelled" || gotNew.Status != "active" {
+		t.Fatalf("unexpected replace result: old=%q task=%q new=%q", gotOld.Status, gotA.Status, gotNew.Status)
+	}
+}

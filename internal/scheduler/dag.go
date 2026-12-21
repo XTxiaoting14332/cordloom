@@ -2557,24 +2557,15 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 	if th.Status == "outcome_unknown" {
 		return SubmitBoardResult{}, fmt.Errorf("thread %s is waiting on outcome_unknown confirmation", threadID)
 	}
+	var pausedGraphID string
 	if pg, pgErr := s.store.PausedTaskGraph(ctx, th.ID); pgErr == nil {
 		if !req.ReplacePaused {
 			return SubmitBoardResult{}, fmt.Errorf("%w: 当前线程存在已暂停的任务图 %s，默认拒绝新建或追加任务图。请先发送 !resume 恢复，或发送 !stop 强制清除（若需由 Agent 清除并重建，请在 dispatch 中显式设置 replace_paused: true）", store.ErrGraphPaused, pg.ID)
 		}
-		if e := s.dagEngineFor(th.ID); e != nil {
-			e.markCancel()
-			e.cancel()
-			wctx, wcancel := context.WithTimeout(ctx, dagEngineDrainTimeout)
-			select {
-			case <-e.done:
-			case <-wctx.Done():
-				wcancel()
-				return SubmitBoardResult{}, fmt.Errorf("paused task graph is still draining; retry shortly")
-			}
-			wcancel()
-		}
-		if _, cerr := s.store.CancelTaskGraphByID(ctx, pg.ID, "任务图已被新派发替代"); cerr != nil && !isStoreConflict(cerr) && !errors.Is(cerr, store.ErrNotFound) {
-			return SubmitBoardResult{}, fmt.Errorf("cancel paused graph: %w", cerr)
+		pausedGraphID = pg.ID
+	} else if req.ReplacePaused && !req.Append && errors.Is(pgErr, store.ErrNotFound) {
+		if ag, agErr := s.store.ActiveTaskGraph(ctx, th.ID); agErr == nil {
+			return SubmitBoardResult{}, fmt.Errorf("%w: 任务图 %s 已在运行中（可能已被恢复），未执行替换", ErrTaskGraphConflict, ag.ID)
 		}
 	}
 	ch, err := s.store.GetChannel(ctx, th.ChannelID)
@@ -2622,7 +2613,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 	var activeGraph store.TaskGraph
 	var existingTasks []store.DagTask
 	var liveEngine *dagEngine
-	if req.Append {
+	if req.Append && pausedGraphID == "" {
 		if ag, agErr := s.store.ActiveTaskGraph(ctx, th.ID); agErr == nil {
 			if le := s.dagEngineFor(th.ID); le != nil && le.graphID == ag.ID {
 				if et, etErr := s.store.ListDagTasks(ctx, ag.ID); etErr == nil {
@@ -2981,7 +2972,21 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 		}, nil
 	}
 
-	if e := s.dagEngineFor(th.ID); e != nil {
+	if pausedGraphID != "" {
+		if e := s.dagEngineFor(th.ID); e != nil {
+			if !e.isPausing() {
+				return SubmitBoardResult{}, fmt.Errorf("%w: 任务图 %s 已在运行中，未执行替换", ErrTaskGraphConflict, e.graphID)
+			}
+			wctx, wcancel := context.WithTimeout(ctx, dagEngineDrainTimeout)
+			select {
+			case <-e.done:
+			case <-wctx.Done():
+				wcancel()
+				return SubmitBoardResult{}, fmt.Errorf("paused task graph is still draining; retry shortly")
+			}
+			wcancel()
+		}
+	} else if e := s.dagEngineFor(th.ID); e != nil {
 		e.cancel()
 		wctx, wcancel := context.WithTimeout(ctx, dagEngineDrainTimeout)
 		select {
@@ -3011,7 +3016,14 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 		VerifyTasks:        req.Verify,
 	}
 	tasks := buildPersistedTasks(graphID)
-	if err := s.store.CreateTaskGraph(ctx, row, tasks); err != nil {
+	if pausedGraphID != "" {
+		if err := s.store.ReplacePausedTaskGraph(ctx, pausedGraphID, row, tasks); err != nil {
+			if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
+				return SubmitBoardResult{}, fmt.Errorf("%w: 任务图 %s 状态已变化（可能已被恢复或取消），未执行替换", ErrTaskGraphConflict, pausedGraphID)
+			}
+			return SubmitBoardResult{}, fmt.Errorf("replace paused graph: %w", err)
+		}
+	} else if err := s.store.CreateTaskGraph(ctx, row, tasks); err != nil {
 		return SubmitBoardResult{}, fmt.Errorf("persist graph: %w", err)
 	}
 	s.launchTaskGraph(ctx, th.ID, graphID)
