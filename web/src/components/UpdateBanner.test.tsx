@@ -84,7 +84,7 @@ describe('UpdateBanner mobile compact & expandable layout', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('true')
     expect(toggle.textContent).toContain('收起详情')
     expect(summary.className).toContain('hidden')
-    expect(details.className).toBe('block')
+    expect(details.className).toContain('block')
     expect(details.textContent).toContain('worker-alpha')
 
     fireEvent.click(toggle)

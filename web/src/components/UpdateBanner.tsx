@@ -77,7 +77,8 @@ export function UpdateBanner({ status, nodes, conn, upgradeLikely }: UpdateBanne
   return (
     <div
       role="status"
-      className="shrink-0 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] py-2 md:py-2.5 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] lg:px-6"
+      data-expanded={expanded ? 'true' : 'false'}
+      className="update-banner shrink-0 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] py-2 md:py-2.5 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] lg:px-6"
     >
       <div className="max-w-5xl mx-auto flex items-start gap-2.5 md:gap-3">
         {reconnecting ? (
@@ -95,7 +96,7 @@ export function UpdateBanner({ status, nodes, conn, upgradeLikely }: UpdateBanne
               onClick={() => setExpanded((prev) => !prev)}
               aria-expanded={expanded}
               aria-controls={detailsId}
-              className="md:hidden shrink-0 inline-flex items-center gap-1 h-7 px-2 rounded-md border border-[#E3E8EE] dark:border-[#2C333F] bg-[#F7F8FA] dark:bg-[#1A1E25] text-[11px] font-medium text-[#4F5B76] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] cursor-pointer transition-colors"
+              className="update-banner-toggle md:hidden shrink-0 inline-flex items-center gap-1 h-7 px-2 rounded-md border border-[#E3E8EE] dark:border-[#2C333F] bg-[#F7F8FA] dark:bg-[#1A1E25] text-[11px] font-medium text-[#4F5B76] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] cursor-pointer transition-colors"
             >
               <span>{expanded ? '收起详情' : '展开详情'}</span>
               {expanded ? <ChevronUp className="w-3.5 h-3.5 shrink-0" /> : <ChevronDown className="w-3.5 h-3.5 shrink-0" />}
@@ -104,7 +105,7 @@ export function UpdateBanner({ status, nodes, conn, upgradeLikely }: UpdateBanne
 
           <div
             data-testid="update-banner-summary"
-            className={`${expanded ? 'hidden' : 'flex'} md:hidden mt-1 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] leading-snug`}
+            className={`update-banner-summary ${expanded ? 'hidden' : 'flex'} md:hidden mt-1 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] leading-snug`}
           >
             {failedSteps.length > 0 ? (
               <>
@@ -160,7 +161,7 @@ export function UpdateBanner({ status, nodes, conn, upgradeLikely }: UpdateBanne
           <div
             id={detailsId}
             data-testid="update-banner-details"
-            className={expanded ? 'block' : 'hidden md:block'}
+            className={`update-banner-details ${expanded ? 'block' : 'hidden md:block'}`}
           >
             <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1">
               {steps.map((st) => (

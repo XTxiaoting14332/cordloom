@@ -728,7 +728,7 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0 block md:flex md:flex-col md:min-h-0">
+      <main className="app-main flex-1 min-w-0 block md:flex md:flex-col md:min-h-0">
         <UpdateBanner
           status={updateStatus}
           nodes={nodes}
@@ -737,7 +737,9 @@ export default function App() {
         />
         <div
           data-testid="app-view-container"
-          className="block md:flex-1 md:min-h-0 md:flex md:flex-col pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] md:pb-0 lg:pl-0 lg:pr-0"
+          className={`app-view-container block md:flex-1 md:min-h-0 md:flex md:flex-col pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] ${
+            tab === 'workbench' ? '' : 'pb-[env(safe-area-inset-bottom)] md:pb-0'
+          } lg:pl-0 lg:pr-0`}
         >
           {tab === 'workbench' && (
             <WorkbenchView

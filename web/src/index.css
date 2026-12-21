@@ -104,3 +104,68 @@
   }
 }
 
+/* Short phone landscape viewports (e.g. 844x390, 915x412) cross the md width
+   breakpoint while remaining vertically constrained. Unlock document scrolling,
+   default UpdateBanner to its compact summary, and give workbench message body
+   adequate vertical reading space without changing JS pane ownership. */
+@media (min-width: 768px) and (max-width: 1023px) and (max-height: 500px) {
+  html,
+  body,
+  #root {
+    height: auto;
+    min-height: 100%;
+  }
+
+  .app-shell-viewport {
+    height: auto;
+    min-height: 100dvh;
+  }
+
+  .app-main,
+  .app-view-container {
+    display: block;
+    min-height: 0;
+  }
+
+  .update-banner {
+    padding-top: 0.5rem;
+    padding-bottom: 0.5rem;
+  }
+
+  .update-banner-toggle {
+    display: inline-flex;
+  }
+
+  .update-banner[data-expanded="false"] .update-banner-summary {
+    display: flex;
+  }
+
+  .update-banner[data-expanded="false"] .update-banner-details {
+    display: none;
+  }
+
+  .update-banner[data-expanded="true"] .update-banner-summary {
+    display: none;
+  }
+
+  .update-banner[data-expanded="true"] .update-banner-details {
+    display: block;
+  }
+
+  .wb-list-pane {
+    position: sticky;
+    top: 0;
+    align-self: flex-start;
+    max-height: 100dvh;
+  }
+
+  .wb-detail-pane {
+    min-height: 100dvh;
+  }
+
+  .wb-msg-scroll {
+    min-height: 220px;
+    max-height: calc(100dvh - 120px);
+  }
+}
+
