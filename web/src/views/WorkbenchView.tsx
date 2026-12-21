@@ -1154,7 +1154,7 @@ export function WorkbenchView({
       {/* Left rail: Thread list */}
       <aside
         data-testid="workbench-list-pane"
-        className={`${showMobileDetail ? 'hidden md:flex' : 'flex'} w-full md:w-76 lg:w-80 shrink-0 md:border-r border-[#E3E8EE] dark:border-[#262B34] flex-col md:min-h-0 bg-white/80 dark:bg-[#14171C]/80`}
+        className={`wb-list-pane ${showMobileDetail ? 'hidden md:flex' : 'flex'} w-full md:w-76 lg:w-80 shrink-0 md:border-r border-[#E3E8EE] dark:border-[#262B34] flex-col md:min-h-0 bg-white/80 dark:bg-[#14171C]/80`}
       >
         <div className="p-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] space-y-2.5">
           <div className="relative">
@@ -1364,7 +1364,7 @@ export function WorkbenchView({
       {/* Right pane: Selected thread detail */}
       <section
         data-testid="workbench-detail-pane"
-        className={`${showMobileDetail ? 'flex' : 'hidden md:flex'} min-w-0 flex-col md:flex-1 md:min-h-0 bg-[#F7F8FA] dark:bg-[#0D0F12]`}
+        className={`wb-detail-pane ${showMobileDetail ? 'flex' : 'hidden md:flex'} min-w-0 flex-col md:flex-1 md:min-h-0 bg-[#F7F8FA] dark:bg-[#0D0F12]`}
       >
         {!selectedThread ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
@@ -1682,7 +1682,7 @@ export function WorkbenchView({
 
             {/* Messages tab */}
             <Tabs.Content value="messages" className="min-w-0 flex flex-col md:flex-1 md:min-h-0 focus:outline-none">
-              <div ref={msgScrollRef} className="px-3.5 py-4 md:p-6 md:flex-1 md:overflow-y-auto min-w-0">
+              <div ref={msgScrollRef} className="wb-msg-scroll px-3.5 py-4 md:p-6 md:flex-1 md:overflow-y-auto min-w-0">
                 <div className="max-w-5xl mx-auto w-full min-w-0 space-y-3 md:space-y-3.5">
                   {msgsPage.hasMore && (
                     <div className="flex justify-center pb-1">
@@ -1750,7 +1750,7 @@ export function WorkbenchView({
                 data-testid="workbench-composer"
                 onSubmit={handleSendMessage}
                 style={keyboardInset > 0 ? { bottom: `${keyboardInset}px` } : undefined}
-                className={`sticky bottom-0 z-10 md:static shrink-0 border-t border-[#E3E8EE] dark:border-[#262B34] bg-white/95 dark:bg-[#14171C]/95 backdrop-blur md:bg-white md:dark:bg-[#14171C] pl-[max(0.875rem,env(safe-area-inset-left,0px))] pr-[max(0.875rem,env(safe-area-inset-right,0px))] pt-2.5 md:px-6 md:py-3.5 md:pb-3.5 ${
+                className={`sticky bottom-0 z-10 md:static shrink-0 border-t border-[#E3E8EE] dark:border-[#262B34] bg-white/95 dark:bg-[#14171C]/95 backdrop-blur md:bg-white md:dark:bg-[#14171C] px-3.5 pt-2.5 md:px-6 md:py-3.5 md:pb-3.5 ${
                   keyboardInset > 0 ? 'pb-2.5' : 'pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))]'
                 }`}
               >

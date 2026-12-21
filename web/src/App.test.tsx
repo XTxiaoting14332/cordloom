@@ -438,15 +438,18 @@ describe('App mobile scroll shell & safe-area layout', () => {
     expect(viewContainer.className).toContain('md:min-h-0')
     expect(viewContainer.className).toContain('md:flex')
     expect(viewContainer.className).toContain('md:flex-col')
-    expect(viewContainer.className).toContain('pb-[env(safe-area-inset-bottom)]')
-    expect(viewContainer.className).toContain('md:pb-0')
+    // Workbench owns its own bottom safe-area inset so sticky composer stays flush with viewport bottom.
+    expect(viewContainer.className).not.toContain('pb-[env(safe-area-inset-bottom)]')
 
     // Switching to another management view keeps it inside the unlocked block container below md
+    // and applies bottom safe-area padding on the view wrapper.
     await act(async () => {
       fireEvent.click(screen.getAllByRole('button', { name: /频道绑定/ })[0])
     })
     for (let i = 0; i < 4; i++) await flush()
     expect(screen.getByRole('heading', { name: '频道绑定' })).toBeTruthy()
     expect(screen.getByTestId('app-view-container').contains(screen.getByRole('heading', { name: '频道绑定' }))).toBe(true)
+    expect(screen.getByTestId('app-view-container').className).toContain('pb-[env(safe-area-inset-bottom)]')
+    expect(screen.getByTestId('app-view-container').className).toContain('md:pb-0')
   })
 })
