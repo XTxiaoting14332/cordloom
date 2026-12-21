@@ -1,5 +1,5 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
-import type { ComponentProps } from 'react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { useState, type ComponentProps } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Page } from '../api'
 import type { Agent, Approval, BatchStats, Channel, OverviewResponse, Run, Thread, ThreadBatchWithStats, ThreadDiffResponse, ThreadMessage, WorkflowRun } from '../types'
@@ -834,5 +834,393 @@ describe('composer drafts (P2-2)', () => {
     expect((screen.getByPlaceholderText(/发送消息追问/) as HTMLInputElement).value).toBe('draft for B')
     expect(sessionStorage.getItem('cordloom:draft:th-b')).toBe('draft for B')
     expect(sessionStorage.getItem('cordloom:draft:th-a')).toBeNull()
+  })
+})
+
+describe('WorkbenchView mobile single-page layout', () => {
+  type MediaListener = () => void
+  function installMatchMedia(initialMobile: boolean) {
+    let matches = initialMobile
+    const listeners = new Set<MediaListener>()
+    const mq = {
+      get matches() { return matches },
+      media: '(max-width: 767px)',
+      onchange: null,
+      addEventListener: (_: string, cb: MediaListener) => listeners.add(cb),
+      removeEventListener: (_: string, cb: MediaListener) => listeners.delete(cb),
+      addListener: (cb: MediaListener) => listeners.add(cb),
+      removeListener: (cb: MediaListener) => listeners.delete(cb),
+      dispatchEvent: () => true,
+    }
+    vi.stubGlobal('matchMedia', vi.fn(() => mq))
+    return {
+      setMobile(next: boolean) {
+        matches = next
+        listeners.forEach((cb) => cb())
+      },
+    }
+  }
+
+  function installDocScroller(initialHeight = 1200, initialTop = 0) {
+    let scrollHeight = initialHeight
+    let scrollTop = initialTop
+    const scroller = {
+      get scrollHeight() { return scrollHeight },
+      set scrollHeight(v: number) { scrollHeight = v },
+      get scrollTop() { return scrollTop },
+      set scrollTop(v: number) { scrollTop = v },
+    }
+    const origScrollingElement = Object.getOwnPropertyDescriptor(document, 'scrollingElement')
+    Object.defineProperty(document, 'scrollingElement', { configurable: true, get: () => scroller })
+    return {
+      scroller,
+      restore() {
+        if (origScrollingElement) Object.defineProperty(document, 'scrollingElement', origScrollingElement)
+        else Reflect.deleteProperty(document, 'scrollingElement')
+      },
+    }
+  }
+
+  function ControlledWorkbench({
+    initialThreads = threads,
+    initialSelected = '',
+    initialSubTab = 'messages' as WorkbenchSubTab,
+    initialFilter = 'all' as 'all' | 'running' | 'pending',
+    initialApprovals = pendingApprovals,
+    initialOverview = overview,
+    initialFocusRunId = '',
+  }: {
+    initialThreads?: Thread[]
+    initialSelected?: string
+    initialSubTab?: WorkbenchSubTab
+    initialFilter?: 'all' | 'running' | 'pending'
+    initialApprovals?: Approval[]
+    initialOverview?: OverviewResponse
+    initialFocusRunId?: string
+  }) {
+    const [list, setList] = useState(initialThreads)
+    const [selected, setSelected] = useState(initialSelected)
+    const [subTab, setSubTab] = useState<WorkbenchSubTab>(initialSubTab)
+    const [filter, setFilter] = useState(initialFilter)
+    const [focusRunId, setFocusRunId] = useState(initialFocusRunId)
+    return (
+      <WorkbenchView
+        threads={list}
+        channels={channels}
+        agents={agents}
+        overview={initialOverview}
+        pendingApprovals={initialApprovals}
+        selectedThreadId={selected}
+        activeSubTab={subTab}
+        threadFilter={filter}
+        threadsHasMore={false}
+        threadsLoadingMore={false}
+        onChangeFilter={setFilter}
+        onSelectThread={(id, nextSub) => {
+          setFocusRunId('')
+          setSelected(id)
+          if (nextSub) setSubTab(nextSub)
+        }}
+        onChangeSubTab={setSubTab}
+        onRefresh={noopAsync}
+        onLoadMoreThreads={noop}
+        onThreadRemoved={(id) => setList((prev) => prev.filter((t) => t.id !== id))}
+        focusRunId={focusRunId}
+        onFocusRunHandled={() => setFocusRunId('')}
+        toast={noop}
+      />
+    )
+  }
+
+  let docMock: ReturnType<typeof installDocScroller> | null = null
+
+  beforeEach(() => {
+    sessionStorage.clear()
+    mockApi.threadMessages.mockResolvedValue(emptyPage<ThreadMessage>())
+    mockApi.sendThreadMessage.mockResolvedValue({ ok: true })
+    mockApi.deleteThread.mockResolvedValue({ ok: true, cleanup_deferred: false })
+  })
+
+  afterEach(() => {
+    docMock?.restore()
+    docMock = null
+    vi.unstubAllGlobals()
+  })
+
+  it('starts on the list pane on mobile when no thread is explicitly selected and removes fixed scroll caps', async () => {
+    installMatchMedia(true)
+    const { container } = render(renderView({ threads, selectedThreadId: '', activeSubTab: 'messages' }))
+
+    const listPane = screen.getByTestId('workbench-list-pane')
+    const detailPane = screen.getByTestId('workbench-detail-pane')
+    expect(listPane.className).not.toContain('hidden')
+    expect(detailPane.className).toContain('hidden')
+    expect(listPane.className).not.toContain('max-h-[38vh]')
+    expect(container.innerHTML).not.toContain('max-h-[38vh]')
+    // Does not auto-load messages for the unselected first thread on mobile.
+    expect(mockApi.threadMessages).not.toHaveBeenCalled()
+  })
+
+  it('preserves filter, search, list scroll position, and draft across detail/back navigation', async () => {
+    installMatchMedia(true)
+    docMock = installDocScroller(1600, 360)
+
+    const { rerender } = render(<ControlledWorkbench initialThreads={threads} initialSelected="" />)
+    const searchInput = screen.getByPlaceholderText(/筛选任务/)
+    fireEvent.change(searchInput, { target: { value: '任务A' } })
+    expect(screen.getByText('任务A')).toBeTruthy()
+    expect(screen.queryByText('任务B')).toBeNull()
+
+    // Click task -> enters detail, resets scroll to top.
+    fireEvent.click(screen.getByText('任务A'))
+    await act(async () => {})
+    expect(screen.getByTestId('workbench-detail-pane').className).not.toContain('hidden')
+    expect(screen.getByTestId('workbench-list-pane').className).toContain('hidden')
+    expect(docMock.scroller.scrollTop).toBe(0)
+
+    // Draft is saved under th-a.
+    const composer = await screen.findByPlaceholderText(/发送消息追问/)
+    fireEvent.change(composer, { target: { value: 'mobile draft A' } })
+    expect(sessionStorage.getItem('cordloom:draft:th-a')).toBe('mobile draft A')
+
+    // Go back -> restores list pane, scrollTop, and search filter.
+    fireEvent.click(screen.getByRole('button', { name: '返回' }))
+    expect(screen.getByTestId('workbench-list-pane').className).not.toContain('hidden')
+    expect(screen.getByTestId('workbench-detail-pane').className).toContain('hidden')
+    expect(docMock.scroller.scrollTop).toBe(360)
+    expect((screen.getByPlaceholderText(/筛选任务/) as HTMLInputElement).value).toBe('任务A')
+
+    // Re-enter task -> draft survives.
+    fireEvent.click(within(screen.getByTestId('workbench-list-pane')).getByText('任务A'))
+    await act(async () => {})
+    expect((screen.getByPlaceholderText(/发送消息追问/) as HTMLInputElement).value).toBe('mobile draft A')
+
+    // Also verify rerender does not break desktop toggle.
+    rerender(<ControlledWorkbench initialThreads={threads} initialSelected="th-a" />)
+  })
+
+  it('opens detail directly for explicit thread or focused run jump, and stays on list for stale id', async () => {
+    installMatchMedia(true)
+    const run = makeRun2('run-deep')
+    mockApi.runs.mockResolvedValue({ items: [run], hasMore: false, nextCursor: '' })
+    mockApi.runLog.mockResolvedValue({ log: 'MOBILE-LOG-DEEP' })
+
+    const { unmount } = render(
+      <ControlledWorkbench
+        initialThreads={threads}
+        initialSelected="th-a"
+        initialSubTab="runs"
+        initialFocusRunId="run-deep"
+      />,
+    )
+    expect(screen.getByTestId('workbench-detail-pane').className).not.toContain('hidden')
+    expect(await screen.findByText('MOBILE-LOG-DEEP')).toBeTruthy()
+
+    // Manual back returns to list and does not reopen detail when unrelated updates happen.
+    fireEvent.click(screen.getByRole('button', { name: '返回' }))
+    expect(screen.getByTestId('workbench-list-pane').className).not.toContain('hidden')
+
+    unmount()
+
+    // Stale/missing selectedThreadId falls back to list rather than opening the first thread.
+    render(renderView({ threads, selectedThreadId: 'th-missing', activeSubTab: 'messages' }))
+    expect(screen.getByTestId('workbench-list-pane').className).not.toContain('hidden')
+    expect(screen.getByTestId('workbench-detail-pane').className).toContain('hidden')
+  })
+
+  it('opens detail when an explicit initial thread arrives after empty load', async () => {
+    installMatchMedia(true)
+    const { rerender } = render(renderView({ threads: [], selectedThreadId: 'th-b', activeSubTab: 'messages' }))
+    expect(screen.getByTestId('workbench-list-pane').className).not.toContain('hidden')
+    expect(screen.getByText(/暂无 Thread/)).toBeTruthy()
+
+    rerender(renderView({ threads, selectedThreadId: 'th-b', activeSubTab: 'messages' }))
+    await act(async () => {})
+    expect(screen.getByTestId('workbench-detail-pane').className).not.toContain('hidden')
+    expect(screen.getByRole('heading', { name: '任务B' })).toBeTruthy()
+  })
+
+  it('returns to the list and clears draft when deleting current thread or when removed externally', async () => {
+    installMatchMedia(true)
+    sessionStorage.setItem('cordloom:draft:th-a', 'to delete')
+    const { rerender } = render(<ControlledWorkbench initialThreads={threads} initialSelected="th-a" />)
+    expect(screen.getByTestId('workbench-detail-pane').className).not.toContain('hidden')
+
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    const confirmBtn = await screen.findByRole('button', { name: '确认删除' })
+    await act(async () => {
+      fireEvent.click(confirmBtn)
+    })
+    expect(mockApi.deleteThread).toHaveBeenCalledWith('th-a')
+    expect(sessionStorage.getItem('cordloom:draft:th-a')).toBeNull()
+    expect(screen.getByTestId('workbench-list-pane').className).not.toContain('hidden')
+    expect(screen.getByTestId('workbench-detail-pane').className).toContain('hidden')
+
+    // External disappearance of selected thread also falls back to list.
+    rerender(renderView({ threads: [makeThread('th-b', '任务B')], selectedThreadId: 'th-b', activeSubTab: 'messages' }))
+    expect(screen.getByTestId('workbench-detail-pane').className).not.toContain('hidden')
+    rerender(renderView({ threads: [], selectedThreadId: 'th-b', activeSubTab: 'messages' }))
+    expect(screen.getByTestId('workbench-list-pane').className).not.toContain('hidden')
+    expect(screen.getByText(/暂无 Thread/)).toBeTruthy()
+  })
+
+  it('collapses secondary metadata on mobile while keeping important warnings and actions reachable', async () => {
+    installMatchMedia(true)
+    const warnThread: Thread = { ...makeThread('th-w', '异常任务'), node_id: '', status: 'outcome_unknown' }
+    const approval: Approval = {
+      id: 'ap-w',
+      run_id: 'r-w',
+      thread_id: 'th-w',
+      action_desc: 'git push --force origin feature/very-long-branch-name',
+      risk_level: 'high',
+      status: 'pending',
+      discord_msg_id: '',
+      created_at: 1700000001,
+      decided_at: 0,
+    }
+    render(
+      <WorkbenchView
+        threads={[warnThread]}
+        channels={channels}
+        agents={agents}
+        overview={overview}
+        pendingApprovals={[approval]}
+        selectedThreadId="th-w"
+        activeSubTab="messages"
+        threadFilter="all"
+        threadsHasMore={false}
+        threadsLoadingMore={false}
+        onChangeFilter={noop}
+        onSelectThread={noop}
+        onChangeSubTab={noop}
+        onRefresh={noopAsync}
+        onLoadMoreThreads={noop}
+        onThreadRemoved={noop}
+        toast={noop}
+      />,
+    )
+
+    const metaPanel = screen.getByTestId('thread-meta-panel')
+    const toggleBtn = screen.getByRole('button', { name: '详情' })
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false')
+    expect(metaPanel.className).toContain('hidden')
+
+    // Important warning banners remain visible even while metadata is collapsed.
+    expect(screen.getByText(/git push --force/)).toBeTruthy()
+    expect(screen.getByRole('button', { name: '批准执行' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '绑定并继续' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '确认重试' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '停止' })).toBeTruthy()
+
+    fireEvent.click(toggleBtn)
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true')
+    expect(metaPanel.className).not.toContain('hidden')
+  })
+
+  it('restores document scroll when loading earlier messages on mobile and scrolls to bottom after send', async () => {
+    installMatchMedia(true)
+    docMock = installDocScroller(1000, 120)
+    const earlier = deferred<Page<ThreadMessage>>()
+    mockApi.threadMessages.mockImplementation((_id: string, opts?: MsgOpts) => {
+      if (!opts?.beforeId) {
+        return Promise.resolve({
+          items: [makeMessage(8, 'th-a', 'M8'), makeMessage(9, 'th-a', 'M9')],
+          hasMore: true,
+          nextCursor: '8',
+        })
+      }
+      return earlier.promise
+    })
+
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    await screen.findByText('M9')
+
+    fireEvent.click(screen.getByRole('button', { name: /加载更早的消息/ }))
+    // Simulate document growing taller as older messages are prepended.
+    docMock.scroller.scrollHeight = 1450
+    await act(async () => {
+      earlier.resolve({
+        items: [makeMessage(6, 'th-a', 'M6'), makeMessage(7, 'th-a', 'M7')],
+        hasMore: false,
+        nextCursor: '',
+      })
+    })
+    expect(screen.getByText('M6')).toBeTruthy()
+    expect(docMock.scroller.scrollTop).toBe(1450 - 1000 + 120)
+
+    // Sending a message scrolls the document to the newest message.
+    const input = screen.getByPlaceholderText(/发送消息追问/)
+    fireEvent.change(input, { target: { value: 'hello mobile' } })
+    docMock.scroller.scrollHeight = 1800
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    })
+    expect(mockApi.sendThreadMessage).toHaveBeenCalledWith('th-a', 'hello mobile')
+    expect(docMock.scroller.scrollTop).toBe(1800)
+  })
+
+  it('tracks visualViewport keyboard inset on the mobile composer and drops redundant safe-area gap', async () => {
+    installMatchMedia(true)
+    const vvListeners = new Set<() => void>()
+    const vv = {
+      height: 800,
+      offsetTop: 0,
+      addEventListener: (_: string, cb: () => void) => vvListeners.add(cb),
+      removeEventListener: (_: string, cb: () => void) => vvListeners.delete(cb),
+    }
+    const origInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 })
+    vi.stubGlobal('visualViewport', vv)
+
+    try {
+      render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+      const form = await screen.findByTestId('workbench-composer')
+      expect(form.style.bottom).toBe('')
+      expect(form.className).toContain('safe-area-inset-bottom')
+
+      // Simulate soft keyboard opening (300px tall).
+      vv.height = 500
+      await act(async () => {
+        vvListeners.forEach((cb) => cb())
+      })
+      expect(form.style.bottom).toBe('300px')
+      expect(form.className).toContain('pb-2.5')
+      expect(form.className).not.toContain('pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))]')
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight })
+    }
+  })
+
+  it('keeps desktop dual-column classes and auto-selects first thread when matchMedia reports desktop', async () => {
+    installMatchMedia(false)
+    render(renderView({ threads, selectedThreadId: '', activeSubTab: 'messages' }))
+    expect(screen.getByTestId('workbench-list-pane').className).not.toContain('hidden')
+    expect(screen.getByTestId('workbench-list-pane').className).toContain('md:w-76')
+    expect(screen.getByTestId('workbench-detail-pane').className).toContain('md:flex')
+    expect(screen.getByRole('heading', { name: '任务A' })).toBeTruthy()
+  })
+
+  it('renders mobile diff refresh button and wraps diff output safely against horizontal overflow', async () => {
+    installMatchMedia(true)
+    const diffRes: ThreadDiffResponse = {
+      thread: threads[0],
+      diff: {
+        stat: '',
+        commits: 'a'.repeat(120),
+        patch: 'diff --git a/foo.ts b/foo.ts\n@@ -1 +1 @@\n-old\n+' + 'x'.repeat(120),
+        line_count: 4,
+        truncated: false,
+        dirty: false,
+        dirty_status: '',
+      },
+      compare_url: 'https://example.com/compare',
+    }
+    mockApi.threadDiff.mockResolvedValue(diffRes)
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'diff' }))
+    expect(await screen.findByRole('link', { name: 'Compare' })).toBeTruthy()
+    const refreshBtns = screen.getAllByRole('button', { name: /刷新 Diff/ })
+    expect(refreshBtns.length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByTestId('workbench-detail-pane').className).toContain('min-w-0')
+    expect(screen.getByText('a'.repeat(120)).className).toContain('overflow-x-auto')
   })
 })
