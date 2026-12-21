@@ -350,3 +350,24 @@ func TestReviewContextHelpers(t *testing.T) {
 		t.Fatalf("unexpected parseNumstat: %+v", entries)
 	}
 }
+
+func TestRenderReviewDiffSectionPatchFailed(t *testing.T) {
+	rc := &reviewDiffContext{
+		Isolated:    true,
+		BaseSHA:     "111111111111222222222222",
+		ResultSHA:   "333333333333444444444444",
+		SourceFiles: []numstatEntry{{Added: "5", Deleted: "2", Path: "internal/scheduler/dag_review_context.go"}},
+		PatchFailed: true,
+		Warn:        "自动获取本卡源码 Diff 失败，请使用上方 git diff 命令按需查看。",
+		DiffCmd:     "git diff 111111111111..333333333333",
+	}
+	var b strings.Builder
+	renderReviewDiffSection(&b, store.DagTask{ID: "t-fail"}, rc)
+	got := b.String()
+	if strings.Contains(got, "无文本差异") || strings.Contains(got, "均为二进制") {
+		t.Fatalf("patch failure must not claim binary/no-text diff:\n%s", got)
+	}
+	if !strings.Contains(got, "源码 Diff 获取失败") || !strings.Contains(got, rc.DiffCmd) || !strings.Contains(got, rc.Warn) {
+		t.Fatalf("expected explicit diff failure guidance:\n%s", got)
+	}
+}
