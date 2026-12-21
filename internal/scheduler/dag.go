@@ -1597,15 +1597,7 @@ func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, wri
 		return "", fmt.Errorf("ensure review session: %w", err)
 	}
 
-	var b strings.Builder
-	fmt.Fprintf(&b, "你正在对任务板卡片「%s」进行单卡审查（第 %d/%d 次提交）。\n\n原始任务目标：\n%s\n\n",
-		t.ID, t.RetryCount+1, t.MaxRetries+1, t.Goal)
-	fmt.Fprintf(&b, "执行者（%s）汇报：\n%s\n\n", t.AgentName, boundRunes(strings.TrimSpace(writeResult), dagTaskMemoryRunes))
-	if strings.TrimSpace(t.ChangeSummary) != "" {
-		fmt.Fprintf(&b, "工作区变更摘要：\n%s\n\n", boundRunes(strings.TrimSpace(t.ChangeSummary), dagTaskMemoryRunes))
-	}
-	fmt.Fprintf(&b, "[系统: 本线程已用 %d/%d 步]\n", reservedTurns, budget)
-	b.WriteString("请核对实现是否正确且无明显遗漏。若通过审查，直接输出简短审查结论；若需要返工修改，请在回复首行写 TASK_FAILED: <具体返工意见>。")
+	reviewPrompt := e.buildTaskReviewPrompt(ctx, th, t, writeResult, wsOverride, taskNode, reservedTurns, budget)
 
 	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
 	startedAt := time.Now()
@@ -1649,7 +1641,7 @@ func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, wri
 	} else if timeoutMin := s.store.GetSettingInt(sctx, "turn_timeout_min", 15); timeoutMin > 0 {
 		turnCtx, cancelTurn = context.WithTimeout(turnCtx, time.Duration(timeoutMin)*time.Minute)
 	}
-	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, b.String(), turnProg.onEvent)
+	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, reviewPrompt, turnProg.onEvent)
 	cancelTurn()
 	endedAt := time.Now()
 	durationMs := endedAt.Sub(startedAt).Milliseconds()
