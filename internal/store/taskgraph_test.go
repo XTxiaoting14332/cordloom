@@ -355,3 +355,186 @@ func TestDagTaskPoolReviewAndAppendTransitions(t *testing.T) {
 		t.Fatal("expected duplicate task id rejection on append")
 	}
 }
+
+func TestTaskGraphPauseRejectsNewAndAppend(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-pause1")
+
+	g1, t1 := dagTestGraph("g-p1", "th-pause1",
+		DagTask{ID: "a", Goal: "done task", AgentID: "executor", Status: "succeeded"},
+		DagTask{ID: "b", Goal: "pending task", AgentID: "executor", Status: "pending"},
+		DagTask{ID: "u", Goal: "unknown task", AgentID: "executor", Status: "outcome_unknown"},
+	)
+	if err := st.CreateTaskGraph(ctx, g1, t1); err != nil {
+		t.Fatalf("create g1: %v", err)
+	}
+	if err := st.SetTaskGraphStatus(ctx, "g-p1", []string{"active"}, "paused", "paused by user"); err != nil {
+		t.Fatalf("pause g1: %v", err)
+	}
+
+	if _, err := st.ActiveTaskGraph(ctx, "th-pause1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ActiveTaskGraph = %v, want ErrNotFound", err)
+	}
+	pg, err := st.PausedTaskGraph(ctx, "th-pause1")
+	if err != nil || pg.ID != "g-p1" || pg.AggregatedAt != 0 {
+		t.Fatalf("PausedTaskGraph = %+v err=%v", pg, err)
+	}
+
+	// Default create must reject while paused.
+	g2, t2 := dagTestGraph("g-p2", "th-pause1",
+		DagTask{ID: "x", Goal: "new", AgentID: "executor", Status: "pending"},
+	)
+	if err := st.CreateTaskGraph(ctx, g2, t2); !errors.Is(err, ErrGraphPaused) {
+		t.Fatalf("CreateTaskGraph while paused = %v, want ErrGraphPaused", err)
+	}
+	// Append must reject while paused.
+	if err := st.AppendDagTasks(ctx, "g-p1", []DagTask{
+		{ID: "c", Goal: "append", AgentID: "executor", Access: "write", Deps: "[]"},
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("AppendDagTasks while paused = %v, want ErrConflict", err)
+	}
+
+	// Storage cleanup guard protects paused graphs, while global idle probe does not block updates.
+	thCounts, err := st.ThreadActivityCounts(ctx, "th-pause1")
+	if err != nil {
+		t.Fatalf("ThreadActivityCounts: %v", err)
+	}
+	if thCounts.TaskGraphs != 1 || thCounts.DagTasks != 1 {
+		t.Fatalf("ThreadActivityCounts = %+v, want TaskGraphs=1 DagTasks=1", thCounts)
+	}
+	globalCounts, err := st.ActivityCounts(ctx)
+	if err != nil {
+		t.Fatalf("ActivityCounts: %v", err)
+	}
+	if globalCounts.TaskGraphs != 0 || globalCounts.DagTasks != 0 {
+		t.Fatalf("ActivityCounts must exclude paused graphs, got %+v", globalCounts)
+	}
+
+	// CancelTaskGraphByID cancels paused graph and pending tasks while preserving succeeded/outcome_unknown.
+	n, err := st.CancelTaskGraphByID(ctx, "g-p1", "cancelled by stop")
+	if err != nil || n != 1 {
+		t.Fatalf("CancelTaskGraphByID = (%d, %v), want (1, nil)", n, err)
+	}
+	after, err := st.GetTaskGraph(ctx, "g-p1")
+	if err != nil || after.Status != "cancelled" || after.AggregatedAt == 0 {
+		t.Fatalf("after cancel graph = %+v err=%v", after, err)
+	}
+	tasks, _ := st.ListDagTasks(ctx, "g-p1")
+	byID := map[string]DagTask{}
+	for _, tk := range tasks {
+		byID[tk.ID] = tk
+	}
+	if byID["a"].Status != "succeeded" || byID["b"].Status != "cancelled" || byID["u"].Status != "outcome_unknown" {
+		t.Fatalf("unexpected task statuses after cancel: %+v", byID)
+	}
+}
+
+func TestTaskGraphPauseCheckpointAndRelease(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-pause2")
+
+	g, tasks := dagTestGraph("g-p2", "th-pause2",
+		DagTask{ID: "r", Goal: "ready task", AgentID: "executor", Status: "ready", AssignedNode: "local"},
+		DagTask{ID: "a", Goal: "assigned task", AgentID: "executor", Status: "assigned", AssignedNode: "local", LeaseOwner: "o1", LeaseExpireAt: 999},
+		DagTask{ID: "w", Goal: "running task", AgentID: "executor", Status: "running", RunID: "run-w", AssignedNode: "local", LeaseOwner: "o2"},
+	)
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	// ReleaseDagTaskAssigned does not bump migrate_attempts.
+	if err := st.ReleaseDagTaskAssigned(ctx, "g-p2", "a"); err != nil {
+		t.Fatalf("ReleaseDagTaskAssigned: %v", err)
+	}
+	ta, _ := st.GetDagTask(ctx, "g-p2", "a")
+	if ta.Status != "pending" || ta.AssignedNode != "" || ta.LeaseOwner != "" || ta.MigrateTries != 0 {
+		t.Fatalf("assigned task after release = %+v", ta)
+	}
+
+	n, err := st.ReleaseUnstartedDagTasks(ctx, "g-p2")
+	if err != nil || n != 1 {
+		t.Fatalf("ReleaseUnstartedDagTasks = (%d, %v), want (1, nil)", n, err)
+	}
+	tr, _ := st.GetDagTask(ctx, "g-p2", "r")
+	if tr.Status != "pending" || tr.AssignedNode != "" {
+		t.Fatalf("ready task after release = %+v", tr)
+	}
+
+	cpJSON := `{"phase":"running","session_id":"sid-1","pause_count":1,"paused_at":123,"reason":"pause"}`
+	if err := st.PauseDagTaskCheckpoint(ctx, "g-p2", "w", []string{"running"}, cpJSON, "sha-wip", "1 file", "paused"); err != nil {
+		t.Fatalf("PauseDagTaskCheckpoint: %v", err)
+	}
+	tw, _ := st.GetDagTask(ctx, "g-p2", "w")
+	if tw.Status != "pending" || tw.PauseCheckpoint != cpJSON || tw.ResultSHA != "sha-wip" || tw.IntegrationStatus != "paused" || tw.RunID != "" {
+		t.Fatalf("checkpointed task = %+v", tw)
+	}
+	// Passing empty artifact fields preserves previously saved result_sha.
+	if err := st.MarkDagTaskReady(ctx, "g-p2", "w"); err != nil {
+		t.Fatalf("MarkDagTaskReady: %v", err)
+	}
+	if err := st.StartDagTask(ctx, "g-p2", "w", "run-w2"); err != nil {
+		t.Fatalf("StartDagTask: %v", err)
+	}
+	cpJSON2 := `{"phase":"in_review","write_result":"ok","pause_count":2,"paused_at":456}`
+	if err := st.PauseDagTaskCheckpoint(ctx, "g-p2", "w", []string{"running"}, cpJSON2, "", "", ""); err != nil {
+		t.Fatalf("PauseDagTaskCheckpoint 2: %v", err)
+	}
+	tw2, _ := st.GetDagTask(ctx, "g-p2", "w")
+	if tw2.Status != "pending" || tw2.ResultSHA != "sha-wip" || tw2.ChangeSummary != "1 file" || tw2.PauseCheckpoint != cpJSON2 {
+		t.Fatalf("checkpointed task 2 = %+v", tw2)
+	}
+}
+
+func TestRecoverOnStartupPreservesPausedGraph(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-pause-rec")
+
+	if err := st.CreateRun(ctx, Run{ID: "run-mid", ThreadID: "th-pause-rec", AgentID: "executor", Status: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	g, tasks := dagTestGraph("g-rec-p", "th-pause-rec",
+		DagTask{ID: "s", Goal: "done", AgentID: "executor", Status: "succeeded"},
+		DagTask{ID: "p", Goal: "pending", AgentID: "executor", Status: "pending"},
+		DagTask{ID: "a", Goal: "assigned", AgentID: "executor", Status: "assigned", AssignedNode: "local", LeaseOwner: "l"},
+		DagTask{ID: "r", Goal: "running", AgentID: "executor", Status: "running", RunID: "run-mid", AssignedNode: "local"},
+	)
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetTaskGraphStatus(ctx, "g-rec-p", []string{"active"}, "paused", "paused"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.RecoverOnStartup(ctx); err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+
+	gotG, gotTasks, err := st.GetTaskGraphWithTasks(ctx, "g-rec-p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotG.Status != "paused" {
+		t.Fatalf("paused graph must survive restart, got %q", gotG.Status)
+	}
+	byID := map[string]DagTask{}
+	for _, tk := range gotTasks {
+		byID[tk.ID] = tk
+	}
+	if byID["s"].Status != "succeeded" || byID["p"].Status != "pending" || byID["a"].Status != "pending" || byID["a"].AssignedNode != "" {
+		t.Fatalf("unexpected task states after restart: %+v", byID)
+	}
+	if byID["r"].Status != "outcome_unknown" {
+		t.Fatalf("stray running task under paused graph = %q, want outcome_unknown", byID["r"].Status)
+	}
+	run, _ := st.GetRun(ctx, "run-mid")
+	if run.Status != "outcome_unknown" {
+		t.Fatalf("run = %q, want outcome_unknown", run.Status)
+	}
+	th, _ := st.GetThread(ctx, "th-pause-rec")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread = %q, want outcome_unknown", th.Status)
+	}
+}

@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS dag_tasks (
     max_retries       INTEGER NOT NULL DEFAULT 0,
     retry_count       INTEGER NOT NULL DEFAULT 0,
     review_feedback   TEXT NOT NULL DEFAULT '',
+    pause_checkpoint  TEXT NOT NULL DEFAULT '',
     base_sha        TEXT NOT NULL DEFAULT '',
     task_branch     TEXT NOT NULL DEFAULT '',
     workspace_path  TEXT NOT NULL DEFAULT '',
@@ -560,7 +561,7 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	ltRows, err := tx.QueryContext(ctx, `
 		SELECT DISTINCT thread_id FROM dag_tasks
 		WHERE status IN ('running','in_review')
-		  AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')
+		  AND graph_id IN (SELECT id FROM task_graphs WHERE status IN ('active','paused'))
 	`)
 	if err != nil {
 		return res, err
@@ -584,6 +585,20 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	`, now); err != nil {
 		return res, err
 	}
+	// Paused graphs survive daemon restart intact. Any task caught in
+	// ready/assigned while pausing never started a turn and returns cleanly
+	// to pending; any task caught in running/in_review upgrades to
+	// outcome_unknown below and freezes the thread for human confirmation.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE dag_tasks
+		SET status = 'pending',
+		    assigned_node = '', assign_reason = '', node_snapshot = '',
+		    assigned_at = 0, lease_owner = '', lease_expires_at = 0
+		WHERE status IN ('ready','assigned')
+		  AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'paused')
+	`); err != nil {
+		return res, err
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE dag_tasks
 		SET status = 'outcome_unknown',
@@ -591,7 +606,7 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		    lease_owner = '', lease_expires_at = 0,
 		    error = CASE WHEN error = '' THEN 'daemon restarted while running' ELSE error END
 		WHERE status IN ('running','in_review')
-		  AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')
+		  AND graph_id IN (SELECT id FROM task_graphs WHERE status IN ('active','paused'))
 	`, now); err != nil {
 		return res, err
 	}
@@ -777,10 +792,10 @@ func (s *Store) ThreadActivityCounts(ctx context.Context, threadID string) (Acti
 	err := s.db.QueryRowContext(ctx, `
 		SELECT
 		  (SELECT COUNT(*) FROM runs WHERE thread_id = ? AND status IN ('queued','running','waiting_approval')),
-		  (SELECT COUNT(*) FROM task_graphs WHERE thread_id = ? AND status = 'active'),
+		  (SELECT COUNT(*) FROM task_graphs WHERE thread_id = ? AND status IN ('active','paused')),
 		  (SELECT COUNT(*) FROM dag_tasks
 		     WHERE thread_id = ? AND status IN ('pending','ready','assigned','running','in_review')
-		       AND graph_id IN (SELECT id FROM task_graphs WHERE status = 'active')),
+		       AND graph_id IN (SELECT id FROM task_graphs WHERE status IN ('active','paused'))),
 		  (SELECT COUNT(*) FROM workflow_runs WHERE thread_id = ? AND status IN ('queued','running')),
 		  (SELECT COUNT(*) FROM approvals WHERE thread_id = ? AND status = 'pending'),
 		  (SELECT COUNT(*) FROM threads t
@@ -2687,6 +2702,7 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"dag_tasks", "max_retries", "ALTER TABLE dag_tasks ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 0"},
 		{"dag_tasks", "retry_count", "ALTER TABLE dag_tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"},
 		{"dag_tasks", "review_feedback", "ALTER TABLE dag_tasks ADD COLUMN review_feedback TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "pause_checkpoint", "ALTER TABLE dag_tasks ADD COLUMN pause_checkpoint TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))

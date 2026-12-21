@@ -147,10 +147,11 @@ type ActionBlock struct {
 // before anything runs; malformed or partial graphs are rejected, never
 // inferred.
 type ActionDispatch struct {
-	Tasks      []ActionDispatchTask `json:"tasks"`
-	AutoReport bool                 `json:"auto_report,omitempty"`
-	Append     bool                 `json:"append,omitempty"`
-	Verify     []ActionVerifyTask   `json:"verify,omitempty"`
+	Tasks         []ActionDispatchTask `json:"tasks"`
+	AutoReport    bool                 `json:"auto_report,omitempty"`
+	Append        bool                 `json:"append,omitempty"`
+	ReplacePaused bool                 `json:"replace_paused,omitempty"`
+	Verify        []ActionVerifyTask   `json:"verify,omitempty"`
 }
 
 // ActionDispatchTask is one node of a dispatch spec.

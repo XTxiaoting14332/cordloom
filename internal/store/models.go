@@ -329,7 +329,7 @@ type TaskGraph struct {
 	ID                 string `json:"id"`
 	ThreadID           string `json:"thread_id"`
 	CoordinatorAgentID string `json:"coordinator_agent_id"`
-	Status             string `json:"status"` // "active"|"done"|"failed"|"cancelled"
+	Status             string `json:"status"` // "active"|"paused"|"done"|"failed"|"cancelled"
 	Summary            string `json:"summary"`
 	// BaseSHA is the single committed HEAD every task worktree of this
 	// graph was cut from, resolved once on the execution node. Empty
@@ -364,6 +364,9 @@ type DagTask struct {
 	MaxRetries      int    `json:"max_retries"`
 	RetryCount      int    `json:"retry_count"`
 	ReviewFeedback  string `json:"review_feedback"`
+	// PauseCheckpoint holds serialized DagTaskCheckpoint JSON saved when
+	// a task is hard-paused mid-flight so resume picks up with context.
+	PauseCheckpoint string `json:"pause_checkpoint"`
 	// Worktree/artifact fields populated by P2-2 isolated writes.
 	BaseSHA           string `json:"base_sha"`
 	TaskBranch        string `json:"task_branch"`
@@ -385,4 +388,22 @@ type DagTask struct {
 	CreatedAt     int64  `json:"created_at"`
 	StartedAt     int64  `json:"started_at"`
 	FinishedAt    int64  `json:"finished_at"`
+}
+
+// DagTaskCheckpoint records recovery context saved when a DAG task is
+// hard-paused so the resumed turn knows where it was interrupted.
+type DagTaskCheckpoint struct {
+	Phase         string `json:"phase"`
+	RunID         string `json:"run_id,omitempty"`
+	SessionID     string `json:"session_id,omitempty"`
+	AssignedNode  string `json:"assigned_node,omitempty"`
+	WorkspacePath string `json:"workspace_path,omitempty"`
+	TaskBranch    string `json:"task_branch,omitempty"`
+	ResultSHA     string `json:"result_sha,omitempty"`
+	ChangeSummary string `json:"change_summary,omitempty"`
+	PartialResult string `json:"partial_result,omitempty"`
+	WriteResult   string `json:"write_result,omitempty"`
+	PauseCount    int    `json:"pause_count,omitempty"`
+	PausedAt      int64  `json:"paused_at,omitempty"`
+	Reason        string `json:"reason,omitempty"`
 }

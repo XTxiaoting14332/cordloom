@@ -753,9 +753,49 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 		stopped := s.StopThread(ctx, threadID)
 		if m := s.getMessenger(); m != nil {
 			if stopped {
-				_ = m.SendSystemMessage(ctx, th, "已触发 `!stop`，正在终止当前回合、后台验证任务及子进程组。")
+				_ = m.SendSystemMessage(ctx, th, "已触发 `!stop`，正在终止当前回合、后台验证任务及任务图（含已暂停任务图）。")
 			} else {
-				_ = m.SendSystemMessage(ctx, th, "当前没有运行中或排队中的回合。")
+				_ = m.SendSystemMessage(ctx, th, "当前没有运行中、排队中或已暂停的任务。")
+			}
+		}
+	case "!pause":
+		res, err := s.PauseTaskGraph(ctx, threadID, "用户执行 !pause")
+		if m := s.getMessenger(); m != nil {
+			switch {
+			case errors.Is(err, ErrNoActiveTaskGraph):
+				_ = m.SendSystemMessage(ctx, th, "当前没有运行中的任务图可暂停。")
+			case errors.Is(err, ErrTaskGraphAlreadyPaused):
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("当前任务图 `%s` 已处于暂停状态，无需重复暂停；可发送 `!resume` 恢复或 `!stop` 强制清除。", res.GraphID))
+			case errors.Is(err, ErrTaskGraphConflict):
+				_ = m.SendSystemMessage(ctx, th, "任务图状态刚刚发生变化，未能暂停，请发送 `!status` 查看最新状态。")
+			case err != nil:
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("暂停任务图失败：%v", err))
+			case res.ThreadOutcomeUnknown || res.OutcomeUnknown > 0:
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 任务图 `%s` 已暂停（已完成 %d，待继续 %d，含断点 %d），但有 %d 个任务中断后结果未知（`outcome_unknown`）。请先核实远端状态并发送 `!confirm` 后再 `!resume`。",
+					res.GraphID, res.Succeeded, res.Pending, res.Checkpointed, res.OutcomeUnknown))
+			default:
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⏸️ 任务图 `%s` 已暂停并保存进度（已完成 %d，待继续 %d，含断点 %d）。发送 `!resume` 继续执行，或 `!stop` 强制清除；暂停期间默认拒绝新建或追加任务图。",
+					res.GraphID, res.Succeeded, res.Pending, res.Checkpointed))
+			}
+		}
+	case "!resume":
+		res, err := s.ResumeTaskGraph(ctx, threadID)
+		if m := s.getMessenger(); m != nil {
+			switch {
+			case errors.Is(err, ErrNoPausedTaskGraph):
+				_ = m.SendSystemMessage(ctx, th, "当前没有已暂停的任务图可恢复。")
+			case errors.Is(err, ErrTaskGraphAlreadyRunning):
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("当前任务图 `%s` 正在运行中，无需恢复。", res.GraphID))
+			case errors.Is(err, ErrTaskGraphConflict):
+				_ = m.SendSystemMessage(ctx, th, "任务图状态刚刚发生变化，未能恢复，请发送 `!status` 查看最新状态。")
+			case err != nil:
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("恢复任务图失败：%v", err))
+			case res.OutcomeUnknown > 0:
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("▶️ 任务图 `%s` 已恢复调度（保留已完成 %d，待执行 %d，含断点 %d）；%d 个 `outcome_unknown` 任务不会被自动重跑，仅调度可安全继续的任务。",
+					res.GraphID, res.Succeeded, res.Pending, res.Checkpointed, res.OutcomeUnknown))
+			default:
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("▶️ 任务图 `%s` 已恢复调度（保留已完成 %d，待执行 %d，含断点 %d）。",
+					res.GraphID, res.Succeeded, res.Pending, res.Checkpointed))
 			}
 		}
 	case "!status":
@@ -898,7 +938,7 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 		}
 	default:
 		if m := s.getMessenger(); m != nil {
-			_ = m.SendSystemMessage(ctx, th, "可用命令：`!stop`（停止当前回合）、`!status`（查看状态、节点与排队原因）、`!bypass`（切换免审批全放行）、`!reset`（清空当前会话上下文）、`!retry`（确认重试断线未知回合）、`!confirm`（确认未知回合已生效并解锁）、`!remember <内容>`（沉淀项目长期记忆）。")
+			_ = m.SendSystemMessage(ctx, th, "可用命令：`!stop`（停止当前回合或清除暂停中的任务图）、`!pause`（硬暂停运行中的任务图并保存断点）、`!resume`（恢复已暂停的任务图）、`!status`（查看状态、节点与排队原因）、`!bypass`（切换免审批全放行）、`!reset`（清空当前会话上下文）、`!retry`（确认重试断线未知回合）、`!confirm`（确认未知回合已生效并解锁）、`!remember <内容>`（沉淀项目长期记忆）。")
 		}
 	}
 	return nil
@@ -1122,10 +1162,15 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 		s.workflow.CancelThread(context.Background(), threadID)
 	}
 
-	// Stop covers the whole active task graph: cancel the engine so every
-	// in-flight task turn aborts and remaining tasks converge to cancelled.
+	// Stop covers the whole active task graph AND any persisted paused graph
+	// (including paused graphs surviving a daemon restart with no live engine).
 	s.cancelDagEngine(threadID)
 	dagActive := s.dagEngineFor(threadID) != nil
+	if pg, err := s.store.PausedTaskGraph(context.Background(), threadID); err == nil {
+		if _, cerr := s.store.CancelTaskGraphByID(context.Background(), pg.ID, "任务图已被取消"); cerr == nil {
+			dagActive = true
+		}
+	}
 
 	if !running && !verifyActive && !dagActive {
 		return false

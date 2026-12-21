@@ -114,10 +114,77 @@ type dagEngine struct {
 	mu            sync.Mutex
 	active        map[string]bool
 	approvalWaits map[string]bool // guarded by s.mu; keeps tc.waitingApproval accurate across parallel cards
+	stopReason    string          // "", "pause", "cancel", "outcome_unknown"
+	pauseReason   string
 	finished      chan struct{}
 	done          chan struct{}
 
 	progress *dagProgress
+}
+
+func (e *dagEngine) markPause(reason string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopReason == "cancel" || e.stopReason == "outcome_unknown" {
+		return false
+	}
+	e.stopReason = "pause"
+	e.pauseReason = reason
+	return true
+}
+
+func (e *dagEngine) markCancel() {
+	e.mu.Lock()
+	e.stopReason = "cancel"
+	e.mu.Unlock()
+}
+
+func (e *dagEngine) markOutcomeUnknown() {
+	e.mu.Lock()
+	if e.stopReason != "cancel" {
+		e.stopReason = "outcome_unknown"
+	}
+	e.mu.Unlock()
+}
+
+func (e *dagEngine) isPausing() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.stopReason == "pause"
+}
+
+func (e *dagEngine) getPauseReason() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if strings.TrimSpace(e.pauseReason) == "" {
+		return "用户执行 !pause"
+	}
+	return e.pauseReason
+}
+
+func parseDagTaskCheckpoint(raw string) store.DagTaskCheckpoint {
+	var cp store.DagTaskCheckpoint
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return cp
+	}
+	_ = json.Unmarshal([]byte(raw), &cp)
+	return cp
+}
+
+func marshalDagTaskCheckpoint(cp store.DagTaskCheckpoint) string {
+	b, err := json.Marshal(cp)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
 }
 
 // launchTaskGraph registers and starts the engine for an active graph.
@@ -226,6 +293,7 @@ func (s *Scheduler) dagEngineFor(threadID string) *dagEngine {
 // StopThread/ResetThread/Shutdown.
 func (s *Scheduler) cancelDagEngine(threadID string) {
 	if e := s.dagEngineFor(threadID); e != nil {
+		e.markCancel()
 		e.cancel()
 	}
 }
@@ -239,11 +307,22 @@ func (e *dagEngine) run() {
 	// Registered last → runs first: the engine does not release graph
 	// ownership until every in-flight task goroutine has exited (turn
 	// abort, artifact commit, worktree release all included).
-	defer e.tasksWg.Wait()
+	defer func() {
+		e.tasksWg.Wait()
+		if e.isPausing() {
+			if _, err := e.sched.store.ReleaseUnstartedDagTasks(context.Background(), e.graphID); err != nil {
+				e.sched.logger.Warn("dag release unstarted tasks on pause failed",
+					"component", "scheduler", "graph_id", e.graphID, "err", logging.Redact(err.Error()))
+			}
+		}
+	}()
 
 	for {
 		if e.ctx.Err() != nil {
 			e.stopProgress()
+			if e.isPausing() {
+				return
+			}
 			e.cancelGraph("cancelled", "任务图已被取消")
 			return
 		}
@@ -252,6 +331,10 @@ func (e *dagEngine) run() {
 			e.sched.logger.Warn("dag engine lost graph",
 				"component", "scheduler", "thread_id", e.threadID, "graph_id", e.graphID,
 				"err", logging.Redact(err.Error()))
+			return
+		}
+		if g.Status == "paused" {
+			e.stopProgress()
 			return
 		}
 		if g.Status != "active" {
@@ -277,6 +360,9 @@ func (e *dagEngine) run() {
 		// Launch the ready frontier. MarkDagTaskReady's guarded UPDATE is
 		// the claim: a racing/duplicate engine can never start a task twice.
 		for _, id := range view.ReadyTasks() {
+			if e.isPausing() || e.ctx.Err() != nil {
+				break
+			}
 			task, ok := findDagTask(tasks, id)
 			if !ok {
 				continue
@@ -305,6 +391,9 @@ func (e *dagEngine) run() {
 		// All tasks terminal but graph still active: finalize exactly once
 		// via the guarded graph transition.
 		if view.AllTerminal() {
+			if e.isPausing() || e.ctx.Err() != nil {
+				continue
+			}
 			final := string(view.FinalStatus())
 			summary := buildDagSummary(tasks)
 			if final == "done" {
@@ -369,6 +458,13 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	// every assignment stays auditable. Assignment failure fails the task
 	// while still 'ready' — dependents skip and the graph reports why.
 	sctx := context.Background()
+	prevCP := parseDagTaskCheckpoint(t.PauseCheckpoint)
+	if e.isPausing() || e.ctx.Err() != nil {
+		if e.isPausing() {
+			_ = e.sched.store.ReleaseDagTaskReady(sctx, e.graphID, t.ID)
+		}
+		return
+	}
 	th, err := e.sched.store.GetThread(sctx, e.threadID)
 	if err != nil {
 		e.finishTask(t, "failed", "", "node assignment: load thread: "+err.Error())
@@ -406,20 +502,42 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	// Claim assigned -> running with the run id before any fallible
 	// work, so every later error path can still reach a guarded
 	// terminal finish.
+	if e.isPausing() {
+		_ = e.sched.store.ReleaseDagTaskAssigned(sctx, e.graphID, t.ID)
+		return
+	}
 	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
 	if err := e.sched.store.StartDagTask(e.ctx, e.graphID, t.ID, runID); err != nil {
-		return // graph/task moved on (e.g. bulk cancel)
+		if e.isPausing() {
+			_ = e.sched.store.ReleaseDagTaskAssigned(sctx, e.graphID, t.ID)
+		}
+		return // graph/task moved on (e.g. bulk cancel or pause)
 	}
 	e.progress.taskAssigned(t.ID, t.AgentName)
+
+	// Resume directly into per-task review if the previous hard pause
+	// captured a completed write phase awaiting review.
+	if prevCP.Phase == "in_review" && prevCP.WriteResult != "" &&
+		t.Access == "write" && strings.TrimSpace(t.ReviewerAgentID) != "" {
+		e.runTaskReview(t, prevCP.WriteResult)
+		return
+	}
 
 	// Execute the write/read turn inside a scoped closure so its execution slot
 	// and shared workspace lock are ALWAYS released before entering per-task
 	// review (prevents deadlock when max_concurrent_runs == 1).
 	result, runErr, handled := func() (string, error, bool) {
+		if e.isPausing() {
+			_ = e.sched.store.PauseDagTaskCheckpoint(sctx, e.graphID, t.ID, []string{"running"}, t.PauseCheckpoint, "", "", "")
+			return "", nil, true
+		}
 		tw, sharedWS, prepErr := e.prepareTaskWorktree(t, taskNode)
 		switch {
 		case prepErr == nil:
 			// isolated
+		case e.isPausing():
+			_ = e.sched.store.PauseDagTaskCheckpoint(sctx, e.graphID, t.ID, []string{"running"}, t.PauseCheckpoint, "", "", "")
+			return "", nil, true
 		case errors.Is(prepErr, workspace.ErrTaskMergeConflict):
 			e.finishTask(t, "failed", "", prepErr.Error())
 			return "", nil, true
@@ -444,6 +562,14 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		queueWait, err := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, t.AgentID, taskNode)
 		_ = queueWait
 		if err != nil {
+			if e.isPausing() {
+				if tw != nil {
+					if exec, eerr := e.sched.nodeExecutorFor(taskNode); eerr == nil {
+						_, _ = exec.ReleaseTaskWorktree(sctx, *tw)
+					}
+				}
+				_ = e.sched.store.PauseDagTaskCheckpoint(sctx, e.graphID, t.ID, []string{"running"}, t.PauseCheckpoint, "", "", "")
+			}
 			return "", nil, true
 		}
 		defer e.sched.releaseSlot(taskNode)
@@ -464,7 +590,72 @@ func (e *dagEngine) runTask(t store.DagTask) {
 				"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID)
 		}
 
-		result, runErr := e.executeTask(t, runID, wsOverride, taskNode)
+		result, runtimeSID, runErr := e.executeTask(t, runID, wsOverride, taskNode, prevCP)
+
+		if runErr != nil && isOutcomeUnknown(runErr) && (e.ctx.Err() == nil || e.isPausing()) {
+			if tw != nil {
+				_ = e.finishTaskWorktree(t, tw, false, taskNode)
+			}
+			e.finishTask(t, "outcome_unknown", "", "outcome_unknown: "+runErr.Error())
+			e.handleDagOutcomeUnknown(runErr)
+			return "", nil, true
+		}
+		if runErr != nil && e.isPausing() {
+			var resSHA, chgSum, intStatus, wsPath, branch string
+			if tw != nil {
+				wsPath = tw.Path
+				branch = tw.Branch
+				exec, eerr := e.sched.nodeExecutorFor(taskNode)
+				if eerr == nil {
+					if t.Access == "write" {
+						commitMsg := fmt.Sprintf("dag task %s (%s) paused checkpoint", t.ID, t.AgentName)
+						if e.sched.gitCoAuthorEnabled(sctx) {
+							commitMsg = workspace.EnsureCoAuthorTrailer(commitMsg)
+						}
+						commit, cerr := exec.CommitTaskWorktree(sctx, *tw, commitMsg)
+						if cerr != nil {
+							if isOutcomeUnknown(cerr) {
+								_ = e.finishTaskWorktree(t, tw, false, taskNode)
+								e.finishTask(t, "outcome_unknown", "", "outcome_unknown: "+cerr.Error())
+								e.handleDagOutcomeUnknown(cerr)
+								return "", nil, true
+							}
+							intStatus = "preserved"
+							_, _ = exec.ReleaseTaskWorktree(sctx, *tw)
+						} else {
+							resSHA = commit.SHA
+							chgSum = commit.Summary
+							intStatus = "paused"
+							_, _ = exec.ReleaseTaskWorktree(sctx, *tw)
+						}
+					} else {
+						_, _ = exec.ReleaseTaskWorktree(sctx, *tw)
+					}
+				} else {
+					intStatus = "preserved"
+				}
+			}
+			cp := store.DagTaskCheckpoint{
+				Phase:         "running",
+				RunID:         runID,
+				SessionID:     runtimeSID,
+				AssignedNode:  taskNode,
+				WorkspacePath: wsPath,
+				TaskBranch:    branch,
+				ResultSHA:     firstNonEmpty(resSHA, t.ResultSHA),
+				ChangeSummary: firstNonEmpty(chgSum, t.ChangeSummary),
+				PartialResult: boundRunes(strings.TrimSpace(result), 1000),
+				PauseCount:    prevCP.PauseCount + 1,
+				PausedAt:      time.Now().Unix(),
+				Reason:        e.getPauseReason(),
+			}
+			if perr := e.sched.store.PauseDagTaskCheckpoint(sctx, e.graphID, t.ID, []string{"running"},
+				marshalDagTaskCheckpoint(cp), resSHA, chgSum, intStatus); perr != nil && !isStoreConflict(perr) {
+				e.sched.logger.Warn("dag task pause checkpoint failed",
+					"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID, "err", logging.Redact(perr.Error()))
+			}
+			return "", nil, true
+		}
 
 		var artErr error
 		if tw != nil {
@@ -475,7 +666,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		}
 
 		switch {
-		case runErr != nil && isOutcomeUnknown(runErr) && e.ctx.Err() == nil:
+		case runErr != nil && isOutcomeUnknown(runErr) && (e.ctx.Err() == nil || e.isPausing()):
 			e.finishTask(t, "outcome_unknown", "", "outcome_unknown: "+runErr.Error())
 			e.handleDagOutcomeUnknown(runErr)
 			return "", nil, true
@@ -493,6 +684,21 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	}
 
 	if t.Access == "write" && strings.TrimSpace(t.ReviewerAgentID) != "" {
+		if e.isPausing() {
+			fresh, _ := e.sched.store.GetDagTask(sctx, e.graphID, t.ID)
+			cp := store.DagTaskCheckpoint{
+				Phase:         "in_review",
+				WriteResult:   boundRunes(result, dagTaskResultRunes),
+				ResultSHA:     fresh.ResultSHA,
+				ChangeSummary: fresh.ChangeSummary,
+				PauseCount:    prevCP.PauseCount + 1,
+				PausedAt:      time.Now().Unix(),
+				Reason:        e.getPauseReason(),
+			}
+			_ = e.sched.store.PauseDagTaskCheckpoint(sctx, e.graphID, t.ID, []string{"running"},
+				marshalDagTaskCheckpoint(cp), "", "", "")
+			return
+		}
 		e.runTaskReview(t, result)
 		return
 	}
@@ -501,6 +707,24 @@ func (e *dagEngine) runTask(t store.DagTask) {
 
 func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 	sctx := context.Background()
+	prevCP := parseDagTaskCheckpoint(t.PauseCheckpoint)
+	saveReviewPause := func(fresh store.DagTask, revNode string) {
+		cp := store.DagTaskCheckpoint{
+			Phase:         "in_review",
+			AssignedNode:  revNode,
+			WriteResult:   boundRunes(writeResult, dagTaskResultRunes),
+			ResultSHA:     fresh.ResultSHA,
+			ChangeSummary: fresh.ChangeSummary,
+			PauseCount:    prevCP.PauseCount + 1,
+			PausedAt:      time.Now().Unix(),
+			Reason:        e.getPauseReason(),
+		}
+		if perr := e.sched.store.PauseDagTaskCheckpoint(sctx, e.graphID, fresh.ID, []string{"in_review"},
+			marshalDagTaskCheckpoint(cp), "", "", ""); perr != nil && !isStoreConflict(perr) {
+			e.sched.logger.Warn("dag review pause checkpoint failed",
+				"component", "scheduler", "graph_id", e.graphID, "task_id", fresh.ID, "err", logging.Redact(perr.Error()))
+		}
+	}
 	if err := e.sched.store.MarkDagTaskInReview(sctx, e.graphID, t.ID); err != nil {
 		if !isStoreConflict(err) {
 			e.finishTask(t, "failed", writeResult, "enter review: "+err.Error())
@@ -510,7 +734,11 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 	e.progress.taskEnteringReview(t.ID)
 	fresh, err := e.sched.store.GetDagTask(sctx, e.graphID, t.ID)
 	if err != nil {
-		e.finishTask(t, "failed", writeResult, "reload task for review: "+err.Error())
+		e.finishTask(fresh, "failed", writeResult, "review load task: "+err.Error())
+		return
+	}
+	if e.isPausing() {
+		saveReviewPause(fresh, "")
 		return
 	}
 	th, err := e.sched.store.GetThread(sctx, e.threadID)
@@ -533,12 +761,19 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 	revSynthetic := store.DagTask{ID: fresh.ID + "-rev", Access: "read", NodeHint: revNode}
 	assign, aerr := e.sched.assignDagTaskNode(sctx, th, revSynthetic, reviewer, false)
 	if aerr != nil {
+		if e.isPausing() {
+			saveReviewPause(fresh, revNode)
+			return
+		}
 		e.finishTask(fresh, "failed", writeResult, "review node assignment: "+aerr.Error())
 		return
 	}
 	revNode = assign.nodeID
 
 	if _, serr := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, reviewer.ID, revNode); serr != nil {
+		if e.isPausing() {
+			saveReviewPause(fresh, revNode)
+		}
 		return
 	}
 	defer e.sched.releaseSlot(revNode)
@@ -557,7 +792,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 		if tw, twErr := exec.PrepareTaskWorktree(e.ctx, workspace.TaskWorktreeRequest{
 			ParentWS:      th.WorkspacePath,
 			GraphID:       e.graphID,
-			TaskID:        fmt.Sprintf("%s-rev-%d", fresh.ID, fresh.RetryCount),
+			TaskID:        fmt.Sprintf("%s-rev-%d-p%d", fresh.ID, fresh.RetryCount, prevCP.PauseCount),
 			BaseSHA:       revBase,
 			MergeBranches: mergeBranches,
 			ExpectedHeads: expectedHeads,
@@ -603,9 +838,11 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 		case e.finished <- struct{}{}:
 		default:
 		}
-	case isOutcomeUnknown(revErr) && e.ctx.Err() == nil:
+	case isOutcomeUnknown(revErr) && (e.ctx.Err() == nil || e.isPausing()):
 		e.finishTask(fresh, "outcome_unknown", "", "outcome_unknown: "+revErr.Error())
 		e.handleDagOutcomeUnknown(revErr)
+	case e.isPausing():
+		saveReviewPause(fresh, revNode)
 	case e.ctx.Err() != nil:
 		e.finishTask(fresh, "cancelled", revClean, revErr.Error())
 	default:
@@ -688,17 +925,6 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask, taskNode string) (*work
 		if _, definitive := e.resolveBaseSHA(); !definitive {
 			return nil, "", fmt.Errorf("cross-node task on %s: workspace base probe inconclusive, refusing to schedule", taskNode)
 		}
-		// Cross-node task: th.WorkspacePath is a path on the workspace
-		// node and means nothing here — reuse (or prepare once) the
-		// thread workspace on the task's node so worktrees and degraded
-		// turns get a real local path. The hub path is NEVER sent to a
-		// foreign node: a task with no valid node-local workspace fails
-		// explicitly instead of running against a meaningless path.
-		// Dependency write-branches live in the workspace node's repo
-		// and cannot be merged remotely; tasks that need their
-		// file-level artifacts are pinned to the workspace node by the
-		// allocator, and read-only dependencies still reach the task
-		// through the prompt.
 		ch, err := s.store.GetChannel(ctx, th.ChannelID)
 		if err != nil {
 			return nil, "", err
@@ -712,8 +938,9 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask, taskNode string) (*work
 		if parentWS == "" {
 			return nil, "", workspace.ErrTaskWorktreeUnsupported
 		}
-		if t.RetryCount > 0 && strings.TrimSpace(t.ResultSHA) != "" {
-			// Rework builds on top of the previous committed attempt SHA,
+		prevCP := parseDagTaskCheckpoint(t.PauseCheckpoint)
+		if (t.RetryCount > 0 || prevCP.PauseCount > 0) && strings.TrimSpace(t.ResultSHA) != "" {
+			// Rework or resume builds on top of the previous committed attempt SHA,
 			// which already contains the graph base and all dependency merges.
 			mergeBranches = nil
 			expectedHeads = nil
@@ -733,13 +960,19 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask, taskNode string) (*work
 		return nil, "", fmt.Errorf("no node-local workspace on %s", taskNode)
 	}
 
+	prevCP := parseDagTaskCheckpoint(t.PauseCheckpoint)
 	wtTaskID := t.ID
 	baseSHA := e.ensureBaseSHA()
-	if t.RetryCount > 0 {
+	switch {
+	case t.RetryCount > 0 && prevCP.PauseCount > 0:
+		wtTaskID = fmt.Sprintf("%s-try-%d-p%d", t.ID, t.RetryCount, prevCP.PauseCount)
+	case t.RetryCount > 0:
 		wtTaskID = fmt.Sprintf("%s-try-%d", t.ID, t.RetryCount)
-		if !crossNode && strings.TrimSpace(t.ResultSHA) != "" {
-			baseSHA = strings.TrimSpace(t.ResultSHA)
-		}
+	case prevCP.PauseCount > 0:
+		wtTaskID = fmt.Sprintf("%s-p%d", t.ID, prevCP.PauseCount)
+	}
+	if (t.RetryCount > 0 || prevCP.PauseCount > 0) && !crossNode && strings.TrimSpace(t.ResultSHA) != "" {
+		baseSHA = strings.TrimSpace(t.ResultSHA)
 	}
 
 	tw, err := exec.PrepareTaskWorktree(ctx, workspace.TaskWorktreeRequest{
@@ -1069,6 +1302,7 @@ func (e *dagEngine) handleDagOutcomeUnknown(runErr error) {
 			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 任务图执行期间执行节点断线，任务结果未知（`outcome_unknown`），已暂停自动调度。请核实远端状态后发送 `!confirm`（标记已生效并继续）或 `!reset` 后重新派发；也可在 WebUI 处理。错误：%v", runErr))
 		}
 	}
+	e.markOutcomeUnknown()
 	e.cancel()
 }
 
@@ -1091,25 +1325,25 @@ func (e *dagEngine) finishTask(t store.DagTask, status, result, errMsg string) {
 // engine is cancelled (stop/reset/shutdown/outcome_unknown) in-flight
 // tasks must still record run/task terminal state, exactly like the
 // serial path's post-turn writes.
-func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode string) (string, error) {
+func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode string, prevCP store.DagTaskCheckpoint) (string, string, error) {
 	s := e.sched
 	ctx := e.ctx
 	sctx := context.Background()
 
 	th, err := s.store.GetThread(sctx, e.threadID)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	ch, err := s.store.GetChannel(sctx, th.ChannelID)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	agent, err := s.store.GetAgent(sctx, t.AgentID)
 	if err != nil {
-		return "", fmt.Errorf("agent %s: %w", t.AgentID, err)
+		return "", "", fmt.Errorf("agent %s: %w", t.AgentID, err)
 	}
 	if !agent.Enabled {
-		return "", fmt.Errorf("agent %s is disabled", agent.Name)
+		return "", "", fmt.Errorf("agent %s is disabled", agent.Name)
 	}
 
 	// Turn budget: reserve one turn atomically (check+increment in a
@@ -1120,21 +1354,21 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	budget := s.effectiveTurnBudget(sctx, th, ch)
 	reservedTurns, ok, err := s.store.ReserveThreadTurn(sctx, th.ID, budget)
 	if err != nil {
-		return "", fmt.Errorf("reserve turn: %w", err)
+		return "", "", fmt.Errorf("reserve turn: %w", err)
 	}
 	if !ok {
-		return "", fmt.Errorf("thread turn budget exhausted (%d/%d)", reservedTurns, budget)
+		return "", "", fmt.Errorf("thread turn budget exhausted (%d/%d)", reservedTurns, budget)
 	}
 	turnsUsed := reservedTurns
 
 	rt, err := s.runtimeForNode(taskNode, agent.Runtime)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	enabledAgents, err := s.store.ListAgents(sctx, true)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	agentNames := make(map[string]string, len(enabledAgents))
 	for _, a := range enabledAgents {
@@ -1169,9 +1403,15 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	needEnsure := true
 	coAuthorEnabled := s.gitCoAuthorEnabled(sctx)
 	sessCtx := runtime.WithGitCoAuthorEnabled(sctx, coAuthorEnabled)
+	candidateSID := ""
 	if sessErr == nil && sess.RuntimeSessionID != "" {
+		candidateSID = sess.RuntimeSessionID
+	} else if strings.TrimSpace(prevCP.SessionID) != "" {
+		candidateSID = strings.TrimSpace(prevCP.SessionID)
+	}
+	if candidateSID != "" {
 		if resumer, ok := rt.(runtime.SessionResumer); ok {
-			if resumed, rErr := resumer.ResumeSession(sessCtx, sess.RuntimeSessionID, agent, rtThread, sysPrompt); rErr == nil && resumed != "" {
+			if resumed, rErr := resumer.ResumeSession(sessCtx, candidateSID, agent, rtThread, sysPrompt); rErr == nil && resumed != "" {
 				runtimeSID = resumed
 				needEnsure = false
 			}
@@ -1180,18 +1420,18 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	if needEnsure {
 		sid, err := rt.EnsureSession(sessCtx, agent, rtThread, sysPrompt)
 		if err != nil {
-			return "", fmt.Errorf("ensure session: %w", err)
+			return "", "", fmt.Errorf("ensure session: %w", err)
 		}
 		runtimeSID = sid
 	}
 
 	depResults, err := e.dependencyResults(t)
 	if err != nil {
-		return "", err
+		return "", runtimeSID, err
 	}
 	turnPrompt, err := e.buildTaskPrompt(sctx, th, ch, t, depResults, turnsUsed, budget, agentNames)
 	if err != nil {
-		return "", err
+		return "", runtimeSID, err
 	}
 
 	startedAt := time.Now()
@@ -1202,7 +1442,7 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		Status:    "running",
 		StartedAt: startedAt.Unix(),
 	}); err != nil {
-		return "", fmt.Errorf("record run: %w", err)
+		return "", runtimeSID, fmt.Errorf("record run: %w", err)
 	}
 
 	// Per-turn timeout mirrors runRuntimeWithProgress; expiry cancels the
@@ -1261,11 +1501,23 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	if runErr != nil {
 		_ = rt.Cancel(runtimeSID)
 		runStatus := "failed"
-		if isOutcomeUnknown(runErr) && ctx.Err() == nil {
+		if isOutcomeUnknown(runErr) && (ctx.Err() == nil || e.isPausing()) {
 			runStatus = "outcome_unknown"
+		} else if e.isPausing() {
+			runStatus = "interrupted"
+			// Persist the runtime session so resume can reattach when supported.
+			if runtimeSID != "" {
+				_ = s.store.UpsertSession(sctx, store.Session{
+					AgentID:          agent.ID,
+					ThreadID:         scope,
+					RuntimeSessionID: runtimeSID,
+					PromptHash:       pHash,
+					LastSeenMsgID:    0,
+				})
+			}
 		}
 		_ = s.store.CompleteRun(sctx, runID, runStatus, "dag_task", runErr.Error(), "", endedAt.Unix(), durationMs)
-		return "", fmt.Errorf("runtime turn: %w", runErr)
+		return reply, runtimeSID, fmt.Errorf("runtime turn: %w", runErr)
 	}
 	// Action blocks are protocol for the serial chain; inside a task they
 	// carry no scheduling meaning — strip them and keep the result text.
@@ -1275,7 +1527,7 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	}
 	if reason, failed := parseTaskFailureMarker(clean); failed {
 		_ = s.store.CompleteRun(sctx, runID, "failed", "dag_task", "TASK_FAILED: "+reason, "", endedAt.Unix(), durationMs)
-		return clean, fmt.Errorf("%w: %s", errTaskReportedFailure, reason)
+		return clean, runtimeSID, fmt.Errorf("%w: %s", errTaskReportedFailure, reason)
 	}
 	_ = s.store.CompleteRun(sctx, runID, "done", "dag_task", "", "", endedAt.Unix(), durationMs)
 
@@ -1289,7 +1541,7 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		LastSeenMsgID:    0,
 	})
 
-	return clean, nil
+	return clean, runtimeSID, nil
 }
 
 func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, writeResult, wsOverride, taskNode string) (string, error) {
@@ -1405,8 +1657,10 @@ func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, wri
 	if runErr != nil {
 		_ = rt.Cancel(runtimeSID)
 		runStatus := "failed"
-		if isOutcomeUnknown(runErr) && ctx.Err() == nil {
+		if isOutcomeUnknown(runErr) && (ctx.Err() == nil || e.isPausing()) {
 			runStatus = "outcome_unknown"
+		} else if e.isPausing() {
+			runStatus = "interrupted"
 		}
 		_ = s.store.CompleteRun(sctx, runID, runStatus, "dag_review", runErr.Error(), "", endedAt.Unix(), durationMs)
 		return "", fmt.Errorf("review turn: %w", runErr)
@@ -1856,6 +2110,33 @@ func (e *dagEngine) buildTaskPrompt(sctx context.Context, th store.Thread, ch st
 	if t.RetryCount > 0 && strings.TrimSpace(t.ReviewFeedback) != "" {
 		fmt.Fprintf(&b, "【第 %d 次返工】上次实现被审查打回，请基于当前分支已有改动针对以下问题直接修复并验证：\n%s\n\n", t.RetryCount, strings.TrimSpace(t.ReviewFeedback))
 	}
+	if cp := parseDagTaskCheckpoint(t.PauseCheckpoint); cp.PausedAt > 0 || cp.Phase != "" {
+		phaseLabel := "执行阶段"
+		if cp.Phase == "in_review" {
+			phaseLabel = "审查阶段"
+		}
+		fmt.Fprintf(&b, "【断点恢复】本任务上次在「%s」被暂停中断（第 %d 次暂停", phaseLabel, max(1, cp.PauseCount))
+		if strings.TrimSpace(cp.Reason) != "" {
+			fmt.Fprintf(&b, "，原因：%s", strings.TrimSpace(cp.Reason))
+		}
+		b.WriteString("）。\n")
+		if strings.TrimSpace(cp.ResultSHA) != "" {
+			short := cp.ResultSHA
+			if len(short) > 12 {
+				short = short[:12]
+			}
+			fmt.Fprintf(&b, "- 上次中断前的改动已保存至提交 `%s`，当前工作区已基于该提交继续。\n", short)
+		} else if strings.TrimSpace(cp.WorkspacePath) != "" {
+			fmt.Fprintf(&b, "- 上次未提交的工作区已保留在 `%s`，请先核对已有文件再继续。\n", strings.TrimSpace(cp.WorkspacePath))
+		}
+		if strings.TrimSpace(cp.ChangeSummary) != "" {
+			fmt.Fprintf(&b, "- 上次变更摘要：\n%s\n", boundRunes(strings.TrimSpace(cp.ChangeSummary), 1000))
+		}
+		if strings.TrimSpace(cp.PartialResult) != "" {
+			fmt.Fprintf(&b, "- 上次已产生的阶段输出：\n%s\n", boundRunes(strings.TrimSpace(cp.PartialResult), 1000))
+		}
+		b.WriteString("请从断点处继续完成剩余工作，避免重复已完成的操作。\n\n")
+	}
 
 	if wsMgr := e.sched.getWSMgr(); wsMgr != nil {
 		if mem, err := wsMgr.ReadChannelMemory(ch.ID, workspace.DefaultMemoryMax); err == nil && strings.TrimSpace(mem) != "" {
@@ -2194,6 +2475,7 @@ type SubmitBoardRequest struct {
 	Tasks              []BoardTaskInput   `json:"tasks"`
 	AutoReport         bool               `json:"auto_report,omitempty"`
 	Append             bool               `json:"append,omitempty"`
+	ReplacePaused      bool               `json:"replace_paused,omitempty"`
 	CoordinatorAgentID string             `json:"coordinator_agent_id,omitempty"`
 	Verify             []store.VerifyTask `json:"verify,omitempty"`
 }
@@ -2233,6 +2515,7 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 		Tasks:              tasks,
 		AutoReport:         act.Dispatch.AutoReport,
 		Append:             act.Dispatch.Append,
+		ReplacePaused:      act.Dispatch.ReplacePaused,
 		CoordinatorAgentID: dispatcher.ID,
 		Verify:             verifyTasks,
 	})
@@ -2265,6 +2548,26 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 	}
 	if th.Status == "outcome_unknown" {
 		return SubmitBoardResult{}, fmt.Errorf("thread %s is waiting on outcome_unknown confirmation", threadID)
+	}
+	if pg, pgErr := s.store.PausedTaskGraph(ctx, th.ID); pgErr == nil {
+		if !req.ReplacePaused {
+			return SubmitBoardResult{}, fmt.Errorf("%w: 当前线程存在已暂停的任务图 %s，默认拒绝新建或追加任务图。请先发送 !resume 恢复，或发送 !stop 强制清除（若需由 Agent 清除并重建，请在 dispatch 中显式设置 replace_paused: true）", store.ErrGraphPaused, pg.ID)
+		}
+		if e := s.dagEngineFor(th.ID); e != nil {
+			e.markCancel()
+			e.cancel()
+			wctx, wcancel := context.WithTimeout(ctx, dagEngineDrainTimeout)
+			select {
+			case <-e.done:
+			case <-wctx.Done():
+				wcancel()
+				return SubmitBoardResult{}, fmt.Errorf("paused task graph is still draining; retry shortly")
+			}
+			wcancel()
+		}
+		if _, cerr := s.store.CancelTaskGraphByID(ctx, pg.ID, "任务图已被新派发替代"); cerr != nil && !isStoreConflict(cerr) && !errors.Is(cerr, store.ErrNotFound) {
+			return SubmitBoardResult{}, fmt.Errorf("cancel paused graph: %w", cerr)
+		}
 	}
 	ch, err := s.store.GetChannel(ctx, th.ChannelID)
 	if err != nil {
@@ -2709,6 +3012,169 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 		TaskCount: len(tasks),
 		Appended:  false,
 	}, nil
+}
+
+// Sentinel errors returned by PauseTaskGraph and ResumeTaskGraph.
+var (
+	ErrNoActiveTaskGraph       = errors.New("当前没有运行中的任务图")
+	ErrTaskGraphAlreadyPaused  = errors.New("当前任务图已处于暂停状态")
+	ErrNoPausedTaskGraph       = errors.New("当前没有已暂停的任务图")
+	ErrTaskGraphAlreadyRunning = errors.New("当前任务图正在运行中")
+	ErrTaskGraphConflict       = errors.New("任务图状态已变化，操作冲突")
+)
+
+// PauseGraphResult summarizes the persisted state after hard-pausing a DAG.
+type PauseGraphResult struct {
+	GraphID              string
+	Succeeded            int
+	Pending              int
+	Checkpointed         int
+	OutcomeUnknown       int
+	ThreadOutcomeUnknown bool
+}
+
+// ResumeGraphResult summarizes the graph state when resuming a paused DAG.
+type ResumeGraphResult struct {
+	GraphID        string
+	Succeeded      int
+	Pending        int
+	Checkpointed   int
+	OutcomeUnknown int
+}
+
+// PauseTaskGraph hard-pauses the thread's active task graph: persists status='paused'
+// first so concurrent finalize/dispatch cannot race it, signals the live engine to
+// abort in-flight turns and save checkpoints, releases unstarted tasks back to pending,
+// and waits for draining to finish.
+func (s *Scheduler) PauseTaskGraph(ctx context.Context, threadID, reason string) (PauseGraphResult, error) {
+	ag, err := s.store.ActiveTaskGraph(ctx, threadID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			if pg, perr := s.store.PausedTaskGraph(ctx, threadID); perr == nil {
+				return PauseGraphResult{GraphID: pg.ID}, ErrTaskGraphAlreadyPaused
+			}
+			return PauseGraphResult{}, ErrNoActiveTaskGraph
+		}
+		return PauseGraphResult{}, err
+	}
+	if err := s.store.SetTaskGraphStatus(ctx, ag.ID, []string{"active"}, "paused", "任务图已暂停"); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			if pg, perr := s.store.PausedTaskGraph(ctx, threadID); perr == nil && pg.ID == ag.ID {
+				return PauseGraphResult{GraphID: pg.ID}, ErrTaskGraphAlreadyPaused
+			}
+			return PauseGraphResult{}, ErrTaskGraphConflict
+		}
+		return PauseGraphResult{}, err
+	}
+
+	if e := s.dagEngineFor(threadID); e != nil && e.graphID == ag.ID {
+		if e.markPause(reason) {
+			e.cancel()
+		}
+		waitCtx, cancelWait := context.WithTimeout(ctx, dagEngineDrainTimeout)
+		select {
+		case <-e.done:
+		case <-waitCtx.Done():
+			cancelWait()
+			return PauseGraphResult{GraphID: ag.ID}, fmt.Errorf("暂停等待在途任务收尾超时：%w", waitCtx.Err())
+		}
+		cancelWait()
+	} else {
+		_, _ = s.store.ReleaseUnstartedDagTasks(context.Background(), ag.ID)
+	}
+
+	res := PauseGraphResult{GraphID: ag.ID}
+	if tasks, terr := s.store.ListDagTasks(context.Background(), ag.ID); terr == nil {
+		for _, t := range tasks {
+			switch t.Status {
+			case "succeeded":
+				res.Succeeded++
+			case "pending":
+				res.Pending++
+				if cp := parseDagTaskCheckpoint(t.PauseCheckpoint); cp.PausedAt > 0 || cp.Phase != "" {
+					res.Checkpointed++
+				}
+			case "outcome_unknown":
+				res.OutcomeUnknown++
+			}
+		}
+	}
+	if th, terr := s.store.GetThread(context.Background(), threadID); terr == nil && th.Status == "outcome_unknown" {
+		res.ThreadOutcomeUnknown = true
+	}
+	return res, nil
+}
+
+// ResumeTaskGraph transitions a paused graph back to active and immediately
+// launches its engine without waiting for the 30s poll interval. Refuses to
+// auto-resume while the thread is guarded by outcome_unknown.
+func (s *Scheduler) ResumeTaskGraph(ctx context.Context, threadID string) (ResumeGraphResult, error) {
+	s.mu.Lock()
+	shuttingDown := s.shuttingDown
+	draining := s.updateDraining || s.writesFrozen
+	tc := s.threads[threadID]
+	runningSerial := tc != nil && tc.running
+	cleaning := tc != nil && tc.cleaning
+	s.mu.Unlock()
+	if shuttingDown || draining {
+		return ResumeGraphResult{}, fmt.Errorf("系统正在升级或关闭，暂不可恢复任务图")
+	}
+	if cleaning {
+		return ResumeGraphResult{}, fmt.Errorf("工作区正在执行清理，请稍后重试")
+	}
+
+	th, err := s.store.GetThread(ctx, threadID)
+	if err != nil {
+		return ResumeGraphResult{}, err
+	}
+	if th.Status == "outcome_unknown" {
+		return ResumeGraphResult{}, fmt.Errorf("当前 Thread 处于「执行结果未知（`outcome_unknown`）」保护状态，暂停的任务不能自动续跑；请先核实远端状态并发送 `!confirm` 或 `!reset`")
+	}
+	if runningSerial {
+		return ResumeGraphResult{}, fmt.Errorf("当前 Thread 有串行回合正在执行中，请等待完成或停止后再恢复任务图")
+	}
+
+	pg, err := s.store.PausedTaskGraph(ctx, threadID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			if ag, aerr := s.store.ActiveTaskGraph(ctx, threadID); aerr == nil {
+				return ResumeGraphResult{GraphID: ag.ID}, ErrTaskGraphAlreadyRunning
+			}
+			return ResumeGraphResult{}, ErrNoPausedTaskGraph
+		}
+		return ResumeGraphResult{}, err
+	}
+	if e := s.dagEngineFor(threadID); e != nil {
+		return ResumeGraphResult{GraphID: pg.ID}, fmt.Errorf("上一任务图引擎仍在退出中，请稍后重试")
+	}
+
+	if err := s.store.SetTaskGraphStatus(ctx, pg.ID, []string{"paused"}, "active", pg.Summary); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return ResumeGraphResult{GraphID: pg.ID}, ErrTaskGraphConflict
+		}
+		return ResumeGraphResult{}, err
+	}
+	// Defensive: clear any stray ready/assigned rows before launching.
+	_, _ = s.store.ReleaseUnstartedDagTasks(ctx, pg.ID)
+
+	res := ResumeGraphResult{GraphID: pg.ID}
+	if tasks, terr := s.store.ListDagTasks(ctx, pg.ID); terr == nil {
+		for _, t := range tasks {
+			switch t.Status {
+			case "succeeded":
+				res.Succeeded++
+			case "pending":
+				res.Pending++
+				if cp := parseDagTaskCheckpoint(t.PauseCheckpoint); cp.PausedAt > 0 || cp.Phase != "" {
+					res.Checkpointed++
+				}
+			case "outcome_unknown":
+				res.OutcomeUnknown++
+			}
+		}
+	}
+	s.launchTaskGraph(ctx, threadID, pg.ID)
+	return res, nil
 }
 
 // postDAGNotice persists a system note into the thread history AND mirrors

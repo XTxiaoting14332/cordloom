@@ -57,7 +57,7 @@ var taskTransitions = map[Status][]Status{
 	StatusReady:   {StatusAssigned, StatusRunning, StatusFailed, StatusCancelled},
 	StatusAssigned: {StatusRunning, StatusPending, StatusFailed, StatusCancelled,
 		StatusOutcomeUnknown, StatusAwaitingHuman, StatusInterrupted},
-	StatusRunning: {StatusInReview, StatusSucceeded, StatusFailed, StatusCancelled,
+	StatusRunning: {StatusInReview, StatusSucceeded, StatusPending, StatusFailed, StatusCancelled,
 		StatusOutcomeUnknown, StatusAwaitingHuman, StatusInterrupted},
 	StatusInReview: {StatusSucceeded, StatusPending, StatusFailed, StatusCancelled,
 		StatusOutcomeUnknown, StatusAwaitingHuman, StatusInterrupted},
@@ -85,6 +85,7 @@ type GraphStatus string
 
 const (
 	GraphActive    GraphStatus = "active"
+	GraphPaused    GraphStatus = "paused"    // paused by user/system; resumable, non-terminal
 	GraphDone      GraphStatus = "done"      // every task succeeded
 	GraphFailed    GraphStatus = "failed"    // any task failed/cancelled/skipped
 	GraphCancelled GraphStatus = "cancelled" // aborted before completion

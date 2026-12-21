@@ -14,6 +14,10 @@ import (
 // store layer enforces them only through guarded UPDATEs so concurrent or
 // replayed transitions fail instead of corrupting state.
 
+// ErrGraphPaused is returned when creating a new active task graph on a thread
+// that already has a paused graph awaiting resume or explicit cancellation.
+var ErrGraphPaused = errors.New("dag: thread has a paused task graph")
+
 const taskGraphCols = `id, thread_id, coordinator_agent_id, status, summary, base_sha, auto_report, verify_tasks, created_at, updated_at, aggregated_at`
 
 func scanTaskGraph(row rowScanner) (TaskGraph, error) {
@@ -28,7 +32,7 @@ func scanTaskGraph(row rowScanner) (TaskGraph, error) {
 }
 
 const dagTaskCols = `graph_id, id, thread_id, goal, agent_id, agent_name, agent_pool, access, deps,
-	status, result, run_id, error, reviewer_agent_id, max_retries, retry_count, review_feedback,
+	status, result, run_id, error, reviewer_agent_id, max_retries, retry_count, review_feedback, pause_checkpoint,
 	base_sha, task_branch, workspace_path, result_sha, change_summary, integration_status,
 	node_hint, assigned_node, assign_reason, node_snapshot, assigned_at, lease_owner,
 	lease_expires_at, migrate_attempts, created_at, started_at, finished_at`
@@ -37,7 +41,7 @@ func scanDagTask(row rowScanner) (DagTask, error) {
 	var t DagTask
 	err := row.Scan(&t.GraphID, &t.ID, &t.ThreadID, &t.Goal, &t.AgentID,
 		&t.AgentName, &t.AgentPool, &t.Access, &t.Deps, &t.Status, &t.Result, &t.RunID,
-		&t.Error, &t.ReviewerAgentID, &t.MaxRetries, &t.RetryCount, &t.ReviewFeedback,
+		&t.Error, &t.ReviewerAgentID, &t.MaxRetries, &t.RetryCount, &t.ReviewFeedback, &t.PauseCheckpoint,
 		&t.BaseSHA, &t.TaskBranch, &t.WorkspacePath, &t.ResultSHA,
 		&t.ChangeSummary, &t.IntegrationStatus, &t.NodeHint, &t.AssignedNode,
 		&t.AssignReason, &t.NodeSnapshot, &t.AssignedAt, &t.LeaseOwner,
@@ -67,6 +71,17 @@ func (s *Store) CreateTaskGraph(ctx context.Context, g TaskGraph, tasks []DagTas
 	defer func() { _ = tx.Rollback() }()
 
 	if g.Status == "active" {
+		// Refuse creating a new active graph while a paused graph exists on
+		// the thread so paused progress is never silently overwritten.
+		var pausedCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM task_graphs WHERE thread_id = ? AND status = 'paused'
+		`, g.ThreadID).Scan(&pausedCount); err != nil {
+			return err
+		}
+		if pausedCount > 0 {
+			return ErrGraphPaused
+		}
 		// Cancel tasks of superseded active graphs so nothing keeps running
 		// under a dead graph id.
 		if _, err := tx.ExecContext(ctx, `
@@ -155,6 +170,21 @@ func (s *Store) ActiveTaskGraph(ctx context.Context, threadID string) (TaskGraph
 	g, err := scanTaskGraph(s.db.QueryRowContext(ctx, `
 		SELECT `+taskGraphCols+` FROM task_graphs
 		WHERE thread_id = ? AND status = 'active'
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1
+	`, threadID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return g, ErrNotFound
+	}
+	return g, err
+}
+
+// PausedTaskGraph returns the most recently created 'paused' graph of the
+// thread, or ErrNotFound.
+func (s *Store) PausedTaskGraph(ctx context.Context, threadID string) (TaskGraph, error) {
+	g, err := scanTaskGraph(s.db.QueryRowContext(ctx, `
+		SELECT `+taskGraphCols+` FROM task_graphs
+		WHERE thread_id = ? AND status = 'paused'
 		ORDER BY created_at DESC, id DESC
 		LIMIT 1
 	`, threadID))
@@ -706,6 +736,107 @@ func (s *Store) SkipDagTasks(ctx context.Context, graphID string, taskIDs []stri
 	}
 	n, _ := res.RowsAffected()
 	return int(n), nil
+}
+
+// ReleaseDagTaskAssigned returns an assigned (node claimed, turn not yet
+// started) task to 'pending' without incrementing migrate_attempts — used when
+// pausing a task graph before the remote turn began.
+func (s *Store) ReleaseDagTaskAssigned(ctx context.Context, graphID, taskID string) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"assigned"},
+			`status = 'pending', assigned_node = '', assign_reason = '',
+			 node_snapshot = '', assigned_at = 0, lease_owner = '', lease_expires_at = 0`)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// ReleaseUnstartedDagTasks returns all 'ready' and 'assigned' tasks of a graph
+// to 'pending' and clears their leases/assignment metadata.
+func (s *Store) ReleaseUnstartedDagTasks(ctx context.Context, graphID string) (int, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE dag_tasks
+		SET status = 'pending', assigned_node = '', assign_reason = '',
+		    node_snapshot = '', assigned_at = 0, lease_owner = '', lease_expires_at = 0
+		WHERE graph_id = ? AND status IN ('ready','assigned')
+	`, graphID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// PauseDagTaskCheckpoint moves a task interrupted by hard pause back to
+// 'pending' while persisting its serialized recovery checkpoint and clearing
+// run/lease metadata. Non-empty artifact fields replace existing values; empty
+// strings preserve previously recorded artifacts (e.g. pre-review result_sha).
+func (s *Store) PauseDagTaskCheckpoint(ctx context.Context, graphID, taskID string, from []string, checkpointJSON, resultSHA, changeSummary, integrationStatus string) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID, from,
+			`status = 'pending',
+			 pause_checkpoint = ?,
+			 result_sha = CASE WHEN ? != '' THEN ? ELSE result_sha END,
+			 change_summary = CASE WHEN ? != '' THEN ? ELSE change_summary END,
+			 integration_status = CASE WHEN ? != '' THEN ? ELSE integration_status END,
+			 run_id = '', error = '', assigned_node = '', assign_reason = '',
+			 node_snapshot = '', assigned_at = 0, lease_owner = '', lease_expires_at = 0`,
+			checkpointJSON,
+			resultSHA, resultSHA,
+			changeSummary, changeSummary,
+			integrationStatus, integrationStatus)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// CancelTaskGraphByID atomically cancels all non-terminal tasks of graphID
+// and transitions the graph from active|paused to cancelled. Safe to call
+// after process restart when no dagEngine is in memory.
+func (s *Store) CancelTaskGraphByID(ctx context.Context, graphID, summary string) (int, error) {
+	now := time.Now().Unix()
+	var cancelledTasks int
+	err := s.dagTaskTx(ctx, func(tx sqlTx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE task_graphs
+			SET status = 'cancelled', summary = ?, updated_at = ?, aggregated_at = ?
+			WHERE id = ? AND status IN ('active','paused')
+		`, summary, now, now, graphID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			var exists int
+			if qerr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_graphs WHERE id = ?`, graphID).Scan(&exists); qerr == nil && exists == 0 {
+				return ErrNotFound
+			}
+			return ErrConflict
+		}
+		tres, err := tx.ExecContext(ctx, `
+			UPDATE dag_tasks
+			SET status = 'cancelled', finished_at = ?, error = 'graph cancelled',
+			    lease_owner = '', lease_expires_at = 0
+			WHERE graph_id = ? AND status IN ('pending','ready','assigned','running','in_review')
+		`, now, graphID)
+		if err != nil {
+			return err
+		}
+		tn, _ := tres.RowsAffected()
+		cancelledTasks = int(tn)
+		return nil
+	})
+	return cancelledTasks, err
 }
 
 // CancelDagTasksBulk moves every non-terminal task of the graph to

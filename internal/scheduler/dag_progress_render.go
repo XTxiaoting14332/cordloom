@@ -501,6 +501,8 @@ func resolveDagPhaseLabel(graphStatus, phase string) string {
 		return "返工中"
 	case "waiting", "approval", "waiting_approval", "awaiting_human":
 		return "等待审批"
+	case "paused":
+		return "已暂停"
 	case "integrating", "integration", "merging":
 		return "集成中"
 	case "verifying", "verify", "integration_verify", "integration_verifying", "testing":
