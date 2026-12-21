@@ -432,7 +432,7 @@ export default function App() {
 
   if (authState === 'loading') {
     return (
-      <div className="h-screen flex items-center justify-center bg-[#F7F8FA] dark:bg-[#0D0F12] text-xs text-[#697386] dark:text-[#768191]">
+      <div className="app-viewport-min min-h-dvh flex items-center justify-center bg-[#F7F8FA] dark:bg-[#0D0F12] text-xs text-[#697386] dark:text-[#768191] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
         正在连接控制台...
       </div>
     )
@@ -475,7 +475,10 @@ export default function App() {
       isNewerVersion(updateStatus.latest.version, updateStatus.current_version))
 
   return (
-    <div className="h-screen flex flex-col lg:flex-row bg-[#F7F8FA] dark:bg-[#0D0F12] text-[#1A1F36] dark:text-[#F1F3F6]">
+    <div
+      data-testid="app-shell"
+      className="app-shell-viewport min-h-dvh md:h-dvh flex flex-col lg:flex-row bg-[#F7F8FA] dark:bg-[#0D0F12] text-[#1A1F36] dark:text-[#F1F3F6]"
+    >
       {/* Desktop Left Sidebar */}
       <aside className="hidden lg:flex w-[228px] shrink-0 flex-col border-r border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#111419]">
         {/* Brand */}
@@ -640,7 +643,7 @@ export default function App() {
       </aside>
 
       {/* Mobile / Tablet Compact Header */}
-      <header className="lg:hidden shrink-0 bg-white dark:bg-[#111419] border-b border-[#E3E8EE] dark:border-[#262B34]">
+      <header className="lg:hidden shrink-0 bg-white dark:bg-[#111419] border-b border-[#E3E8EE] dark:border-[#262B34] pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
         <div className="h-12 px-4 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
             <img
@@ -725,66 +728,71 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0 min-h-0 flex flex-col">
+      <main className="flex-1 min-w-0 block md:flex md:flex-col md:min-h-0">
         <UpdateBanner
           status={updateStatus}
           nodes={nodes}
           conn={connState}
           upgradeLikely={upgradeRestartLikely(updateStatus)}
         />
-        {tab === 'workbench' && (
-          <WorkbenchView
-            threads={threads}
-            channels={channels}
-            agents={agents}
-            overview={overview}
-            pendingApprovals={pendingApprovals}
-            selectedThreadId={selectedThreadId}
-            activeSubTab={workbenchSubTab}
-            threadFilter={threadFilter}
-            onChangeFilter={setThreadFilter}
-            onSelectThread={(id, subTab) => {
-              setFocusRunId('')
-              setSelectedThreadId(id)
-              if (subTab) setWorkbenchSubTab(subTab)
-            }}
-            onChangeSubTab={setWorkbenchSubTab}
-            onRefresh={() => refreshAll(false)}
-            threadsHasMore={threadsPage.hasMore}
-            threadsLoadingMore={threadsPage.loadingMore}
-            onLoadMoreThreads={loadMoreThreads}
-            onThreadRemoved={removeThread}
-            focusRunId={focusRunId}
-            onFocusRunHandled={clearFocusRunId}
-            toast={toast}
-          />
-        )}
-        {tab === 'channels' && (
-          <ChannelsView channels={channels} agents={agents} onRefresh={() => refreshAll(false)} toast={toast} />
-        )}
-        {tab === 'storage' && (
-          <StorageView channels={channels} nodes={nodes} toast={toast} />
-        )}
-        {tab === 'agents' && (
-          <AgentsView
-            agents={agents}
-            channels={channels}
-            runtimes={runtimes}
-            onRefresh={() => refreshAll(false)}
-            toast={toast}
-          />
-        )}
-        {tab === 'roles' && <DiscordRolesView agents={agents} toast={toast} />}
-        {tab === 'settings' && (
-          <SettingsView
-            runtimes={runtimes}
-            overview={overview}
-            updateStatus={updateStatus}
-            nodes={nodes}
-            onRefresh={() => refreshAll(false)}
-            toast={toast}
-          />
-        )}
+        <div
+          data-testid="app-view-container"
+          className="block md:flex-1 md:min-h-0 md:flex md:flex-col pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] md:pb-0 lg:pl-0 lg:pr-0"
+        >
+          {tab === 'workbench' && (
+            <WorkbenchView
+              threads={threads}
+              channels={channels}
+              agents={agents}
+              overview={overview}
+              pendingApprovals={pendingApprovals}
+              selectedThreadId={selectedThreadId}
+              activeSubTab={workbenchSubTab}
+              threadFilter={threadFilter}
+              onChangeFilter={setThreadFilter}
+              onSelectThread={(id, subTab) => {
+                setFocusRunId('')
+                setSelectedThreadId(id)
+                if (subTab) setWorkbenchSubTab(subTab)
+              }}
+              onChangeSubTab={setWorkbenchSubTab}
+              onRefresh={() => refreshAll(false)}
+              threadsHasMore={threadsPage.hasMore}
+              threadsLoadingMore={threadsPage.loadingMore}
+              onLoadMoreThreads={loadMoreThreads}
+              onThreadRemoved={removeThread}
+              focusRunId={focusRunId}
+              onFocusRunHandled={clearFocusRunId}
+              toast={toast}
+            />
+          )}
+          {tab === 'channels' && (
+            <ChannelsView channels={channels} agents={agents} onRefresh={() => refreshAll(false)} toast={toast} />
+          )}
+          {tab === 'storage' && (
+            <StorageView channels={channels} nodes={nodes} toast={toast} />
+          )}
+          {tab === 'agents' && (
+            <AgentsView
+              agents={agents}
+              channels={channels}
+              runtimes={runtimes}
+              onRefresh={() => refreshAll(false)}
+              toast={toast}
+            />
+          )}
+          {tab === 'roles' && <DiscordRolesView agents={agents} toast={toast} />}
+          {tab === 'settings' && (
+            <SettingsView
+              runtimes={runtimes}
+              overview={overview}
+              updateStatus={updateStatus}
+              nodes={nodes}
+              onRefresh={() => refreshAll(false)}
+              toast={toast}
+            />
+          )}
+        </div>
       </main>
 
       <ToastContainer toasts={toasts} />

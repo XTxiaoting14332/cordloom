@@ -33,9 +33,17 @@
   html,
   body,
   #root {
-    height: 100%;
+    min-height: 100%;
     font-family: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, -apple-system, sans-serif;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  @media (min-width: 768px) {
+    html,
+    body,
+    #root {
+      height: 100%;
+    }
   }
 
   code,
@@ -77,5 +85,22 @@
 
 .dark .stripe-card-hover:hover {
   border-color: #3a4250;
+}
+
+.app-viewport-min {
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+.app-shell-viewport {
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+@media (min-width: 768px) {
+  .app-shell-viewport {
+    height: 100vh;
+    height: 100dvh;
+  }
 }
 

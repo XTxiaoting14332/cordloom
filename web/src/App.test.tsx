@@ -396,3 +396,57 @@ describe('App hash routing', () => {
     expect(screen.getByRole('button', { name: '收起日志' })).toBeTruthy()
   })
 })
+
+describe('App mobile scroll shell & safe-area layout', () => {
+  it('uses dynamic viewport minimum height on the loading screen without h-screen lock', () => {
+    mockApi.health.mockReturnValue(new Promise(() => {}))
+    render(<App />)
+
+    const loading = screen.getByText('正在连接控制台...')
+    expect(loading.className).not.toContain('h-screen')
+    expect(loading.className).toContain('min-h-dvh')
+    expect(loading.className).toContain('app-viewport-min')
+    expect(loading.className).toContain('pt-[env(safe-area-inset-top)]')
+    expect(loading.className).toContain('pb-[env(safe-area-inset-bottom)]')
+  })
+
+  it('unlocks root and main height below md while preserving md+ height constraints and safe areas', async () => {
+    render(<App />)
+    for (let i = 0; i < 6; i++) await flush()
+
+    const shell = screen.getByTestId('app-shell')
+    expect(shell.className).not.toContain('h-screen')
+    expect(shell.className).toContain('app-shell-viewport')
+    expect(shell.className).toContain('min-h-dvh')
+    expect(shell.className).toContain('md:h-dvh')
+
+    const header = shell.querySelector('header')
+    expect(header?.className).toContain('pt-[env(safe-area-inset-top)]')
+    expect(header?.className).toContain('pl-[env(safe-area-inset-left)]')
+    expect(header?.className).toContain('pr-[env(safe-area-inset-right)]')
+
+    const main = shell.querySelector('main')
+    expect(main?.className).toContain('block')
+    expect(main?.className).toContain('md:flex')
+    expect(main?.className).toContain('md:flex-col')
+    expect(main?.className).toContain('md:min-h-0')
+    expect(main?.className).not.toMatch(/(^|\s)min-h-0(\s|$)/)
+
+    const viewContainer = screen.getByTestId('app-view-container')
+    expect(viewContainer.className).toContain('block')
+    expect(viewContainer.className).toContain('md:flex-1')
+    expect(viewContainer.className).toContain('md:min-h-0')
+    expect(viewContainer.className).toContain('md:flex')
+    expect(viewContainer.className).toContain('md:flex-col')
+    expect(viewContainer.className).toContain('pb-[env(safe-area-inset-bottom)]')
+    expect(viewContainer.className).toContain('md:pb-0')
+
+    // Switching to another management view keeps it inside the unlocked block container below md
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole('button', { name: /频道绑定/ })[0])
+    })
+    for (let i = 0; i < 4; i++) await flush()
+    expect(screen.getByRole('heading', { name: '频道绑定' })).toBeTruthy()
+    expect(screen.getByTestId('app-view-container').contains(screen.getByRole('heading', { name: '频道绑定' }))).toBe(true)
+  })
+})
