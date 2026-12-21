@@ -53,6 +53,7 @@ type reviewDiffContext struct {
 	NumstatCut    bool
 	Patch         string
 	PatchCut      bool
+	PatchFailed   bool
 	IncludeArt    bool
 	Warn          string
 	DiffCmd       string
@@ -164,7 +165,7 @@ func (e *dagEngine) collectTaskReviewDiff(
 		return rc
 	}
 
-	numstatCmd := fmt.Sprintf("git -c core.quotepath=false diff --numstat --no-renames -M0 %s %s --", diffBase, resultSHA)
+	numstatCmd := fmt.Sprintf("git -c core.quotepath=false diff --numstat --no-renames %s %s --", diffBase, resultSHA)
 	nsRes, nsErr := exec.RunCommand(ctx, wsPath, numstatCmd, 10)
 	if nsErr != nil || nsRes.TimedOut || nsRes.ExitCode != 0 {
 		rc.Isolated = false
@@ -202,6 +203,7 @@ func (e *dagEngine) collectTaskReviewDiff(
 	boundedCmd := fmt.Sprintf("%s | head -c %d", diffArgs, dagReviewDiffMaxBytes+1)
 	dRes, dErr := exec.RunCommand(ctx, wsPath, boundedCmd, 10)
 	if dErr != nil || dRes.TimedOut || dRes.ExitCode != 0 {
+		rc.PatchFailed = true
 		rc.Warn = "自动获取本卡源码 Diff 失败，请使用上方 git diff 命令按需查看。"
 		return rc
 	}
@@ -264,7 +266,9 @@ func renderReviewDiffSection(b *strings.Builder, t store.DagTask, rc *reviewDiff
 		return
 	}
 	if strings.TrimSpace(rc.Patch) == "" {
-		if rc.PatchCut {
+		if rc.PatchFailed {
+			fmt.Fprintf(b, "源码 Diff 获取失败，请按上方 git diff 命令核对（`%s`）。\n\n", rc.DiffCmd)
+		} else if rc.PatchCut {
 			fmt.Fprintf(b, "源码 Diff 已截断（单行或总大小超过 %d KiB 上限，未展开片段）。请按需执行：`%s -- <文件路径>`。\n\n",
 				dagReviewDiffMaxBytes/1024, rc.DiffCmd)
 		} else {
@@ -463,11 +467,36 @@ var defaultArtifactExcludeGlobs = []string{
 	":(exclude)*.min.css",
 	":(exclude)*.js.map",
 	":(exclude)*.css.map",
+	":(exclude)*.map",
+	":(exclude)static/assets/**",
 	":(exclude)**/static/assets/**",
+	":(exclude)public/assets/**",
+	":(exclude)**/public/assets/**",
+	":(exclude)dist/**",
 	":(exclude)**/dist/**",
+	":(exclude).next/**",
 	":(exclude)**/.next/**",
+	":(exclude).nuxt/**",
 	":(exclude)**/.nuxt/**",
+	":(exclude)storybook-static/**",
 	":(exclude)**/storybook-static/**",
+	":(exclude)node_modules/**",
+	":(exclude)**/node_modules/**",
+	":(exclude)out/**",
+	":(exclude)build/**",
+	":(exclude)coverage/**",
+	":(exclude)web/out/**",
+	":(exclude)web/build/**",
+	":(exclude)web/coverage/**",
+	":(exclude)frontend/out/**",
+	":(exclude)frontend/build/**",
+	":(exclude)frontend/coverage/**",
+	":(exclude)client/out/**",
+	":(exclude)client/build/**",
+	":(exclude)client/coverage/**",
+	":(exclude)app/out/**",
+	":(exclude)app/build/**",
+	":(exclude)app/coverage/**",
 }
 
 func parseNumstat(raw string) []numstatEntry {
