@@ -207,6 +207,7 @@ func TestCanTransitionTable(t *testing.T) {
 		{StatusPending, StatusReady},
 		{StatusPending, StatusCancelled},
 		{StatusReady, StatusRunning},
+		{StatusReady, StatusPending},
 		{StatusReady, StatusCancelled},
 		{StatusRunning, StatusInReview},
 		{StatusRunning, StatusPending},

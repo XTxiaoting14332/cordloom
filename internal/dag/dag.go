@@ -54,7 +54,7 @@ func (s Status) Terminal() bool {
 // overwrites, and summary-after-terminal impossible by construction.
 var taskTransitions = map[Status][]Status{
 	StatusPending: {StatusReady, StatusCancelled},
-	StatusReady:   {StatusAssigned, StatusRunning, StatusFailed, StatusCancelled},
+	StatusReady:   {StatusAssigned, StatusRunning, StatusPending, StatusFailed, StatusCancelled},
 	StatusAssigned: {StatusRunning, StatusPending, StatusFailed, StatusCancelled,
 		StatusOutcomeUnknown, StatusAwaitingHuman, StatusInterrupted},
 	StatusRunning: {StatusInReview, StatusSucceeded, StatusPending, StatusFailed, StatusCancelled,

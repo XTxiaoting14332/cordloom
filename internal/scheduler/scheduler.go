@@ -834,6 +834,9 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 			info = fmt.Sprintf("状态: `%s` | 节点: `%s` | 轮次: `%d/%d` | 当前空闲 | 全局槽位: `%d/%d`%s",
 				th.Status, nodeLabel, th.TurnsUsed, budget, snap.ActiveSlots, snap.MaxConcurrent, bypassTag)
 		}
+		if pg, perr := s.store.PausedTaskGraph(ctx, threadID); perr == nil {
+			info += fmt.Sprintf(" | 已暂停任务图: `%s`（发送 `!resume` 恢复或 `!stop` 清除）", pg.ID)
+		}
 		if m := s.getMessenger(); m != nil {
 			_ = m.SendSystemMessage(ctx, th, info)
 		}

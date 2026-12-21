@@ -141,7 +141,7 @@ func (e *dagEngine) markCancel() {
 
 func (e *dagEngine) markOutcomeUnknown() {
 	e.mu.Lock()
-	if e.stopReason != "cancel" {
+	if e.stopReason == "" {
 		e.stopReason = "outcome_unknown"
 	}
 	e.mu.Unlock()
@@ -734,7 +734,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 	e.progress.taskEnteringReview(t.ID)
 	fresh, err := e.sched.store.GetDagTask(sctx, e.graphID, t.ID)
 	if err != nil {
-		e.finishTask(fresh, "failed", writeResult, "review load task: "+err.Error())
+		e.finishTask(t, "failed", writeResult, "review load task: "+err.Error())
 		return
 	}
 	if e.isPausing() {
@@ -1850,12 +1850,20 @@ func (e *dagEngine) dependencyResults(t store.DagTask) (string, error) {
 // cancelGraph marks the graph cancelled after engine shutdown/cancel.
 func (e *dagEngine) cancelGraph(status, summary string) {
 	ctx := context.Background()
-	if _, err := e.sched.store.CancelDagTasksBulk(ctx, e.graphID); err != nil {
-		e.sched.logger.Warn("dag bulk cancel failed",
-			"component", "scheduler", "graph_id", e.graphID, "err", logging.Redact(err.Error()))
+	if status == "cancelled" {
+		if _, err := e.sched.store.CancelActiveTaskGraphByID(ctx, e.graphID, summary); err != nil {
+			e.sched.logger.Warn("dag graph cancel rejected",
+				"component", "scheduler", "graph_id", e.graphID, "err", logging.Redact(err.Error()))
+		}
+		return
 	}
 	if err := e.sched.store.SetTaskGraphStatus(ctx, e.graphID, []string{"active"}, status, summary); err != nil {
 		e.sched.logger.Warn("dag graph cancel rejected",
+			"component", "scheduler", "graph_id", e.graphID, "err", logging.Redact(err.Error()))
+		return
+	}
+	if _, err := e.sched.store.CancelDagTasksBulk(ctx, e.graphID); err != nil {
+		e.sched.logger.Warn("dag bulk cancel failed",
 			"component", "scheduler", "graph_id", e.graphID, "err", logging.Redact(err.Error()))
 	}
 }

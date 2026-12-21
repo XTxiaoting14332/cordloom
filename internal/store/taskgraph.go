@@ -436,7 +436,8 @@ func (s *Store) RequeueDagTaskForRework(ctx context.Context, graphID, taskID, fe
 			[]string{"in_review"},
 			`status = 'pending', retry_count = retry_count + 1, review_feedback = ?,
 			 run_id = '', error = '', assigned_node = '', assign_reason = '',
-			 node_snapshot = '', assigned_at = 0, lease_owner = '', lease_expires_at = 0`,
+			 node_snapshot = '', assigned_at = 0, lease_owner = '', lease_expires_at = 0,
+			 pause_checkpoint = ''`,
 			feedback)
 		if err != nil {
 			return err
@@ -805,14 +806,36 @@ func (s *Store) PauseDagTaskCheckpoint(ctx context.Context, graphID, taskID stri
 // and transitions the graph from active|paused to cancelled. Safe to call
 // after process restart when no dagEngine is in memory.
 func (s *Store) CancelTaskGraphByID(ctx context.Context, graphID, summary string) (int, error) {
+	return s.cancelTaskGraphWithStatuses(ctx, graphID, []string{"active", "paused"}, summary)
+}
+
+// CancelActiveTaskGraphByID atomically cancels all non-terminal tasks of
+// graphID only while the graph is still active, preventing engine-side cancel
+// races from wiping tasks of an already-paused graph.
+func (s *Store) CancelActiveTaskGraphByID(ctx context.Context, graphID, summary string) (int, error) {
+	return s.cancelTaskGraphWithStatuses(ctx, graphID, []string{"active"}, summary)
+}
+
+func (s *Store) cancelTaskGraphWithStatuses(ctx context.Context, graphID string, from []string, summary string) (int, error) {
+	if len(from) == 0 {
+		return 0, errors.New("dag: empty graph cancel guard")
+	}
 	now := time.Now().Unix()
 	var cancelledTasks int
+	placeholders := make([]string, len(from))
+	args := make([]any, 0, 4+len(from))
+	args = append(args, summary, now, now, graphID)
+	for i, st := range from {
+		placeholders[i] = "?"
+		args = append(args, st)
+	}
+	query := fmt.Sprintf(`
+		UPDATE task_graphs
+		SET status = 'cancelled', summary = ?, updated_at = ?, aggregated_at = ?
+		WHERE id = ? AND status IN (%s)
+	`, strings.Join(placeholders, ","))
 	err := s.dagTaskTx(ctx, func(tx sqlTx) error {
-		res, err := tx.ExecContext(ctx, `
-			UPDATE task_graphs
-			SET status = 'cancelled', summary = ?, updated_at = ?, aggregated_at = ?
-			WHERE id = ? AND status IN ('active','paused')
-		`, summary, now, now, graphID)
+		res, err := tx.ExecContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}

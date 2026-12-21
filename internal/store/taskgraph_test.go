@@ -538,3 +538,90 @@ func TestRecoverOnStartupPreservesPausedGraph(t *testing.T) {
 		t.Fatalf("thread = %q, want outcome_unknown", th.Status)
 	}
 }
+
+func TestRequeueForReworkClearsPauseCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-rework-cp")
+
+	g, tasks := dagTestGraph("g-rw-cp", "th-rework-cp",
+		DagTask{ID: "t1", Goal: "write", AgentID: "executor", Status: "running"},
+	)
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatal(err)
+	}
+	cpJSON := `{"phase":"in_review","write_result":"OLD","pause_count":1,"paused_at":123}`
+	if err := st.PauseDagTaskCheckpoint(ctx, "g-rw-cp", "t1", []string{"running"}, cpJSON, "sha-v1", "1 file", "paused"); err != nil {
+		t.Fatalf("PauseDagTaskCheckpoint: %v", err)
+	}
+	if err := st.MarkDagTaskReady(ctx, "g-rw-cp", "t1"); err != nil {
+		t.Fatalf("MarkDagTaskReady: %v", err)
+	}
+	if err := st.StartDagTask(ctx, "g-rw-cp", "t1", "run-rw-1"); err != nil {
+		t.Fatalf("StartDagTask: %v", err)
+	}
+	if err := st.MarkDagTaskInReview(ctx, "g-rw-cp", "t1"); err != nil {
+		t.Fatalf("MarkDagTaskInReview: %v", err)
+	}
+	before, err := st.GetDagTask(ctx, "g-rw-cp", "t1")
+	if err != nil || before.PauseCheckpoint != cpJSON || before.ResultSHA != "sha-v1" {
+		t.Fatalf("precondition failed: task=%+v err=%v", before, err)
+	}
+	if err := st.RequeueDagTaskForRework(ctx, "g-rw-cp", "t1", "please fix bug"); err != nil {
+		t.Fatalf("RequeueDagTaskForRework: %v", err)
+	}
+	got, err := st.GetDagTask(ctx, "g-rw-cp", "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "pending" || got.RetryCount != 1 || got.ReviewFeedback != "please fix bug" {
+		t.Fatalf("unexpected rework task state: %+v", got)
+	}
+	if got.PauseCheckpoint != "" {
+		t.Fatalf("expected pause_checkpoint cleared on rework, got %q", got.PauseCheckpoint)
+	}
+	if got.ResultSHA != "sha-v1" || got.ChangeSummary != "1 file" {
+		t.Fatalf("expected result_sha preserved for rework, got sha=%q summary=%q", got.ResultSHA, got.ChangeSummary)
+	}
+}
+
+func TestCancelActiveTaskGraphByIDProtectsPausedGraph(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-cancel-active")
+
+	g, tasks := dagTestGraph("g-ca", "th-cancel-active",
+		DagTask{ID: "s", Goal: "done", AgentID: "executor", Status: "succeeded"},
+		DagTask{ID: "p", Goal: "pending", AgentID: "executor", Status: "pending"},
+		DagTask{ID: "u", Goal: "unknown", AgentID: "executor", Status: "outcome_unknown"},
+	)
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetTaskGraphStatus(ctx, "g-ca", []string{"active"}, "paused", "paused"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CancelActiveTaskGraphByID(ctx, "g-ca", "stale cancel"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("CancelActiveTaskGraphByID on paused graph err=%v, want ErrConflict", err)
+	}
+	pg, _ := st.GetTaskGraph(ctx, "g-ca")
+	tp, _ := st.GetDagTask(ctx, "g-ca", "p")
+	if pg.Status != "paused" || tp.Status != "pending" {
+		t.Fatalf("paused graph must stay intact: graph=%q task=%q", pg.Status, tp.Status)
+	}
+
+	if err := st.SetTaskGraphStatus(ctx, "g-ca", []string{"paused"}, "active", "resumed"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.CancelActiveTaskGraphByID(ctx, "g-ca", "cancelled")
+	if err != nil || n != 1 {
+		t.Fatalf("CancelActiveTaskGraphByID = (%d, %v), want (1, nil)", n, err)
+	}
+	cg, _ := st.GetTaskGraph(ctx, "g-ca")
+	ts, _ := st.GetDagTask(ctx, "g-ca", "s")
+	tp, _ = st.GetDagTask(ctx, "g-ca", "p")
+	tu, _ := st.GetDagTask(ctx, "g-ca", "u")
+	if cg.Status != "cancelled" || ts.Status != "succeeded" || tp.Status != "cancelled" || tu.Status != "outcome_unknown" {
+		t.Fatalf("unexpected statuses after active cancel: graph=%q s=%q p=%q u=%q", cg.Status, ts.Status, tp.Status, tu.Status)
+	}
+}

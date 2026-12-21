@@ -570,3 +570,180 @@ func TestPauseRacingStop(t *testing.T) {
 		}
 	}
 }
+
+func TestPauseInReviewResumeRejectReworkRunsWriteAgain(t *testing.T) {
+	ctx := context.Background()
+	var (
+		writeCalls  atomic.Int32
+		reviewCalls atomic.Int32
+		mu          sync.Mutex
+		writePrompt []string
+		revPrompt   []string
+	)
+	revStarted := make(chan struct{}, 1)
+
+	handler := func(tctx context.Context, _ store.Agent, _ store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+		if strings.Contains(p, "进行单卡审查") {
+			mu.Lock()
+			revPrompt = append(revPrompt, p)
+			mu.Unlock()
+			switch reviewCalls.Add(1) {
+			case 1:
+				select {
+				case revStarted <- struct{}{}:
+				default:
+				}
+				<-tctx.Done()
+				return "", tctx.Err()
+			case 2:
+				return "TASK_FAILED: 请修复边界条件", nil
+			default:
+				return "审查通过", nil
+			}
+		}
+		n := writeCalls.Add(1)
+		mu.Lock()
+		writePrompt = append(writePrompt, p)
+		mu.Unlock()
+		return fmt.Sprintf("WRITE-V%d", n), nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := sched.SubmitBoardTasks(ctx, "th-1", SubmitBoardRequest{
+		AutoReport: true,
+		Tasks: []BoardTaskInput{
+			{ID: "t1", Agent: "executor", Goal: "实现功能", Review: true, Reviewer: "reviewer", MaxRetries: 1},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitBoardTasks: %v", err)
+	}
+	select {
+	case <-revStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("review never started")
+	}
+
+	if _, err := sched.PauseTaskGraph(ctx, "th-1", "审查中暂停"); err != nil {
+		t.Fatalf("PauseTaskGraph: %v", err)
+	}
+	if _, err := sched.ResumeTaskGraph(ctx, "th-1"); err != nil {
+		t.Fatalf("ResumeTaskGraph: %v", err)
+	}
+	finalG := waitDagSettled(t, sched, st, "th-1", res.GraphID)
+	if finalG.Status != "done" {
+		t.Fatalf("final graph = %+v, want done", finalG)
+	}
+	if writeCalls.Load() != 2 || reviewCalls.Load() != 3 {
+		t.Fatalf("expected write=2 review=3, got write=%d review=%d", writeCalls.Load(), reviewCalls.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(writePrompt[1], "请修复边界条件") {
+		t.Fatalf("rework prompt missing review feedback: %q", writePrompt[1])
+	}
+	if !strings.Contains(revPrompt[2], "WRITE-V2") {
+		t.Fatalf("final review prompt should inspect WRITE-V2, got: %q", revPrompt[2])
+	}
+}
+
+func TestPauseRacingOutcomeUnknownPreservesCheckpoints(t *testing.T) {
+	ctx := context.Background()
+	t1Started := make(chan struct{}, 1)
+	t2Started := make(chan struct{}, 1)
+	t2Release := make(chan struct{})
+
+	handler := func(tctx context.Context, _ store.Agent, _ store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+		switch {
+		case strings.Contains(p, "task-unknown"):
+			select {
+			case t1Started <- struct{}{}:
+			default:
+			}
+			<-tctx.Done()
+			return "", runtime.ErrOutcomeUnknown
+		case strings.Contains(p, "task-checkpoint"):
+			select {
+			case t2Started <- struct{}{}:
+			default:
+			}
+			<-tctx.Done()
+			<-t2Release
+			return "partial-t2", tctx.Err()
+		default:
+			return "ok", nil
+		}
+	}
+	rt := newRecRuntime(handler)
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.SetSetting(ctx, "max_concurrent_runs", "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := sched.SubmitBoardTasks(ctx, "th-1", SubmitBoardRequest{
+		Tasks: []BoardTaskInput{
+			{ID: "t1", Agent: "reviewer", Goal: "task-unknown"},
+			{ID: "t2", Agent: "reviewer", Goal: "task-checkpoint"},
+			{ID: "t3", Agent: "executor", Goal: "downstream", Deps: []string{"t1"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitBoardTasks: %v", err)
+	}
+	for _, ch := range []chan struct{}{t1Started, t2Started} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("parallel tasks never started")
+		}
+	}
+
+	pauseDone := make(chan error, 1)
+	go func() {
+		_, perr := sched.PauseTaskGraph(ctx, "th-1", "pause race outcome_unknown")
+		pauseDone <- perr
+	}()
+	// Wait until t1 has reported outcome_unknown and flipped the thread status
+	// while t2 is still draining, exercising the exact race window.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		th, _ := st.GetThread(ctx, "th-1")
+		if th.Status == "outcome_unknown" {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(t2Release)
+			t.Fatal("thread never entered outcome_unknown during drain")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(t2Release)
+	if err := <-pauseDone; err != nil {
+		t.Fatalf("PauseTaskGraph: %v", err)
+	}
+
+	g, err := st.GetTaskGraph(ctx, res.GraphID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Status != "paused" {
+		t.Fatalf("graph = %q, want paused", g.Status)
+	}
+	tasks := graphTasks(t, st, res.GraphID)
+	if tasks["t1"].Status != "outcome_unknown" {
+		t.Fatalf("t1 = %q, want outcome_unknown", tasks["t1"].Status)
+	}
+	if tasks["t2"].Status != "pending" || parseDagTaskCheckpoint(tasks["t2"].PauseCheckpoint).Phase != "running" {
+		t.Fatalf("t2 should preserve pause checkpoint, got %+v", tasks["t2"])
+	}
+	if tasks["t3"].Status != "pending" {
+		t.Fatalf("t3 = %q, want pending", tasks["t3"].Status)
+	}
+	if _, err := sched.ResumeTaskGraph(ctx, "th-1"); err == nil || !strings.Contains(err.Error(), "outcome_unknown") {
+		t.Fatalf("ResumeTaskGraph err = %v, want outcome_unknown guard", err)
+	}
+}
