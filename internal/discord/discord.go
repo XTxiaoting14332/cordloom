@@ -90,9 +90,10 @@ func outboundLaneKey(th store.Thread) string {
 }
 
 // outboundProgressLaneKey gives transient progress messages their own lane
-// per thread. Progress create/edit/delete stay ordered among themselves but
-// never queue behind agent speeches, so a blocked speech cannot stall turn
-// startup, event handling, or progress cleanup.
+// per thread. Progress create/edit/delete stay ordered among themselves and
+// edits/deletes never queue behind later agent speeches, while SendProgress
+// waits for the thread's already-enqueued formal messages before creating a
+// new progress card.
 func outboundProgressLaneKey(th store.Thread) string {
 	return "progress:" + outboundLaneKey(th)
 }
@@ -482,6 +483,9 @@ func (c *Client) SendProgress(ctx context.Context, thread store.Thread, agent st
 	if c.session == nil {
 		return "", nil
 	}
+	if err := c.queue().waitBarrier(ctx, outboundLaneKey(thread)); err != nil {
+		return "", err
+	}
 	var msgID string
 	err := c.queue().submitSync(ctx, outboundProgressLaneKey(thread), outboundItem{
 		desc: "progress",
@@ -557,7 +561,8 @@ func (c *Client) SendAgentSpeech(ctx context.Context, thread store.Thread, agent
 	channelID, threadID := thread.ChannelID, thread.DiscordThreadID
 	avatarURL := agent.AvatarURL
 	err := c.queue().submit(ctx, outboundLaneKey(thread), outboundItem{
-		desc: "agent speech",
+		desc:    "agent speech",
+		barrier: true,
 		run: func(ctx context.Context) error {
 			_, err := c.sendSpeechChunks(ctx, channelID, threadID, username, avatarURL, formatted, chunks, attachFull, badge, rawFull)
 			return err
@@ -601,7 +606,8 @@ func (c *Client) SendSystemMessage(_ context.Context, thread store.Thread, text 
 	chunks, _ := SplitDiscordMessage(formatted, 1950)
 	channelID := thread.DiscordThreadID
 	return c.queue().submitSync(context.Background(), outboundLaneKey(thread), outboundItem{
-		desc: "system message",
+		desc:    "system message",
+		barrier: true,
 		run: func(ctx context.Context) error {
 			for _, chunk := range chunks {
 				_, err := c.session.ChannelMessageSend(channelID, chunk)

@@ -115,8 +115,8 @@ func mustDrain(t *testing.T, c *Client) {
 }
 
 // TestOutboundQueue_PerThreadFIFO verifies messages on one thread's speech
-// lane are delivered in submission order. Progress uses a separate lane, so
-// it may interleave but must still be delivered exactly once.
+// lane are delivered in submission order, and a subsequent SendProgress on the
+// same thread does not overtake speeches that were already enqueued.
 func TestOutboundQueue_PerThreadFIFO(t *testing.T) {
 	srv, calls := webhookTestServer(t, 0, nil, nil)
 	c, th, ag := newQueuedClient(t, srv)
@@ -136,28 +136,11 @@ func TestOutboundQueue_PerThreadFIFO(t *testing.T) {
 	if len(got) != 4 {
 		t.Fatalf("expected 4 deliveries, got %d: %+v", len(got), got)
 	}
-	// Speech lane FIFO: relative order of the three speeches is preserved.
-	var speechOrder []string
-	progressCount := 0
-	for _, g := range got {
-		if strings.Contains(g.content, "speech-") {
-			speechOrder = append(speechOrder, g.content)
-		}
-		if strings.Contains(g.content, "progress-delta") {
-			progressCount++
-		}
-	}
-	want := []string{"speech-alpha", "speech-beta", "speech-gamma"}
-	if len(speechOrder) != len(want) {
-		t.Fatalf("expected 3 speeches in order, got %+v", speechOrder)
-	}
+	want := []string{"speech-alpha", "speech-beta", "speech-gamma", "progress-delta"}
 	for i, w := range want {
-		if !strings.Contains(speechOrder[i], w) {
-			t.Fatalf("speech %d = %q, want %q (all: %+v)", i, speechOrder[i], w, got)
+		if !strings.Contains(got[i].content, w) {
+			t.Fatalf("delivery %d = %q, want %q (all: %+v)", i, got[i].content, w, got)
 		}
-	}
-	if progressCount != 1 {
-		t.Fatalf("expected exactly 1 progress delivery, got %d: %+v", progressCount, got)
 	}
 }
 
@@ -796,4 +779,571 @@ func TestOutboundQueueDepth(t *testing.T) {
 		case <-time.After(5 * time.Millisecond):
 		}
 	}
+}
+
+func decodeWebhookContent(r *http.Request) string {
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(4 << 20); err == nil {
+			var payload struct {
+				Content string `json:"content"`
+			}
+			_ = json.Unmarshal([]byte(r.FormValue("payload_json")), &payload)
+			return payload.Content
+		}
+		return ""
+	}
+	body, _ := io.ReadAll(r.Body)
+	var payload struct {
+		Content string `json:"content"`
+	}
+	_ = json.Unmarshal(body, &payload)
+	return payload.Content
+}
+
+// TestOutboundQueue_ProgressWaitsForAllSpeechChunks reproduces the handoff
+// ordering bug with controllable per-chunk webhook gates: the next agent's
+// initial progress card must not even reach the webhook until every chunk of
+// the already-enqueued Planner speech has completed, while SendAgentSpeech
+// stays async and a different thread's SendProgress proceeds immediately.
+func TestOutboundQueue_ProgressWaitsForAllSpeechChunks(t *testing.T) {
+	multiChunk := strings.Repeat("这是规划者正式交棒消息的一行分片测试内容。\n", 95)
+	chunks, attachFull := SplitDiscordMessage(FormatDiscordMarkdownWithWorkspace(multiChunk, "/repo"), 1950)
+	if attachFull || len(chunks) < 2 {
+		t.Fatalf("expected multi-chunk speech (>=2 chunks, !attachFull), got %d chunks attachFull=%v", len(chunks), attachFull)
+	}
+
+	chunk1Started := make(chan struct{})
+	chunk2Started := make(chan struct{})
+	releaseChunk1 := make(chan struct{})
+	releaseChunk2 := make(chan struct{})
+	progressHit := make(chan struct{}, 1)
+	var (
+		mu        sync.Mutex
+		events    []string
+		speechSeq int
+		c1Once    sync.Once
+		c2Once    sync.Once
+	)
+	record := func(ev string) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		content := decodeWebhookContent(r)
+		threadID := r.URL.Query().Get("thread_id")
+		switch {
+		case threadID == "dth-2":
+			record("progress-b")
+		case strings.Contains(content, "规划者正式交棒"):
+			mu.Lock()
+			speechSeq++
+			n := speechSeq
+			mu.Unlock()
+			record(fmt.Sprintf("speech-start-%d", n))
+			if n == 1 {
+				c1Once.Do(func() { close(chunk1Started) })
+				<-releaseChunk1
+			} else if n == 2 {
+				c2Once.Do(func() { close(chunk2Started) })
+				<-releaseChunk2
+			}
+			record(fmt.Sprintf("speech-end-%d", n))
+		case strings.Contains(content, "next-agent-progress"):
+			record("progress-a")
+			select {
+			case progressHit <- struct{}{}:
+			default:
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"msg-1"}`))
+	}))
+	defer srv.Close()
+
+	c, thA, planner := newQueuedClient(t, srv)
+	thB := thA
+	thB.ID = "th-2"
+	thB.DiscordThreadID = "dth-2"
+	executor := store.Agent{ID: "ag-2", Name: "执行者"}
+	ctx := context.Background()
+
+	// Enqueue Planner's multi-chunk handoff speech asynchronously.
+	start := time.Now()
+	if _, err := c.SendAgentSpeech(ctx, thA, planner, multiChunk, "↳ 交棒给执行者"); err != nil {
+		t.Fatalf("SendAgentSpeech: %v", err)
+	}
+	if d := time.Since(start); d > 200*time.Millisecond {
+		t.Fatalf("SendAgentSpeech blocked on slow webhook: %v", d)
+	}
+
+	select {
+	case <-chunk1Started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("chunk 1 never reached webhook")
+	}
+
+	// Next agent starts and submits its first progress card while chunk 1 is blocked.
+	progErr := make(chan error, 1)
+	go func() {
+		_, err := c.SendProgress(ctx, thA, executor, "next-agent-progress")
+		progErr <- err
+	}()
+
+	// A different thread's progress card must not wait on thread A's speech.
+	otherStart := time.Now()
+	if _, err := c.SendProgress(ctx, thB, executor, "other-thread-progress"); err != nil {
+		t.Fatalf("SendProgress thB: %v", err)
+	}
+	if d := time.Since(otherStart); d > 300*time.Millisecond {
+		t.Fatalf("thread B SendProgress blocked by thread A speech: %v", d)
+	}
+
+	// Progress for thread A must NOT hit the webhook while chunk 1 is blocked.
+	select {
+	case <-progressHit:
+		close(releaseChunk1)
+		close(releaseChunk2)
+		t.Fatal("next-agent progress card overtook blocked speech chunk 1")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Finish chunk 1; chunk 2 starts and is still blocked.
+	close(releaseChunk1)
+	select {
+	case <-chunk2Started:
+	case <-time.After(3 * time.Second):
+		close(releaseChunk2)
+		t.Fatal("chunk 2 never reached webhook")
+	}
+
+	// Progress for thread A must STILL NOT hit the webhook while chunk 2 is blocked.
+	select {
+	case <-progressHit:
+		close(releaseChunk2)
+		t.Fatal("next-agent progress card overtook blocked speech chunk 2")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Finish chunk 2; now progress must be sent promptly.
+	close(releaseChunk2)
+	select {
+	case err := <-progErr:
+		if err != nil {
+			t.Fatalf("SendProgress thA failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SendProgress thA did not complete after all speech chunks finished")
+	}
+	mustDrain(t, c)
+
+	mu.Lock()
+	defer mu.Unlock()
+	lastSpeechEnd := -1
+	progAIdx := -1
+	for i, ev := range events {
+		if strings.HasPrefix(ev, "speech-end-") {
+			lastSpeechEnd = i
+		}
+		if ev == "progress-a" {
+			progAIdx = i
+		}
+	}
+	if lastSpeechEnd < 0 || progAIdx < 0 {
+		t.Fatalf("missing expected events: %v", events)
+	}
+	if progAIdx < lastSpeechEnd {
+		t.Fatalf("progress-a arrived before final speech chunk completed: %v", events)
+	}
+}
+
+// TestOutboundQueue_ProgressEditDeleteOrderAndDecoupling verifies:
+//  1. A previous turn's DeleteProgress is not blocked by a slow speech or a
+//     waiting next-turn SendProgress.
+//  2. EditProgress and DeleteProgress remain strictly ordered on the progress
+//     lane and are not stalled by a later blocked speech on the same thread.
+func TestOutboundQueue_ProgressEditDeleteOrderAndDecoupling(t *testing.T) {
+	speechStarted := make(chan struct{})
+	releaseSpeech := make(chan struct{})
+	createNextHit := make(chan struct{}, 1)
+	var (
+		mu     sync.Mutex
+		events []string
+		once   sync.Once
+	)
+	record := func(ev string) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			content := decodeWebhookContent(r)
+			if strings.Contains(content, "slow-handoff") {
+				record("speech-start")
+				once.Do(func() { close(speechStarted) })
+				<-releaseSpeech
+				record("speech-end")
+			} else if strings.Contains(content, "next-card") {
+				record("create-next")
+				select {
+				case createNextHit <- struct{}{}:
+				default:
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":"msg-next"}`))
+				return
+			}
+		case http.MethodPatch:
+			record("edit:" + filepath.Base(r.URL.Path))
+		case http.MethodDelete:
+			record("delete:" + filepath.Base(r.URL.Path))
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"msg-1"}`))
+	}))
+	defer srv.Close()
+
+	c, th, ag := newQueuedClient(t, srv)
+	ctx := context.Background()
+
+	// Planner speech blocks in flight.
+	if _, err := c.SendAgentSpeech(ctx, th, ag, "slow-handoff", ""); err != nil {
+		t.Fatalf("SendAgentSpeech: %v", err)
+	}
+	<-speechStarted
+
+	// Next turn's SendProgress parks on the speech barrier.
+	nextErr := make(chan error, 1)
+	go func() {
+		id, err := c.SendProgress(ctx, th, ag, "next-card")
+		if err == nil && id != "msg-next" {
+			err = fmt.Errorf("got id %q, want msg-next", id)
+		}
+		nextErr <- err
+	}()
+
+	// Previous turn's DeleteProgress must finish immediately while speech is blocked.
+	delStart := time.Now()
+	if err := c.DeleteProgress(ctx, th, "msg-prev"); err != nil {
+		t.Fatalf("DeleteProgress prev: %v", err)
+	}
+	if d := time.Since(delStart); d > 300*time.Millisecond {
+		close(releaseSpeech)
+		t.Fatalf("previous DeleteProgress stalled behind blocked speech: %v", d)
+	}
+
+	// next-card must still be waiting on the blocked speech.
+	select {
+	case <-createNextHit:
+		close(releaseSpeech)
+		t.Fatal("next-card created while speech was still blocked")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Release speech so next-card creates and returns msg-next.
+	close(releaseSpeech)
+	if err := <-nextErr; err != nil {
+		t.Fatalf("SendProgress next-card: %v", err)
+	}
+
+	// Queue a fresh blocked speech on the same thread; edit/delete of msg-next
+	// must still run immediately and in strict edit -> delete order.
+	speechStarted = make(chan struct{})
+	releaseSpeech = make(chan struct{})
+	once = sync.Once{}
+	if _, err := c.SendAgentSpeech(ctx, th, ag, "slow-handoff", ""); err != nil {
+		t.Fatalf("SendAgentSpeech 2: %v", err)
+	}
+	<-speechStarted
+
+	editDelStart := time.Now()
+	if err := c.EditProgress(ctx, th, ag, "msg-next", "updated"); err != nil {
+		t.Fatalf("EditProgress: %v", err)
+	}
+	if err := c.DeleteProgress(ctx, th, "msg-next"); err != nil {
+		t.Fatalf("DeleteProgress next: %v", err)
+	}
+	if d := time.Since(editDelStart); d > 500*time.Millisecond {
+		t.Fatalf("Edit/Delete stalled behind later blocked speech: %v", d)
+	}
+	close(releaseSpeech)
+	mustDrain(t, c)
+
+	mu.Lock()
+	defer mu.Unlock()
+	indexOf := func(want string) int {
+		for i, ev := range events {
+			if ev == want {
+				return i
+			}
+		}
+		return -1
+	}
+	delPrev := indexOf("delete:msg-prev")
+	speechEnd := indexOf("speech-end")
+	createNext := indexOf("create-next")
+	editNext := indexOf("edit:msg-next")
+	delNext := indexOf("delete:msg-next")
+	if delPrev < 0 || speechEnd < 0 || createNext < 0 || editNext < 0 || delNext < 0 {
+		t.Fatalf("missing events: %v", events)
+	}
+	if !(speechEnd < createNext && createNext < editNext && editNext < delNext) {
+		t.Fatalf("wrong progress lifecycle order: %v", events)
+	}
+}
+
+// TestOutboundQueue_ProgressUnblocksOnSpeechFailure verifies a failing
+// multi-chunk speech (chunk 2 returns HTTP 500) still releases the barrier so
+// the next agent's progress card is delivered instead of hanging forever.
+func TestOutboundQueue_ProgressUnblocksOnSpeechFailure(t *testing.T) {
+	multiChunk := strings.Repeat("这是用于验证分片发送失败后解除屏障的测试行内容。\n", 95)
+	chunks, attachFull := SplitDiscordMessage(FormatDiscordMarkdownWithWorkspace(multiChunk, "/repo"), 1950)
+	if attachFull || len(chunks) < 2 {
+		t.Fatalf("expected multi-chunk speech, got %d chunks attachFull=%v", len(chunks), attachFull)
+	}
+
+	var (
+		mu        sync.Mutex
+		speechSeq int
+		events    []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		content := decodeWebhookContent(r)
+		if strings.Contains(content, "分片发送失败") {
+			mu.Lock()
+			speechSeq++
+			n := speechSeq
+			events = append(events, fmt.Sprintf("speech-%d", n))
+			mu.Unlock()
+			if n == 2 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		} else if strings.Contains(content, "after-failed-speech") {
+			mu.Lock()
+			events = append(events, "progress")
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"msg-after-fail"}`))
+	}))
+	defer srv.Close()
+
+	c, th, ag := newQueuedClient(t, srv)
+	ctx := context.Background()
+
+	if _, err := c.SendAgentSpeech(ctx, th, ag, multiChunk, ""); err != nil {
+		t.Fatalf("SendAgentSpeech: %v", err)
+	}
+	id, err := c.SendProgress(ctx, th, ag, "after-failed-speech")
+	if err != nil {
+		t.Fatalf("SendProgress failed after speech error: %v", err)
+	}
+	if id != "msg-after-fail" {
+		t.Fatalf("got msgID %q, want msg-after-fail", id)
+	}
+	mustDrain(t, c)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 3 || events[0] != "speech-1" || events[1] != "speech-2" || events[2] != "progress" {
+		t.Fatalf("unexpected event order: %v", events)
+	}
+}
+
+// TestOutboundQueue_ProgressWaitCancelAndQueueClose verifies cancelling a
+// waiting SendProgress or closing the queue unblocks promptly without sending
+// progress ahead of an in-flight speech or deadlocking shutdown.
+func TestOutboundQueue_ProgressWaitCancelAndQueueClose(t *testing.T) {
+	t.Run("context cancel", func(t *testing.T) {
+		speechStarted := make(chan struct{})
+		releaseSpeech := make(chan struct{})
+		var (
+			mu          sync.Mutex
+			progressHit bool
+			once        sync.Once
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			content := decodeWebhookContent(r)
+			if strings.Contains(content, "blocked-speech") {
+				once.Do(func() { close(speechStarted) })
+				<-releaseSpeech
+			} else if strings.Contains(content, "cancelled-progress") {
+				mu.Lock()
+				progressHit = true
+				mu.Unlock()
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"msg-1"}`))
+		}))
+		defer srv.Close()
+
+		c, th, ag := newQueuedClient(t, srv)
+		ctx := context.Background()
+		if _, err := c.SendAgentSpeech(ctx, th, ag, "blocked-speech", ""); err != nil {
+			t.Fatalf("SendAgentSpeech: %v", err)
+		}
+		<-speechStarted
+
+		pctx, cancel := context.WithCancel(ctx)
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := c.SendProgress(pctx, th, ag, "cancelled-progress")
+			errCh <- err
+		}()
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				close(releaseSpeech)
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			close(releaseSpeech)
+			t.Fatal("SendProgress did not return after context cancel")
+		}
+
+		close(releaseSpeech)
+		mustDrain(t, c)
+		mu.Lock()
+		defer mu.Unlock()
+		if progressHit {
+			t.Fatal("cancelled progress card should not have been sent")
+		}
+	})
+
+	t.Run("queue close", func(t *testing.T) {
+		speechStarted := make(chan struct{})
+		releaseSpeech := make(chan struct{})
+		var (
+			mu     sync.Mutex
+			events []string
+			once   sync.Once
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			content := decodeWebhookContent(r)
+			if strings.Contains(content, "blocked-speech") {
+				once.Do(func() { close(speechStarted) })
+				<-releaseSpeech
+				mu.Lock()
+				events = append(events, "speech-end")
+				mu.Unlock()
+			} else if strings.Contains(content, "close-progress") {
+				mu.Lock()
+				events = append(events, "progress")
+				mu.Unlock()
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"msg-1"}`))
+		}))
+		defer srv.Close()
+
+		c, th, ag := newQueuedClient(t, srv)
+		ctx := context.Background()
+		if _, err := c.SendAgentSpeech(ctx, th, ag, "blocked-speech", ""); err != nil {
+			t.Fatalf("SendAgentSpeech: %v", err)
+		}
+		<-speechStarted
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := c.SendProgress(ctx, th, ag, "close-progress")
+			errCh <- err
+		}()
+		time.Sleep(80 * time.Millisecond)
+
+		closed := make(chan struct{})
+		go func() {
+			c.queue().close()
+			close(closed)
+		}()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, errOutboundClosed) {
+				close(releaseSpeech)
+				t.Fatalf("expected errOutboundClosed, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			close(releaseSpeech)
+			t.Fatal("SendProgress did not return on queue close")
+		}
+
+		close(releaseSpeech)
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("queue close did not finish")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(events) != 1 || events[0] != "speech-end" {
+			t.Fatalf("expected only speech-end after close, got %v", events)
+		}
+	})
+
+	t.Run("rejected speech releases barrier", func(t *testing.T) {
+		gate := make(chan struct{})
+		srv, calls := webhookTestServer(t, 0, gate, nil)
+		c, th, ag := newQueuedClient(t, srv)
+		c.outqSize = 1
+		ctx := context.Background()
+
+		// Fill in-flight + 1 buffered slot.
+		if _, err := c.SendAgentSpeech(ctx, th, ag, "s1", ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.SendAgentSpeech(ctx, th, ag, "s2", ""); err != nil {
+			t.Fatal(err)
+		}
+		// Third speech parks on the full lane, then gets cancelled.
+		sctx, cancel := context.WithCancel(ctx)
+		s3Err := make(chan error, 1)
+		go func() {
+			_, err := c.SendAgentSpeech(sctx, th, ag, "s3-rejected", "")
+			s3Err <- err
+		}()
+		time.Sleep(80 * time.Millisecond)
+
+		progErr := make(chan error, 1)
+		go func() {
+			_, err := c.SendProgress(ctx, th, ag, "after-rejected")
+			progErr <- err
+		}()
+		time.Sleep(80 * time.Millisecond)
+
+		cancel()
+		if err := <-s3Err; !errors.Is(err, context.Canceled) {
+			close(gate)
+			t.Fatalf("expected context.Canceled for s3, got %v", err)
+		}
+		close(gate)
+		select {
+		case err := <-progErr:
+			if err != nil {
+				t.Fatalf("SendProgress failed after rejected speech: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("SendProgress hung after rejected speech")
+		}
+		mustDrain(t, c)
+
+		got := calls()
+		if len(got) != 3 {
+			t.Fatalf("expected 3 deliveries (s1, s2, after-rejected), got %+v", got)
+		}
+		for i, w := range []string{"s1", "s2", "after-rejected"} {
+			if !strings.Contains(got[i].content, w) {
+				t.Fatalf("delivery %d = %q, want %q (all: %+v)", i, got[i].content, w, got)
+			}
+		}
+	})
 }
