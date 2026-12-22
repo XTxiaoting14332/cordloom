@@ -1,6 +1,7 @@
 package prompt
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -244,6 +245,226 @@ func TestParseActionVerifyTasks(t *testing.T) {
 	}
 	if collision[0].Name != "verify-1" || collision[1].Name != "verify-2" {
 		t.Fatalf("expected auto-name to avoid collision, got %+v", collision)
+	}
+}
+
+func TestParseActionDispatchTaskVerify(t *testing.T) {
+	// String shorthand + object form inside dispatch.tasks[].verify alongside graph-level dispatch.verify.
+	raw := "```action\n{\"action\":\"dispatch\",\"dispatch\":{\"verify\":[\"go test ./...\"],\"tasks\":[{\"id\":\"t1\",\"agent\":\"执行者\",\"goal\":\"实现\",\"deps\":[],\"review\":true,\"reviewer\":\"审查者\",\"verify\":[\" go test ./internal/prompt/... \",{\"name\":\"vet\",\"command\":\"go vet ./internal/prompt/...\",\"timeout_sec\":1200,\"required\":false}]}]}}\n```"
+	_, act, _, ok := ParseAction(raw)
+	if !ok || act == nil || act.Dispatch == nil || len(act.Dispatch.Tasks) != 1 {
+		t.Fatalf("expected valid dispatch task verify, got %+v ok=%v", act, ok)
+	}
+	if len(act.Dispatch.Verify) != 1 || act.Dispatch.Verify[0].Command != "go test ./..." {
+		t.Fatalf("unexpected graph-level dispatch.verify: %+v", act.Dispatch.Verify)
+	}
+	tv := act.Dispatch.Tasks[0].Verify
+	if len(tv) != 2 || tv[0].Command != "go test ./internal/prompt/..." || tv[1].Name != "vet" || tv[1].TimeoutSec != 900 || tv[1].Required == nil || *tv[1].Required {
+		t.Fatalf("unexpected task verify normalization: %+v", tv)
+	}
+	stTasks, err := ActionVerifyToStore(tv)
+	if err != nil {
+		t.Fatalf("ActionVerifyToStore(task.Verify): %v", err)
+	}
+	if len(stTasks) != 2 || stTasks[0].Name != "verify-1" || !stTasks[0].Required || !stTasks[0].Enabled || stTasks[0].Trigger != "always" {
+		t.Fatalf("unexpected store task[0]: %+v", stTasks[0])
+	}
+	if stTasks[1].Name != "vet" || stTasks[1].Required || stTasks[1].TimeoutSec != 900 {
+		t.Fatalf("unexpected store task[1]: %+v", stTasks[1])
+	}
+
+	// Exactly MaxDynamicVerifyTasks (8) items accepted, and auto-name avoids collision.
+	exactRaw := "```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"执行者\",\"goal\":\"实现\",\"deps\":[],\"review\":true,\"verify\":[{\"name\":\"verify-1\",\"command\":\"echo 1\"},\"echo 2\",\"echo 3\",\"echo 4\",\"echo 5\",\"echo 6\",\"echo 7\",\"echo 8\"]}]}}\n```"
+	_, exactAct, _, exactOK := ParseAction(exactRaw)
+	if !exactOK || len(exactAct.Dispatch.Tasks[0].Verify) != MaxDynamicVerifyTasks {
+		t.Fatalf("expected %d task verify entries accepted, got %+v ok=%v", MaxDynamicVerifyTasks, exactAct, exactOK)
+	}
+	exactStore, err := ActionVerifyToStore(exactAct.Dispatch.Tasks[0].Verify)
+	if err != nil {
+		t.Fatalf("expected exact max task verify valid, got %v", err)
+	}
+	if exactStore[0].Name != "verify-1" || exactStore[1].Name != "verify-2" {
+		t.Fatalf("unexpected auto-names: %+v", exactStore[:2])
+	}
+
+	// Top-level verify still falls back only to dispatch.verify and never leaks into tasks[].verify.
+	fbRaw := "```action\n{\"action\":\"dispatch\",\"verify\":[\"make test\"],\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"执行者\",\"goal\":\"do\",\"deps\":[]}]}}\n```"
+	_, fbAct, _, fbOK := ParseAction(fbRaw)
+	if !fbOK || len(fbAct.Dispatch.Verify) != 1 || len(fbAct.Verify) != 0 || len(fbAct.Dispatch.Tasks[0].Verify) != 0 {
+		t.Fatalf("unexpected top-level verify fallback behavior: %+v ok=%v", fbAct, fbOK)
+	}
+
+	// Empty verify array collapses to nil and legacy dispatch omits verify on marshal.
+	emptyRaw := "```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"执行者\",\"goal\":\"do\",\"deps\":[],\"verify\":[]}]}}\n```"
+	_, emptyAct, _, emptyOK := ParseAction(emptyRaw)
+	if !emptyOK || emptyAct.Dispatch.Tasks[0].Verify != nil {
+		t.Fatalf("expected empty task verify to collapse to nil, got %+v ok=%v", emptyAct, emptyOK)
+	}
+	legacyRaw := "```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"执行者\",\"goal\":\"do\",\"deps\":[]}]}}\n```"
+	_, legacyAct, _, legacyOK := ParseAction(legacyRaw)
+	if !legacyOK || legacyAct.Dispatch.Tasks[0].Verify != nil {
+		t.Fatalf("legacy dispatch broke: %+v ok=%v", legacyAct, legacyOK)
+	}
+	marshaled, err := json.Marshal(legacyAct.Dispatch.Tasks[0])
+	if err != nil {
+		t.Fatalf("marshal legacy task: %v", err)
+	}
+	if strings.Contains(string(marshaled), "verify") {
+		t.Fatalf("expected verify omitted when empty, got %s", marshaled)
+	}
+
+	// Invalid task verify inputs must be rejected by ParseAction and RepairAction with exact diagnostics.
+	longCmd := strings.Repeat("a", 4097)
+	longName := strings.Repeat("n", 65)
+	invalidCases := []struct {
+		name       string
+		body       string
+		wantReason string
+	}{
+		{
+			name:       "empty command string",
+			body:       `{"action":"dispatch","dispatch":{"tasks":[{"id":"t1","agent":"执行者","goal":"g","deps":[],"review":true,"verify":["   "]}]}}`,
+			wantReason: "command must not be empty",
+		},
+		{
+			name:       "null verify element",
+			body:       `{"action":"dispatch","dispatch":{"tasks":[{"id":"t1","agent":"执行者","goal":"g","deps":[],"review":true,"verify":[null]}]}}`,
+			wantReason: "command must not be empty",
+		},
+		{
+			name:       "command too long",
+			body:       `{"action":"dispatch","dispatch":{"tasks":[{"id":"t1","agent":"执行者","goal":"g","deps":[],"review":true,"verify":["` + longCmd + `"]}]}}`,
+			wantReason: "command too long",
+		},
+		{
+			name:       "name too long",
+			body:       `{"action":"dispatch","dispatch":{"tasks":[{"id":"t1","agent":"执行者","goal":"g","deps":[],"review":true,"verify":[{"name":"` + longName + `","command":"echo ok"}]}]}}`,
+			wantReason: "name too long",
+		},
+		{
+			name:       "duplicate names",
+			body:       `{"action":"dispatch","dispatch":{"tasks":[{"id":"t1","agent":"执行者","goal":"g","deps":[],"review":true,"verify":[{"name":"dup","command":"echo 1"},{"name":"dup","command":"echo 2"}]}]}}`,
+			wantReason: `duplicate name "dup"`,
+		},
+		{
+			name:       "negative timeout_sec",
+			body:       `{"action":"dispatch","dispatch":{"tasks":[{"id":"t1","agent":"执行者","goal":"g","deps":[],"review":true,"verify":[{"command":"echo 1","timeout_sec":-1}]}]}}`,
+			wantReason: "timeout_sec must be >= 0",
+		},
+		{
+			name:       "more than 8 verify tasks",
+			body:       `{"action":"dispatch","dispatch":{"tasks":[{"id":"t1","agent":"执行者","goal":"g","deps":[],"review":true,"verify":["1","2","3","4","5","6","7","8","9"]}]}}`,
+			wantReason: "at most 8 dynamic verify tasks allowed",
+		},
+		{
+			name:       "unknown field inside verify object",
+			body:       `{"action":"dispatch","dispatch":{"tasks":[{"id":"t1","agent":"执行者","goal":"g","deps":[],"review":true,"verify":[{"command":"echo 1","extra":true}]}]}}`,
+			wantReason: `unknown field "extra"`,
+		},
+		{
+			name:       "unknown field on task alongside verify",
+			body:       `{"action":"dispatch","dispatch":{"tasks":[{"id":"t1","agent":"执行者","goal":"g","deps":[],"review":true,"verify":["echo 1"],"extra":true}]}}`,
+			wantReason: `unknown field "extra"`,
+		},
+		{
+			name:       "wrong verify item type",
+			body:       `{"action":"dispatch","dispatch":{"tasks":[{"id":"t1","agent":"执行者","goal":"g","deps":[],"review":true,"verify":[123]}]}}`,
+			wantReason: "JSON 校验失败",
+		},
+		{
+			name:       "verify must be array",
+			body:       `{"action":"dispatch","dispatch":{"tasks":[{"id":"t1","agent":"执行者","goal":"g","deps":[],"review":true,"verify":"echo 1"}]}}`,
+			wantReason: "JSON 校验失败",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fenced := "说明。\n```action\n" + tc.body + "\n```"
+			if _, _, _, ok := ParseAction(fenced); ok {
+				t.Fatalf("ParseAction must reject %q", tc.name)
+			}
+			if _, _, _, ok := RepairAction(fenced); ok {
+				t.Fatalf("RepairAction must reject %q", tc.name)
+			}
+			reason := DiagnoseActionFailure(fenced)
+			if !strings.Contains(reason, tc.wantReason) {
+				t.Fatalf("DiagnoseActionFailure(%q) = %q, want substring %q", tc.name, reason, tc.wantReason)
+			}
+			if _, _, _, ok := RepairAction("说明。\n" + tc.body); ok {
+				t.Fatalf("RepairAction standalone must reject %q", tc.name)
+			}
+		})
+	}
+
+	// Deterministic local repair preserves valid dispatch.tasks[].verify.
+	repairCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "wrong case fence",
+			raw:  "完成。\n```Action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"执行者\",\"goal\":\"g\",\"deps\":[],\"review\":true,\"verify\":[\"go test ./internal/prompt/...\"]}]}}\n```",
+		},
+		{
+			name: "unclosed fence",
+			raw:  "完成。\n```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"执行者\",\"goal\":\"g\",\"deps\":[],\"review\":true,\"verify\":[\"go test ./internal/prompt/...\"]}]}}",
+		},
+		{
+			name: "trailing standalone json",
+			raw:  "完成。\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"执行者\",\"goal\":\"g\",\"deps\":[],\"review\":true,\"verify\":[\"go test ./internal/prompt/...\"]}]}}",
+		},
+	}
+	for _, tc := range repairCases {
+		t.Run("repair "+tc.name, func(t *testing.T) {
+			_, act, _, ok := RepairAction(tc.raw)
+			if !ok || act == nil || act.Dispatch == nil || len(act.Dispatch.Tasks) != 1 || len(act.Dispatch.Tasks[0].Verify) != 1 {
+				t.Fatalf("expected repair to preserve task verify for %q, got %+v ok=%v", tc.name, act, ok)
+			}
+			if act.Dispatch.Tasks[0].Verify[0].Command != "go test ./internal/prompt/..." {
+				t.Fatalf("unexpected repaired command: %+v", act.Dispatch.Tasks[0].Verify[0])
+			}
+		})
+	}
+}
+
+func TestDispatchTaskVerifyPromptGuidance(t *testing.T) {
+	self := store.Agent{ID: "nw-planner", Name: "nw-planner", Mode: "plan", Enabled: true}
+	exec := store.Agent{ID: "nw-executor", Name: "nw-executor", Mode: "accept-edits", Enabled: true}
+	sys := AssembleSystemPrompt(self, []store.Agent{self, exec}, "测试项目")
+	block := BuildAvailableActionsBlock(self, []store.Agent{self, exec})
+	repair := BuildActionRepairPrompt(self, []store.Agent{self, exec}, "dispatch.tasks[0].verify 无效：verify[0]: command must not be empty")
+
+	for _, want := range []string{
+		"dispatch.tasks[].verify",
+		"仅用于开启单卡审查的写任务",
+		"可独立执行的针对性检查",
+		"自动验证与单卡审查并行",
+		"禁止",
+		"Executor 或 Reviewer 无理由重复相同检查",
+		"dispatch.verify",
+		"集成工作区",
+		"门禁",
+	} {
+		if !strings.Contains(sys, want) {
+			t.Fatalf("system prompt missing %q:\n%s", want, sys)
+		}
+	}
+	for _, want := range []string{
+		"仅用于开启单卡审查的写任务",
+		"可独立执行的针对性检查",
+		"自动验证与审查并行",
+		"Executor 或 Reviewer 无理由重复相同检查",
+		"集成工作区门禁",
+	} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("available actions block missing %q:\n%s", want, block)
+		}
+		if !strings.Contains(repair, want) {
+			t.Fatalf("repair prompt missing %q:\n%s", want, repair)
+		}
+	}
+	if !strings.Contains(repair, "dispatch.tasks[0].verify 无效") {
+		t.Fatalf("repair prompt missing exact reason:\n%s", repair)
 	}
 }
 
