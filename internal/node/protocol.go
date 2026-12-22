@@ -37,9 +37,12 @@ const (
 const (
 	methodWorkspaceInspect    = "workspace.inspect"
 	methodWorkspacePrepare    = "workspace.prepare"
-	methodWorkspaceDiff       = "workspace.diff"
-	methodWorkspacePush       = "workspace.push"
-	methodWorkspaceCleanup    = "workspace.cleanup"
+	methodWorkspaceDiff        = "workspace.diff"
+	methodWorkspacePush        = "workspace.push"
+	methodWorkspaceRemoteRef   = "workspace.remote_ref"
+	methodWorkspacePushChecked = "workspace.push_checked"
+	methodWorkspacePushCancel  = "workspace.push_cancel"
+	methodWorkspaceCleanup     = "workspace.cleanup"
 	methodWorkspaceWriteInbox = "workspace.write_inbox"
 	methodWorkspaceVersion    = "workspace.version"
 	methodWorkspaceExec       = "workspace.exec"
@@ -85,6 +88,12 @@ const errCodeApplyConfirm = "apply_confirm_required"
 const errCodeNotLocalSnapshot = "not_local_snapshot_workspace"
 const errCodeLocalWorktreeUnsupported = "local_worktree_unsupported"
 const errCodeStorageUnsupported = "storage_unsupported"
+const errCodeLocalSnapshotPush = "local_snapshot_push_disabled"
+const errCodePushInvalidBranch = "push_invalid_branch"
+const errCodePushCommitMismatch = "push_commit_mismatch"
+const errCodeRemoteQueryFailed = "remote_query_failed"
+const errCodePushOutcomeUnknown = "push_outcome_unknown"
+const errCodePushUnsupported = "push_transport_unsupported"
 
 // Envelope is the single JSON frame exchanged over the Hub <-> Worker WebSocket.
 type Envelope struct {
@@ -118,6 +127,28 @@ type diffReq struct {
 type pushReq struct {
 	WSPath     string `json:"ws_path"`
 	BranchName string `json:"branch_name"`
+}
+
+type remoteRefReq struct {
+	WSPath     string `json:"ws_path"`
+	BranchName string `json:"branch_name"`
+	TimeoutSec int    `json:"timeout_sec,omitempty"`
+	OpID       string `json:"op_id,omitempty"` // hub-assigned id for push_cancel
+}
+
+type pushCheckedReq struct {
+	WSPath      string `json:"ws_path"`
+	BranchName  string `json:"branch_name"`
+	ExpectedSHA string `json:"expected_sha"`
+	TimeoutSec  int    `json:"timeout_sec,omitempty"`
+	OpID        string `json:"op_id,omitempty"` // hub-assigned id for push_cancel
+}
+
+// pushCancelReq asks the worker to cancel a running workspace.push_checked or
+// workspace.remote_ref identified by OpID. Unknown ids are tombstoned briefly
+// so a cancel that overtakes registration still cancels on arrival.
+type pushCancelReq struct {
+	OpID string `json:"op_id"`
 }
 
 type cleanupReq struct {

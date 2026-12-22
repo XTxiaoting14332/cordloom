@@ -36,6 +36,12 @@ var ErrLocalWorktreeUnsupported = errors.New("execution node does not support ma
 // requested on a node that does not advertise the storage_rpc capability.
 var ErrStorageRPCUnsupported = errors.New("execution node does not support storage management RPC; upgrade worker")
 
+// ErrPushTransportUnsupported is returned when bounded checked push or remote
+// branch SHA query is requested on a node that does not advertise the
+// push_transport capability. Callers must not silently fall back to legacy
+// unchecked workspace.push.
+var ErrPushTransportUnsupported = errors.New("execution node does not support bounded push transport; upgrade worker")
+
 // InFlightDisconnectError indicates a request was written to the worker WebSocket
 // and the connection closed before its response was received.
 type InFlightDisconnectError struct {
@@ -88,6 +94,10 @@ type NodeCapabilities struct {
 	// StorageRPC marks support for read-only storage inspection and
 	// Phase-1 dependency cleanup preview/execute RPCs.
 	StorageRPC bool `json:"storage_rpc"`
+	// PushTransport marks support for bounded checked push
+	// (workspace.push_checked), cancel propagation (workspace.push_cancel)
+	// and real remote branch SHA query (workspace.remote_ref).
+	PushTransport bool `json:"push_transport"`
 	// MaxConcurrent is the node's own execution-slot ceiling advertised
 	// by the worker. 0 means "use hub default" — the Hub's global
 	// max_concurrent_runs remains the authoritative cap either way.
@@ -152,6 +162,8 @@ type Executor interface {
 	CollectDiff(ctx context.Context, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error)
 	CollectDiffSummary(ctx context.Context, wsPath, baseRef string) (workspace.DiffSummary, error)
 	PushBranch(ctx context.Context, wsPath, branchName string) error
+	QueryRemoteBranch(ctx context.Context, req workspace.RemoteBranchRequest) (workspace.RemoteBranchStatus, error)
+	PushBranchChecked(ctx context.Context, req workspace.PushBranchRequest) (workspace.PushBranchResult, error)
 	CleanupWorkspace(ctx context.Context, wsPath, wsType string) error
 	PreviewApplyLocalChanges(ctx context.Context, req workspace.ApplyLocalChangesRequest) (workspace.ApplyLocalChangesResult, error)
 	ApplyLocalChanges(ctx context.Context, req workspace.ApplyLocalChangesRequest) (workspace.ApplyLocalChangesResult, error)
@@ -245,6 +257,7 @@ func NewLocalNode(wsMgr *workspace.Manager, runtimes map[string]runtime.Runtime)
 				VerifyExec:       true,
 				LocalWorktree:    wsMgr != nil,
 				StorageRPC:       wsMgr != nil,
+				PushTransport:    true,
 			},
 		},
 	}
@@ -316,6 +329,14 @@ func (l *LocalNode) CollectDiffSummary(ctx context.Context, wsPath, baseRef stri
 
 func (l *LocalNode) PushBranch(ctx context.Context, wsPath, branchName string) error {
 	return workspace.PushBranch(ctx, wsPath, branchName)
+}
+
+func (l *LocalNode) QueryRemoteBranch(ctx context.Context, req workspace.RemoteBranchRequest) (workspace.RemoteBranchStatus, error) {
+	return workspace.QueryRemoteBranch(ctx, req)
+}
+
+func (l *LocalNode) PushBranchChecked(ctx context.Context, req workspace.PushBranchRequest) (workspace.PushBranchResult, error) {
+	return workspace.PushBranchChecked(ctx, req)
 }
 
 func (l *LocalNode) CleanupWorkspace(ctx context.Context, wsPath, wsType string) error {
