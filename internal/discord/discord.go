@@ -47,6 +47,7 @@ type Client struct {
 	outq      *outboundQueue
 	outqSize  int           // test override; 0 = outboundLaneQueueSize
 	outqDrain time.Duration // test override; 0 = outboundDrainTimeout
+	pushOpts  *pushPolicy   // test override; nil = defaultPushPolicy()
 
 	inflight atomic.Int64 // inbound message handling in flight (update idle probe)
 }
