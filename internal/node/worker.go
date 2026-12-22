@@ -203,9 +203,13 @@ type workerConn struct {
 	turnMu   sync.Mutex
 	turns    map[string]context.CancelFunc // runID -> cancel
 	sessTurn map[string]context.CancelFunc // sessionID -> cancel
-	execMu   sync.Mutex
-	execs    map[string]context.CancelFunc // execID -> cancel (workspace.exec)
-	execDead map[string]struct{}           // cancel seen before exec registered
+	execMu        sync.Mutex
+	execs         map[string]context.CancelFunc // execID -> cancel (workspace.exec)
+	execDead      map[string]struct{}           // cancel seen before exec registered
+	pushMu        sync.Mutex
+	pushes        map[string]context.CancelFunc // opID -> cancel (push_checked / remote_ref)
+	pushDead      map[string]struct{}           // cancel seen before push op registered
+	pushDeadOrder []string                      // FIFO order for bounding pushDead
 	// bypass tracks the hub-side !bypass state per thread for this
 	// connection, tagged with the hub-side per-thread generation (seq).
 	// Both bypass_sync frames and runtime.run_turn snapshots go through
@@ -237,6 +241,8 @@ func newWorkerConn(w *Worker, conn *websocket.Conn, ctx context.Context, cancel 
 		sessTurn: make(map[string]context.CancelFunc),
 		execs:    make(map[string]context.CancelFunc),
 		execDead: make(map[string]struct{}),
+		pushes:   make(map[string]context.CancelFunc),
+		pushDead: make(map[string]struct{}),
 		bypass:   make(map[string]bypassState),
 	}
 }
@@ -431,6 +437,7 @@ func (w *Worker) nodeInfo() NodeInfo {
 			VerifyExec:       true,
 			LocalWorktree:    w.wsMgr != nil,
 			StorageRPC:       w.wsMgr != nil,
+			PushTransport:    true,
 			MaxConcurrent:    max(0, w.cfg.MaxConcurrent),
 		},
 	}
@@ -537,6 +544,7 @@ func (wc *workerConn) close() {
 	wc.cancel()
 	wc.cancelAllApprovals()
 	wc.cancelAllTurns()
+	wc.cancelAllPushes()
 	_ = wc.conn.Close()
 }
 
@@ -736,7 +744,7 @@ func (wc *workerConn) held() bool {
 // Hub uses to confirm the drain.
 func updateCoordAllowedMethod(method string) bool {
 	switch method {
-	case methodRuntimeCancel, methodWorkspaceExecCancel, methodNodeIdleStatus:
+	case methodRuntimeCancel, methodWorkspaceExecCancel, methodWorkspacePushCancel, methodNodeIdleStatus:
 		return true
 	}
 	return false
@@ -924,6 +932,77 @@ func (wc *workerConn) cancelExec(execID string) {
 	}
 }
 
+const maxPushCancelTombstones = 1024
+
+// registerPush records the cancel func for a running workspace.push_checked or
+// workspace.remote_ref and reports whether a cancel envelope for this opID
+// arrived before registration (tombstoned).
+func (wc *workerConn) registerPush(opID string, cancel context.CancelFunc) bool {
+	wc.pushMu.Lock()
+	defer wc.pushMu.Unlock()
+	if wc.pushes == nil {
+		wc.pushes = make(map[string]context.CancelFunc)
+	}
+	if wc.pushDead == nil {
+		wc.pushDead = make(map[string]struct{})
+	}
+	wc.pushes[opID] = cancel
+	_, dead := wc.pushDead[opID]
+	delete(wc.pushDead, opID)
+	if len(wc.pushDead) == 0 {
+		wc.pushDeadOrder = nil
+	}
+	return dead
+}
+
+// unregisterPush removes a finished push/remote_ref op from the active map.
+func (wc *workerConn) unregisterPush(opID string) {
+	wc.pushMu.Lock()
+	delete(wc.pushes, opID)
+	wc.pushMu.Unlock()
+}
+
+// cancelPush cancels a running push/remote_ref op, or tombstones the opID with
+// FIFO eviction so a cancel overtaking registration still fires immediately.
+func (wc *workerConn) cancelPush(opID string) {
+	if opID == "" {
+		return
+	}
+	wc.pushMu.Lock()
+	cancel := wc.pushes[opID]
+	if cancel == nil {
+		if wc.pushDead == nil {
+			wc.pushDead = make(map[string]struct{})
+		}
+		if _, exists := wc.pushDead[opID]; !exists {
+			for len(wc.pushDead) >= maxPushCancelTombstones && len(wc.pushDeadOrder) > 0 {
+				oldest := wc.pushDeadOrder[0]
+				wc.pushDeadOrder = wc.pushDeadOrder[1:]
+				delete(wc.pushDead, oldest)
+			}
+			wc.pushDead[opID] = struct{}{}
+			wc.pushDeadOrder = append(wc.pushDeadOrder, opID)
+		}
+	}
+	wc.pushMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (wc *workerConn) cancelAllPushes() {
+	wc.pushMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(wc.pushes))
+	for id, fn := range wc.pushes {
+		cancels = append(cancels, fn)
+		delete(wc.pushes, id)
+	}
+	wc.pushMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
 func (wc *workerConn) handleReq(env Envelope) {
 	w := wc.w
 	ctx := wc.ctx
@@ -950,6 +1029,18 @@ func (wc *workerConn) handleReq(env Envelope) {
 			code = errCodeLocalWorktreeUnsupported
 		} else if errors.Is(err, ErrStorageRPCUnsupported) {
 			code = errCodeStorageUnsupported
+		} else if errors.Is(err, workspace.ErrLocalSnapshotPushDisabled) {
+			code = errCodeLocalSnapshotPush
+		} else if errors.Is(err, workspace.ErrInvalidPushBranch) {
+			code = errCodePushInvalidBranch
+		} else if errors.Is(err, workspace.ErrPushCommitMismatch) {
+			code = errCodePushCommitMismatch
+		} else if errors.Is(err, workspace.ErrRemoteQueryFailed) {
+			code = errCodeRemoteQueryFailed
+		} else if errors.Is(err, workspace.ErrPushOutcomeUnknown) {
+			code = errCodePushOutcomeUnknown
+		} else if errors.Is(err, ErrPushTransportUnsupported) {
+			code = errCodePushUnsupported
 		}
 		_ = wc.writeEnvelope(Envelope{
 			Type:      msgTypeResp,
@@ -1075,6 +1166,80 @@ func (wc *workerConn) handleReq(env Envelope) {
 			replyErr(err)
 			return
 		}
+		replyOK(nil)
+
+	case methodWorkspaceRemoteRef:
+		var req remoteRefReq
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		opCtx := ctx
+		if req.OpID != "" {
+			var opCancel context.CancelFunc
+			opCtx, opCancel = context.WithCancel(ctx)
+			dead := wc.registerPush(req.OpID, opCancel)
+			defer func() {
+				wc.unregisterPush(req.OpID)
+				opCancel()
+			}()
+			if dead {
+				opCancel()
+				replyErr(fmt.Errorf("%w: %w", workspace.ErrRemoteQueryFailed, context.Canceled))
+				return
+			}
+		}
+		res, err := workspace.QueryRemoteBranch(opCtx, workspace.RemoteBranchRequest{
+			WorkspacePath: req.WSPath,
+			BranchName:    req.BranchName,
+			TimeoutSec:    req.TimeoutSec,
+		})
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(res)
+
+	case methodWorkspacePushChecked:
+		var req pushCheckedReq
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		opCtx := ctx
+		if req.OpID != "" {
+			var opCancel context.CancelFunc
+			opCtx, opCancel = context.WithCancel(ctx)
+			dead := wc.registerPush(req.OpID, opCancel)
+			defer func() {
+				wc.unregisterPush(req.OpID)
+				opCancel()
+			}()
+			if dead {
+				opCancel()
+				replyErr(context.Canceled)
+				return
+			}
+		}
+		res, err := workspace.PushBranchChecked(opCtx, workspace.PushBranchRequest{
+			WorkspacePath: req.WSPath,
+			BranchName:    req.BranchName,
+			ExpectedSHA:   req.ExpectedSHA,
+			TimeoutSec:    req.TimeoutSec,
+		})
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(res)
+
+	case methodWorkspacePushCancel:
+		var req pushCancelReq
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		wc.cancelPush(req.OpID)
 		replyOK(nil)
 
 	case methodWorkspaceCleanup:
