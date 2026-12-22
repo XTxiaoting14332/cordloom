@@ -60,6 +60,8 @@ type threadCtrl struct {
 	waitReason         string
 	cancel             context.CancelFunc
 	doneCh             chan struct{}
+	activePushes       map[uint64]*activePush
+	pushApprovalWaits  int
 	consecutiveAgentID string
 	consecutiveCount   int
 	lastPromptMsgID    int64
@@ -109,6 +111,9 @@ func (s *Scheduler) threadProtectionMemoryLocked(threadID string, ignoreSelfClea
 		}
 		if tc.waitingApproval {
 			return ThreadProtection{Protected: true, Code: "waiting_approval", Reason: "会话正在等待审批，受保护不可清理"}
+		}
+		if len(tc.activePushes) > 0 {
+			return ThreadProtection{Protected: true, Code: "push_in_progress", Reason: "会话正在执行远端推送，受保护不可清理"}
 		}
 		if tc.resetting {
 			return ThreadProtection{Protected: true, Code: "thread_resetting", Reason: "会话正在重置中，受保护不可清理"}
@@ -266,6 +271,11 @@ type Scheduler struct {
 	// nodeExecOverride is a test-only seam allowing scheduler tests to wrap
 	// or inject a node.Executor for both DAG and workflow operations.
 	nodeExecOverride func(nodeID string) (node.Executor, error)
+
+	// pushSeq issues monotonic IDs for active git push registrations; pushOpts
+	// overrides push timeout/reconcile/notify policy in tests.
+	pushSeq  uint64
+	pushOpts *pushPolicy
 }
 
 func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordinator, msg Messenger, logDir string) *Scheduler {
@@ -485,13 +495,18 @@ func (s *Scheduler) InFlightCounts() map[string]int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	counts := make(map[string]int)
-	var running, approvalWait, humanPending, pendingChain, resetting int
+	var running, approvalWait, humanPending, pendingChain, resetting, activePushes int
 	for _, tc := range s.threads {
 		if tc.running {
 			running++
 			if tc.waitingApproval {
 				approvalWait++
 			}
+		} else if tc.waitingApproval {
+			approvalWait++
+		}
+		if len(tc.activePushes) > 0 {
+			activePushes += len(tc.activePushes)
 		}
 		if tc.humanPending {
 			humanPending++
@@ -508,6 +523,9 @@ func (s *Scheduler) InFlightCounts() map[string]int {
 	}
 	if approvalWait > 0 {
 		counts["waiting_approvals"] = approvalWait
+	}
+	if activePushes > 0 {
+		counts["active_pushes"] = activePushes
 	}
 	if humanPending > 0 {
 		counts["human_pending"] = humanPending
@@ -1156,12 +1174,23 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 	var cancel context.CancelFunc
 	var rt runtime.Runtime
 	var sid string
+	var pushCancels []context.CancelFunc
 	if running {
 		cancel = tc.cancel
 		rt = tc.activeRuntime
 		sid = tc.activeSessionID
 	}
+	if ok && len(tc.activePushes) > 0 {
+		pushCancels = make([]context.CancelFunc, 0, len(tc.activePushes))
+		for _, ap := range tc.activePushes {
+			if ap.cancel != nil {
+				pushCancels = append(pushCancels, ap.cancel)
+			}
+		}
+	}
 	s.mu.Unlock()
+
+	pushActive := len(pushCancels) > 0
 
 	// Verification runs are independent of the agent turn loop: always
 	// attempt cancellation so background checks stop even when no turn is
@@ -1182,7 +1211,7 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 		}
 	}
 
-	if !running && !verifyActive && !dagActive {
+	if !running && !verifyActive && !dagActive && !pushActive {
 		return false
 	}
 	// Persist the cancellation boundary before releasing the turn: every
@@ -1192,6 +1221,9 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 	// above cancel_seq and remain resumable. Setting it before cancel()
 	// keeps the boundary ahead of any message racing the stop.
 	_ = s.store.MarkThreadStopBoundary(context.Background(), threadID)
+	for _, pc := range pushCancels {
+		pc()
+	}
 	if running {
 		if cancel != nil {
 			cancel()
@@ -1254,6 +1286,24 @@ func (s *Scheduler) ResetThread(ctx context.Context, threadID string) error {
 		}
 	}
 
+	// Wait bounded by ctx for any cancelled background git push cleanup.
+	s.mu.Lock()
+	var pushDones []chan struct{}
+	if tc := s.threads[threadID]; tc != nil && len(tc.activePushes) > 0 {
+		pushDones = make([]chan struct{}, 0, len(tc.activePushes))
+		for _, ap := range tc.activePushes {
+			pushDones = append(pushDones, ap.done)
+		}
+	}
+	s.mu.Unlock()
+	for _, pd := range pushDones {
+		select {
+		case <-pd:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	resetSeq, err := s.store.ResetThreadSeq(ctx, threadID)
 	if err != nil {
 		return err
@@ -1280,13 +1330,22 @@ func (s *Scheduler) Shutdown(ctx context.Context) {
 	s.mu.Lock()
 	s.shuttingDown = true
 	var active []*threadCtrl
+	var pushCancels []context.CancelFunc
 	for _, tc := range s.threads {
 		if tc.running {
 			active = append(active, tc)
 		}
+		for _, ap := range tc.activePushes {
+			if ap.cancel != nil {
+				pushCancels = append(pushCancels, ap.cancel)
+			}
+		}
 	}
 	s.mu.Unlock()
 
+	for _, pc := range pushCancels {
+		pc()
+	}
 	for _, tc := range active {
 		if tc.cancel != nil {
 			tc.cancel()
@@ -1627,7 +1686,9 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			tc.humanPending = false
 			tc.pendingChain = nil
 			tc.running = false
-			tc.waitingApproval = false
+			if tc.pushApprovalWaits == 0 {
+				tc.waitingApproval = false
+			}
 			tc.activeAgent = ""
 			tc.activeRunID = ""
 			tc.activeSessionID = ""
@@ -2586,6 +2647,13 @@ func (s *Scheduler) applyActionBatch(ctx context.Context, th store.Thread, ch st
 }
 
 func (s *Scheduler) collectDiff(ctx context.Context, nodeID, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error) {
+	if s.nodeExecOverride != nil {
+		exec, err := s.nodeExecOverride(nodeID)
+		if err != nil {
+			return workspace.DiffSummary{}, err
+		}
+		return exec.CollectDiff(ctx, wsPath, baseRef, maxBytes)
+	}
 	if nm := s.getNodeMgr(); nm != nil {
 		exec, err := nm.Get(nodeID)
 		if err != nil {
@@ -2616,17 +2684,6 @@ func (s *Scheduler) gitCoAuthorEnabled(ctx context.Context) bool {
 	}
 	val, ok := s.store.GetSetting(ctx, workspace.GitCoAuthorSettingKey)
 	return workspace.IsGitCoAuthorEnabledSetting(val, ok)
-}
-
-func (s *Scheduler) pushBranch(ctx context.Context, nodeID, wsPath, branchName string) error {
-	if nm := s.getNodeMgr(); nm != nil {
-		exec, err := nm.Get(nodeID)
-		if err != nil {
-			return err
-		}
-		return exec.PushBranch(ctx, wsPath, branchName)
-	}
-	return workspace.PushBranch(ctx, wsPath, branchName)
 }
 
 // buildTimeoutContext returns a continuation hint when the thread's latest run
@@ -2760,125 +2817,6 @@ func agentTextCoversCommits(reportText, commits string) bool {
 		covered = true
 	}
 	return covered
-}
-
-func (s *Scheduler) handleGitReportPush(ctx context.Context, th store.Thread, ch store.Channel, runID, reportText string) {
-	if th.WorkspaceType != "worktree" || th.BranchName == "" || strings.TrimSpace(th.NodeID) == "" {
-		return
-	}
-	diff, diffErr := s.collectDiff(ctx, th.NodeID, th.WorkspacePath, th.BaseRef, 256*1024)
-	if diffErr != nil && s.logger != nil {
-		s.logger.Warn("collect diff failed in git report",
-			"component", "scheduler",
-			"thread_id", th.ID,
-			"node_id", th.NodeID,
-			"err", logging.Redact(diffErr.Error()))
-	}
-	headSHA := strings.TrimSpace(diff.HeadSHA)
-	alreadyReported := false
-	if headSHA != "" {
-		if reported, err := s.store.HasThreadGitReportHead(ctx, th.ID, headSHA); err == nil {
-			alreadyReported = reported
-		}
-	}
-
-	var summaryParts []string
-	if !alreadyReported {
-		if diffErr == nil {
-			if diff.Commits != "" && !agentTextCoversCommits(reportText, diff.Commits) {
-				summaryParts = append(summaryParts, "**提交记录**：\n```\n"+diff.Commits+"\n```")
-			}
-			if diff.Stat != "" {
-				summaryParts = append(summaryParts, "**变更统计**：\n```\n"+diff.Stat+"\n```")
-			}
-			// Inline diff block only for small, clean changes (<= 35 lines & <= 1400 bytes)
-			if !diff.Truncated && diff.LineCount > 0 && diff.LineCount <= 35 && len(diff.Patch) <= 1400 {
-				summaryParts = append(summaryParts, "```diff\n"+strings.TrimSpace(diff.Patch)+"\n```")
-			}
-		}
-		hasDiffContent := diffErr == nil && (strings.TrimSpace(diff.Commits) != "" || strings.TrimSpace(diff.Stat) != "" || diff.Dirty)
-		if baseURL := s.getWebUIURL(); baseURL != "" && (hasDiffContent || diffErr != nil) {
-			summaryParts = append(summaryParts, fmt.Sprintf("🔎 WebUI Diff 审阅：%s/#diff/%s", baseURL, th.ID))
-		}
-	}
-	summaryHandled := len(summaryParts) == 0
-	if len(summaryParts) > 0 {
-		if m := s.getMessenger(); m != nil {
-			summaryHandled = m.SendSystemMessage(ctx, th, strings.Join(summaryParts, "\n")) == nil
-		}
-	}
-	if headSHA != "" && !alreadyReported && summaryHandled {
-		_ = s.store.MarkThreadGitReportHead(ctx, th.ID, headSHA)
-	}
-
-	if diffErr != nil {
-		return
-	}
-	if diff.LocalSnapshot {
-		return
-	}
-	if diff.Dirty {
-		if m := s.getMessenger(); m != nil {
-			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("提醒：工作区仍有未提交改动，已跳过推送：\n```\n%s\n```", diff.DirtyStatus))
-		}
-		return
-	}
-	if strings.TrimSpace(ch.RepoURL) == "" {
-		return
-	}
-	if strings.TrimSpace(diff.Commits) == "" {
-		return
-	}
-	if headSHA != "" && strings.TrimSpace(diff.UpstreamSHA) == headSHA {
-		return
-	}
-	if headSHA != "" {
-		if pushed, err := s.store.HasThreadGitPushHead(ctx, th.ID, headSHA); err == nil && pushed {
-			return
-		}
-	}
-
-	// Required automated verification must pass on the current workspace
-	// version before any push — auto or approved — goes through.
-	if s.workflow != nil {
-		if passed, detail := s.workflow.RequiredGate(ctx, th, ch); !passed {
-			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("已跳过分支 `%s` 推送：%s。验证完成后可由人类决定是否推送。", th.BranchName, detail))
-			}
-			return
-		}
-	}
-
-	shouldPush := ch.AutoPushBranch
-	if !shouldPush && s.coord != nil {
-		timeout := time.Duration(s.store.GetSettingInt(ctx, "approval_timeout_min", 5)) * time.Minute
-		ok, status, _ := s.coord.Request(ctx, runID, th.ID, fmt.Sprintf("推送分支 `%s` 至远端仓库", th.BranchName), timeout)
-		if !ok {
-			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("分支 `%s` 未推送（审批状态：%s）。", th.BranchName, status))
-			}
-			return
-		}
-		shouldPush = true
-	}
-	if shouldPush {
-		if err := s.pushBranch(ctx, th.NodeID, th.WorkspacePath, th.BranchName); err != nil {
-			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("推送分支 `%s` 失败：%v", th.BranchName, err))
-			}
-		} else {
-			if headSHA != "" {
-				_ = s.store.MarkThreadGitPushHead(ctx, th.ID, headSHA)
-			}
-			if m := s.getMessenger(); m != nil {
-				msg := fmt.Sprintf("分支 `%s` 已推送至远端。", th.BranchName)
-				if cmp := workspace.GitHubCompareURL(ch.RepoURL, th.BaseRef, th.BranchName); cmp != "" {
-					msg += fmt.Sprintf("\n🔗 GitHub Compare：%s", cmp)
-				}
-				_ = m.SendSystemMessage(ctx, th, msg)
-			}
-		}
-	}
 }
 
 func (s *Scheduler) runRuntimeWithProgress(

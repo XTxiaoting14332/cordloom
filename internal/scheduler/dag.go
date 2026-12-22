@@ -2383,18 +2383,7 @@ func (e *dagEngine) tryAutoReport(ctx context.Context, g store.TaskGraph, tasks 
 			break
 		}
 	}
-	e.sched.mu.Lock()
-	canPush := !e.sched.shuttingDown
-	if canPush {
-		e.sched.wg.Add(1)
-	}
-	e.sched.mu.Unlock()
-	if canPush {
-		go func() {
-			defer e.sched.wg.Done()
-			e.sched.handleGitReportPush(context.Background(), th, ch, pushRunID, summary)
-		}()
-	}
+	e.sched.startBackgroundGitReportPush(th, ch, pushRunID, summary)
 	return true
 }
 
