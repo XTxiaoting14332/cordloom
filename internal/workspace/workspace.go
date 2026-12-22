@@ -1025,14 +1025,7 @@ func CheckTrackedDirty(ctx context.Context, wsPath string) (bool, string, error)
 // PushBranch pushes an agent-thread-* branch to origin. Refuses non-thread branches
 // and managed local snapshot workspaces.
 func PushBranch(ctx context.Context, wsPath, branchName string) error {
-	if _, _, ok := detectLocalSnapshotRepo(ctx, wsPath); ok {
-		return ErrLocalSnapshotPushDisabled
-	}
-	if !strings.HasPrefix(branchName, "agent-thread-") {
-		return fmt.Errorf("refusing to push non-thread branch %q", branchName)
-	}
-	_, err := runGit(ctx, wsPath, "push", "-u", "origin", branchName)
-	return err
+	return pushBranchBounded(ctx, wsPath, branchName)
 }
 
 // Cleanup removes a workspace cleanly using git worktree remove + prune when applicable.

@@ -807,6 +807,24 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 			if resp.ErrorCode == errCodeStorageUnsupported {
 				return fmt.Errorf("%w: %s", ErrStorageRPCUnsupported, resp.Error)
 			}
+			if resp.ErrorCode == errCodeLocalSnapshotPush {
+				return fmt.Errorf("%w: %s", workspace.ErrLocalSnapshotPushDisabled, resp.Error)
+			}
+			if resp.ErrorCode == errCodePushInvalidBranch {
+				return fmt.Errorf("%w: %s", workspace.ErrInvalidPushBranch, resp.Error)
+			}
+			if resp.ErrorCode == errCodePushCommitMismatch {
+				return fmt.Errorf("%w: %s", workspace.ErrPushCommitMismatch, resp.Error)
+			}
+			if resp.ErrorCode == errCodeRemoteQueryFailed {
+				return fmt.Errorf("%w: %s", workspace.ErrRemoteQueryFailed, resp.Error)
+			}
+			if resp.ErrorCode == errCodePushOutcomeUnknown {
+				return fmt.Errorf("%w: %s", workspace.ErrPushOutcomeUnknown, resp.Error)
+			}
+			if resp.ErrorCode == errCodePushUnsupported {
+				return fmt.Errorf("%w: %s", ErrPushTransportUnsupported, resp.Error)
+			}
 			return errors.New(resp.Error)
 		}
 		if out != nil && len(resp.Payload) > 0 {
@@ -952,6 +970,95 @@ func (rn *RemoteNode) CollectDiffSummary(ctx context.Context, wsPath, baseRef st
 
 func (rn *RemoteNode) PushBranch(ctx context.Context, wsPath, branchName string) error {
 	return rn.call(ctx, methodWorkspacePush, pushReq{WSPath: wsPath, BranchName: branchName}, nil)
+}
+
+func (rn *RemoteNode) relayPushCancel(opID string) {
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	cerr := rn.call(cctx, methodWorkspacePushCancel, pushCancelReq{OpID: opID}, nil)
+	cancel()
+	if cerr != nil && rn.mgr != nil && rn.mgr.logger != nil {
+		rn.mgr.logger.Warn("remote push cancel failed",
+			"component", "node",
+			"node_id", rn.info.ID,
+			"op_id", opID,
+			"err", cerr,
+		)
+	}
+}
+
+func (rn *RemoteNode) QueryRemoteBranch(ctx context.Context, req workspace.RemoteBranchRequest) (workspace.RemoteBranchStatus, error) {
+	if !rn.info.Capabilities.PushTransport {
+		return workspace.RemoteBranchStatus{}, fmt.Errorf("%w: node %s", ErrPushTransportUnsupported, rn.info.ID)
+	}
+	if err := ctx.Err(); err != nil {
+		return workspace.RemoteBranchStatus{}, err
+	}
+	opID := fmt.Sprintf("wref-%s-%d", rn.connID, rn.mgr.reqSeq.Add(1))
+	var out workspace.RemoteBranchStatus
+	err := rn.call(ctx, methodWorkspaceRemoteRef, remoteRefReq{
+		WSPath:     req.WorkspacePath,
+		BranchName: req.BranchName,
+		TimeoutSec: req.TimeoutSec,
+		OpID:       opID,
+	}, &out)
+	if err != nil {
+		definitiveReject := errors.Is(err, workspace.ErrLocalSnapshotPushDisabled) ||
+			errors.Is(err, workspace.ErrInvalidPushBranch) ||
+			strings.Contains(err.Error(), "unknown method")
+		if ctx.Err() != nil && !definitiveReject {
+			rn.relayPushCancel(opID)
+		}
+		if strings.Contains(err.Error(), "unknown method") {
+			return workspace.RemoteBranchStatus{}, fmt.Errorf("%w: %v", ErrPushTransportUnsupported, err)
+		}
+		if errors.Is(err, workspace.ErrRemoteQueryFailed) ||
+			errors.Is(err, workspace.ErrLocalSnapshotPushDisabled) ||
+			errors.Is(err, workspace.ErrInvalidPushBranch) ||
+			errors.Is(err, ErrPushTransportUnsupported) {
+			return workspace.RemoteBranchStatus{}, err
+		}
+		return workspace.RemoteBranchStatus{}, fmt.Errorf("%w: %w", workspace.ErrRemoteQueryFailed, err)
+	}
+	return out, nil
+}
+
+func (rn *RemoteNode) PushBranchChecked(ctx context.Context, req workspace.PushBranchRequest) (workspace.PushBranchResult, error) {
+	if !rn.info.Capabilities.PushTransport {
+		return workspace.PushBranchResult{}, fmt.Errorf("%w: node %s", ErrPushTransportUnsupported, rn.info.ID)
+	}
+	if err := ctx.Err(); err != nil {
+		return workspace.PushBranchResult{}, err
+	}
+	opID := fmt.Sprintf("wpush-%s-%d", rn.connID, rn.mgr.reqSeq.Add(1))
+	var out workspace.PushBranchResult
+	err := rn.call(ctx, methodWorkspacePushChecked, pushCheckedReq{
+		WSPath:      req.WorkspacePath,
+		BranchName:  req.BranchName,
+		ExpectedSHA: req.ExpectedSHA,
+		TimeoutSec:  req.TimeoutSec,
+		OpID:        opID,
+	}, &out)
+	if err != nil {
+		definitiveReject := errors.Is(err, workspace.ErrPushCommitMismatch) ||
+			errors.Is(err, workspace.ErrLocalSnapshotPushDisabled) ||
+			errors.Is(err, workspace.ErrInvalidPushBranch) ||
+			strings.Contains(err.Error(), "unknown method")
+		if ctx.Err() != nil && !definitiveReject {
+			rn.relayPushCancel(opID)
+		}
+		if strings.Contains(err.Error(), "unknown method") {
+			return workspace.PushBranchResult{}, fmt.Errorf("%w: %v", ErrPushTransportUnsupported, err)
+		}
+		if errors.Is(err, workspace.ErrPushOutcomeUnknown) {
+			return workspace.PushBranchResult{}, err
+		}
+		var inFlight *InFlightDisconnectError
+		if !definitiveReject && (ctx.Err() != nil || errors.As(err, &inFlight)) {
+			return workspace.PushBranchResult{}, fmt.Errorf("%w: %w", workspace.ErrPushOutcomeUnknown, err)
+		}
+		return workspace.PushBranchResult{}, err
+	}
+	return out, nil
 }
 
 func (rn *RemoteNode) CleanupWorkspace(ctx context.Context, wsPath, wsType string) error {
