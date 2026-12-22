@@ -2,9 +2,15 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
+
+	_ "modernc.org/sqlite"
 )
 
 func dagTestGraph(id, threadID string, tasks ...DagTask) (TaskGraph, []DagTask) {
@@ -696,5 +702,452 @@ func TestReplacePausedTaskGraphAtomicRollbackAndConflict(t *testing.T) {
 	gotNew, _ := st.GetTaskGraph(ctx, "g-rep-new")
 	if gotOld.Status != "cancelled" || gotA.Status != "cancelled" || gotNew.Status != "active" {
 		t.Fatalf("unexpected replace result: old=%q task=%q new=%q", gotOld.Status, gotA.Status, gotNew.Status)
+	}
+}
+
+func TestDagTaskVerifyTasksJSONAndRoundTrip(t *testing.T) {
+	// JSON tag must be verify_tasks,omitempty.
+	emptyJSON, err := json.Marshal(DagTask{ID: "t0"})
+	if err != nil {
+		t.Fatalf("marshal empty: %v", err)
+	}
+	if strings.Contains(string(emptyJSON), `"verify_tasks"`) {
+		t.Fatalf("expected verify_tasks omitted when nil, got %s", emptyJSON)
+	}
+	emptySliceJSON, err := json.Marshal(DagTask{ID: "t0", VerifyTasks: []VerifyTask{}})
+	if err != nil {
+		t.Fatalf("marshal empty slice: %v", err)
+	}
+	if strings.Contains(string(emptySliceJSON), `"verify_tasks"`) {
+		t.Fatalf("expected verify_tasks omitted when empty slice, got %s", emptySliceJSON)
+	}
+
+	taskVT := []VerifyTask{
+		{
+			Name:          "task-unit",
+			Command:       "go test ./internal/store/...",
+			Enabled:       true,
+			TimeoutSec:    90,
+			Trigger:       "always",
+			Required:      true,
+			MaxConcurrent: 2,
+		},
+		{
+			Name:          "task-vet",
+			Command:       "go vet ./internal/store/...",
+			Enabled:       false,
+			TimeoutSec:    30,
+			Trigger:       "handoff",
+			Required:      false,
+			MaxConcurrent: 1,
+		},
+	}
+	populatedJSON, err := json.Marshal(DagTask{ID: "t1", VerifyTasks: taskVT})
+	if err != nil {
+		t.Fatalf("marshal populated: %v", err)
+	}
+	if !strings.Contains(string(populatedJSON), `"verify_tasks":[`) {
+		t.Fatalf("expected verify_tasks in JSON, got %s", populatedJSON)
+	}
+	var decoded DagTask
+	if err := json.Unmarshal(populatedJSON, &decoded); err != nil {
+		t.Fatalf("unmarshal populated: %v", err)
+	}
+	if !reflect.DeepEqual(decoded.VerifyTasks, taskVT) {
+		t.Fatalf("json round-trip mismatch: got %+v, want %+v", decoded.VerifyTasks, taskVT)
+	}
+
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-task-vt")
+
+	graphVT := []VerifyTask{
+		{Name: "graph-build", Command: "go build ./...", Enabled: true, Required: true, Trigger: "handoff", TimeoutSec: 180},
+	}
+	g, tasks := dagTestGraph("g-task-vt", "th-task-vt",
+		DagTask{ID: "a", Goal: "with verify", AgentID: "executor", Status: "assigned", AssignedNode: "node-1", VerifyTasks: taskVT},
+		DagTask{ID: "b", Goal: "without verify", AgentID: "executor", Status: "pending"},
+	)
+	g.VerifyTasks = graphVT
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatalf("CreateTaskGraph: %v", err)
+	}
+
+	// GetDagTask
+	gotA, err := st.GetDagTask(ctx, "g-task-vt", "a")
+	if err != nil {
+		t.Fatalf("GetDagTask a: %v", err)
+	}
+	if !reflect.DeepEqual(gotA.VerifyTasks, taskVT) {
+		t.Fatalf("GetDagTask a verify_tasks = %+v, want %+v", gotA.VerifyTasks, taskVT)
+	}
+	gotB, err := st.GetDagTask(ctx, "g-task-vt", "b")
+	if err != nil {
+		t.Fatalf("GetDagTask b: %v", err)
+	}
+	if len(gotB.VerifyTasks) != 0 {
+		t.Fatalf("GetDagTask b verify_tasks = %+v, want empty", gotB.VerifyTasks)
+	}
+
+	// GetTaskGraphWithTasks
+	gotG, gotTasks, err := st.GetTaskGraphWithTasks(ctx, "g-task-vt")
+	if err != nil {
+		t.Fatalf("GetTaskGraphWithTasks: %v", err)
+	}
+	if !reflect.DeepEqual(gotG.VerifyTasks, graphVT) {
+		t.Fatalf("graph verify_tasks = %+v, want %+v", gotG.VerifyTasks, graphVT)
+	}
+	if len(gotTasks) != 2 || !reflect.DeepEqual(gotTasks[0].VerifyTasks, taskVT) || len(gotTasks[1].VerifyTasks) != 0 {
+		t.Fatalf("GetTaskGraphWithTasks tasks mismatch: %+v", gotTasks)
+	}
+
+	// ListDagTasksForNode & ListActiveDagTasks
+	nodeTasks, err := st.ListDagTasksForNode(ctx, "node-1")
+	if err != nil || len(nodeTasks) != 1 || !reflect.DeepEqual(nodeTasks[0].VerifyTasks, taskVT) {
+		t.Fatalf("ListDagTasksForNode = %+v err=%v", nodeTasks, err)
+	}
+	activeTasks, err := st.ListActiveDagTasks(ctx, "th-task-vt")
+	if err != nil || len(activeTasks) != 2 || !reflect.DeepEqual(activeTasks[0].VerifyTasks, taskVT) || len(activeTasks[1].VerifyTasks) != 0 {
+		t.Fatalf("ListActiveDagTasks = %+v err=%v", activeTasks, err)
+	}
+
+	// Graph-level updates stay completely independent from task-level VerifyTasks.
+	newGraphVT := []VerifyTask{
+		{Name: "graph-lint", Command: "go vet ./...", Enabled: true, Required: false, Trigger: "always"},
+	}
+	if err := st.UpdateTaskGraphVerifyTasks(ctx, "g-task-vt", newGraphVT); err != nil {
+		t.Fatalf("UpdateTaskGraphVerifyTasks: %v", err)
+	}
+	gotG2, _ := st.GetTaskGraph(ctx, "g-task-vt")
+	gotA2, _ := st.GetDagTask(ctx, "g-task-vt", "a")
+	gotB2, _ := st.GetDagTask(ctx, "g-task-vt", "b")
+	if !reflect.DeepEqual(gotG2.VerifyTasks, newGraphVT) {
+		t.Fatalf("updated graph verify_tasks = %+v, want %+v", gotG2.VerifyTasks, newGraphVT)
+	}
+	if !reflect.DeepEqual(gotA2.VerifyTasks, taskVT) || len(gotB2.VerifyTasks) != 0 {
+		t.Fatalf("task verify_tasks affected by graph update: a=%+v b=%+v", gotA2.VerifyTasks, gotB2.VerifyTasks)
+	}
+}
+
+func TestDagTaskVerifyTasksAppendReplaceRetryPauseAndRecover(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-vt-paths")
+
+	graphVT := []VerifyTask{{Name: "g-check", Command: "echo graph", Enabled: true, Required: true}}
+	vtA := []VerifyTask{{Name: "t-a", Command: "echo a", Enabled: true, Required: true, TimeoutSec: 45}}
+	vtB := []VerifyTask{{Name: "t-b", Command: "echo b", Enabled: true, Required: true, TimeoutSec: 60}}
+	vtC := []VerifyTask{{Name: "t-c", Command: "echo c", Enabled: true, Required: false, Trigger: "always"}}
+	vtNew := []VerifyTask{{Name: "t-new", Command: "echo new", Enabled: true, Required: true, TimeoutSec: 120}}
+
+	g, tasks := dagTestGraph("g-vt-p", "th-vt-paths",
+		DagTask{ID: "a", Goal: "rework & pause", AgentID: "executor", Status: "running", VerifyTasks: vtA},
+		DagTask{ID: "b", Goal: "assigned node requeue", AgentID: "executor", Status: "assigned", AssignedNode: "node-x", VerifyTasks: vtB},
+	)
+	g.VerifyTasks = graphVT
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatalf("CreateTaskGraph: %v", err)
+	}
+
+	// Append preserves existing tasks & graph VerifyTasks and stores appended VerifyTasks.
+	if err := st.AppendDagTasks(ctx, "g-vt-p", []DagTask{
+		{ID: "c", Goal: "appended", AgentID: "executor", Access: "write", Deps: "[]", VerifyTasks: vtC},
+	}); err != nil {
+		t.Fatalf("AppendDagTasks: %v", err)
+	}
+	gotC, err := st.GetDagTask(ctx, "g-vt-p", "c")
+	if err != nil || !reflect.DeepEqual(gotC.VerifyTasks, vtC) {
+		t.Fatalf("appended task verify_tasks = %+v err=%v", gotC.VerifyTasks, err)
+	}
+	gotG, _ := st.GetTaskGraph(ctx, "g-vt-p")
+	if !reflect.DeepEqual(gotG.VerifyTasks, graphVT) {
+		t.Fatalf("graph verify_tasks changed after append: %+v", gotG.VerifyTasks)
+	}
+
+	// Pause checkpoint & resume cycle preserves VerifyTasks.
+	cpJSON := `{"phase":"running","session_id":"s1","pause_count":1,"paused_at":100}`
+	if err := st.PauseDagTaskCheckpoint(ctx, "g-vt-p", "a", []string{"running"}, cpJSON, "sha-1", "1 file", "paused"); err != nil {
+		t.Fatalf("PauseDagTaskCheckpoint: %v", err)
+	}
+	if err := st.ReleaseDagTaskAssigned(ctx, "g-vt-p", "b"); err != nil {
+		t.Fatalf("ReleaseDagTaskAssigned: %v", err)
+	}
+	if err := st.SetTaskGraphStatus(ctx, "g-vt-p", []string{"active"}, "paused", "paused"); err != nil {
+		t.Fatalf("pause graph: %v", err)
+	}
+	gotA, _ := st.GetDagTask(ctx, "g-vt-p", "a")
+	gotB, _ := st.GetDagTask(ctx, "g-vt-p", "b")
+	if !reflect.DeepEqual(gotA.VerifyTasks, vtA) || !reflect.DeepEqual(gotB.VerifyTasks, vtB) {
+		t.Fatalf("verify_tasks lost on pause: a=%+v b=%+v", gotA.VerifyTasks, gotB.VerifyTasks)
+	}
+
+	// RecoverOnStartup on paused graph preserves VerifyTasks.
+	if _, err := st.RecoverOnStartup(ctx); err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+	gotA, _ = st.GetDagTask(ctx, "g-vt-p", "a")
+	gotB, _ = st.GetDagTask(ctx, "g-vt-p", "b")
+	gotC, _ = st.GetDagTask(ctx, "g-vt-p", "c")
+	if !reflect.DeepEqual(gotA.VerifyTasks, vtA) || !reflect.DeepEqual(gotB.VerifyTasks, vtB) || !reflect.DeepEqual(gotC.VerifyTasks, vtC) {
+		t.Fatalf("verify_tasks lost on recover: a=%+v b=%+v c=%+v", gotA.VerifyTasks, gotB.VerifyTasks, gotC.VerifyTasks)
+	}
+
+	// Resume -> Ready -> ReleaseDagTaskReady / RequeueDagTaskNode / Rework preserve VerifyTasks.
+	if err := st.SetTaskGraphStatus(ctx, "g-vt-p", []string{"paused"}, "active", "resumed"); err != nil {
+		t.Fatalf("resume graph: %v", err)
+	}
+	if err := st.MarkDagTaskReady(ctx, "g-vt-p", "a"); err != nil {
+		t.Fatalf("MarkDagTaskReady a: %v", err)
+	}
+	if err := st.ReleaseDagTaskReady(ctx, "g-vt-p", "a"); err != nil {
+		t.Fatalf("ReleaseDagTaskReady a: %v", err)
+	}
+	if err := st.MarkDagTaskReady(ctx, "g-vt-p", "a"); err != nil {
+		t.Fatalf("MarkDagTaskReady a2: %v", err)
+	}
+	if err := st.StartDagTask(ctx, "g-vt-p", "a", "run-a"); err != nil {
+		t.Fatalf("StartDagTask a: %v", err)
+	}
+	if err := st.MarkDagTaskInReview(ctx, "g-vt-p", "a"); err != nil {
+		t.Fatalf("MarkDagTaskInReview a: %v", err)
+	}
+	if err := st.RequeueDagTaskForRework(ctx, "g-vt-p", "a", "fix it"); err != nil {
+		t.Fatalf("RequeueDagTaskForRework a: %v", err)
+	}
+	if err := st.MarkDagTaskReady(ctx, "g-vt-p", "b"); err != nil {
+		t.Fatalf("MarkDagTaskReady b: %v", err)
+	}
+	if err := st.ClaimDagTaskNode(ctx, "g-vt-p", "b", "node-y", "assign", "{}"); err != nil {
+		t.Fatalf("ClaimDagTaskNode b: %v", err)
+	}
+	if err := st.RequeueDagTaskNode(ctx, "g-vt-p", "b"); err != nil {
+		t.Fatalf("RequeueDagTaskNode b: %v", err)
+	}
+	gotA, _ = st.GetDagTask(ctx, "g-vt-p", "a")
+	gotB, _ = st.GetDagTask(ctx, "g-vt-p", "b")
+	if !reflect.DeepEqual(gotA.VerifyTasks, vtA) || gotA.RetryCount != 1 {
+		t.Fatalf("task a after rework = %+v", gotA)
+	}
+	if !reflect.DeepEqual(gotB.VerifyTasks, vtB) || gotB.MigrateTries != 1 {
+		t.Fatalf("task b after node requeue = %+v", gotB)
+	}
+
+	// ReplacePausedTaskGraph rollback keeps old task VerifyTasks; commit persists new ones.
+	if err := st.SetTaskGraphStatus(ctx, "g-vt-p", []string{"active"}, "paused", "paused again"); err != nil {
+		t.Fatalf("pause again: %v", err)
+	}
+	gBad, tBad := dagTestGraph("g-vt-bad", "th-vt-paths",
+		DagTask{ID: "dup", Goal: "1", AgentID: "executor", VerifyTasks: vtNew},
+		DagTask{ID: "dup", Goal: "2", AgentID: "executor"},
+	)
+	if err := st.ReplacePausedTaskGraph(ctx, "g-vt-p", gBad, tBad); err == nil {
+		t.Fatal("expected rollback error on duplicate task id")
+	}
+	gotA, _ = st.GetDagTask(ctx, "g-vt-p", "a")
+	if !reflect.DeepEqual(gotA.VerifyTasks, vtA) {
+		t.Fatalf("old task verify_tasks lost after rollback: %+v", gotA.VerifyTasks)
+	}
+
+	newGraphVT := []VerifyTask{{Name: "g-new", Command: "echo g-new", Enabled: true}}
+	gNew, tNew := dagTestGraph("g-vt-new", "th-vt-paths",
+		DagTask{ID: "n1", Goal: "replacement", AgentID: "executor", VerifyTasks: vtNew},
+	)
+	gNew.VerifyTasks = newGraphVT
+	if err := st.ReplacePausedTaskGraph(ctx, "g-vt-p", gNew, tNew); err != nil {
+		t.Fatalf("ReplacePausedTaskGraph: %v", err)
+	}
+	gotNewG, gotNewTasks, err := st.GetTaskGraphWithTasks(ctx, "g-vt-new")
+	if err != nil {
+		t.Fatalf("GetTaskGraphWithTasks g-vt-new: %v", err)
+	}
+	if !reflect.DeepEqual(gotNewG.VerifyTasks, newGraphVT) {
+		t.Fatalf("replaced graph verify_tasks = %+v, want %+v", gotNewG.VerifyTasks, newGraphVT)
+	}
+	if len(gotNewTasks) != 1 || !reflect.DeepEqual(gotNewTasks[0].VerifyTasks, vtNew) {
+		t.Fatalf("replaced task verify_tasks = %+v, want %+v", gotNewTasks, vtNew)
+	}
+	// Old cancelled task still retains its verify_tasks.
+	gotOldA, _ := st.GetDagTask(ctx, "g-vt-p", "a")
+	if !reflect.DeepEqual(gotOldA.VerifyTasks, vtA) {
+		t.Fatalf("cancelled old task verify_tasks = %+v, want %+v", gotOldA.VerifyTasks, vtA)
+	}
+}
+
+func TestDagTaskVerifyTasksCorruptedJSONFails(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-vt-bad")
+
+	g, tasks := dagTestGraph("g-vt-corrupt", "th-vt-bad",
+		DagTask{
+			ID:           "t1",
+			Goal:         "must verify",
+			AgentID:      "executor",
+			Status:       "assigned",
+			AssignedNode: "node-bad",
+			VerifyTasks:  []VerifyTask{{Name: "req", Command: "go test ./...", Enabled: true, Required: true}},
+		},
+	)
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatalf("CreateTaskGraph: %v", err)
+	}
+
+	// Valid empty JSON array reads cleanly.
+	if _, err := st.db.ExecContext(ctx, `UPDATE dag_tasks SET verify_tasks = '[]' WHERE graph_id = ? AND id = ?`, "g-vt-corrupt", "t1"); err != nil {
+		t.Fatal(err)
+	}
+	emptyTask, err := st.GetDagTask(ctx, "g-vt-corrupt", "t1")
+	if err != nil || len(emptyTask.VerifyTasks) != 0 {
+		t.Fatalf("valid empty verify_tasks = (%+v, %v)", emptyTask.VerifyTasks, err)
+	}
+
+	badPayloads := []string{
+		"not-json",
+		"null",
+		`{"name":"obj-not-array"}`,
+		`[{"name":123}]`,
+	}
+	for _, raw := range badPayloads {
+		if _, err := st.db.ExecContext(ctx, `UPDATE dag_tasks SET verify_tasks = ? WHERE graph_id = ? AND id = ?`, raw, "g-vt-corrupt", "t1"); err != nil {
+			t.Fatalf("seed corrupt %q: %v", raw, err)
+		}
+		if _, err := st.GetDagTask(ctx, "g-vt-corrupt", "t1"); err == nil || !strings.Contains(err.Error(), "verify_tasks") {
+			t.Fatalf("GetDagTask(%q) err = %v, want verify_tasks error", raw, err)
+		}
+		if _, err := st.ListDagTasks(ctx, "g-vt-corrupt"); err == nil || !strings.Contains(err.Error(), "verify_tasks") {
+			t.Fatalf("ListDagTasks(%q) err = %v, want verify_tasks error", raw, err)
+		}
+		if _, _, err := st.GetTaskGraphWithTasks(ctx, "g-vt-corrupt"); err == nil || !strings.Contains(err.Error(), "verify_tasks") {
+			t.Fatalf("GetTaskGraphWithTasks(%q) err = %v, want verify_tasks error", raw, err)
+		}
+		if _, err := st.ListDagTasksForNode(ctx, "node-bad"); err == nil || !strings.Contains(err.Error(), "verify_tasks") {
+			t.Fatalf("ListDagTasksForNode(%q) err = %v, want verify_tasks error", raw, err)
+		}
+		if _, err := st.ListActiveDagTasks(ctx, "th-vt-bad"); err == nil || !strings.Contains(err.Error(), "verify_tasks") {
+			t.Fatalf("ListActiveDagTasks(%q) err = %v, want verify_tasks error", raw, err)
+		}
+	}
+}
+
+func TestDagTaskVerifyTasksLegacyMigration(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-dag.db")
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	if _, err := raw.Exec(`
+		CREATE TABLE task_graphs (
+			id                   TEXT PRIMARY KEY,
+			thread_id            TEXT NOT NULL,
+			coordinator_agent_id TEXT NOT NULL DEFAULT '',
+			status               TEXT NOT NULL DEFAULT 'active',
+			summary              TEXT NOT NULL DEFAULT '',
+			base_sha             TEXT NOT NULL DEFAULT '',
+			auto_report          INTEGER NOT NULL DEFAULT 0,
+			verify_tasks         TEXT NOT NULL DEFAULT '[]',
+			created_at           INTEGER NOT NULL,
+			updated_at           INTEGER NOT NULL,
+			aggregated_at        INTEGER NOT NULL DEFAULT 0
+		);
+		CREATE TABLE dag_tasks (
+			graph_id    TEXT NOT NULL,
+			id          TEXT NOT NULL,
+			thread_id   TEXT NOT NULL,
+			goal        TEXT NOT NULL DEFAULT '',
+			agent_id    TEXT NOT NULL DEFAULT '',
+			agent_name  TEXT NOT NULL DEFAULT '',
+			agent_pool  TEXT NOT NULL DEFAULT '[]',
+			access      TEXT NOT NULL DEFAULT 'write',
+			deps        TEXT NOT NULL DEFAULT '[]',
+			status      TEXT NOT NULL DEFAULT 'pending',
+			result      TEXT NOT NULL DEFAULT '',
+			run_id      TEXT NOT NULL DEFAULT '',
+			error       TEXT NOT NULL DEFAULT '',
+			reviewer_agent_id TEXT NOT NULL DEFAULT '',
+			max_retries       INTEGER NOT NULL DEFAULT 0,
+			retry_count       INTEGER NOT NULL DEFAULT 0,
+			review_feedback   TEXT NOT NULL DEFAULT '',
+			pause_checkpoint  TEXT NOT NULL DEFAULT '',
+			base_sha        TEXT NOT NULL DEFAULT '',
+			task_branch     TEXT NOT NULL DEFAULT '',
+			workspace_path  TEXT NOT NULL DEFAULT '',
+			result_sha      TEXT NOT NULL DEFAULT '',
+			change_summary  TEXT NOT NULL DEFAULT '',
+			integration_status TEXT NOT NULL DEFAULT '',
+			node_hint       TEXT NOT NULL DEFAULT '',
+			assigned_node   TEXT NOT NULL DEFAULT '',
+			assign_reason   TEXT NOT NULL DEFAULT '',
+			node_snapshot   TEXT NOT NULL DEFAULT '',
+			assigned_at     INTEGER NOT NULL DEFAULT 0,
+			lease_owner     TEXT NOT NULL DEFAULT '',
+			lease_expires_at INTEGER NOT NULL DEFAULT 0,
+			migrate_attempts INTEGER NOT NULL DEFAULT 0,
+			created_at  INTEGER NOT NULL,
+			started_at  INTEGER NOT NULL DEFAULT 0,
+			finished_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (graph_id, id)
+		);
+		INSERT INTO task_graphs(id, thread_id, coordinator_agent_id, status, verify_tasks, created_at, updated_at)
+		VALUES('g-legacy', 'th-legacy', 'planner', 'paused', '[{"name":"g-old","command":"echo old","enabled":true,"required":true}]', 1, 1);
+		INSERT INTO dag_tasks(graph_id, id, thread_id, goal, agent_id, status, created_at)
+		VALUES('g-legacy', 't-legacy', 'th-legacy', 'old task', 'executor', 'pending', 1);
+	`); err != nil {
+		_ = raw.Close()
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw sqlite: %v", err)
+	}
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer func() { _ = st.CheckpointAndClose() }()
+
+	// Existing row migrated cleanly with empty task-level VerifyTasks, graph-level untouched.
+	oldG, oldTasks, err := st.GetTaskGraphWithTasks(ctx, "g-legacy")
+	if err != nil {
+		t.Fatalf("GetTaskGraphWithTasks legacy: %v", err)
+	}
+	if len(oldG.VerifyTasks) != 1 || oldG.VerifyTasks[0].Name != "g-old" {
+		t.Fatalf("legacy graph verify_tasks mismatch: %+v", oldG.VerifyTasks)
+	}
+	if len(oldTasks) != 1 || len(oldTasks[0].VerifyTasks) != 0 {
+		t.Fatalf("legacy task verify_tasks mismatch: %+v", oldTasks)
+	}
+
+	// Verify column default is '[]'.
+	var rawVT string
+	if err := st.db.QueryRowContext(ctx, `SELECT verify_tasks FROM dag_tasks WHERE graph_id = 'g-legacy' AND id = 't-legacy'`).Scan(&rawVT); err != nil {
+		t.Fatalf("select raw verify_tasks: %v", err)
+	}
+	if rawVT != "[]" {
+		t.Fatalf("migrated default verify_tasks = %q, want []", rawVT)
+	}
+
+	// New graph + replace + append round-trip on migrated DB.
+	vt := []VerifyTask{{Name: "migrated-test", Command: "go test ./...", Enabled: true, Required: true, TimeoutSec: 75}}
+	gNew, tNew := dagTestGraph("g-after-mig", "th-legacy",
+		DagTask{ID: "t1", Goal: "new task", AgentID: "executor", VerifyTasks: vt},
+	)
+	if err := st.ReplacePausedTaskGraph(ctx, "g-legacy", gNew, tNew); err != nil {
+		t.Fatalf("ReplacePausedTaskGraph on migrated db: %v", err)
+	}
+	got, err := st.GetDagTask(ctx, "g-after-mig", "t1")
+	if err != nil || !reflect.DeepEqual(got.VerifyTasks, vt) {
+		t.Fatalf("migrated db replaced task = %+v err=%v", got.VerifyTasks, err)
+	}
+	vt2 := []VerifyTask{{Name: "migrated-append", Command: "go vet ./...", Enabled: true}}
+	if err := st.AppendDagTasks(ctx, "g-after-mig", []DagTask{
+		{ID: "t2", Goal: "append task", AgentID: "executor", Access: "write", Deps: "[]", VerifyTasks: vt2},
+	}); err != nil {
+		t.Fatalf("AppendDagTasks on migrated db: %v", err)
+	}
+	got2, err := st.GetDagTask(ctx, "g-after-mig", "t2")
+	if err != nil || !reflect.DeepEqual(got2.VerifyTasks, vt2) {
+		t.Fatalf("migrated db appended task = %+v err=%v", got2.VerifyTasks, err)
 	}
 }

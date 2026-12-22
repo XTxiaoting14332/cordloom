@@ -146,6 +146,7 @@ CREATE TABLE IF NOT EXISTS dag_tasks (
     retry_count       INTEGER NOT NULL DEFAULT 0,
     review_feedback   TEXT NOT NULL DEFAULT '',
     pause_checkpoint  TEXT NOT NULL DEFAULT '',
+    verify_tasks      TEXT NOT NULL DEFAULT '[]',
     base_sha        TEXT NOT NULL DEFAULT '',
     task_branch     TEXT NOT NULL DEFAULT '',
     workspace_path  TEXT NOT NULL DEFAULT '',
@@ -1283,12 +1284,24 @@ func marshalVerifyTasks(tasks []VerifyTask) (string, error) {
 	return string(b), nil
 }
 
-func decodeVerifyTasks(raw string) []VerifyTask {
-	if strings.TrimSpace(raw) == "" {
-		return nil
+func unmarshalVerifyTasks(raw string) ([]VerifyTask, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if trimmed == "null" {
+		return nil, errors.New("verify_tasks must be a JSON array, got null")
 	}
 	var tasks []VerifyTask
-	if err := json.Unmarshal([]byte(raw), &tasks); err != nil {
+	if err := json.Unmarshal([]byte(trimmed), &tasks); err != nil {
+		return nil, err
+	}
+	return tasks, nil
+}
+
+func decodeVerifyTasks(raw string) []VerifyTask {
+	tasks, err := unmarshalVerifyTasks(raw)
+	if err != nil {
 		return nil
 	}
 	return tasks
@@ -2703,6 +2716,7 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"dag_tasks", "retry_count", "ALTER TABLE dag_tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"},
 		{"dag_tasks", "review_feedback", "ALTER TABLE dag_tasks ADD COLUMN review_feedback TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "pause_checkpoint", "ALTER TABLE dag_tasks ADD COLUMN pause_checkpoint TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "verify_tasks", "ALTER TABLE dag_tasks ADD COLUMN verify_tasks TEXT NOT NULL DEFAULT '[]'"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))

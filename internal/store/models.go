@@ -367,6 +367,9 @@ type DagTask struct {
 	// PauseCheckpoint holds serialized DagTaskCheckpoint JSON saved when
 	// a task is hard-paused mid-flight so resume picks up with context.
 	PauseCheckpoint string `json:"pause_checkpoint"`
+	// VerifyTasks holds task-level verification commands independent from
+	// TaskGraph.VerifyTasks.
+	VerifyTasks []VerifyTask `json:"verify_tasks,omitempty"`
 	// Worktree/artifact fields populated by P2-2 isolated writes.
 	BaseSHA           string `json:"base_sha"`
 	TaskBranch        string `json:"task_branch"`
