@@ -394,20 +394,36 @@ func TestDagTaskAndReviewMetricsOnSuccessAndRework(t *testing.T) {
 func TestDagTaskQueueWaitAndSharedWorkspaceLockMetrics(t *testing.T) {
 	ctx := context.Background()
 	var logBuf syncLogBuffer
-	t1Started := make(chan struct{})
-	releaseT1 := make(chan struct{})
-	var t1Once sync.Once
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce, releaseOnce sync.Once
+	var firstTaskID string
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(release)
 
 	handler := func(_ context.Context, agent store.Agent, _ store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
 		if agent.ID == "planner" {
 			return "派发。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"queue\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"r1\",\"agent\":\"审查者\",\"goal\":\"first\"},{\"id\":\"r2\",\"agent\":\"审查者\",\"goal\":\"second\"}]}}\n```", nil
 		}
-		if strings.Contains(p, "「r1」") {
-			t1Once.Do(func() { close(t1Started) })
-			<-releaseT1
-			return "r1 done", nil
+		var taskID string
+		switch {
+		case strings.Contains(p, "「r1」"):
+			taskID = "r1"
+		case strings.Contains(p, "「r2」"):
+			taskID = "r2"
+		default:
+			return "", fmt.Errorf("unexpected task prompt: %q", p)
 		}
-		return "r2 done", nil
+		isFirst := false
+		firstOnce.Do(func() {
+			firstTaskID = taskID
+			isFirst = true
+			close(firstStarted)
+		})
+		if isFirst {
+			<-releaseFirst
+		}
+		return taskID + " done", nil
 	}
 
 	rt := newRecRuntime(handler)
@@ -422,13 +438,36 @@ func TestDagTaskQueueWaitAndSharedWorkspaceLockMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case <-t1Started:
+	case <-firstStarted:
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for r1 to start")
+		t.Fatal("timed out waiting for first task to start")
+	}
+	// Wait until the sibling task actually enters acquireSlot waiting state
+	// before measuring hold duration, avoiding goroutine arrival races.
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logBuf.String(), `"msg":"run waiting for execution slot"`) {
+		if time.Now().After(waitDeadline) {
+			t.Fatal("timed out waiting for queued task to block on execution slot")
+		}
+		time.Sleep(1 * time.Millisecond)
 	}
 	time.Sleep(35 * time.Millisecond)
-	close(releaseT1)
+	release()
 	waitIdle(t, sched, "th-1")
+
+	graphs, err := st.ListTaskGraphs(ctx, "th-1", 5)
+	if err != nil || len(graphs) == 0 {
+		t.Fatalf("expected task graph, got %v (err=%v)", graphs, err)
+	}
+	tasks := graphTasks(t, st, graphs[0].ID)
+	queuedID := "r2"
+	if firstTaskID == "r2" {
+		queuedID = "r1"
+	}
+	queuedRunID := tasks[queuedID].RunID
+	if queuedRunID == "" {
+		t.Fatalf("expected run ID for queued task %s, got %+v", queuedID, tasks[queuedID])
+	}
 
 	runs, err := st.ListRuns(ctx, "th-1", 10)
 	if err != nil {
@@ -443,7 +482,10 @@ func TestDagTaskQueueWaitAndSharedWorkspaceLockMetrics(t *testing.T) {
 	if len(taskRuns) != 2 {
 		t.Fatalf("expected 2 dag_task runs, got %d", len(taskRuns))
 	}
-	queuedRun := taskRuns[0]
+	queuedRun := findRunByID(runs, queuedRunID)
+	if queuedRun == nil {
+		t.Fatalf("missing run %s for queued task %s", queuedRunID, queuedID)
+	}
 	if queuedRun.Metrics == nil || queuedRun.Metrics.QueueMs < 15 {
 		t.Fatalf("expected queued task to record QueueMs >= 15, got %+v", queuedRun.Metrics)
 	}
