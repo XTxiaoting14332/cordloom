@@ -341,6 +341,15 @@ func TestDagTaskAndReviewMetricsOnSuccessAndRework(t *testing.T) {
 	if _, has := logR1["first_event_ms"]; has {
 		t.Fatalf("first_event_ms must be omitted when no text event occurred: %v", logR1)
 	}
+	if _, hasErr := logR1["error"]; hasErr {
+		t.Fatalf("free-text error field must be omitted from dag run finished log: %v", logR1)
+	}
+	if logR1["error_kind"] != "task_failed" {
+		t.Fatalf("expected error_kind=task_failed on TASK_FAILED review log, got %v", logR1)
+	}
+	if firstRev.ErrorMsg != "TASK_FAILED: missing guard" {
+		t.Fatalf("expected raw DB failure reason preserved, got %q", firstRev.ErrorMsg)
+	}
 
 	// 3. Second dag_task attempt (rework): no events at all.
 	m2 := secondTask.Metrics
@@ -385,20 +394,36 @@ func TestDagTaskAndReviewMetricsOnSuccessAndRework(t *testing.T) {
 func TestDagTaskQueueWaitAndSharedWorkspaceLockMetrics(t *testing.T) {
 	ctx := context.Background()
 	var logBuf syncLogBuffer
-	t1Started := make(chan struct{})
-	releaseT1 := make(chan struct{})
-	var t1Once sync.Once
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce, releaseOnce sync.Once
+	var firstTaskID string
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(release)
 
 	handler := func(_ context.Context, agent store.Agent, _ store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
 		if agent.ID == "planner" {
 			return "派发。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"queue\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"r1\",\"agent\":\"审查者\",\"goal\":\"first\"},{\"id\":\"r2\",\"agent\":\"审查者\",\"goal\":\"second\"}]}}\n```", nil
 		}
-		if strings.Contains(p, "「r1」") {
-			t1Once.Do(func() { close(t1Started) })
-			<-releaseT1
-			return "r1 done", nil
+		var taskID string
+		switch {
+		case strings.Contains(p, "「r1」"):
+			taskID = "r1"
+		case strings.Contains(p, "「r2」"):
+			taskID = "r2"
+		default:
+			return "", fmt.Errorf("unexpected task prompt: %q", p)
 		}
-		return "r2 done", nil
+		isFirst := false
+		firstOnce.Do(func() {
+			firstTaskID = taskID
+			isFirst = true
+			close(firstStarted)
+		})
+		if isFirst {
+			<-releaseFirst
+		}
+		return taskID + " done", nil
 	}
 
 	rt := newRecRuntime(handler)
@@ -413,13 +438,36 @@ func TestDagTaskQueueWaitAndSharedWorkspaceLockMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case <-t1Started:
+	case <-firstStarted:
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for r1 to start")
+		t.Fatal("timed out waiting for first task to start")
+	}
+	// Wait until the sibling task actually enters acquireSlot waiting state
+	// before measuring hold duration, avoiding goroutine arrival races.
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logBuf.String(), `"msg":"run waiting for execution slot"`) {
+		if time.Now().After(waitDeadline) {
+			t.Fatal("timed out waiting for queued task to block on execution slot")
+		}
+		time.Sleep(1 * time.Millisecond)
 	}
 	time.Sleep(35 * time.Millisecond)
-	close(releaseT1)
+	release()
 	waitIdle(t, sched, "th-1")
+
+	graphs, err := st.ListTaskGraphs(ctx, "th-1", 5)
+	if err != nil || len(graphs) == 0 {
+		t.Fatalf("expected task graph, got %v (err=%v)", graphs, err)
+	}
+	tasks := graphTasks(t, st, graphs[0].ID)
+	queuedID := "r2"
+	if firstTaskID == "r2" {
+		queuedID = "r1"
+	}
+	queuedRunID := tasks[queuedID].RunID
+	if queuedRunID == "" {
+		t.Fatalf("expected run ID for queued task %s, got %+v", queuedID, tasks[queuedID])
+	}
 
 	runs, err := st.ListRuns(ctx, "th-1", 10)
 	if err != nil {
@@ -434,7 +482,10 @@ func TestDagTaskQueueWaitAndSharedWorkspaceLockMetrics(t *testing.T) {
 	if len(taskRuns) != 2 {
 		t.Fatalf("expected 2 dag_task runs, got %d", len(taskRuns))
 	}
-	queuedRun := taskRuns[0]
+	queuedRun := findRunByID(runs, queuedRunID)
+	if queuedRun == nil {
+		t.Fatalf("missing run %s for queued task %s", queuedRunID, queuedID)
+	}
 	if queuedRun.Metrics == nil || queuedRun.Metrics.QueueMs < 15 {
 		t.Fatalf("expected queued task to record QueueMs >= 15, got %+v", queuedRun.Metrics)
 	}
@@ -494,8 +545,17 @@ func TestDagTaskAndReviewFailureAndCancelMetrics(t *testing.T) {
 		if rec == nil || rec["status"] != "failed" || rec["cancelled"] != false || rec["first_stream_event_seen"] != false {
 			t.Fatalf("unexpected failure log: %v", rec)
 		}
-		if strings.Contains(fmt.Sprint(rec["error"]), "abcdef123456") {
-			t.Fatalf("expected error redaction, got %v", rec["error"])
+		if _, hasErr := rec["error"]; hasErr {
+			t.Fatalf("free-text error field must be omitted, got %v", rec["error"])
+		}
+		if rec["error_kind"] != "runtime_error" || rec["pausing"] != false || rec["duration_ms"] == nil {
+			t.Fatalf("unexpected error classification or metadata: %v", rec)
+		}
+		if strings.Contains(logBuf.String(), "abcdef123456") || strings.Contains(logBuf.String(), "boom token=") {
+			t.Fatalf("expected free-text error omitted from logs, got %s", logBuf.String())
+		}
+		if r.ErrorMsg != "boom token=abcdef123456" {
+			t.Fatalf("expected raw DB error preserved, got %q", r.ErrorMsg)
 		}
 	})
 
@@ -559,6 +619,12 @@ func TestDagTaskAndReviewFailureAndCancelMetrics(t *testing.T) {
 		if rec == nil || rec["cancelled"] != true || rec["status"] != "failed" {
 			t.Fatalf("unexpected cancelled log: %v", rec)
 		}
+		if _, hasErr := rec["error"]; hasErr {
+			t.Fatalf("free-text error field must be omitted on cancel: %v", rec)
+		}
+		if rec["error_kind"] != "cancelled" || rec["pausing"] != false || rec["duration_ms"] == nil {
+			t.Fatalf("unexpected cancelled error_kind or metadata: %v", rec)
+		}
 		graphs, _ := st.ListTaskGraphs(ctx, "th-cancel", 5)
 		tasks := graphTasks(t, st, graphs[0].ID)
 		if tasks["hold"].Status != "cancelled" {
@@ -610,6 +676,15 @@ func TestDagTaskAndReviewFailureAndCancelMetrics(t *testing.T) {
 		rec := findDagRunLogByRunID(parseJSONLogRecords(t, logBuf.String()), r.ID)
 		if rec == nil || rec["run_kind"] != "dag_review" || rec["status"] != "failed" || rec["first_stream_event_seen"] != false {
 			t.Fatalf("unexpected failed review log: %v", rec)
+		}
+		if _, hasErr := rec["error"]; hasErr {
+			t.Fatalf("free-text error field must be omitted on review failure: %v", rec)
+		}
+		if rec["error_kind"] != "runtime_error" || rec["cancelled"] != false || rec["pausing"] != false || rec["duration_ms"] == nil {
+			t.Fatalf("unexpected failed review error_kind or metadata: %v", rec)
+		}
+		if r.ErrorMsg != "reviewer crashed" {
+			t.Fatalf("expected raw review DB error preserved, got %q", r.ErrorMsg)
 		}
 	})
 
@@ -679,6 +754,12 @@ func TestDagTaskAndReviewFailureAndCancelMetrics(t *testing.T) {
 		rec := findDagRunLogByRunID(parseJSONLogRecords(t, logBuf.String()), r.ID)
 		if rec == nil || rec["run_kind"] != "dag_review" || rec["cancelled"] != true || rec["status"] != "failed" {
 			t.Fatalf("unexpected cancelled review log: %v", rec)
+		}
+		if _, hasErr := rec["error"]; hasErr {
+			t.Fatalf("free-text error field must be omitted on cancelled review: %v", rec)
+		}
+		if rec["error_kind"] != "cancelled" || rec["pausing"] != false || rec["duration_ms"] == nil {
+			t.Fatalf("unexpected cancelled review error_kind or metadata: %v", rec)
 		}
 	})
 }
@@ -807,4 +888,297 @@ func TestDagTaskContextResumePaths(t *testing.T) {
 	if runUnsup.Metrics == nil || runUnsup.Metrics.ContextPath != "rebuild" || runUnsup.Metrics.RebuildReason != "resume_unsupported" {
 		t.Fatalf("expected rebuild/resume_unsupported metrics, got %+v", runUnsup.Metrics)
 	}
+}
+
+func TestClassifyDagRunError(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    string
+		cancelled bool
+		pausing   bool
+		errMsg    string
+		want      string
+	}{
+		{name: "empty", status: "done", errMsg: "", want: ""},
+		{name: "task_failed", status: "failed", errMsg: "TASK_FAILED: missing nil guard", want: "task_failed"},
+		{name: "task_failed_even_if_cancelled_late", status: "failed", cancelled: true, errMsg: "TASK_FAILED: review rejected", want: "task_failed"},
+		{name: "outcome_unknown", status: "outcome_unknown", pausing: true, errMsg: "stream lost", want: "outcome_unknown"},
+		{name: "interrupted_status", status: "interrupted", errMsg: "context canceled", want: "interrupted"},
+		{name: "pausing_flag", status: "failed", pausing: true, errMsg: "context canceled", want: "interrupted"},
+		{name: "cancelled", status: "failed", cancelled: true, errMsg: "context canceled", want: "cancelled"},
+		{name: "runtime_error", status: "failed", errMsg: "func handleOrder() failed", want: "runtime_error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyDagRunError(tc.status, tc.cancelled, tc.pausing, tc.errMsg); got != tc.want {
+				t.Fatalf("classifyDagRunError(%q, %v, %v, %q) = %q, want %q", tc.status, tc.cancelled, tc.pausing, tc.errMsg, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDagRunFinishedLogOmitsFreeTextError(t *testing.T) {
+	const (
+		codeSnippet    = "func calculateInvoiceTotal(items []LineItem) int64 { return sum }"
+		promptFragment = "请保留原有用户协议文案并在结算页校验库存余额"
+		reviewDetail   = "需要补充空切片边界检查并保持现有返回格式"
+	)
+	markers := []string{codeSnippet, promptFragment, reviewDetail}
+
+	assertNoFreeTextLeak := func(t *testing.T, rec map[string]any, fullLog string) {
+		t.Helper()
+		if _, hasErr := rec["error"]; hasErr {
+			t.Fatalf("expected free-text error field to be omitted, got %v", rec)
+		}
+		rawRec, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, marker := range markers {
+			if strings.Contains(string(rawRec), marker) {
+				t.Fatalf("dag run finished log leaked marker %q: %s", marker, string(rawRec))
+			}
+			if strings.Contains(fullLog, marker) {
+				t.Fatalf("scheduler log leaked marker %q: %s", marker, fullLog)
+			}
+		}
+	}
+
+	t.Run("dag_task_runtime_error", func(t *testing.T) {
+		ctx := context.Background()
+		var logBuf syncLogBuffer
+		rawErr := fmt.Sprintf("executor panic near %s while handling %s", codeSnippet, promptFragment)
+		handler := func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+			if agent.ID == "planner" {
+				return "派发。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"privacy\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"p-task-err\",\"agent\":\"执行者\",\"goal\":\"check\"}]}}\n```", nil
+			}
+			time.Sleep(5 * time.Millisecond)
+			return "", errors.New(rawErr)
+		}
+		rt := newRecRuntime(handler)
+		st, sched, _ := setupContextLayerTest(t, rt)
+		sched.SetLogger(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		newDagMetricsGitThread(t, st, "th-priv-task-err")
+
+		if err := sched.HandleHumanMessage(ctx, "th-priv-task-err", "@规划者 开始", "priv-te-1"); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t, sched, "th-priv-task-err")
+
+		runs, err := st.ListRuns(ctx, "th-priv-task-err", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r *store.Run
+		for i := range runs {
+			if runs[i].Action == "dag_task" {
+				r = &runs[i]
+				break
+			}
+		}
+		if r == nil || r.Status != "failed" || r.Metrics == nil {
+			t.Fatalf("expected failed dag_task with metrics, got %+v", r)
+		}
+		if r.ErrorMsg != rawErr {
+			t.Fatalf("expected raw DB error preserved, got %q", r.ErrorMsg)
+		}
+		rec := findDagRunLogByRunID(parseJSONLogRecords(t, logBuf.String()), r.ID)
+		if rec == nil {
+			t.Fatalf("missing dag run finished log for %s", r.ID)
+		}
+		if rec["run_kind"] != "dag_task" || rec["status"] != "failed" || rec["cancelled"] != false || rec["pausing"] != false || rec["duration_ms"] == nil {
+			t.Fatalf("unexpected log metadata: %v", rec)
+		}
+		if rec["error_kind"] != "runtime_error" {
+			t.Fatalf("expected error_kind=runtime_error, got %v", rec)
+		}
+		assertNoFreeTextLeak(t, rec, logBuf.String())
+	})
+
+	t.Run("dag_task_task_failed", func(t *testing.T) {
+		ctx := context.Background()
+		var logBuf syncLogBuffer
+		reason := fmt.Sprintf("%s; %s", codeSnippet, promptFragment)
+		handler := func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+			if agent.ID == "planner" {
+				return "派发。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"privacy\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"p-task-tf\",\"agent\":\"执行者\",\"goal\":\"check\"}]}}\n```", nil
+			}
+			time.Sleep(5 * time.Millisecond)
+			return "TASK_FAILED: " + reason, nil
+		}
+		rt := newRecRuntime(handler)
+		st, sched, _ := setupContextLayerTest(t, rt)
+		sched.SetLogger(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		newDagMetricsGitThread(t, st, "th-priv-task-tf")
+
+		if err := sched.HandleHumanMessage(ctx, "th-priv-task-tf", "@规划者 开始", "priv-tt-1"); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t, sched, "th-priv-task-tf")
+
+		runs, err := st.ListRuns(ctx, "th-priv-task-tf", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r *store.Run
+		for i := range runs {
+			if runs[i].Action == "dag_task" {
+				r = &runs[i]
+				break
+			}
+		}
+		if r == nil || r.Status != "failed" || r.Metrics == nil {
+			t.Fatalf("expected failed dag_task with metrics, got %+v", r)
+		}
+		if r.ErrorMsg != "TASK_FAILED: "+reason {
+			t.Fatalf("expected raw TASK_FAILED reason preserved in DB, got %q", r.ErrorMsg)
+		}
+		graphs, _ := st.ListTaskGraphs(ctx, "th-priv-task-tf", 5)
+		tasks := graphTasks(t, st, graphs[0].ID)
+		if tasks["p-task-tf"].Status != "failed" {
+			t.Fatalf("expected task status failed, got %q", tasks["p-task-tf"].Status)
+		}
+		rec := findDagRunLogByRunID(parseJSONLogRecords(t, logBuf.String()), r.ID)
+		if rec == nil {
+			t.Fatalf("missing dag run finished log for %s", r.ID)
+		}
+		if rec["run_kind"] != "dag_task" || rec["status"] != "failed" || rec["cancelled"] != false || rec["pausing"] != false || rec["duration_ms"] == nil {
+			t.Fatalf("unexpected log metadata: %v", rec)
+		}
+		if rec["error_kind"] != "task_failed" {
+			t.Fatalf("expected error_kind=task_failed, got %v", rec)
+		}
+		assertNoFreeTextLeak(t, rec, logBuf.String())
+	})
+
+	t.Run("dag_review_runtime_error", func(t *testing.T) {
+		ctx := context.Background()
+		var logBuf syncLogBuffer
+		rawErr := fmt.Sprintf("review runtime failed on %s with prompt %s", codeSnippet, promptFragment)
+		handler := func(_ context.Context, agent store.Agent, th store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+			switch agent.ID {
+			case "planner":
+				return "派发。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"privacy\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"p-rev-err\",\"agent\":\"执行者\",\"goal\":\"write\",\"review\":true}]}}\n```", nil
+			case "executor":
+				_ = os.WriteFile(filepath.Join(th.WorkspacePath, "order.go"), []byte("package order\n"), 0o644)
+				return "done", nil
+			case "reviewer":
+				time.Sleep(5 * time.Millisecond)
+				return "", errors.New(rawErr)
+			default:
+				return "", nil
+			}
+		}
+		rt := newRecRuntime(handler)
+		st, sched, _ := setupContextLayerTest(t, rt)
+		sched.SetLogger(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		newDagMetricsGitThread(t, st, "th-priv-rev-err")
+
+		if err := sched.HandleHumanMessage(ctx, "th-priv-rev-err", "@规划者 开始", "priv-re-1"); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t, sched, "th-priv-rev-err")
+
+		runs, err := st.ListRuns(ctx, "th-priv-rev-err", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r *store.Run
+		for i := range runs {
+			if runs[i].Action == "dag_review" {
+				r = &runs[i]
+				break
+			}
+		}
+		if r == nil || r.Status != "failed" || r.Metrics == nil {
+			t.Fatalf("expected failed dag_review with metrics, got %+v", r)
+		}
+		if r.ErrorMsg != rawErr {
+			t.Fatalf("expected raw review DB error preserved, got %q", r.ErrorMsg)
+		}
+		rec := findDagRunLogByRunID(parseJSONLogRecords(t, logBuf.String()), r.ID)
+		if rec == nil {
+			t.Fatalf("missing dag run finished log for %s", r.ID)
+		}
+		if rec["run_kind"] != "dag_review" || rec["status"] != "failed" || rec["cancelled"] != false || rec["pausing"] != false || rec["duration_ms"] == nil {
+			t.Fatalf("unexpected log metadata: %v", rec)
+		}
+		if rec["error_kind"] != "runtime_error" {
+			t.Fatalf("expected error_kind=runtime_error, got %v", rec)
+		}
+		assertNoFreeTextLeak(t, rec, logBuf.String())
+	})
+
+	t.Run("dag_review_task_failed", func(t *testing.T) {
+		ctx := context.Background()
+		var logBuf syncLogBuffer
+		var writeAttempts, revAttempts atomic.Int32
+		var sawReworkFeedback atomic.Bool
+		feedback := fmt.Sprintf("%s; %s; %s", reviewDetail, codeSnippet, promptFragment)
+		handler := func(_ context.Context, agent store.Agent, th store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+			switch agent.ID {
+			case "planner":
+				return "派发。\n\n```action\n{\"action\":\"dispatch\",\"summary\":\"privacy\",\"dispatch\":{\"auto_report\":true,\"tasks\":[{\"id\":\"p-rev-tf\",\"agent\":\"执行者\",\"goal\":\"write\",\"review\":true,\"max_retries\":1}]}}\n```", nil
+			case "executor":
+				n := writeAttempts.Add(1)
+				if n == 2 && strings.Contains(p, reviewDetail) && strings.Contains(p, codeSnippet) {
+					sawReworkFeedback.Store(true)
+				}
+				_ = os.WriteFile(filepath.Join(th.WorkspacePath, "order.go"), []byte(fmt.Sprintf("package order // v%d\n", n)), 0o644)
+				return "done", nil
+			case "reviewer":
+				if revAttempts.Add(1) == 1 {
+					time.Sleep(5 * time.Millisecond)
+					return "TASK_FAILED: " + feedback, nil
+				}
+				return "审查通过", nil
+			default:
+				return "", nil
+			}
+		}
+		rt := newRecRuntime(handler)
+		st, sched, _ := setupContextLayerTest(t, rt)
+		sched.SetLogger(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		newDagMetricsGitThread(t, st, "th-priv-rev-tf")
+
+		if err := sched.HandleHumanMessage(ctx, "th-priv-rev-tf", "@规划者 开始", "priv-rt-1"); err != nil {
+			t.Fatal(err)
+		}
+		waitIdle(t, sched, "th-priv-rev-tf")
+
+		if !sawReworkFeedback.Load() {
+			t.Fatal("expected rework feedback with original markers to reach executor retry")
+		}
+		runs, err := st.ListRuns(ctx, "th-priv-rev-tf", 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var revRuns []store.Run
+		for _, r := range runs {
+			if r.Action == "dag_review" {
+				revRuns = append(revRuns, r)
+			}
+		}
+		if len(revRuns) != 2 {
+			t.Fatalf("expected 2 dag_review runs, got %d", len(revRuns))
+		}
+		firstRev := revRuns[1]
+		if firstRev.Status != "failed" || firstRev.Metrics == nil {
+			t.Fatalf("expected failed first dag_review with metrics, got %+v", firstRev)
+		}
+		if firstRev.ErrorMsg != "TASK_FAILED: "+feedback {
+			t.Fatalf("expected raw review TASK_FAILED feedback preserved in DB, got %q", firstRev.ErrorMsg)
+		}
+		rec := findDagRunLogByRunID(parseJSONLogRecords(t, logBuf.String()), firstRev.ID)
+		if rec == nil {
+			t.Fatalf("missing dag run finished log for %s", firstRev.ID)
+		}
+		if rec["run_kind"] != "dag_review" || rec["status"] != "failed" || rec["cancelled"] != false || rec["pausing"] != false || rec["duration_ms"] == nil {
+			t.Fatalf("unexpected log metadata: %v", rec)
+		}
+		if rec["error_kind"] != "task_failed" {
+			t.Fatalf("expected error_kind=task_failed, got %v", rec)
+		}
+		assertNoFreeTextLeak(t, rec, logBuf.String())
+	})
 }
