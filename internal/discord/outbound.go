@@ -35,11 +35,12 @@ type barrierToken struct {
 // transport call with a queue-owned context, so an expired turn context can
 // never drop a message that was already accepted into the queue.
 type outboundItem struct {
-	desc    string
-	barrier bool
-	onDone  func()
-	run     func(ctx context.Context) error
-	result  chan error // buffered(1); always signaled by the worker
+	desc       string
+	barrier    bool
+	skipErrLog bool
+	onDone     func()
+	run        func(ctx context.Context) error
+	result     chan error // buffered(1); always signaled by the worker
 }
 
 // outboundLane serializes sends for one Discord thread: FIFO within the
@@ -260,6 +261,25 @@ func (q *outboundQueue) submitSync(ctx context.Context, laneKey string, item out
 	return <-item.result
 }
 
+// submitPush enqueues item with ctx and waits for either the worker result or
+// ctx cancellation. Unlike submitSync, callers never wait past their deadline
+// when the lane is backed up; the item's run closure is responsible for
+// re-checking ctx before issuing transport calls so expired items are skipped.
+func (q *outboundQueue) submitPush(ctx context.Context, laneKey string, item outboundItem) error {
+	if item.result == nil {
+		item.result = make(chan error, 1)
+	}
+	if err := q.submit(ctx, laneKey, item); err != nil {
+		return err
+	}
+	select {
+	case err := <-item.result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (q *outboundQueue) runLane(key string, lane *outboundLane) {
 	defer q.wg.Done()
 	for {
@@ -332,7 +352,7 @@ func (q *outboundQueue) exec(item outboundItem) {
 	if item.result != nil {
 		item.result <- err
 	}
-	if err != nil {
+	if err != nil && !item.skipErrLog {
 		q.logger.Warn("discord outbound send failed",
 			"component", "discord", "desc", item.desc, "err", err)
 	}
