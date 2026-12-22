@@ -24,24 +24,34 @@ const (
 
 var errOutboundClosed = errors.New("discord outbound queue is closed")
 
+// barrierToken represents one pending or in-flight formal message (agent
+// speech or system message) that subsequent SendProgress calls on the same
+// thread wait for. done is closed once when the item finishes or is rejected.
+type barrierToken struct {
+	done chan struct{}
+}
+
 // outboundItem is one serialized Discord send. run executes the actual
 // transport call with a queue-owned context, so an expired turn context can
 // never drop a message that was already accepted into the queue.
 type outboundItem struct {
-	desc   string
-	run    func(ctx context.Context) error
-	result chan error // buffered(1); always signaled by the worker
+	desc    string
+	barrier bool
+	onDone  func()
+	run     func(ctx context.Context) error
+	result  chan error // buffered(1); always signaled by the worker
 }
 
 // outboundLane serializes sends for one Discord thread: FIFO within the
-// lane, parallel across lanes. mu guards pending/dead only — senders never
-// hold it while blocked on the channel, so a full lane can always drain.
+// lane, parallel across lanes. mu guards pending/dead/open only — senders
+// never hold it while blocked on the channel, so a full lane can always drain.
 type outboundLane struct {
 	mu      sync.Mutex
 	ch      chan outboundItem
 	wake    chan struct{} // capacity-1 nudge so a pending->0 transition re-checks retirement
 	pending int           // senders past the dead-check whose channel op has not finished
 	dead    bool          // guarded by mu; set when the lane retires on an empty queue
+	open    map[*barrierToken]struct{}
 }
 
 // outboundQueue fans sends out to per-thread lanes. Lane workers are created
@@ -137,6 +147,17 @@ func (q *outboundQueue) submit(ctx context.Context, laneKey string, item outboun
 			continue
 		}
 		lane.pending++
+		var tok *barrierToken
+		if item.barrier {
+			tok = &barrierToken{done: make(chan struct{})}
+			if lane.open == nil {
+				lane.open = make(map[*barrierToken]struct{})
+			}
+			lane.open[tok] = struct{}{}
+			item.onDone = func() {
+				lane.finishBarrier(tok)
+			}
+		}
 		lane.mu.Unlock()
 
 		var sendErr error
@@ -147,9 +168,63 @@ func (q *outboundQueue) submit(ctx context.Context, laneKey string, item outboun
 		case <-q.done:
 			sendErr = errOutboundClosed
 		}
+		if sendErr != nil && tok != nil {
+			lane.finishBarrier(tok)
+		}
 		lane.senderDone()
 		return sendErr
 	}
+}
+
+func (l *outboundLane) finishBarrier(tok *barrierToken) {
+	l.mu.Lock()
+	_, ok := l.open[tok]
+	if ok {
+		delete(l.open, tok)
+	}
+	l.mu.Unlock()
+	if ok {
+		close(tok.done)
+	}
+}
+
+// waitBarrier blocks until all formal messages already registered on laneKey
+// have finished (delivered, failed, or rejected), the caller's context ends,
+// or the queue closes. No locks are held while waiting, so slow or saturated
+// lanes keep making progress without deadlocking.
+func (q *outboundQueue) waitBarrier(ctx context.Context, laneKey string) error {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return errOutboundClosed
+	}
+	lane := q.lanes[laneKey]
+	q.mu.Unlock()
+	if lane == nil {
+		return nil
+	}
+
+	lane.mu.Lock()
+	if len(lane.open) == 0 {
+		lane.mu.Unlock()
+		return nil
+	}
+	pending := make([]chan struct{}, 0, len(lane.open))
+	for tok := range lane.open {
+		pending = append(pending, tok.done)
+	}
+	lane.mu.Unlock()
+
+	for _, ch := range pending {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-q.done:
+			return errOutboundClosed
+		}
+	}
+	return nil
 }
 
 // senderDone releases the sender's pending slot after its channel op
@@ -247,7 +322,13 @@ func (q *outboundQueue) tryRetire(key string, lane *outboundLane) bool {
 func (q *outboundQueue) exec(item outboundItem) {
 	activity.Touch()
 	defer activity.Touch()
-	err := item.run(q.ctx)
+	var err error
+	func() {
+		if item.onDone != nil {
+			defer item.onDone()
+		}
+		err = item.run(q.ctx)
+	}()
 	if item.result != nil {
 		item.result <- err
 	}
