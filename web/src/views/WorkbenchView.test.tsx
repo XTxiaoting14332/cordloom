@@ -1134,7 +1134,12 @@ describe('WorkbenchView mobile single-page layout', () => {
 
     render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
     await screen.findByText('M9')
+    // Initial load jumps directly to the bottom of the conversation.
+    expect(docMock.scroller.scrollTop).toBe(1000)
 
+    // User scrolls up before loading earlier messages.
+    docMock.scroller.scrollTop = 120
+    fireEvent.scroll(window)
     fireEvent.click(screen.getByRole('button', { name: /加载更早的消息/ }))
     // Simulate document growing taller as older messages are prepended.
     docMock.scroller.scrollHeight = 1450
@@ -1222,5 +1227,498 @@ describe('WorkbenchView mobile single-page layout', () => {
     expect(refreshBtns.length).toBeGreaterThanOrEqual(1)
     expect(screen.getByTestId('workbench-detail-pane').className).toContain('min-w-0')
     expect(screen.getByText('a'.repeat(120)).className).toContain('overflow-x-auto')
+  })
+})
+
+describe('WorkbenchView conversation initial scroll positioning', () => {
+  function installMatchMedia(initialMobile: boolean) {
+    const mq = {
+      matches: initialMobile,
+      media: '(max-width: 767px)',
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => true,
+    }
+    vi.stubGlobal('matchMedia', vi.fn(() => mq))
+  }
+
+  function installDocScroller(initialHeight = 1200, initialTop = 0, clientHeight = 600) {
+    let scrollHeight = initialHeight
+    let scrollTop = initialTop
+    let ch = clientHeight
+    const scroller = {
+      get scrollHeight() { return scrollHeight },
+      set scrollHeight(v: number) { scrollHeight = v },
+      get scrollTop() { return scrollTop },
+      set scrollTop(v: number) { scrollTop = v },
+      get clientHeight() { return ch },
+      set clientHeight(v: number) { ch = v },
+    }
+    const origScrollingElement = Object.getOwnPropertyDescriptor(document, 'scrollingElement')
+    Object.defineProperty(document, 'scrollingElement', { configurable: true, get: () => scroller })
+    return {
+      scroller,
+      restore() {
+        if (origScrollingElement) Object.defineProperty(document, 'scrollingElement', origScrollingElement)
+        else Reflect.deleteProperty(document, 'scrollingElement')
+      },
+    }
+  }
+
+  function mockElScroll(el: HTMLElement, initialHeight: number, clientHeight = 500, initialTop = 0) {
+    let scrollHeight = initialHeight
+    let ch = clientHeight
+    let scrollTop = initialTop
+    Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => scrollHeight, set: (v: number) => { scrollHeight = v } })
+    Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => ch, set: (v: number) => { ch = v } })
+    Object.defineProperty(el, 'scrollTop', { configurable: true, get: () => scrollTop, set: (v: number) => { scrollTop = v } })
+    return {
+      get scrollHeight() { return scrollHeight },
+      set scrollHeight(v: number) { scrollHeight = v },
+      get scrollTop() { return scrollTop },
+      set scrollTop(v: number) { scrollTop = v },
+      get clientHeight() { return ch },
+      set clientHeight(v: number) { ch = v },
+    }
+  }
+
+  function ControlledScrollWorkbench({
+    initialThreads = threads,
+    initialSelected = '',
+    initialSubTab = 'messages' as WorkbenchSubTab,
+    initialOverview = overview,
+  }: {
+    initialThreads?: Thread[]
+    initialSelected?: string
+    initialSubTab?: WorkbenchSubTab
+    initialOverview?: OverviewResponse
+  }) {
+    const [selected, setSelected] = useState(initialSelected)
+    const [subTab, setSubTab] = useState<WorkbenchSubTab>(initialSubTab)
+    return (
+      <WorkbenchView
+        threads={initialThreads}
+        channels={channels}
+        agents={agents}
+        overview={initialOverview}
+        pendingApprovals={pendingApprovals}
+        selectedThreadId={selected}
+        activeSubTab={subTab}
+        threadFilter="all"
+        threadsHasMore={false}
+        threadsLoadingMore={false}
+        onChangeFilter={noop}
+        onSelectThread={(id, nextSub) => {
+          setSelected(id)
+          if (nextSub) setSubTab(nextSub)
+        }}
+        onChangeSubTab={setSubTab}
+        onRefresh={noopAsync}
+        onLoadMoreThreads={noop}
+        onThreadRemoved={noop}
+        toast={noop}
+      />
+    )
+  }
+
+  let docMock: ReturnType<typeof installDocScroller> | null = null
+  let origScrollIntoView: typeof Element.prototype.scrollIntoView
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    sessionStorage.clear()
+    origScrollIntoView = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = vi.fn()
+    mockApi.runs.mockResolvedValue(emptyPage<Run>())
+    mockApi.threadBatches.mockResolvedValue([])
+    mockApi.threadTaskGraphs.mockResolvedValue([])
+    mockApi.threadWorkflowRuns.mockResolvedValue([])
+    mockApi.approvals.mockResolvedValue(emptyPage<Approval>())
+    mockApi.nodes.mockResolvedValue([])
+    mockApi.cleanups.mockResolvedValue([])
+    mockApi.sendThreadMessage.mockResolvedValue({ ok: true })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    docMock?.restore()
+    docMock = null
+    Element.prototype.scrollIntoView = origScrollIntoView
+    vi.unstubAllGlobals()
+  })
+
+  it('desktop: jumps directly to bottom on initial load without smooth scrollIntoView', async () => {
+    installMatchMedia(false)
+    const pending = deferred<Page<ThreadMessage>>()
+    mockApi.threadMessages.mockReturnValue(pending.promise)
+
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    const scrollEl = screen.getByTestId('workbench-msg-scroll')
+    const metrics = mockElScroll(scrollEl, 1800, 500, 0)
+
+    await act(async () => {
+      pending.resolve({
+        items: [makeMessage(1, 'th-a', 'FIRST'), makeMessage(2, 'th-a', 'LATEST')],
+        hasMore: false,
+        nextCursor: '',
+      })
+    })
+    expect(screen.getByText('LATEST')).toBeTruthy()
+    expect(metrics.scrollTop).toBe(1800)
+    expect(Element.prototype.scrollIntoView).not.toHaveBeenCalled()
+  })
+
+  it('desktop: ignores late stale response and jumps to bottom when switching threads', async () => {
+    installMatchMedia(false)
+    const pendingA = deferred<Page<ThreadMessage>>()
+    const pendingB = deferred<Page<ThreadMessage>>()
+    mockApi.threadMessages.mockImplementation((id: string) =>
+      id === 'th-a' ? pendingA.promise : pendingB.promise,
+    )
+
+    const { rerender } = render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    const scrollEl = screen.getByTestId('workbench-msg-scroll')
+    const metrics = mockElScroll(scrollEl, 900, 500, 120)
+
+    rerender(renderView({ threads, selectedThreadId: 'th-b', activeSubTab: 'messages' }))
+    // Simulate th-a resolving late while th-b is still loading.
+    await act(async () => {
+      pendingA.resolve({ items: [makeMessage(1, 'th-a', 'STALE-A')], hasMore: false, nextCursor: '' })
+    })
+    expect(screen.queryByText('STALE-A')).toBeNull()
+    expect(metrics.scrollTop).toBe(120)
+
+    metrics.scrollHeight = 2200
+    await act(async () => {
+      pendingB.resolve({ items: [makeMessage(10, 'th-b', 'MSG-B-LATEST')], hasMore: false, nextCursor: '' })
+    })
+    expect(screen.getByText('MSG-B-LATEST')).toBeTruthy()
+    expect(metrics.scrollTop).toBe(2200)
+  })
+
+  it('desktop: jumps directly to bottom when entering messages tab from another sub-tab', async () => {
+    installMatchMedia(false)
+    mockApi.threadMessages.mockResolvedValue({
+      items: [makeMessage(1, 'th-a', 'M1'), makeMessage(2, 'th-a', 'M2')],
+      hasMore: false,
+      nextCursor: '',
+    })
+
+    // Use prototype accessors so freshly mounted Radix Tabs.Content nodes
+    // report a non-zero height immediately during useLayoutEffect.
+    const origScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight')
+    const origScrollTop = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTop')
+    let trackedHeight = 1750
+    let trackedTop = 0
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', { configurable: true, get: () => trackedHeight })
+    Object.defineProperty(HTMLElement.prototype, 'scrollTop', {
+      configurable: true,
+      get: () => trackedTop,
+      set: (v: number) => { trackedTop = v },
+    })
+
+    try {
+      const { rerender } = render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+      await act(async () => {})
+      expect(screen.queryByTestId('workbench-msg-scroll')).toBeNull()
+
+      // First entry from runs -> messages jumps straight to bottom.
+      rerender(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+      expect(screen.getByText('M2')).toBeTruthy()
+      const firstEl = screen.getByTestId('workbench-msg-scroll')
+      expect(firstEl.scrollTop).toBe(1750)
+      expect(trackedTop).toBe(1750)
+
+      // User scrolls up, visits diff, then returns to messages -> jumps back to bottom.
+      const scrollEl = screen.getByTestId('workbench-msg-scroll')
+      trackedTop = 50
+      fireEvent.scroll(scrollEl)
+      rerender(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'diff' }))
+      trackedHeight = 1900
+      trackedTop = 0
+      rerender(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+      expect(trackedTop).toBe(1900)
+    } finally {
+      if (origScrollHeight) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', origScrollHeight)
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollHeight')
+      if (origScrollTop) Object.defineProperty(HTMLElement.prototype, 'scrollTop', origScrollTop)
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollTop')
+    }
+  })
+
+  it('desktop: silent refresh preserves reading position when scrolled up and follows when at bottom', async () => {
+    vi.useFakeTimers()
+    installMatchMedia(false)
+    let call = 0
+    mockApi.threadMessages.mockImplementation(() => {
+      call += 1
+      if (call === 1) {
+        return Promise.resolve({ items: [makeMessage(1, 'th-a', 'M1'), makeMessage(2, 'th-a', 'M2')], hasMore: false, nextCursor: '' })
+      }
+      if (call === 2) {
+        return Promise.resolve({ items: [makeMessage(1, 'th-a', 'M1'), makeMessage(2, 'th-a', 'M2'), makeMessage(3, 'th-a', 'M3')], hasMore: false, nextCursor: '' })
+      }
+      return Promise.resolve({
+        items: [makeMessage(1, 'th-a', 'M1'), makeMessage(2, 'th-a', 'M2'), makeMessage(3, 'th-a', 'M3'), makeMessage(4, 'th-a', 'M4')],
+        hasMore: false,
+        nextCursor: '',
+      })
+    })
+
+    const runningOverview: OverviewResponse = {
+      queue: {
+        active_slots: 1,
+        max_concurrent: 2,
+        threads: [{ thread_id: 'th-a', running: true, waiting_approval: false, wait_reason: '', active_agent: 'executor', active_run_id: 'run-1' }],
+      },
+      auth_health: {},
+    }
+
+    render(<ControlledScrollWorkbench initialThreads={threads} initialSelected="th-a" initialOverview={runningOverview} />)
+    const scrollEl = screen.getByTestId('workbench-msg-scroll')
+    const metrics = mockElScroll(scrollEl, 1200, 500, 0)
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(screen.getByText('M2')).toBeTruthy()
+    expect(metrics.scrollTop).toBe(1200)
+
+    // User scrolls up to read earlier messages.
+    metrics.scrollTop = 180
+    fireEvent.scroll(scrollEl)
+
+    // Silent refresh adds M3 -> must NOT yank user back to bottom.
+    metrics.scrollHeight = 1450
+    await act(async () => {
+      vi.advanceTimersByTime(3000)
+      await Promise.resolve()
+    })
+    expect(screen.getByText('M3')).toBeTruthy()
+    expect(metrics.scrollTop).toBe(180)
+
+    // User scrolls back to bottom -> next silent refresh with M4 must follow bottom.
+    metrics.scrollTop = 1450 - 500
+    fireEvent.scroll(scrollEl)
+    metrics.scrollHeight = 1700
+    await act(async () => {
+      vi.advanceTimersByTime(3000)
+      await Promise.resolve()
+    })
+    expect(screen.getByText('M4')).toBeTruthy()
+    expect(metrics.scrollTop).toBe(1700)
+  })
+
+  it('desktop: preserves earlier-message scroll restore and scrolls on send', async () => {
+    installMatchMedia(false)
+    const earlier = deferred<Page<ThreadMessage>>()
+    mockApi.threadMessages.mockImplementation((_id: string, opts?: MsgOpts) => {
+      if (!opts?.beforeId) {
+        return Promise.resolve({ items: [makeMessage(8, 'th-a', 'M8'), makeMessage(9, 'th-a', 'M9')], hasMore: true, nextCursor: '8' })
+      }
+      return earlier.promise
+    })
+
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    const scrollEl = screen.getByTestId('workbench-msg-scroll')
+    const metrics = mockElScroll(scrollEl, 1000, 500, 0)
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(metrics.scrollTop).toBe(1000)
+
+    metrics.scrollTop = 80
+    fireEvent.scroll(scrollEl)
+    fireEvent.click(screen.getByRole('button', { name: /加载更早的消息/ }))
+    metrics.scrollHeight = 1400
+    await act(async () => {
+      earlier.resolve({ items: [makeMessage(6, 'th-a', 'M6'), makeMessage(7, 'th-a', 'M7')], hasMore: false, nextCursor: '' })
+    })
+    expect(screen.getByText('M6')).toBeTruthy()
+    expect(metrics.scrollTop).toBe(1400 - 1000 + 80)
+
+    // Sending a message scrolls back to bottom.
+    const input = screen.getByPlaceholderText(/发送消息追问/)
+    fireEvent.change(input, { target: { value: 'hello desktop' } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    })
+    expect(mockApi.sendThreadMessage).toHaveBeenCalledWith('th-a', 'hello desktop')
+    expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'end' })
+  })
+
+  it('desktop: handles empty thread and follows when first message arrives', async () => {
+    vi.useFakeTimers()
+    installMatchMedia(false)
+    let call = 0
+    mockApi.threadMessages.mockImplementation(() => {
+      call += 1
+      if (call === 1) return Promise.resolve(emptyPage<ThreadMessage>())
+      return Promise.resolve({ items: [makeMessage(1, 'th-a', 'FIRST-MSG')], hasMore: false, nextCursor: '' })
+    })
+
+    const runningOverview: OverviewResponse = {
+      queue: {
+        active_slots: 1,
+        max_concurrent: 2,
+        threads: [{ thread_id: 'th-a', running: true, waiting_approval: false, wait_reason: '', active_agent: 'executor', active_run_id: 'run-1' }],
+      },
+      auth_health: {},
+    }
+
+    render(<ControlledScrollWorkbench initialThreads={threads} initialSelected="th-a" initialOverview={runningOverview} />)
+    const scrollEl = screen.getByTestId('workbench-msg-scroll')
+    const metrics = mockElScroll(scrollEl, 0, 500, 0)
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(screen.getByText('暂无对话消息')).toBeTruthy()
+    expect(metrics.scrollTop).toBe(0)
+
+    metrics.scrollHeight = 800
+    await act(async () => {
+      vi.advanceTimersByTime(3000)
+      await Promise.resolve()
+    })
+    expect(screen.getByText('FIRST-MSG')).toBeTruthy()
+    expect(metrics.scrollTop).toBe(800)
+  })
+
+  it('mobile: jumps to bottom on open and re-enter, restores list scroll on back, and resets empty thread to top', async () => {
+    installMatchMedia(true)
+    docMock = installDocScroller(1600, 360, 600)
+    const pendingA = deferred<Page<ThreadMessage>>()
+    mockApi.threadMessages.mockImplementation((id: string) =>
+      id === 'th-a' ? pendingA.promise : Promise.resolve(emptyPage<ThreadMessage>()),
+    )
+
+    render(<ControlledScrollWorkbench initialThreads={threads} initialSelected="" />)
+
+    // Open th-a from list at scrollTop=360.
+    fireEvent.click(screen.getByText('任务A'))
+    expect(docMock.scroller.scrollTop).toBe(0)
+    docMock.scroller.scrollHeight = 2000
+    await act(async () => {
+      pendingA.resolve({ items: [makeMessage(1, 'th-a', 'M1'), makeMessage(2, 'th-a', 'M2')], hasMore: false, nextCursor: '' })
+    })
+    expect(screen.getByText('M2')).toBeTruthy()
+    expect(docMock.scroller.scrollTop).toBe(2000)
+    expect(Element.prototype.scrollIntoView).not.toHaveBeenCalled()
+
+    // Back restores list scroll position (360).
+    fireEvent.click(screen.getByRole('button', { name: '返回' }))
+    expect(docMock.scroller.scrollTop).toBe(360)
+
+    // Re-enter already-loaded th-a -> immediately jumps back to bottom.
+    docMock.scroller.scrollHeight = 2100
+    fireEvent.click(within(screen.getByTestId('workbench-list-pane')).getByText('任务A'))
+    expect(docMock.scroller.scrollTop).toBe(2100)
+
+    // Back again, then open empty th-b -> resets cleanly to top (0).
+    fireEvent.click(screen.getByRole('button', { name: '返回' }))
+    expect(docMock.scroller.scrollTop).toBe(360)
+    fireEvent.click(within(screen.getByTestId('workbench-list-pane')).getByText('任务B'))
+    await act(async () => {})
+    expect(screen.getByText('暂无对话消息')).toBeTruthy()
+    expect(docMock.scroller.scrollTop).toBe(0)
+  })
+
+  it('mobile: does not scroll list when initial message load resolves after navigating back', async () => {
+    installMatchMedia(true)
+    docMock = installDocScroller(1600, 420, 600)
+    const pendingA = deferred<Page<ThreadMessage>>()
+    mockApi.threadMessages.mockReturnValue(pendingA.promise)
+
+    render(<ControlledScrollWorkbench initialThreads={threads} initialSelected="" />)
+    fireEvent.click(screen.getByText('任务A'))
+    fireEvent.click(screen.getByRole('button', { name: '返回' }))
+    expect(docMock.scroller.scrollTop).toBe(420)
+
+    // Late response arrives while on list pane -> must NOT jump list to bottom.
+    docMock.scroller.scrollHeight = 2400
+    await act(async () => {
+      pendingA.resolve({ items: [makeMessage(1, 'th-a', 'LATE-M1')], hasMore: false, nextCursor: '' })
+    })
+    expect(docMock.scroller.scrollTop).toBe(420)
+
+    // Re-entering th-a now lands directly at bottom.
+    fireEvent.click(within(screen.getByTestId('workbench-list-pane')).getByText('任务A'))
+    expect(docMock.scroller.scrollTop).toBe(2400)
+  })
+
+  it('mobile: jumps to bottom when switching from runs sub-tab to messages sub-tab', async () => {
+    installMatchMedia(true)
+    docMock = installDocScroller(1800, 0, 600)
+    mockApi.threadMessages.mockResolvedValue({
+      items: [makeMessage(1, 'th-a', 'M1'), makeMessage(2, 'th-a', 'M2')],
+      hasMore: false,
+      nextCursor: '',
+    })
+
+    const { rerender } = render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+    await act(async () => {})
+    expect(docMock.scroller.scrollTop).toBe(0)
+
+    rerender(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    expect(docMock.scroller.scrollTop).toBe(1800)
+  })
+
+  it('mobile: silent refresh preserves reading position when scrolled up and follows when at bottom', async () => {
+    vi.useFakeTimers()
+    installMatchMedia(true)
+    docMock = installDocScroller(1400, 0, 600)
+    let call = 0
+    mockApi.threadMessages.mockImplementation(() => {
+      call += 1
+      if (call === 1) return Promise.resolve({ items: [makeMessage(1, 'th-a', 'M1'), makeMessage(2, 'th-a', 'M2')], hasMore: false, nextCursor: '' })
+      if (call === 2) return Promise.resolve({ items: [makeMessage(1, 'th-a', 'M1'), makeMessage(2, 'th-a', 'M2'), makeMessage(3, 'th-a', 'M3')], hasMore: false, nextCursor: '' })
+      return Promise.resolve({
+        items: [makeMessage(1, 'th-a', 'M1'), makeMessage(2, 'th-a', 'M2'), makeMessage(3, 'th-a', 'M3'), makeMessage(4, 'th-a', 'M4')],
+        hasMore: false,
+        nextCursor: '',
+      })
+    })
+
+    const runningOverview: OverviewResponse = {
+      queue: {
+        active_slots: 1,
+        max_concurrent: 2,
+        threads: [{ thread_id: 'th-a', running: true, waiting_approval: false, wait_reason: '', active_agent: 'executor', active_run_id: 'run-1' }],
+      },
+      auth_health: {},
+    }
+
+    render(<ControlledScrollWorkbench initialThreads={threads} initialSelected="th-a" initialOverview={runningOverview} />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(docMock.scroller.scrollTop).toBe(1400)
+
+    // Scroll up -> silent refresh must not force scroll back.
+    docMock.scroller.scrollTop = 150
+    fireEvent.scroll(window)
+    docMock.scroller.scrollHeight = 1650
+    await act(async () => {
+      vi.advanceTimersByTime(3000)
+      await Promise.resolve()
+    })
+    expect(screen.getByText('M3')).toBeTruthy()
+    expect(docMock.scroller.scrollTop).toBe(150)
+
+    // Scroll back to bottom -> next silent refresh follows.
+    docMock.scroller.scrollTop = 1650 - 600
+    fireEvent.scroll(window)
+    docMock.scroller.scrollHeight = 1900
+    await act(async () => {
+      vi.advanceTimersByTime(3000)
+      await Promise.resolve()
+    })
+    expect(screen.getByText('M4')).toBeTruthy()
+    expect(docMock.scroller.scrollTop).toBe(1900)
   })
 })
