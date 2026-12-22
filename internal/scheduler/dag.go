@@ -512,8 +512,8 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		_ = e.sched.store.ReleaseDagTaskAssigned(sctx, e.graphID, t.ID)
 		return
 	}
-	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
-	if err := e.sched.store.StartDagTask(e.ctx, e.graphID, t.ID, runID); err != nil {
+	runID := nextRunID()
+	if err := e.sched.store.StartDagTask(e.ctx, e.graphID, t.ID, ""); err != nil {
 		if e.isPausing() {
 			_ = e.sched.store.ReleaseDagTaskAssigned(sctx, e.graphID, t.ID)
 		}
@@ -651,9 +651,13 @@ func (e *dagEngine) runTask(t store.DagTask) {
 					intStatus = "preserved"
 				}
 			}
+			cpRunID := ""
+			if cur, cerr := e.sched.store.GetDagTask(sctx, e.graphID, t.ID); cerr == nil {
+				cpRunID = cur.RunID
+			}
 			cp := store.DagTaskCheckpoint{
 				Phase:         "running",
-				RunID:         runID,
+				RunID:         cpRunID,
 				SessionID:     runtimeSID,
 				AssignedNode:  taskNode,
 				WorkspacePath: wsPath,
@@ -1757,14 +1761,22 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	startedAt := time.Now()
 	sessionPrepDur := startedAt.Sub(sessPrepStart)
 	mt.setPrepare(timing.wsPrepDur + sessionPrepDur)
+	logw := newRunLogWriter(s.logDir, runID, th, agent, 0, false, startedAt, s.logger)
+	defer logw.close()
 	if err := s.store.CreateRun(sctx, store.Run{
 		ID:        runID,
 		ThreadID:  th.ID,
 		AgentID:   agent.ID,
 		Status:    "running",
 		StartedAt: startedAt.Unix(),
+		LogPath:   logw.path,
 	}); err != nil {
 		return "", runtimeSID, fmt.Errorf("record run: %w", err)
+	}
+	if err := s.store.SetDagTaskRunID(sctx, e.graphID, t.ID, runID); err != nil && !isStoreConflict(err) {
+		s.logger.Warn("dag task run_id link failed",
+			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID, "run_id", runID,
+			"err", logging.Redact(err.Error()))
 	}
 
 	// Per-turn timeout mirrors runRuntimeWithProgress; expiry cancels the
@@ -1820,6 +1832,7 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	var evStats dagTurnEvents
 	var runStart time.Time
 	onEvent := func(ev runtime.Event) {
+		logw.event(ev)
 		now := time.Now()
 		if ev.Kind == "text" {
 			mt.markFirstEvent(now, runStart)
@@ -1836,6 +1849,8 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	mt.setRuntime(runEnd.Sub(startedAt))
 	mt.closeApprovalWait(runEnd)
 	finalizeRun := func(runStatus, errMsg string) {
+		logw.finish(runStatus, errMsg, durationMs)
+		logw.close()
 		_ = s.store.CompleteRun(sctx, runID, runStatus, "dag_task", errMsg, "", runEnd.Unix(), durationMs)
 		snap := mt.snapshot()
 		_ = s.store.SetRunMetrics(sctx, runID, snap)
@@ -1958,18 +1973,26 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 
 	setDagContextMetrics(mt, sysPrompt, reviewPrompt, "rebuild", "new_session")
 
-	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
+	runID := nextRunID()
 	startedAt := time.Now()
 	sessionPrepDur := startedAt.Sub(sessPrepStart)
 	mt.setPrepare(timing.wsPrepDur + sessionPrepDur)
+	logw := newRunLogWriter(s.logDir, runID, th, reviewer, 0, false, startedAt, s.logger)
+	defer logw.close()
 	if err := s.store.CreateRun(sctx, store.Run{
 		ID:        runID,
 		ThreadID:  th.ID,
 		AgentID:   reviewer.ID,
 		Status:    "running",
 		StartedAt: startedAt.Unix(),
+		LogPath:   logw.path,
 	}); err != nil {
 		return "", fmt.Errorf("record review run: %w", err)
+	}
+	if err := s.store.SetDagTaskRunID(sctx, e.graphID, t.ID, runID); err != nil && !isStoreConflict(err) {
+		s.logger.Warn("dag review run_id link failed",
+			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID, "run_id", runID,
+			"err", logging.Redact(err.Error()))
 	}
 
 	turnProg := e.progress.beginTurn(t.ID, reviewer.Name, true)
@@ -2007,6 +2030,7 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 	var evStats dagTurnEvents
 	var runStart time.Time
 	onEvent := func(ev runtime.Event) {
+		logw.event(ev)
 		now := time.Now()
 		if ev.Kind == "text" {
 			mt.markFirstEvent(now, runStart)
@@ -2023,6 +2047,8 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 	mt.setRuntime(runEnd.Sub(startedAt))
 	mt.closeApprovalWait(runEnd)
 	finalizeRun := func(runStatus, errMsg string) {
+		logw.finish(runStatus, errMsg, durationMs)
+		logw.close()
 		_ = s.store.CompleteRun(sctx, runID, runStatus, "dag_review", errMsg, "", runEnd.Unix(), durationMs)
 		snap := mt.snapshot()
 		_ = s.store.SetRunMetrics(sctx, runID, snap)

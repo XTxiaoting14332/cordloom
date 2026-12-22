@@ -439,6 +439,25 @@ func (s *Store) StartDagTask(ctx context.Context, graphID, taskID, runID string)
 	})
 }
 
+// SetDagTaskRunID links a running or in_review task to the run_id whose row
+// has already been persisted in runs. Guarded so paused, requeued, or
+// terminal tasks are never overwritten.
+func (s *Store) SetDagTaskRunID(ctx context.Context, graphID, taskID, runID string) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"running", "in_review"},
+			"run_id = ?",
+			runID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
 // dagLeaseTTLSeconds bounds how long an assignment lease stays fresh
 // after claim/start. It is an observability horizon, not an eviction
 // timer: expiry marks a claim stale for audit and node-loss handling.
