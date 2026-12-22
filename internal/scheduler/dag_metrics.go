@@ -1,11 +1,11 @@
 package scheduler
 
 import (
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
-	"cordloom/internal/logging"
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
 )
@@ -190,6 +190,28 @@ func setDagContextMetrics(mt *turnMetrics, sysPrompt, turnPrompt, contextPath, r
 	mt.setContext(contextPath, rebuildReason, contextChars, systemChars)
 }
 
+// classifyDagRunError maps a run failure into a fixed, bounded category for
+// performance logs so free-text error reasons (which may contain source code,
+// prompt fragments, or review feedback) are never emitted to logs. Raw failure
+// reasons remain persisted unchanged in the database.
+func classifyDagRunError(status string, cancelled, pausing bool, errMsg string) string {
+	if errMsg == "" {
+		return ""
+	}
+	switch {
+	case strings.HasPrefix(errMsg, "TASK_FAILED:"):
+		return "task_failed"
+	case status == "outcome_unknown":
+		return "outcome_unknown"
+	case pausing || status == "interrupted":
+		return "interrupted"
+	case cancelled:
+		return "cancelled"
+	default:
+		return "runtime_error"
+	}
+}
+
 func (s *Scheduler) logDagRunFinished(
 	runKind string,
 	threadID, graphID, taskID, runID string,
@@ -249,8 +271,8 @@ func (s *Scheduler) logDagRunFinished(
 		fields = append(fields, "rebuild_reason", snap.RebuildReason)
 	}
 	fields = append(fields, ev.logFields()...)
-	if errMsg != "" {
-		fields = append(fields, "error", logging.Redact(errMsg))
+	if errKind := classifyDagRunError(status, cancelled, pausing, errMsg); errKind != "" {
+		fields = append(fields, "error_kind", errKind)
 	}
 	s.logger.Info("dag run finished", fields...)
 }
