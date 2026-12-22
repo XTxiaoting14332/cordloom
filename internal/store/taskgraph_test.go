@@ -1151,3 +1151,56 @@ func TestDagTaskVerifyTasksLegacyMigration(t *testing.T) {
 		t.Fatalf("migrated db appended task = %+v err=%v", got2.VerifyTasks, err)
 	}
 }
+
+func TestSetDagTaskRunIDGuarded(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	g, tasks := dagTestGraph("g-runid", "th-runid",
+		DagTask{ID: "t1", Goal: "runid", AgentID: "executor"},
+	)
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatalf("CreateTaskGraph: %v", err)
+	}
+
+	if err := st.SetDagTaskRunID(ctx, "g-runid", "t1", "run-early"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("pending SetDagTaskRunID err = %v, want ErrConflict", err)
+	}
+	if err := st.MarkDagTaskReady(ctx, "g-runid", "t1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetDagTaskRunID(ctx, "g-runid", "t1", "run-ready"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("ready SetDagTaskRunID err = %v, want ErrConflict", err)
+	}
+	if err := st.ClaimDagTaskNode(ctx, "g-runid", "t1", "local", "ok", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetDagTaskRunID(ctx, "g-runid", "t1", "run-assigned"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("assigned SetDagTaskRunID err = %v, want ErrConflict", err)
+	}
+	if err := st.StartDagTask(ctx, "g-runid", "t1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetDagTaskRunID(ctx, "g-runid", "t1", "run-exec"); err != nil {
+		t.Fatalf("running SetDagTaskRunID: %v", err)
+	}
+	got, err := st.GetDagTask(ctx, "g-runid", "t1")
+	if err != nil || got.RunID != "run-exec" {
+		t.Fatalf("running task = %+v err=%v, want run-exec", got, err)
+	}
+	if err := st.MarkDagTaskInReview(ctx, "g-runid", "t1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetDagTaskRunID(ctx, "g-runid", "t1", "run-rev"); err != nil {
+		t.Fatalf("in_review SetDagTaskRunID: %v", err)
+	}
+	got, err = st.GetDagTask(ctx, "g-runid", "t1")
+	if err != nil || got.RunID != "run-rev" {
+		t.Fatalf("in_review task = %+v err=%v, want run-rev", got, err)
+	}
+	if err := st.FinishDagTask(ctx, "g-runid", "t1", "succeeded", "ok", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetDagTaskRunID(ctx, "g-runid", "t1", "run-late"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("succeeded SetDagTaskRunID err = %v, want ErrConflict", err)
+	}
+}
