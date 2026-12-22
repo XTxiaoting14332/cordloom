@@ -262,6 +262,10 @@ type Scheduler struct {
 	// engine exists only while its graph is active; presence means the
 	// thread's workspace may be shared by parallel task turns.
 	dagEngines map[string]*dagEngine
+
+	// nodeExecOverride is a test-only seam allowing scheduler tests to wrap
+	// or inject a node.Executor for both DAG and workflow operations.
+	nodeExecOverride func(nodeID string) (node.Executor, error)
 }
 
 func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordinator, msg Messenger, logDir string) *Scheduler {
@@ -289,6 +293,9 @@ func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordi
 // bound node via the node manager, or a local executor when no manager is
 // configured (tests / single-process setups).
 func (s *Scheduler) workflowNodeExec(nodeID string) (workflow.Executor, error) {
+	if s.nodeExecOverride != nil {
+		return s.nodeExecOverride(nodeID)
+	}
 	if nm := s.getNodeMgr(); nm != nil {
 		return nm.Get(nodeID)
 	}

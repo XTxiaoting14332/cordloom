@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"cordloom/internal/logging"
 	"cordloom/internal/node"
 	"cordloom/internal/store"
 )
@@ -25,6 +26,9 @@ const (
 	dagReviewMaxVerifyRuns = 10
 	// dagReviewVerifyTailRunes bounds output tail shown for a failed verify run.
 	dagReviewVerifyTailRunes = 300
+	// dagReviewVerifyNoticeReportRunes bounds the summary report from background
+	// per-card verification included in prompts and combined task results.
+	dagReviewVerifyNoticeReportRunes = 800
 	// dagReviewContextTimeout bounds the git/workflow lookups performed when
 	// building review context so a slow node never stalls the review turn.
 	dagReviewContextTimeout = 15 * time.Second
@@ -59,6 +63,37 @@ type reviewDiffContext struct {
 	DiffCmd       string
 }
 
+// dagReviewVerifyNotice describes the isolated background verification tasks
+// launched alongside a per-card review turn for the same ResultSHA.
+type dagReviewVerifyNotice struct {
+	Tasks     []store.VerifyTask
+	ResultSHA string
+	Version   string
+	Snapshot  func() (state string, report string)
+}
+
+func enabledVerifyTasks(tasks []store.VerifyTask) []store.VerifyTask {
+	var out []store.VerifyTask
+	for _, t := range tasks {
+		if t.Enabled {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func isVerifyInfraFailure(report string) bool {
+	if !strings.Contains(report, "必需验证未通过：") {
+		return true
+	}
+	for _, marker := range []string{"(记录失败)", "(状态记录失败)", "(结果记录失败)"} {
+		if strings.Contains(report, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // buildTaskReviewPrompt assembles a verifiable, card-scoped prompt for DAG
 // per-task review: goal, isolated commit baseline, source-only diff (omitting
 // large build artifacts unless requested by the goal), head+tail bounded
@@ -69,6 +104,17 @@ func (e *dagEngine) buildTaskReviewPrompt(
 	t store.DagTask,
 	writeResult, wsPath, taskNode string,
 	reservedTurns, budget int,
+) string {
+	return e.buildTaskReviewPromptWithVerify(ctx, th, t, writeResult, wsPath, taskNode, reservedTurns, budget, nil)
+}
+
+func (e *dagEngine) buildTaskReviewPromptWithVerify(
+	ctx context.Context,
+	th store.Thread,
+	t store.DagTask,
+	writeResult, wsPath, taskNode string,
+	reservedTurns, budget int,
+	verifyNotice *dagReviewVerifyNotice,
 ) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "你正在对任务板卡片「%s」进行单卡审查（第 %d/%d 次提交）。\n\n",
@@ -90,7 +136,10 @@ func (e *dagEngine) buildTaskReviewPrompt(
 		fmt.Fprintf(&b, "执行者（%s）汇报：\n%s\n\n", t.AgentName, boundHeadAndTail(trimmed, dagTaskMemoryRunes))
 	}
 
-	if execErr == nil && strings.TrimSpace(wsPath) != "" && e.sched.store != nil {
+	hasBGVerify := verifyNotice != nil && len(verifyNotice.Tasks) > 0
+	if hasBGVerify {
+		renderBackgroundVerifySection(&b, sctx, e.sched.store, th.ID, verifyNotice)
+	} else if execErr == nil && strings.TrimSpace(wsPath) != "" && e.sched.store != nil {
 		renderMatchingVerifyRuns(&b, rcCtx, sctx, e.sched.store, exec, th.ID, wsPath)
 	}
 
@@ -105,6 +154,9 @@ func (e *dagEngine) buildTaskReviewPrompt(
 	}
 	b.WriteString("审查要求：\n")
 	b.WriteString("- 必须基于本卡全部实际改动核对实现是否正确、边界是否完整、是否无明显遗漏；不得仅凭执行者摘要判定通过。\n")
+	if hasBGVerify {
+		b.WriteString("- 后台自动验证正在或已针对当前提交版本执行；若存在匹配当前版本的自动验证证据，请直接复用，不要无理由重复运行相同检查，但仍须保留对本卡全部实际 Diff 的完整审查责任。\n")
+	}
 	b.WriteString("- 若上面 Diff 被截断或省略了构建产物，请按需使用提供的 git diff 命令补看具体文件。\n")
 	b.WriteString("- 若通过审查，直接输出简短审查结论；若需要返工修改，请在回复首行写 TASK_FAILED: <具体返工意见>。")
 	return b.String()
@@ -287,6 +339,90 @@ func renderReviewDiffSection(b *strings.Builder, t store.DagTask, rc *reviewDiff
 	} else {
 		fmt.Fprintf(b, "%s：\n```diff\n%s```\n\n", label, ensureTrailingNewline(rc.Patch))
 	}
+}
+
+func renderBackgroundVerifySection(
+	b *strings.Builder,
+	sctx context.Context,
+	st *store.Store,
+	threadID string,
+	notice *dagReviewVerifyNotice,
+) {
+	state, report := "running", ""
+	if notice.Snapshot != nil {
+		state, report = notice.Snapshot()
+	}
+	stateLabel := state
+	switch state {
+	case "running":
+		stateLabel = "后台执行中（与本轮审查并行，无需等待其完成或重复执行相同命令）"
+	case "passed":
+		stateLabel = "已通过（可直接复用匹配当前版本的验证证据，无需重复执行相同命令）"
+	case "optional_failed":
+		stateLabel = "必需项已通过，部分可选检查未通过（不单独阻断审查）"
+	case "failed":
+		stateLabel = "未通过（将在汇合阶段阻断通过并触发返工或失败；仍请完成全部 Diff 审查）"
+	case "cancelled":
+		stateLabel = "已取消"
+	}
+
+	latestByTask := make(map[string]store.WorkflowRun)
+	if st != nil && strings.TrimSpace(notice.Version) != "" {
+		if runs, err := st.WorkflowRunsForVersion(sctx, threadID, strings.TrimSpace(notice.Version)); err == nil {
+			for _, r := range runs {
+				if r.Trigger != "dag_review" {
+					continue
+				}
+				if _, seen := latestByTask[r.TaskName]; !seen {
+					latestByTask[r.TaskName] = r
+				}
+			}
+		}
+	}
+
+	fmt.Fprintf(b, "后台自动验证任务（独立隔离工作区，固定提交 `%s`", shortSHA(notice.ResultSHA))
+	if strings.TrimSpace(notice.Version) != "" {
+		fmt.Fprintf(b, " / 版本 `%s`", shortVersion(strings.TrimSpace(notice.Version)))
+	}
+	b.WriteString("）：\n")
+	fmt.Fprintf(b, "- 当前状态：%s\n", stateLabel)
+	for _, vt := range notice.Tasks {
+		kind := "必需"
+		if !vt.Required {
+			kind = "可选"
+		}
+		taskStatus := "后台执行中"
+		if state != "running" {
+			taskStatus = "待汇合"
+		}
+		if r, ok := latestByTask[vt.Name]; ok {
+			switch r.Status {
+			case "success":
+				taskStatus = "已通过"
+			case "running":
+				taskStatus = "执行中"
+			case "queued":
+				taskStatus = "排队中"
+			case "failed":
+				taskStatus = "失败"
+			case "timeout":
+				taskStatus = "超时"
+			case "cancelled":
+				taskStatus = "已取消"
+			case "error":
+				taskStatus = "错误"
+			default:
+				taskStatus = r.Status
+			}
+		}
+		name := boundRunes(logging.Redact(strings.TrimSpace(vt.Name)), 64)
+		cmd := boundRunes(logging.Redact(strings.TrimSpace(vt.Command)), 160)
+		fmt.Fprintf(b, "- %s（%s，状态：%s）：`%s`\n", name, kind, taskStatus, cmd)
+	}
+	if trimmed := strings.TrimSpace(report); trimmed != "" {
+		fmt.Fprintf(b, "后台验证摘要：\n%s\n", boundRunes(trimmed, dagReviewVerifyNoticeReportRunes))
+	}
+	b.WriteByte('\n')
 }
 
 func renderMatchingVerifyRuns(
