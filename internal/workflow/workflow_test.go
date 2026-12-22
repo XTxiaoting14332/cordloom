@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"cordloom/internal/node"
 	"cordloom/internal/store"
@@ -961,5 +963,728 @@ func TestTriggerExtra(t *testing.T) {
 	runs := waitRuns(t, st, th.ID, 1)
 	if len(runs) != 1 || runs[0].TaskName != "dyn-async" || runs[0].Status != "success" {
 		t.Fatalf("unexpected async dynamic runs: %+v", runs)
+	}
+}
+
+func TestVerifyDagReviewNoopAndInvalidWorkspace(t *testing.T) {
+	ctx := context.Background()
+	exec := &fakeExec{version: "tree:v1"}
+	m, st, th, ch, _ := verifyFixture(t, exec)
+
+	// Empty task list is a no-op.
+	if report, ok := m.VerifyDagReview(ctx, th, ch, "", nil); !ok || report != "" {
+		t.Fatalf("empty tasks = (%q, %v), want (\"\", true)", report, ok)
+	}
+
+	// Only disabled tasks is also a no-op.
+	disabled := []store.VerifyTask{{Name: "off", Command: "false", Enabled: false, Required: true}}
+	if report, ok := m.VerifyDagReview(ctx, th, ch, "", disabled); !ok || report != "" {
+		t.Fatalf("disabled tasks = (%q, %v), want (\"\", true)", report, ok)
+	}
+
+	// Non-empty enabled config must NOT silently skip on empty/whitespace wsPath,
+	// even if the thread itself is not a worktree thread.
+	nonWT := th
+	nonWT.WorkspaceType = "empty"
+	tasks := []store.VerifyTask{{Name: "tests", Command: "go test ./...", Enabled: true, Required: true}}
+	for _, ws := range []string{"", "   "} {
+		if report, ok := m.VerifyDagReview(ctx, nonWT, ch, ws, tasks); ok || !strings.Contains(report, "工作区路径") {
+			t.Fatalf("ws=%q got (%q, %v), want explicit failure", ws, report, ok)
+		}
+	}
+	if n := len(exec.ranCommands()); n != 0 {
+		t.Fatalf("commands executed on invalid workspace: %d", n)
+	}
+	if runs, _ := st.ListWorkflowRuns(ctx, th.ID, 10); len(runs) != 0 {
+		t.Fatalf("runs persisted on invalid workspace: %+v", runs)
+	}
+}
+
+func TestVerifyDagReviewSuccessAndReuse(t *testing.T) {
+	ctx := context.Background()
+	var seenWS, seenNode []string
+	var mu sync.Mutex
+	exec := &fakeExec{version: "tree:v1"}
+	m := New(openWFStore(t), func(nodeID string) (Executor, error) {
+		mu.Lock()
+		seenNode = append(seenNode, nodeID)
+		mu.Unlock()
+		return &recordingExec{
+			fakeExec: exec,
+			onWS: func(wsPath string) {
+				mu.Lock()
+				seenWS = append(seenWS, wsPath)
+				mu.Unlock()
+			},
+		}, nil
+	}, nil)
+	t.Cleanup(func() { m.Shutdown(context.Background()) })
+
+	th := store.Thread{ID: "th-rev", ChannelID: "ch-1", NodeID: "", WorkspacePath: "/parent-ws", WorkspaceType: "dir"}
+	ch := store.Channel{ID: "ch-1", NodeID: "local"}
+	tasks := []store.VerifyTask{
+		{Name: "tests", Command: "go test ./...", Enabled: true, Required: true},
+		{Name: "disabled", Command: "false", Enabled: false, Required: true},
+	}
+
+	report, ok := m.VerifyDagReview(ctx, th, ch, "/review-ws", tasks)
+	if !ok || !strings.Contains(report, "tests：success") {
+		t.Fatalf("first VerifyDagReview = (%q, %v)", report, ok)
+	}
+	mu.Lock()
+	if len(seenNode) == 0 || seenNode[0] != "local" {
+		t.Fatalf("expected normalized bound node 'local', got %v", seenNode)
+	}
+	if len(seenWS) == 0 || seenWS[0] != "/review-ws" {
+		t.Fatalf("expected independent review wsPath '/review-ws', got %v", seenWS)
+	}
+	mu.Unlock()
+
+	runs, err := m.store.ListWorkflowRuns(ctx, th.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].Trigger != "dag_review" || runs[0].Status != "success" || runs[0].WorkspaceVersion != "tree:v1" {
+		t.Fatalf("unexpected persisted runs: %+v", runs)
+	}
+
+	// Same thread + version + config -> reused without re-running command.
+	report, ok = m.VerifyDagReview(ctx, th, ch, "/review-ws", tasks)
+	if !ok || !strings.Contains(report, "复用已验证结果") {
+		t.Fatalf("reuse VerifyDagReview = (%q, %v)", report, ok)
+	}
+	if n := len(exec.ranCommands()); n != 1 {
+		t.Fatalf("expected command reuse (1 run), got %d", n)
+	}
+
+	// Different thread must NOT reuse th-rev's cached success.
+	other := th
+	other.ID = "th-other"
+	report, ok = m.VerifyDagReview(ctx, other, ch, "/review-ws", tasks)
+	if !ok || strings.Contains(report, "复用已验证结果") {
+		t.Fatalf("other thread reused cached success: (%q, %v)", report, ok)
+	}
+	if n := len(exec.ranCommands()); n != 2 {
+		t.Fatalf("expected fresh run for other thread, got %d", n)
+	}
+
+	// New workspace version -> re-runs.
+	exec.mu.Lock()
+	exec.version = "tree:v2"
+	exec.mu.Unlock()
+	report, ok = m.VerifyDagReview(ctx, th, ch, "/review-ws", tasks)
+	if !ok || strings.Contains(report, "复用已验证结果") {
+		t.Fatalf("new version reused stale success: (%q, %v)", report, ok)
+	}
+	if n := len(exec.ranCommands()); n != 3 {
+		t.Fatalf("expected fresh run for new version, got %d", n)
+	}
+
+	// Changed task config on same version -> re-runs.
+	changedTasks := []store.VerifyTask{
+		{Name: "tests", Command: "go test -race ./...", Enabled: true, Required: true},
+	}
+	report, ok = m.VerifyDagReview(ctx, th, ch, "/review-ws", changedTasks)
+	if !ok || strings.Contains(report, "复用已验证结果") {
+		t.Fatalf("changed config reused stale success: (%q, %v)", report, ok)
+	}
+	if n := len(exec.ranCommands()); n != 4 {
+		t.Fatalf("expected fresh run for changed config, got %d", n)
+	}
+}
+
+type recordingExec struct {
+	*fakeExec
+	onWS func(wsPath string)
+}
+
+func (r *recordingExec) WorkspaceVersion(ctx context.Context, wsPath string) (string, error) {
+	if r.onWS != nil {
+		r.onWS(wsPath)
+	}
+	return r.fakeExec.WorkspaceVersion(ctx, wsPath)
+}
+
+func (r *recordingExec) RunCommand(ctx context.Context, wsPath, command string, timeoutSec int) (workspace.CommandResult, error) {
+	if r.onWS != nil {
+		r.onWS(wsPath)
+	}
+	return r.fakeExec.RunCommand(ctx, wsPath, command, timeoutSec)
+}
+
+func TestVerifyDagReviewFailureOptionalTimeoutAndProbeErrors(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Optional task failure does not block review; required failure blocks.
+	exec := &fakeExec{
+		version: "tree:v1",
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			if strings.Contains(cmd, "opt-fail") {
+				return workspace.CommandResult{ExitCode: 1, OutputTail: "optional err"}, nil
+			}
+			if strings.Contains(cmd, "req-timeout") {
+				return workspace.CommandResult{TimedOut: true, ExitCode: -1}, nil
+			}
+			if strings.Contains(cmd, "req-fail") {
+				return workspace.CommandResult{ExitCode: 2, OutputTail: "boom"}, nil
+			}
+			return workspace.CommandResult{ExitCode: 0}, nil
+		},
+	}
+	m, _, th, ch, _ := verifyFixture(t, exec)
+	report, ok := m.VerifyDagReview(ctx, th, ch, "/review-ws", []store.VerifyTask{
+		{Name: "req-ok", Command: "ok", Enabled: true, Required: true},
+		{Name: "opt", Command: "opt-fail", Enabled: true, Required: false},
+	})
+	if !ok || !strings.Contains(report, "可选验证未通过") || !strings.Contains(report, "opt(failed)") {
+		t.Fatalf("optional failure = (%q, %v), want ok=true with warning", report, ok)
+	}
+
+	report, ok = m.VerifyDagReview(ctx, th, ch, "/review-ws", []store.VerifyTask{
+		{Name: "req", Command: "req-fail", Enabled: true, Required: true},
+		{Name: "opt", Command: "opt-fail", Enabled: true, Required: false},
+	})
+	if ok || !strings.Contains(report, "必需验证未通过") || !strings.Contains(report, "req(failed)") {
+		t.Fatalf("required failure = (%q, %v), want ok=false", report, ok)
+	}
+
+	report, ok = m.VerifyDagReview(ctx, th, ch, "/review-ws", []store.VerifyTask{
+		{Name: "tmo", Command: "req-timeout", Enabled: true, Required: true, TimeoutSec: 5},
+	})
+	if ok || !strings.Contains(report, "tmo(timeout)") {
+		t.Fatalf("required timeout = (%q, %v), want ok=false timeout", report, ok)
+	}
+
+	// 2. Node unavailable fails closed.
+	mNoExec := New(openWFStore(t), func(nodeID string) (Executor, error) {
+		return nil, errors.New("node offline")
+	}, nil)
+	t.Cleanup(func() { mNoExec.Shutdown(context.Background()) })
+	if report, ok := mNoExec.VerifyDagReview(ctx, th, ch, "/review-ws", []store.VerifyTask{
+		{Name: "tests", Command: "go test", Enabled: true, Required: true},
+	}); ok || !strings.Contains(report, "执行节点不可用") {
+		t.Fatalf("node offline = (%q, %v)", report, ok)
+	}
+
+	// 3. Version probe error (old worker) fails closed with upgrade hint.
+	execProbeErr := &fakeExec{versionErr: errors.New("unknown method: workspace.version")}
+	mProbe, _, thP, chP, _ := verifyFixture(t, execProbeErr)
+	if report, ok := mProbe.VerifyDagReview(ctx, thP, chP, "/review-ws", []store.VerifyTask{
+		{Name: "tests", Command: "go test", Enabled: true, Required: true},
+	}); ok || !strings.Contains(report, "升级") {
+		t.Fatalf("version probe error = (%q, %v)", report, ok)
+	}
+
+	// 4. Empty version string without error fails closed.
+	execEmptyVer := &fakeExec{version: "   "}
+	mEmpty, _, thE, chE, _ := verifyFixture(t, execEmptyVer)
+	if report, ok := mEmpty.VerifyDagReview(ctx, thE, chE, "/review-ws", []store.VerifyTask{
+		{Name: "tests", Command: "go test", Enabled: true, Required: true},
+	}); ok || !strings.Contains(report, "工作区版本为空") {
+		t.Fatalf("empty version = (%q, %v)", report, ok)
+	}
+}
+
+func TestVerifyDagReviewCancellation(t *testing.T) {
+	// 1. Pre-cancelled context does not run commands or persist queued rows.
+	exec := &fakeExec{version: "tree:v1"}
+	m, st, th, ch, _ := verifyFixture(t, exec)
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	tasks := []store.VerifyTask{{Name: "tests", Command: "go test", Enabled: true, Required: true}}
+	if report, ok := m.VerifyDagReview(preCtx, th, ch, "/review-ws", tasks); ok || !strings.Contains(report, "已取消") {
+		t.Fatalf("pre-cancelled = (%q, %v)", report, ok)
+	}
+	if len(exec.ranCommands()) != 0 {
+		t.Fatal("command ran with pre-cancelled ctx")
+	}
+
+	// 2. Caller context cancellation while running marks runs cancelled.
+	started := make(chan struct{}, 2)
+	execRun := &fakeExec{
+		version: "tree:v1",
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			started <- struct{}{}
+			<-ctx.Done()
+			return workspace.CommandResult{}, ctx.Err()
+		},
+	}
+	m2, st2, th2, ch2, _ := verifyFixture(t, execRun)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	resCh := make(chan struct {
+		report string
+		ok     bool
+	}, 1)
+	go func() {
+		r, ok := m2.VerifyDagReview(ctx2, th2, ch2, "/review-ws", tasks)
+		resCh <- struct {
+			report string
+			ok     bool
+		}{r, ok}
+	}()
+	<-started
+	cancel2()
+	res := <-resCh
+	if res.ok || !strings.Contains(res.report, "已取消") {
+		t.Fatalf("cancelled run = (%q, %v)", res.report, res.ok)
+	}
+	runs2, _ := st2.ListWorkflowRuns(context.Background(), th2.ID, 10)
+	if len(runs2) != 1 || runs2[0].Status != "cancelled" {
+		t.Fatalf("expected cancelled run record, got %+v", runs2)
+	}
+
+	// 3. CancelThread also cancels an in-flight VerifyDagReview run cleanly.
+	started3 := make(chan struct{}, 1)
+	exec3 := &fakeExec{
+		version: "tree:v1",
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			started3 <- struct{}{}
+			<-ctx.Done()
+			return workspace.CommandResult{}, ctx.Err()
+		},
+	}
+	m3, st3, th3, ch3, _ := verifyFixture(t, exec3)
+	resCh3 := make(chan struct {
+		report string
+		ok     bool
+	}, 1)
+	go func() {
+		r, ok := m3.VerifyDagReview(context.Background(), th3, ch3, "/review-ws", tasks)
+		resCh3 <- struct {
+			report string
+			ok     bool
+		}{r, ok}
+	}()
+	<-started3
+	m3.CancelThread(context.Background(), th3.ID)
+	res3 := <-resCh3
+	if res3.ok || !strings.Contains(res3.report, "已取消") {
+		t.Fatalf("CancelThread review = (%q, %v)", res3.report, res3.ok)
+	}
+	runs3, _ := st3.ListWorkflowRuns(context.Background(), th3.ID, 10)
+	if len(runs3) != 1 || runs3[0].Status != "cancelled" {
+		t.Fatalf("expected cancelled run after CancelThread, got %+v", runs3)
+	}
+	_ = st
+}
+
+func TestVerifyDagReviewConcurrencyLimit(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Channel batch bound = 1 serializes tasks within one VerifyDagReview call.
+	var inFlight, maxInFlight atomic.Int32
+	exec := &fakeExec{
+		version: "tree:v1",
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			n := inFlight.Add(1)
+			for {
+				old := maxInFlight.Load()
+				if n <= old || maxInFlight.CompareAndSwap(old, n) {
+					break
+				}
+			}
+			time.Sleep(40 * time.Millisecond)
+			inFlight.Add(-1)
+			return workspace.CommandResult{ExitCode: 0}, nil
+		},
+	}
+	m, _, th, ch, _ := verifyFixture(t, exec)
+	ch.VerifyMaxConcurrent = 1
+	tasks := []store.VerifyTask{
+		{Name: "t1", Command: "cmd1", Enabled: true, Required: true},
+		{Name: "t2", Command: "cmd2", Enabled: true, Required: true},
+		{Name: "t3", Command: "cmd3", Enabled: true, Required: true},
+	}
+	report, ok := m.VerifyDagReview(ctx, th, ch, "/review-ws", tasks)
+	if !ok {
+		t.Fatalf("serialized review failed: %q", report)
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("max concurrent tasks = %d, want 1", got)
+	}
+
+	// 2. Per-task MaxConcurrent = 1 serializes across concurrent VerifyDagReview calls.
+	inFlight.Store(0)
+	maxInFlight.Store(0)
+	ch.VerifyMaxConcurrent = 4
+	th2 := th
+	th2.ID = "th-2"
+	sharedTask := []store.VerifyTask{
+		{Name: "shared", Command: "cmd", Enabled: true, Required: true, MaxConcurrent: 1},
+	}
+	var wg sync.WaitGroup
+	errs := make(chan string, 2)
+	for _, thread := range []store.Thread{th, th2} {
+		thread := thread
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r, ok := m.VerifyDagReview(ctx, thread, ch, "/review-ws", sharedTask)
+			if !ok {
+				errs <- fmt.Sprintf("%s failed: %s", thread.ID, r)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("cross-call max concurrent = %d, want 1", got)
+	}
+}
+
+func TestVerifyDagReviewCacheIsolation(t *testing.T) {
+	ctx := context.Background()
+	exec := &fakeExec{version: "tree:v1", diff: changedDiff()}
+	m, st, th, ch, _ := verifyFixture(t, exec)
+
+	// Identical task definition as channel verify_tasks.
+	reviewTasks := ch.EnabledVerifyTasks()
+	chHash := configHash(ch.VerifyTasks)
+	revHash := configHashWithNamespace(configNamespaceDagReview, reviewTasks)
+	if chHash == revHash {
+		t.Fatalf("dag_review config hash collided with channel hash: %s", chHash)
+	}
+
+	// Single-card review succeeds on tree:v1.
+	report, ok := m.VerifyDagReview(ctx, th, ch, "/review-ws", reviewTasks)
+	if !ok {
+		t.Fatalf("VerifyDagReview failed: %q", report)
+	}
+	runs, err := st.ListWorkflowRuns(ctx, th.ID, 10)
+	if err != nil || len(runs) != 1 || runs[0].Trigger != "dag_review" || runs[0].ConfigHash != revHash {
+		t.Fatalf("unexpected dag_review run: %+v err=%v", runs, err)
+	}
+
+	// Channel RequiredGate MUST NOT pass from dag_review alone.
+	if passed, detail := m.RequiredGate(ctx, th, ch); passed {
+		t.Fatalf("RequiredGate falsely satisfied by dag_review (%q)", detail)
+	}
+
+	// Note must mark the dag_review result stale relative to channel config.
+	if note := m.Note(ctx, th, ch); !strings.Contains(note, "⚠️") {
+		t.Fatalf("Note did not isolate dag_review result: %q", note)
+	}
+
+	// Integration VerifyWorkspace must NOT reuse dag_review cache.
+	before := len(exec.ranCommands())
+	ireport, iok := m.VerifyWorkspace(ctx, th, ch, "/integration-ws", "dag_integration")
+	if !iok || strings.Contains(ireport, "复用已验证结果") {
+		t.Fatalf("VerifyWorkspace reused dag_review cache: (%q, %v)", ireport, iok)
+	}
+	if n := len(exec.ranCommands()); n != before+1 {
+		t.Fatalf("expected integration command to run, commands %d -> %d", before, n)
+	}
+	if passed, detail := m.RequiredGate(ctx, th, ch); !passed {
+		t.Fatalf("RequiredGate failed after integration verify: %s", detail)
+	}
+
+	// Reverse direction: dag_review on a new version must NOT reuse VerifyWorkspace cache.
+	exec.mu.Lock()
+	exec.version = "tree:v2"
+	exec.mu.Unlock()
+	if _, ok := m.VerifyWorkspace(ctx, th, ch, "/integration-ws", "dag_integration"); !ok {
+		t.Fatal("integration verify v2 failed")
+	}
+	before = len(exec.ranCommands())
+	r2, ok2 := m.VerifyDagReview(ctx, th, ch, "/review-ws", reviewTasks)
+	if !ok2 || strings.Contains(r2, "复用已验证结果") {
+		t.Fatalf("VerifyDagReview reused integration cache: (%q, %v)", r2, ok2)
+	}
+	if n := len(exec.ranCommands()); n != before+1 {
+		t.Fatalf("expected dag_review command to run on v2, commands %d -> %d", before, n)
+	}
+}
+
+func TestVerifyDagReviewWorkspaceMutationInvalidatesSuccess(t *testing.T) {
+	ctx := context.Background()
+	var flipped atomic.Bool
+	exec := &fakeExec{version: "tree:v1"}
+	exec.runFn = func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+		if flipped.CompareAndSwap(false, true) {
+			exec.mu.Lock()
+			exec.version = "tree:v2"
+			exec.mu.Unlock()
+		}
+		return workspace.CommandResult{ExitCode: 0, DurationMs: 5, OutputTail: "ok"}, nil
+	}
+	m, st, th, ch, _ := verifyFixture(t, exec)
+	tasks := []store.VerifyTask{{Name: "tests", Command: "go test ./...", Enabled: true, Required: true}}
+
+	report, ok := m.VerifyDagReview(ctx, th, ch, "/review-ws", tasks)
+	if ok || !strings.Contains(report, "改写") {
+		t.Fatalf("expected mutation failure, got (%q, %v)", report, ok)
+	}
+
+	runs, err := st.ListWorkflowRuns(ctx, th.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range runs {
+		if r.Status == "success" {
+			t.Fatalf("mutated success was not invalidated: %+v", r)
+		}
+	}
+
+	// Restoring version to v1 must NOT reuse the invalidated run.
+	exec.mu.Lock()
+	exec.version = "tree:v1"
+	exec.runFn = nil
+	exec.mu.Unlock()
+	before := len(exec.ranCommands())
+	report, ok = m.VerifyDagReview(ctx, th, ch, "/review-ws", tasks)
+	if !ok || strings.Contains(report, "复用已验证结果") {
+		t.Fatalf("invalidated run reused: (%q, %v)", report, ok)
+	}
+	if n := len(exec.ranCommands()); n != before+1 {
+		t.Fatalf("expected re-run after invalidation, commands %d -> %d", before, n)
+	}
+
+	// Post-run version probe failure invalidates recorded successes and fails closed.
+	var calls atomic.Int32
+	exec2 := &funcVersionExec{
+		fakeExec: &fakeExec{version: "tree:v1"},
+		versionFn: func() (string, error) {
+			if calls.Add(1) >= 2 {
+				return "", errors.New("probe lost")
+			}
+			return "tree:v1", nil
+		},
+	}
+	st2 := openWFStore(t)
+	m2 := New(st2, func(nodeID string) (Executor, error) { return exec2, nil }, nil)
+	t.Cleanup(func() { m2.Shutdown(context.Background()) })
+	report2, ok2 := m2.VerifyDagReview(ctx, th, ch, "/review-ws", tasks)
+	if ok2 || !strings.Contains(report2, "无法复核工作区版本") {
+		t.Fatalf("post-run probe failure = (%q, %v)", report2, ok2)
+	}
+	runs2, _ := st2.ListWorkflowRuns(ctx, th.ID, 10)
+	for _, r := range runs2 {
+		if r.Status == "success" {
+			t.Fatalf("unverifiable post-run success was not invalidated: %+v", r)
+		}
+	}
+
+	// Prior verified run on v1 under hash([a]) must remain intact while the
+	// mutated batch under hash([a,b]) invalidates every success produced in it.
+	var flipMix atomic.Bool
+	var execMix *fakeExec
+	execMix = &fakeExec{
+		version: "tree:v1",
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			if cmd == "mutate" && flipMix.CompareAndSwap(false, true) {
+				execMix.mu.Lock()
+				execMix.version = "tree:v2"
+				execMix.mu.Unlock()
+			}
+			return workspace.CommandResult{ExitCode: 0}, nil
+		},
+	}
+	mMix, stMix, thMix, chMix, _ := verifyFixture(t, execMix)
+	taskA := store.VerifyTask{Name: "a", Command: "ok", Enabled: true, Required: true}
+	taskB := store.VerifyTask{Name: "b", Command: "mutate", Enabled: true, Required: true}
+	hashA := configHashWithNamespace(configNamespaceDagReview, []store.VerifyTask{taskA})
+	hashAB := configHashWithNamespace(configNamespaceDagReview, []store.VerifyTask{taskA, taskB})
+	if r, ok := mMix.VerifyDagReview(ctx, thMix, chMix, "/review-ws", []store.VerifyTask{taskA}); !ok {
+		t.Fatalf("seed taskA failed: %q", r)
+	}
+	if r, ok := mMix.VerifyDagReview(ctx, thMix, chMix, "/review-ws", []store.VerifyTask{taskA, taskB}); ok || !strings.Contains(r, "改写") {
+		t.Fatalf("mixed mutation = (%q, %v)", r, ok)
+	}
+	runsMix, _ := stMix.ListWorkflowRuns(ctx, thMix.ID, 10)
+	var sawHashASuccess, sawHashABSuccess bool
+	for _, r := range runsMix {
+		if r.ConfigHash == hashA && r.Status == "success" {
+			sawHashASuccess = true
+		}
+		if r.ConfigHash == hashAB && r.Status == "success" {
+			sawHashABSuccess = true
+		}
+	}
+	if !sawHashASuccess || sawHashABSuccess {
+		t.Fatalf("expected hashA success preserved and hashAB invalidated, hashA=%v hashAB=%v runs=%+v", sawHashASuccess, sawHashABSuccess, runsMix)
+	}
+}
+
+type funcVersionExec struct {
+	*fakeExec
+	versionFn func() (string, error)
+}
+
+func (f *funcVersionExec) WorkspaceVersion(ctx context.Context, wsPath string) (string, error) {
+	return f.versionFn()
+}
+
+func TestVerifyDagReviewPersistenceFailures(t *testing.T) {
+	ctx := context.Background()
+	exec := &fakeExec{version: "tree:v1"}
+	m, st, th, ch, dbPath := verifyFixture(t, exec)
+	tasks := []store.VerifyTask{{Name: "tests", Command: "go test ./...", Enabled: true, Required: true}}
+	fdb := faultDB(t, dbPath)
+
+	// 1. CreateWorkflowRun failure blocks required verification without running command.
+	if _, err := fdb.ExecContext(ctx, `
+		CREATE TRIGGER fail_insert BEFORE INSERT ON workflow_runs
+		BEGIN SELECT RAISE(ABORT, 'forced insert failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if report, ok := m.VerifyDagReview(ctx, th, ch, "/review-ws", tasks); ok || !strings.Contains(report, "记录失败") {
+		t.Fatalf("insert failure = (%q, %v)", report, ok)
+	}
+	if len(exec.ranCommands()) != 0 {
+		t.Fatal("command ran despite CreateWorkflowRun failure")
+	}
+	_, _ = fdb.ExecContext(ctx, "DROP TRIGGER IF EXISTS fail_insert")
+
+	// 2. MarkWorkflowRunRunning failure blocks without running command and clears zombie.
+	if _, err := fdb.ExecContext(ctx, `
+		CREATE TRIGGER fail_mark_running BEFORE UPDATE ON workflow_runs
+		WHEN NEW.status = 'running' AND OLD.status = 'queued'
+		BEGIN SELECT RAISE(ABORT, 'forced mark-running failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if report, ok := m.VerifyDagReview(ctx, th, ch, "/review-ws", tasks); ok || !strings.Contains(report, "状态记录失败") {
+		t.Fatalf("mark-running failure = (%q, %v)", report, ok)
+	}
+	if len(exec.ranCommands()) != 0 {
+		t.Fatal("command ran despite MarkWorkflowRunRunning failure")
+	}
+	if active, _ := st.HasActiveWorkflowRuns(ctx, th.ID); active {
+		t.Fatal("queued zombie still active after mark-running failure")
+	}
+	_, _ = fdb.ExecContext(ctx, "DROP TRIGGER IF EXISTS fail_mark_running")
+
+	// 3. Terminal status write failure fails closed and clears zombie.
+	if _, err := fdb.ExecContext(ctx, `
+		CREATE TRIGGER fail_term_success BEFORE UPDATE ON workflow_runs
+		WHEN OLD.status = 'running' AND NEW.status = 'success'
+		BEGIN SELECT RAISE(ABORT, 'forced terminal failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if report, ok := m.VerifyDagReview(ctx, th, ch, "/review-ws", tasks); ok || !strings.Contains(report, "结果记录失败") {
+		t.Fatalf("terminal write failure = (%q, %v)", report, ok)
+	}
+	if active, _ := st.HasActiveWorkflowRuns(ctx, th.ID); active {
+		t.Fatal("running zombie still active after terminal write failure")
+	}
+	_, _ = fdb.ExecContext(ctx, "DROP TRIGGER IF EXISTS fail_term_success")
+
+	// 4. InvalidateWorkflowRunSuccesses failure on mutated tree still fails closed and reports it.
+	if _, err := fdb.ExecContext(ctx, `
+		CREATE TRIGGER fail_invalidate BEFORE UPDATE ON workflow_runs
+		WHEN OLD.status = 'success' AND NEW.status = 'failed'
+		BEGIN SELECT RAISE(ABORT, 'forced invalidate failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	var flipInv atomic.Bool
+	exec.mu.Lock()
+	exec.runFn = func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+		if flipInv.CompareAndSwap(false, true) {
+			exec.mu.Lock()
+			exec.version = "tree:v2"
+			exec.mu.Unlock()
+		}
+		return workspace.CommandResult{ExitCode: 0}, nil
+	}
+	exec.mu.Unlock()
+	if report, ok := m.VerifyDagReview(ctx, th, ch, "/review-ws", tasks); ok || !strings.Contains(report, "作废失败") {
+		t.Fatalf("invalidate failure = (%q, %v)", report, ok)
+	}
+	_, _ = fdb.ExecContext(ctx, "DROP TRIGGER IF EXISTS fail_invalidate")
+	exec.mu.Lock()
+	exec.version = "tree:v1"
+	exec.runFn = nil
+	exec.mu.Unlock()
+
+	// 5. Recovery succeeds cleanly (on a clean version with no poisoned row).
+	exec.mu.Lock()
+	exec.version = "tree:v3"
+	exec.mu.Unlock()
+	if report, ok := m.VerifyDagReview(ctx, th, ch, "/review-ws", tasks); !ok {
+		t.Fatalf("expected recovery success, got %q", report)
+	}
+	runs, _ := st.ListWorkflowRuns(ctx, th.ID, 20)
+	var successes int
+	for _, r := range runs {
+		if r.Trigger == "dag_review" && r.WorkspaceVersion == "tree:v3" && r.Status == "success" {
+			successes++
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("expected 1 persisted success after recovery on tree:v3, got %d (%+v)", successes, runs)
+	}
+}
+
+func TestVerifyDagReviewReportSanitizedAndBounded(t *testing.T) {
+	ctx := context.Background()
+	secret := "sk-super-secret-value-1234567890"
+	exec := &fakeExec{
+		version: "tree:v1",
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			return workspace.CommandResult{ExitCode: 1, OutputTail: "token=" + secret + " RAW_OUTPUT_LEAK"}, nil
+		},
+	}
+	m, _, th, ch, _ := verifyFixture(t, exec)
+
+	// 1. Secrets in task names and raw command output never leak into report.
+	report, ok := m.VerifyDagReview(ctx, th, ch, "/review-ws", []store.VerifyTask{
+		{Name: "check api_key=" + secret, Command: "fail", Enabled: true, Required: true},
+	})
+	if ok {
+		t.Fatalf("expected failure, got ok=true report=%q", report)
+	}
+	if strings.Contains(report, secret) || strings.Contains(report, "RAW_OUTPUT_LEAK") {
+		t.Fatalf("report leaked secret or raw output: %q", report)
+	}
+
+	// 2. Secrets in node/version errors are redacted.
+	mErr := New(openWFStore(t), func(nodeID string) (Executor, error) {
+		return nil, errors.New("Authorization: Bearer " + secret)
+	}, nil)
+	t.Cleanup(func() { mErr.Shutdown(context.Background()) })
+	errReport, errOK := mErr.VerifyDagReview(ctx, th, ch, "/review-ws", []store.VerifyTask{
+		{Name: "tests", Command: "ok", Enabled: true, Required: true},
+	})
+	if errOK || strings.Contains(errReport, secret) {
+		t.Fatalf("error report leaked secret: ok=%v report=%q", errOK, errReport)
+	}
+
+	// 3. Large task sets stay bounded while keeping the failure footer verdict.
+	execOK := &fakeExec{
+		version: "tree:v1",
+		runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+			if cmd == "fail-last" {
+				return workspace.CommandResult{ExitCode: 1}, nil
+			}
+			return workspace.CommandResult{ExitCode: 0}, nil
+		},
+	}
+	mBig, _, thBig, chBig, _ := verifyFixture(t, execOK)
+	var many []store.VerifyTask
+	for i := 0; i < 60; i++ {
+		many = append(many, store.VerifyTask{
+			Name:     fmt.Sprintf("verification-task-with-a-long-name-%02d", i),
+			Command:  "ok",
+			Enabled:  true,
+			Required: false,
+		})
+	}
+	many = append(many, store.VerifyTask{
+		Name:     "final-required",
+		Command:  "fail-last",
+		Enabled:  true,
+		Required: true,
+	})
+	bigReport, bigOK := mBig.VerifyDagReview(ctx, thBig, chBig, "/review-ws", many)
+	if bigOK {
+		t.Fatalf("expected failure for final-required task: %q", bigReport)
+	}
+	if n := utf8.RuneCountInString(bigReport); n > maxDagReviewReportRunes {
+		t.Fatalf("report exceeded bound: %d > %d runes", n, maxDagReviewReportRunes)
+	}
+	if !strings.Contains(bigReport, "必需验证未通过") || !strings.Contains(bigReport, "final-required") {
+		t.Fatalf("bounded report lost authoritative footer: %q", bigReport)
 	}
 }
