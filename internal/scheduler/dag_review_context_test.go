@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
@@ -369,5 +370,341 @@ func TestRenderReviewDiffSectionPatchFailed(t *testing.T) {
 	}
 	if !strings.Contains(got, "源码 Diff 获取失败") || !strings.Contains(got, rc.DiffCmd) || !strings.Contains(got, rc.Warn) {
 		t.Fatalf("expected explicit diff failure guidance:\n%s", got)
+	}
+}
+
+func TestRenderBackgroundVerifySectionIgnoresUnverifiedHistory(t *testing.T) {
+	ctx := context.Background()
+	st, _, _ := setupContextLayerTest(t, newRecRuntime(nil))
+	const (
+		threadID = "th-bg-hist"
+		ver      = "tree:1111111111111111111111111111111111111111"
+		sha      = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: threadID, ChannelID: "ch-1", DiscordThreadID: "dth-bg-hist", Title: "bg-hist",
+		WorkspacePath: "", WorkspaceType: "empty", BranchName: "main", NodeID: "local", Status: "open", TurnBudget: 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	seedRun := func(id, taskName, cfgHash, status string) {
+		t.Helper()
+		if err := st.CreateWorkflowRun(ctx, store.WorkflowRun{
+			ID: id, ThreadID: threadID, ChannelID: "ch-1", TaskName: taskName,
+			ConfigHash: cfgHash, WorkspaceVersion: ver, Status: status,
+			Trigger: "dag_review", ExitCode: 0, DurationMs: 120,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Same version, same trigger ("dag_review"), same task name, different config/command.
+	t.Run("DifferentCommandRunningDoesNotInheritHistoricalSuccess", func(t *testing.T) {
+		seedRun("wf-diff-ok", "unit", "old-cmd-hash", "success")
+		var b strings.Builder
+		renderBackgroundVerifySection(&b, ctx, st, threadID, &dagReviewVerifyNotice{
+			Tasks:     []store.VerifyTask{{Name: "unit", Command: "go test ./internal/scheduler", Enabled: true, Required: true}},
+			ResultSHA: sha,
+			Version:   ver,
+			Snapshot:  func() (string, string) { return "running", "" },
+		})
+		got := b.String()
+		if !strings.Contains(got, "unit（必需，状态：后台执行中）") {
+			t.Fatalf("expected running status for current check, got:\n%s", got)
+		}
+		if strings.Contains(got, "已通过") {
+			t.Fatalf("must not attribute historical success to current check:\n%s", got)
+		}
+		if !strings.Contains(got, "重复执行相同命令") {
+			t.Fatalf("expected duplicate-execution avoidance hint:\n%s", got)
+		}
+	})
+
+	t.Run("DifferentCommandRunningDoesNotInheritHistoricalFailure", func(t *testing.T) {
+		seedRun("wf-diff-fail", "vet", "old-vet-hash", "failed")
+		var b strings.Builder
+		renderBackgroundVerifySection(&b, ctx, st, threadID, &dagReviewVerifyNotice{
+			Tasks:     []store.VerifyTask{{Name: "vet", Command: "go vet ./internal/scheduler", Enabled: true, Required: true}},
+			ResultSHA: sha,
+			Version:   ver,
+			Snapshot:  func() (string, string) { return "running", "" },
+		})
+		got := b.String()
+		if !strings.Contains(got, "vet（必需，状态：后台执行中）") {
+			t.Fatalf("expected running status for current check, got:\n%s", got)
+		}
+		if strings.Contains(got, "状态：失败") {
+			t.Fatalf("must not attribute historical failure to current check:\n%s", got)
+		}
+	})
+
+	t.Run("DifferentCommandCompletedUsesSnapshotNotHistoricalSuccess", func(t *testing.T) {
+		seedRun("wf-diff-ok-2", "build", "old-build-hash", "success")
+		var b strings.Builder
+		renderBackgroundVerifySection(&b, ctx, st, threadID, &dagReviewVerifyNotice{
+			Tasks:     []store.VerifyTask{{Name: "build", Command: "go build ./cmd/cordloom", Enabled: true, Required: true}},
+			ResultSHA: sha,
+			Version:   ver,
+			Snapshot: func() (string, string) {
+				return "failed", "- build：failed\n必需验证未通过：build(failed)"
+			},
+		})
+		got := b.String()
+		if !strings.Contains(got, "build（必需，状态：失败）") {
+			t.Fatalf("expected failed status from current snapshot, got:\n%s", got)
+		}
+		if strings.Contains(got, "已通过") {
+			t.Fatalf("must not leak historical success when current snapshot failed:\n%s", got)
+		}
+		if !strings.Contains(got, "后台验证摘要：") || !strings.Contains(got, "必需验证未通过：build(failed)") {
+			t.Fatalf("expected background verify summary preserved:\n%s", got)
+		}
+	})
+
+	t.Run("DifferentCommandCompletedUsesSnapshotNotHistoricalFailure", func(t *testing.T) {
+		seedRun("wf-diff-fail-2", "lint", "old-lint-hash", "failed")
+		var b strings.Builder
+		renderBackgroundVerifySection(&b, ctx, st, threadID, &dagReviewVerifyNotice{
+			Tasks:     []store.VerifyTask{{Name: "lint", Command: "go vet ./...", Enabled: true, Required: true}},
+			ResultSHA: sha,
+			Version:   ver,
+			Snapshot: func() (string, string) {
+				return "passed", "- lint：success"
+			},
+		})
+		got := b.String()
+		if !strings.Contains(got, "lint（必需，状态：已通过）") {
+			t.Fatalf("expected passed status from current snapshot, got:\n%s", got)
+		}
+		if strings.Contains(got, "状态：失败") {
+			t.Fatalf("must not leak historical failure when current snapshot passed:\n%s", got)
+		}
+		if !strings.Contains(got, "无需重复执行相同命令") {
+			t.Fatalf("expected reuse/avoid-duplicate hint:\n%s", got)
+		}
+	})
+
+	t.Run("MissingTaskInSnapshotShowsPendingNotHistory", func(t *testing.T) {
+		seedRun("wf-miss-ok", "smoke", "same-or-old-hash", "success")
+		var b strings.Builder
+		renderBackgroundVerifySection(&b, ctx, st, threadID, &dagReviewVerifyNotice{
+			Tasks: []store.VerifyTask{
+				{Name: "lint", Command: "go vet ./...", Enabled: true, Required: true},
+				{Name: "smoke", Command: "echo smoke", Enabled: true, Required: true},
+			},
+			ResultSHA: sha,
+			Version:   ver,
+			Snapshot: func() (string, string) {
+				return "passed", "- lint：success"
+			},
+		})
+		got := b.String()
+		if !strings.Contains(got, "lint（必需，状态：已通过）") {
+			t.Fatalf("expected lint passed from snapshot, got:\n%s", got)
+		}
+		if !strings.Contains(got, "smoke（必需，状态：待确认）") {
+			t.Fatalf("expected unconfirmed smoke task to show 待确认 instead of historical success, got:\n%s", got)
+		}
+	})
+}
+
+func TestRenderBackgroundVerifySectionRoundStatesAndEdgeCases(t *testing.T) {
+	const (
+		sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		ver = "tree:2222222222222222222222222222222222222222"
+	)
+
+	t.Run("RoundCompletedReusedAndOptionalFailed", func(t *testing.T) {
+		var b strings.Builder
+		renderBackgroundVerifySection(&b, context.Background(), nil, "th-x", &dagReviewVerifyNotice{
+			Tasks: []store.VerifyTask{
+				{Name: "unit", Command: "go test ./...", Enabled: true, Required: true},
+				{Name: "opt-lint", Command: "golangci-lint run", Enabled: true, Required: false},
+			},
+			ResultSHA: sha,
+			Version:   ver,
+			Snapshot: func() (string, string) {
+				return "optional_failed", "- unit：复用已验证结果\n- opt-lint：failed\n可选验证未通过（不阻断审查）：opt-lint(failed)"
+			},
+		})
+		got := b.String()
+		if !strings.Contains(got, "unit（必需，状态：已通过（复用已验证结果））") {
+			t.Fatalf("expected reused status, got:\n%s", got)
+		}
+		if !strings.Contains(got, "opt-lint（可选，状态：失败）") {
+			t.Fatalf("expected optional failed status, got:\n%s", got)
+		}
+	})
+
+	t.Run("InvalidatedAndUnverifiedNeverReportPassed", func(t *testing.T) {
+		var b1 strings.Builder
+		renderBackgroundVerifySection(&b1, context.Background(), nil, "th-x", &dagReviewVerifyNotice{
+			Tasks:     []store.VerifyTask{{Name: "unit", Command: "go test ./...", Enabled: true, Required: true}},
+			ResultSHA: sha,
+			Version:   ver,
+			Snapshot: func() (string, string) {
+				return "failed", "- unit：success\n审查验证：验证命令改写了工作区内容，结果已作废"
+			},
+		})
+		if got := b1.String(); !strings.Contains(got, "unit（必需，状态：已作废）") || strings.Contains(got, "状态：已通过") {
+			t.Fatalf("invalidated result must not report passed:\n%s", got)
+		}
+
+		var b2 strings.Builder
+		renderBackgroundVerifySection(&b2, context.Background(), nil, "th-x", &dagReviewVerifyNotice{
+			Tasks:     []store.VerifyTask{{Name: "unit", Command: "go test ./...", Enabled: true, Required: true}},
+			ResultSHA: sha,
+			Version:   ver,
+			Snapshot: func() (string, string) {
+				return "failed", "- unit：success\n审查验证：无法复核工作区版本：timeout"
+			},
+		})
+		if got := b2.String(); !strings.Contains(got, "unit（必需，状态：待确认）") || strings.Contains(got, "状态：已通过") {
+			t.Fatalf("unverified version result must not report passed:\n%s", got)
+		}
+	})
+
+	t.Run("CancelledEmptyStateAndColonInName", func(t *testing.T) {
+		var b1 strings.Builder
+		renderBackgroundVerifySection(&b1, context.Background(), nil, "th-x", &dagReviewVerifyNotice{
+			Tasks: []store.VerifyTask{
+				{Name: "unit", Command: "go test ./...", Enabled: true, Required: true},
+				{Name: "later", Command: "echo later", Enabled: true, Required: true},
+			},
+			ResultSHA: sha,
+			Version:   ver,
+			Snapshot: func() (string, string) {
+				return "cancelled", "- unit：cancelled\n审查验证：已取消"
+			},
+		})
+		if got := b1.String(); !strings.Contains(got, "unit（必需，状态：已取消）") || !strings.Contains(got, "later（必需，状态：已取消）") {
+			t.Fatalf("expected cancelled statuses, got:\n%s", got)
+		}
+
+		var b2 strings.Builder
+		renderBackgroundVerifySection(&b2, context.Background(), nil, "th-x", &dagReviewVerifyNotice{
+			Tasks:     []store.VerifyTask{{Name: "unit", Command: "go test ./...", Enabled: true, Required: true}},
+			ResultSHA: sha,
+			Version:   ver,
+			Snapshot:  func() (string, string) { return "", "" },
+		})
+		if got := b2.String(); !strings.Contains(got, "当前状态：待确认") || !strings.Contains(got, "unit（必需，状态：待确认）") {
+			t.Fatalf("expected empty snapshot state to show 待确认, got:\n%s", got)
+		}
+
+		var b3 strings.Builder
+		renderBackgroundVerifySection(&b3, context.Background(), nil, "th-x", &dagReviewVerifyNotice{
+			Tasks:     []store.VerifyTask{{Name: "check：unit", Command: "go test ./...", Enabled: true, Required: true}},
+			ResultSHA: sha,
+			Version:   ver,
+			Snapshot: func() (string, string) {
+				return "passed", "- check：unit：success"
+			},
+		})
+		if got := b3.String(); !strings.Contains(got, "check：unit（必需，状态：已通过）") {
+			t.Fatalf("expected name containing fullwidth colon to match snapshot, got:\n%s", got)
+		}
+	})
+
+	t.Run("RedactsAndTruncatesFieldsAndSummary", func(t *testing.T) {
+		secret := "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"
+		longName := "task-" + strings.Repeat("n", 90)
+		longCmd := "TOKEN=" + secret + " echo " + strings.Repeat("c", 200)
+		longReport := "detail TOKEN=" + secret + " " + strings.Repeat("r", dagReviewVerifyNoticeReportRunes+150)
+
+		var b strings.Builder
+		renderBackgroundVerifySection(&b, context.Background(), nil, "th-x", &dagReviewVerifyNotice{
+			Tasks:     []store.VerifyTask{{Name: longName, Command: longCmd, Enabled: true, Required: true}},
+			ResultSHA: sha,
+			Version:   ver,
+			Snapshot:  func() (string, string) { return "passed", longReport },
+		})
+		got := b.String()
+		if strings.Contains(got, secret) {
+			t.Fatalf("secret leaked in background verify section:\n%s", got)
+		}
+		if strings.Contains(got, longName) {
+			t.Fatalf("long task name was not truncated:\n%s", got)
+		}
+		if strings.Contains(got, strings.Repeat("c", 200)) {
+			t.Fatalf("long command was not truncated:\n%s", got)
+		}
+		idx := strings.Index(got, "后台验证摘要：\n")
+		if idx < 0 {
+			t.Fatalf("missing summary header:\n%s", got)
+		}
+		summary := strings.TrimSpace(got[idx+len("后台验证摘要：\n"):])
+		if utf8.RuneCountInString(summary) > dagReviewVerifyNoticeReportRunes {
+			t.Fatalf("summary exceeded max runes: %d > %d", utf8.RuneCountInString(summary), dagReviewVerifyNoticeReportRunes)
+		}
+		if !strings.Contains(got, "无需重复执行相同命令") {
+			t.Fatalf("missing avoid-duplicate hint:\n%s", got)
+		}
+	})
+}
+
+func TestDagReviewContextBackgroundVerifyRunningVsCompletedPrompt(t *testing.T) {
+	ctx := context.Background()
+	repo, git := gitRepoForDagTest(t)
+	baseSHA := git("rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(repo, "item.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-A")
+	git("commit", "-m", "add item.go")
+	cardSHA := git("rev-parse", "HEAD")
+
+	ver, err := workspace.WorkspaceVersion(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, sched, _ := setupContextLayerTest(t, newRecRuntime(nil))
+	_ = st.CreateThread(ctx, store.Thread{
+		ID: "th-bg-e2e", ChannelID: "ch-1", DiscordThreadID: "dth-bg-e2e", Title: "bg-e2e",
+		WorkspacePath: repo, WorkspaceType: "worktree", BranchName: "main", BaseRef: baseSHA, NodeID: "local", Status: "open", TurnBudget: 10,
+	})
+	_ = st.CreateTaskGraph(ctx, store.TaskGraph{ID: "g-bg-e2e", ThreadID: "th-bg-e2e", CoordinatorAgentID: "planner", Status: "running", BaseSHA: baseSHA}, nil)
+
+	// Seed a historical success for the exact same version, trigger, and task name.
+	if err := st.CreateWorkflowRun(ctx, store.WorkflowRun{
+		ID: "wf-hist-ok", ThreadID: "th-bg-e2e", ChannelID: "ch-1", TaskName: "unit",
+		ConfigHash: "different-cfg", WorkspaceVersion: ver, Status: "success", Trigger: "dag_review", ExitCode: 0, DurationMs: 50,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &dagEngine{sched: sched, ctx: ctx, threadID: "th-bg-e2e", graphID: "g-bg-e2e", nodeID: "local", baseSHA: baseSHA, baseDone: true}
+	th, _ := st.GetThread(ctx, "th-bg-e2e")
+	tasks := []store.VerifyTask{{Name: "unit", Command: "go test ./internal/scheduler", Enabled: true, Required: true}}
+
+	// While current round is running, prompt must NOT show historical 已通过.
+	pRunning := eng.buildTaskReviewPromptWithVerify(ctx, th, store.DagTask{
+		ID: "t-bg", Goal: "新增 item.go", AgentName: "执行者", ResultSHA: cardSHA, MaxRetries: 1,
+	}, "已新增。", repo, "local", 1, 10, &dagReviewVerifyNotice{
+		Tasks:     tasks,
+		ResultSHA: cardSHA,
+		Version:   ver,
+		Snapshot:  func() (string, string) { return "running", "" },
+	})
+	if !strings.Contains(pRunning, "unit（必需，状态：后台执行中）") || strings.Contains(pRunning, "unit（必需，状态：已通过）") {
+		t.Fatalf("running prompt must not inherit historical success:\n%s", pRunning)
+	}
+	if !strings.Contains(pRunning, "不要无理由重复运行相同检查") {
+		t.Fatalf("running prompt missing duplicate-execution hint:\n%s", pRunning)
+	}
+
+	// Once current round completes, prompt reflects the real round snapshot.
+	pDone := eng.buildTaskReviewPromptWithVerify(ctx, th, store.DagTask{
+		ID: "t-bg", Goal: "新增 item.go", AgentName: "执行者", ResultSHA: cardSHA, MaxRetries: 1,
+	}, "已新增。", repo, "local", 1, 10, &dagReviewVerifyNotice{
+		Tasks:     tasks,
+		ResultSHA: cardSHA,
+		Version:   ver,
+		Snapshot:  func() (string, string) { return "passed", "- unit：success" },
+	})
+	if !strings.Contains(pDone, "当前状态：已通过") || !strings.Contains(pDone, "unit（必需，状态：已通过）") || !strings.Contains(pDone, "后台验证摘要：\n- unit：success") {
+		t.Fatalf("completed prompt missing real snapshot outcome:\n%s", pDone)
 	}
 }

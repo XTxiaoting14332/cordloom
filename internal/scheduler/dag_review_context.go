@@ -341,13 +341,22 @@ func renderReviewDiffSection(b *strings.Builder, t store.DagTask, rc *reviewDiff
 	}
 }
 
+// renderBackgroundVerifySection renders the current round's background
+// verification status solely from the live snapshot returned by the running
+// verification goroutine. Historical workflow_runs rows cannot be trusted here
+// because they are not keyed to this round and their config hash cannot be
+// verified from this package, so attributing them by (version, trigger, name)
+// would misreport stale or different-command outcomes.
 func renderBackgroundVerifySection(
 	b *strings.Builder,
-	sctx context.Context,
-	st *store.Store,
-	threadID string,
+	_ context.Context,
+	_ *store.Store,
+	_ string,
 	notice *dagReviewVerifyNotice,
 ) {
+	if notice == nil {
+		return
+	}
 	state, report := "running", ""
 	if notice.Snapshot != nil {
 		state, report = notice.Snapshot()
@@ -364,21 +373,13 @@ func renderBackgroundVerifySection(
 		stateLabel = "未通过（将在汇合阶段阻断通过并触发返工或失败；仍请完成全部 Diff 审查）"
 	case "cancelled":
 		stateLabel = "已取消"
+	case "":
+		stateLabel = "待确认（未能获取本轮验证快照状态，请勿将历史记录归为当前检查结果）"
+	default:
+		stateLabel = fmt.Sprintf("待确认（%s）", boundRunes(logging.Redact(strings.TrimSpace(state)), 64))
 	}
 
-	latestByTask := make(map[string]store.WorkflowRun)
-	if st != nil && strings.TrimSpace(notice.Version) != "" {
-		if runs, err := st.WorkflowRunsForVersion(sctx, threadID, strings.TrimSpace(notice.Version)); err == nil {
-			for _, r := range runs {
-				if r.Trigger != "dag_review" {
-					continue
-				}
-				if _, seen := latestByTask[r.TaskName]; !seen {
-					latestByTask[r.TaskName] = r
-				}
-			}
-		}
-	}
+	parsed := parseBackgroundVerifyReport(report)
 
 	fmt.Fprintf(b, "后台自动验证任务（独立隔离工作区，固定提交 `%s`", shortSHA(notice.ResultSHA))
 	if strings.TrimSpace(notice.Version) != "" {
@@ -391,38 +392,138 @@ func renderBackgroundVerifySection(
 		if !vt.Required {
 			kind = "可选"
 		}
-		taskStatus := "后台执行中"
-		if state != "running" {
-			taskStatus = "待汇合"
-		}
-		if r, ok := latestByTask[vt.Name]; ok {
-			switch r.Status {
-			case "success":
-				taskStatus = "已通过"
-			case "running":
-				taskStatus = "执行中"
-			case "queued":
-				taskStatus = "排队中"
-			case "failed":
-				taskStatus = "失败"
-			case "timeout":
-				taskStatus = "超时"
-			case "cancelled":
-				taskStatus = "已取消"
-			case "error":
-				taskStatus = "错误"
-			default:
-				taskStatus = r.Status
-			}
-		}
+		taskStatus := resolveBackgroundVerifyTaskStatus(state, parsed, vt)
 		name := boundRunes(logging.Redact(strings.TrimSpace(vt.Name)), 64)
 		cmd := boundRunes(logging.Redact(strings.TrimSpace(vt.Command)), 160)
 		fmt.Fprintf(b, "- %s（%s，状态：%s）：`%s`\n", name, kind, taskStatus, cmd)
 	}
 	if trimmed := strings.TrimSpace(report); trimmed != "" {
-		fmt.Fprintf(b, "后台验证摘要：\n%s\n", boundRunes(trimmed, dagReviewVerifyNoticeReportRunes))
+		fmt.Fprintf(b, "后台验证摘要：\n%s\n", boundRunes(logging.Redact(trimmed), dagReviewVerifyNoticeReportRunes))
 	}
 	b.WriteByte('\n')
+}
+
+type bgVerifyReportParse struct {
+	statuses    map[string]string
+	invalidated bool
+	unverified  bool
+}
+
+func parseBackgroundVerifyReport(report string) bgVerifyReportParse {
+	parsed := bgVerifyReportParse{
+		statuses: make(map[string]string),
+	}
+	for _, rawLine := range strings.Split(report, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.Contains(line, "结果已作废") {
+			parsed.invalidated = true
+			continue
+		}
+		if strings.Contains(line, "无法复核工作区版本") {
+			parsed.unverified = true
+			continue
+		}
+		if !strings.HasPrefix(line, "- ") {
+			continue
+		}
+		body := strings.TrimPrefix(line, "- ")
+		if idx := strings.LastIndex(body, "："); idx > 0 {
+			name := strings.TrimSpace(body[:idx])
+			rawStatus := strings.TrimSpace(body[idx+len("："):])
+			if name != "" {
+				if mapped, ok := mapVerifyReportStatus(rawStatus); ok {
+					parsed.statuses[name] = mapped
+					continue
+				}
+			}
+		}
+		for _, recFail := range []struct {
+			suffix string
+			label  string
+		}{
+			{"(状态记录失败)", "状态记录失败"},
+			{"(结果记录失败)", "结果记录失败"},
+			{"(记录失败)", "记录失败"},
+		} {
+			if strings.HasSuffix(body, recFail.suffix) {
+				name := strings.TrimSpace(strings.TrimSuffix(body, recFail.suffix))
+				if name != "" {
+					parsed.statuses[name] = recFail.label
+				}
+				break
+			}
+		}
+	}
+	return parsed
+}
+
+func mapVerifyReportStatus(raw string) (string, bool) {
+	switch raw {
+	case "复用已验证结果":
+		return "已通过（复用已验证结果）", true
+	case "success":
+		return "已通过", true
+	case "failed":
+		return "失败", true
+	case "timeout":
+		return "超时", true
+	case "cancelled":
+		return "已取消", true
+	case "interrupted":
+		return "已中断", true
+	case "error":
+		return "错误", true
+	default:
+		return "", false
+	}
+}
+
+func resolveBackgroundVerifyTaskStatus(state string, parsed bgVerifyReportParse, vt store.VerifyTask) string {
+	switch state {
+	case "running":
+		return "后台执行中"
+	case "cancelled":
+		key := normalizeVerifyTaskReportName(vt.Name)
+		if s, ok := parsed.statuses[key]; ok {
+			if (parsed.invalidated || parsed.unverified) && strings.HasPrefix(s, "已通过") {
+				return "待确认"
+			}
+			return s
+		}
+		return "已取消"
+	case "passed", "optional_failed", "failed":
+		key := normalizeVerifyTaskReportName(vt.Name)
+		if s, ok := parsed.statuses[key]; ok {
+			if parsed.invalidated && strings.HasPrefix(s, "已通过") {
+				return "已作废"
+			}
+			if parsed.unverified && strings.HasPrefix(s, "已通过") {
+				return "待确认"
+			}
+			return s
+		}
+		return "待确认"
+	default:
+		return "待确认"
+	}
+}
+
+// normalizeVerifyTaskReportName mirrors workflow's report line name
+// sanitization so snapshot lookup matches sanitized/truncated names without
+// depending on unexported workflow helpers.
+func normalizeVerifyTaskReportName(raw string) string {
+	s := store.SanitizeWorkflowOutput(raw, 4096)
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	s = strings.Join(strings.Fields(s), " ")
+	if utf8.RuneCountInString(s) > 80 {
+		r := []rune(s)
+		s = string(r[:79]) + "…"
+	}
+	return s
 }
 
 func renderMatchingVerifyRuns(
