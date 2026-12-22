@@ -1571,10 +1571,10 @@ func TestVerifyDagReviewPersistenceFailures(t *testing.T) {
 	}
 	_, _ = fdb.ExecContext(ctx, "DROP TRIGGER IF EXISTS fail_term_success")
 
-	// 4. InvalidateWorkflowRunSuccesses failure on mutated tree still fails closed and reports it.
+	// 4. Rejecting a mutated-tree run fails closed, reports it, and never leaves a success row.
 	if _, err := fdb.ExecContext(ctx, `
 		CREATE TRIGGER fail_invalidate BEFORE UPDATE ON workflow_runs
-		WHEN OLD.status = 'success' AND NEW.status = 'failed'
+		WHEN OLD.status = 'running' AND NEW.status = 'failed'
 		BEGIN SELECT RAISE(ABORT, 'forced invalidate failure'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -1591,6 +1591,9 @@ func TestVerifyDagReviewPersistenceFailures(t *testing.T) {
 	exec.mu.Unlock()
 	if report, ok := m.VerifyDagReview(ctx, th, ch, "/review-ws", tasks); ok || !strings.Contains(report, "作废失败") {
 		t.Fatalf("invalidate failure = (%q, %v)", report, ok)
+	}
+	if active, _ := st.HasActiveWorkflowRuns(ctx, th.ID); active {
+		t.Fatal("running zombie still active after reject failure")
 	}
 	_, _ = fdb.ExecContext(ctx, "DROP TRIGGER IF EXISTS fail_invalidate")
 	exec.mu.Lock()
@@ -1687,4 +1690,386 @@ func TestVerifyDagReviewReportSanitizedAndBounded(t *testing.T) {
 	if !strings.Contains(bigReport, "必需验证未通过") || !strings.Contains(bigReport, "final-required") {
 		t.Fatalf("bounded report lost authoritative footer: %q", bigReport)
 	}
+}
+
+type ctxTagKey struct{}
+
+type ctxControlledExec struct {
+	*fakeExec
+	versionFn func(ctx context.Context, wsPath string) (string, error)
+	runFn     func(ctx context.Context, cmd string) (workspace.CommandResult, error)
+}
+
+func (e *ctxControlledExec) WorkspaceVersion(ctx context.Context, wsPath string) (string, error) {
+	if e.versionFn != nil {
+		return e.versionFn(ctx, wsPath)
+	}
+	return e.fakeExec.WorkspaceVersion(ctx, wsPath)
+}
+
+func (e *ctxControlledExec) RunCommand(ctx context.Context, wsPath, command string, timeoutSec int) (workspace.CommandResult, error) {
+	if e.runFn != nil {
+		return e.runFn(ctx, command)
+	}
+	return e.fakeExec.RunCommand(ctx, wsPath, command, timeoutSec)
+}
+
+func TestVerifyDagReviewNoReuseBeforeVersionRecheck(t *testing.T) {
+	type reviewResult struct {
+		report string
+		ok     bool
+	}
+	tasks := []store.VerifyTask{{Name: "tests", Command: "go test ./...", Enabled: true, Required: true}}
+	cfgHash := configHashWithNamespace(configNamespaceDagReview, tasks)
+
+	findRun := func(t *testing.T, st *store.Store, threadID, runID string) store.WorkflowRun {
+		t.Helper()
+		runs, err := st.ListWorkflowRuns(context.Background(), threadID, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range runs {
+			if r.ID == runID {
+				return r
+			}
+		}
+		t.Fatalf("run %s not found in %+v", runID, runs)
+		return store.WorkflowRun{}
+	}
+
+	ctxFixture := func(t *testing.T, exec Executor) (*Manager, *store.Store, store.Thread, store.Channel) {
+		t.Helper()
+		st := openWFStore(t)
+		m := New(st, func(nodeID string) (Executor, error) { return exec, nil }, nil)
+		t.Cleanup(func() { m.Shutdown(context.Background()) })
+		th := store.Thread{ID: "th-1", ChannelID: "ch-1", NodeID: "local", WorkspacePath: "/ws", WorkspaceType: "worktree"}
+		ch := store.Channel{ID: "ch-1", NodeID: "local", VerifyMaxConcurrent: 2}
+		return m, st, th, ch
+	}
+
+	t.Run("recheck_success_blocks_concurrent_reuse_then_publishes", func(t *testing.T) {
+		var call1Ver atomic.Int32
+		var call2Ran, call3Ran atomic.Bool
+		recheckEntered := make(chan struct{})
+		releaseRecheck := make(chan struct{})
+
+		exec := &ctxControlledExec{
+			fakeExec: &fakeExec{version: "tree:v1"},
+			versionFn: func(ctx context.Context, wsPath string) (string, error) {
+				if ctx.Value(ctxTagKey{}) == "call1" && call1Ver.Add(1) == 2 {
+					close(recheckEntered)
+					select {
+					case <-releaseRecheck:
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				}
+				return "tree:v1", nil
+			},
+			runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+				switch ctx.Value(ctxTagKey{}) {
+				case "call2":
+					call2Ran.Store(true)
+					return workspace.CommandResult{ExitCode: 1, OutputTail: "call2 failed"}, nil
+				case "call3":
+					call3Ran.Store(true)
+				}
+				return workspace.CommandResult{ExitCode: 0, DurationMs: 5, OutputTail: "ok"}, nil
+			},
+		}
+		m, st, th, ch := ctxFixture(t, exec)
+
+		res1Ch := make(chan reviewResult, 1)
+		go func() {
+			r, ok := m.VerifyDagReview(context.WithValue(context.Background(), ctxTagKey{}, "call1"), th, ch, "/review-ws", tasks)
+			res1Ch <- reviewResult{r, ok}
+		}()
+
+		<-recheckEntered
+
+		// Before version recheck finishes, call1's row MUST stay non-success and invisible to dedup.
+		runs, err := st.ListWorkflowRuns(context.Background(), th.ID, 10)
+		if err != nil || len(runs) != 1 {
+			t.Fatalf("expected 1 in-flight run, got %+v err=%v", runs, err)
+		}
+		call1ID := runs[0].ID
+		if runs[0].Status != "running" {
+			t.Fatalf("call1 exposed status %q before version recheck finished", runs[0].Status)
+		}
+		if prior, err := st.LatestSuccessfulWorkflowRunsForVersion(context.Background(), th.ID, "tree:v1", cfgHash); err != nil || len(prior) != 0 {
+			t.Fatalf("unconfirmed success leaked into dedup cache: %+v err=%v", prior, err)
+		}
+
+		// Concurrent call2 must NOT reuse call1's unconfirmed success.
+		r2, ok2 := m.VerifyDagReview(context.WithValue(context.Background(), ctxTagKey{}, "call2"), th, ch, "/review-ws", tasks)
+		if ok2 || strings.Contains(r2, "复用已验证结果") || !call2Ran.Load() {
+			t.Fatalf("call2 reused unconfirmed result: ok=%v report=%q call2Ran=%v", ok2, r2, call2Ran.Load())
+		}
+
+		close(releaseRecheck)
+		res1 := <-res1Ch
+		if !res1.ok {
+			t.Fatalf("call1 failed after successful recheck: %q", res1.report)
+		}
+		if got := findRun(t, st, th.ID, call1ID).Status; got != "success" {
+			t.Fatalf("call1 status after confirmed recheck = %q, want success", got)
+		}
+
+		// Subsequent call3 MUST reuse call1's confirmed success.
+		r3, ok3 := m.VerifyDagReview(context.WithValue(context.Background(), ctxTagKey{}, "call3"), th, ch, "/review-ws", tasks)
+		if !ok3 || !strings.Contains(r3, "复用已验证结果") || call3Ran.Load() {
+			t.Fatalf("call3 did not reuse confirmed success: ok=%v report=%q call3Ran=%v", ok3, r3, call3Ran.Load())
+		}
+	})
+
+	for _, tc := range []struct {
+		name         string
+		recheckVer   string
+		recheckErr   error
+		wantContains string
+	}{
+		{name: "version_drift", recheckVer: "tree:v2", wantContains: "改写"},
+		{name: "recheck_error", recheckErr: errors.New("probe lost"), wantContains: "无法复核工作区版本"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var call1Ver atomic.Int32
+			var call2Ran, call3Ran atomic.Bool
+			recheckEntered := make(chan struct{})
+			releaseRecheck := make(chan struct{})
+
+			exec := &ctxControlledExec{
+				fakeExec: &fakeExec{version: "tree:v1"},
+				versionFn: func(ctx context.Context, wsPath string) (string, error) {
+					if ctx.Value(ctxTagKey{}) == "call1" && call1Ver.Add(1) == 2 {
+						close(recheckEntered)
+						select {
+						case <-releaseRecheck:
+						case <-ctx.Done():
+							return "", ctx.Err()
+						}
+						return tc.recheckVer, tc.recheckErr
+					}
+					return "tree:v1", nil
+				},
+				runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+					switch ctx.Value(ctxTagKey{}) {
+					case "call2":
+						call2Ran.Store(true)
+						return workspace.CommandResult{ExitCode: 1, OutputTail: "call2 failed"}, nil
+					case "call3":
+						call3Ran.Store(true)
+					}
+					return workspace.CommandResult{ExitCode: 0, DurationMs: 5, OutputTail: "ok"}, nil
+				},
+			}
+			m, st, th, ch := ctxFixture(t, exec)
+
+			res1Ch := make(chan reviewResult, 1)
+			go func() {
+				r, ok := m.VerifyDagReview(context.WithValue(context.Background(), ctxTagKey{}, "call1"), th, ch, "/review-ws", tasks)
+				res1Ch <- reviewResult{r, ok}
+			}()
+
+			<-recheckEntered
+
+			runs, err := st.ListWorkflowRuns(context.Background(), th.ID, 10)
+			if err != nil || len(runs) != 1 {
+				t.Fatalf("expected 1 in-flight run, got %+v err=%v", runs, err)
+			}
+			call1ID := runs[0].ID
+			if runs[0].Status != "running" {
+				t.Fatalf("call1 exposed status %q before version recheck finished", runs[0].Status)
+			}
+
+			r2, ok2 := m.VerifyDagReview(context.WithValue(context.Background(), ctxTagKey{}, "call2"), th, ch, "/review-ws", tasks)
+			if ok2 || strings.Contains(r2, "复用已验证结果") || !call2Ran.Load() {
+				t.Fatalf("call2 reused unconfirmed result: ok=%v report=%q call2Ran=%v", ok2, r2, call2Ran.Load())
+			}
+
+			close(releaseRecheck)
+			res1 := <-res1Ch
+			if res1.ok || !strings.Contains(res1.report, tc.wantContains) {
+				t.Fatalf("call1 = (%q, %v), want failure containing %q", res1.report, res1.ok, tc.wantContains)
+			}
+			if got := findRun(t, st, th.ID, call1ID).Status; got != "failed" {
+				t.Fatalf("call1 status after %s = %q, want failed", tc.name, got)
+			}
+			if prior, err := st.LatestSuccessfulWorkflowRunsForVersion(context.Background(), th.ID, "tree:v1", cfgHash); err != nil || len(prior) != 0 {
+				t.Fatalf("rejected run left reusable success: %+v err=%v", prior, err)
+			}
+
+			r3, ok3 := m.VerifyDagReview(context.WithValue(context.Background(), ctxTagKey{}, "call3"), th, ch, "/review-ws", tasks)
+			if !ok3 || strings.Contains(r3, "复用已验证结果") || !call3Ran.Load() {
+				t.Fatalf("call3 unexpectedly reused rejected run: ok=%v report=%q call3Ran=%v", ok3, r3, call3Ran.Load())
+			}
+		})
+	}
+
+	t.Run("cancel_during_recheck_via_context", func(t *testing.T) {
+		var call1Ver atomic.Int32
+		var call2Ran atomic.Bool
+		recheckEntered := make(chan struct{})
+
+		exec := &ctxControlledExec{
+			fakeExec: &fakeExec{version: "tree:v1"},
+			versionFn: func(ctx context.Context, wsPath string) (string, error) {
+				if ctx.Value(ctxTagKey{}) == "call1" && call1Ver.Add(1) == 2 {
+					close(recheckEntered)
+					<-ctx.Done()
+					return "tree:v1", nil // even a fake ignoring ctx error must not publish
+				}
+				return "tree:v1", nil
+			},
+			runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+				if ctx.Value(ctxTagKey{}) == "call2" {
+					call2Ran.Store(true)
+					return workspace.CommandResult{ExitCode: 1}, nil
+				}
+				return workspace.CommandResult{ExitCode: 0}, nil
+			},
+		}
+		m, st, th, ch := ctxFixture(t, exec)
+
+		ctx1, cancel1 := context.WithCancel(context.WithValue(context.Background(), ctxTagKey{}, "call1"))
+		res1Ch := make(chan reviewResult, 1)
+		go func() {
+			r, ok := m.VerifyDagReview(ctx1, th, ch, "/review-ws", tasks)
+			res1Ch <- reviewResult{r, ok}
+		}()
+
+		<-recheckEntered
+
+		runs, err := st.ListWorkflowRuns(context.Background(), th.ID, 10)
+		if err != nil || len(runs) != 1 || runs[0].Status != "running" {
+			t.Fatalf("expected 1 running row during recheck, got %+v err=%v", runs, err)
+		}
+		call1ID := runs[0].ID
+
+		if r2, ok2 := m.VerifyDagReview(context.WithValue(context.Background(), ctxTagKey{}, "call2"), th, ch, "/review-ws", tasks); ok2 || strings.Contains(r2, "复用已验证结果") || !call2Ran.Load() {
+			t.Fatalf("call2 reused unconfirmed result: (%q, %v) call2Ran=%v", r2, ok2, call2Ran.Load())
+		}
+
+		cancel1()
+		res1 := <-res1Ch
+		if res1.ok || !strings.Contains(res1.report, "已取消") {
+			t.Fatalf("cancelled recheck = (%q, %v)", res1.report, res1.ok)
+		}
+		if got := findRun(t, st, th.ID, call1ID).Status; got != "cancelled" {
+			t.Fatalf("call1 status after ctx cancel = %q, want cancelled", got)
+		}
+		if prior, err := st.LatestSuccessfulWorkflowRunsForVersion(context.Background(), th.ID, "tree:v1", cfgHash); err != nil || len(prior) != 0 {
+			t.Fatalf("cancelled run left reusable success: %+v err=%v", prior, err)
+		}
+	})
+
+	t.Run("cancel_during_recheck_via_cancel_thread", func(t *testing.T) {
+		var verCalls atomic.Int32
+		recheckEntered := make(chan struct{})
+		recheckCancelled := make(chan struct{})
+
+		exec := &ctxControlledExec{
+			fakeExec: &fakeExec{version: "tree:v1"},
+			versionFn: func(ctx context.Context, wsPath string) (string, error) {
+				if verCalls.Add(1) == 2 {
+					close(recheckEntered)
+					<-ctx.Done()
+					close(recheckCancelled)
+					return "tree:v1", nil
+				}
+				return "tree:v1", nil
+			},
+			runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+				return workspace.CommandResult{ExitCode: 0}, nil
+			},
+		}
+		m, st, th, ch := ctxFixture(t, exec)
+
+		resCh := make(chan reviewResult, 1)
+		go func() {
+			r, ok := m.VerifyDagReview(context.Background(), th, ch, "/review-ws", tasks)
+			resCh <- reviewResult{r, ok}
+		}()
+
+		<-recheckEntered
+
+		runs, err := st.ListWorkflowRuns(context.Background(), th.ID, 10)
+		if err != nil || len(runs) != 1 || runs[0].Status != "running" {
+			t.Fatalf("expected 1 running row during recheck, got %+v err=%v", runs, err)
+		}
+		call1ID := runs[0].ID
+
+		m.CancelThread(context.Background(), th.ID)
+		select {
+		case <-recheckCancelled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("CancelThread did not cancel blocked post-run WorkspaceVersion")
+		}
+		res := <-resCh
+		if res.ok || !strings.Contains(res.report, "已取消") {
+			t.Fatalf("CancelThread during recheck = (%q, %v)", res.report, res.ok)
+		}
+		if got := findRun(t, st, th.ID, call1ID).Status; got != "cancelled" {
+			t.Fatalf("call1 status after CancelThread = %q, want cancelled", got)
+		}
+		if prior, err := st.LatestSuccessfulWorkflowRunsForVersion(context.Background(), th.ID, "tree:v1", cfgHash); err != nil || len(prior) != 0 {
+			t.Fatalf("CancelThread left reusable success: %+v err=%v", prior, err)
+		}
+	})
+
+	t.Run("parallel_sibling_cancel_does_not_leave_fast_success", func(t *testing.T) {
+		slowStarted := make(chan struct{})
+		fastDone := make(chan struct{})
+		exec := &fakeExec{
+			version: "tree:v1",
+			runFn: func(ctx context.Context, cmd string) (workspace.CommandResult, error) {
+				if cmd == "slow" {
+					close(slowStarted)
+					<-ctx.Done()
+					return workspace.CommandResult{}, ctx.Err()
+				}
+				defer close(fastDone)
+				return workspace.CommandResult{ExitCode: 0}, nil
+			},
+		}
+		m, st, th, ch := ctxFixture(t, exec)
+		ch.VerifyMaxConcurrent = 2
+		parallelTasks := []store.VerifyTask{
+			{Name: "fast", Command: "fast", Enabled: true, Required: true},
+			{Name: "slow", Command: "slow", Enabled: true, Required: true},
+		}
+		resCh := make(chan reviewResult, 1)
+		go func() {
+			r, ok := m.VerifyDagReview(context.Background(), th, ch, "/review-ws", parallelTasks)
+			resCh <- reviewResult{r, ok}
+		}()
+
+		<-slowStarted
+		<-fastDone
+		// Give the fast goroutine time to complete its defer; it must NOT publish 'success'.
+		time.Sleep(50 * time.Millisecond)
+		runsMid, err := st.ListWorkflowRuns(context.Background(), th.ID, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range runsMid {
+			if r.Status == "success" {
+				t.Fatalf("fast sibling published success before batch recheck: %+v", runsMid)
+			}
+		}
+
+		m.CancelThread(context.Background(), th.ID)
+		res := <-resCh
+		if res.ok || !strings.Contains(res.report, "已取消") {
+			t.Fatalf("cancelled parallel review = (%q, %v)", res.report, res.ok)
+		}
+		runs, err := st.ListWorkflowRuns(context.Background(), th.ID, 10)
+		if err != nil || len(runs) != 2 {
+			t.Fatalf("expected 2 runs, got %+v err=%v", runs, err)
+		}
+		for _, r := range runs {
+			if r.Status != "cancelled" {
+				t.Fatalf("expected cancelled after CancelThread, got %+v", r)
+			}
+		}
+	})
 }

@@ -271,3 +271,64 @@ func TestRecoverOnStartupInterruptsWorkflowRuns(t *testing.T) {
 		t.Fatalf("terminal success run was touched: %+v", byID["wfr-s"])
 	}
 }
+
+func TestFinalizeWorkflowRunsAtomic(t *testing.T) {
+	ctx := context.Background()
+	st := openWorkflowTestStore(t)
+
+	// Empty slice is a no-op.
+	if err := st.FinalizeWorkflowRuns(ctx, nil); err != nil {
+		t.Fatalf("empty FinalizeWorkflowRuns = %v", err)
+	}
+
+	// All active runs commit together.
+	for _, id := range []string{"wfr-1", "wfr-2"} {
+		if err := st.CreateWorkflowRun(ctx, WorkflowRun{
+			ID: id, ThreadID: "th-1", TaskName: id, ConfigHash: "cfg1",
+			WorkspaceVersion: "tree:v1", Status: "running", Trigger: "dag_review",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.FinalizeWorkflowRuns(ctx, []WorkflowRunOutcome{
+		{ID: "wfr-1", Status: "success", ExitCode: 0, DurationMs: 10, OutputTail: "ok1"},
+		{ID: "wfr-2", Status: "success", ExitCode: 0, DurationMs: 20, OutputTail: "ok2"},
+	}); err != nil {
+		t.Fatalf("FinalizeWorkflowRuns commit = %v", err)
+	}
+	succ, err := st.LatestSuccessfulWorkflowRunsForVersion(ctx, "th-1", "tree:v1", "cfg1")
+	if err != nil || len(succ) != 2 {
+		t.Fatalf("expected 2 committed successes, got %+v err=%v", succ, err)
+	}
+
+	// If any run in the batch was cancelled concurrently, the whole transaction
+	// rolls back and returns ErrNotFound without publishing the sibling.
+	for _, r := range []WorkflowRun{
+		{ID: "wfr-3", ThreadID: "th-2", TaskName: "a", ConfigHash: "cfg1", WorkspaceVersion: "tree:v1", Status: "running", Trigger: "dag_review"},
+		{ID: "wfr-4", ThreadID: "th-2", TaskName: "b", ConfigHash: "cfg1", WorkspaceVersion: "tree:v1", Status: "cancelled", Trigger: "dag_review"},
+	} {
+		if err := st.CreateWorkflowRun(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.FinalizeWorkflowRuns(ctx, []WorkflowRunOutcome{
+		{ID: "wfr-3", Status: "success", ExitCode: 0, DurationMs: 5, OutputTail: "ok"},
+		{ID: "wfr-4", Status: "success", ExitCode: 0, DurationMs: 5, OutputTail: "ok"},
+	}); err != ErrNotFound {
+		t.Fatalf("expected ErrNotFound on partial cancel, got %v", err)
+	}
+	runs, err := st.ListWorkflowRuns(ctx, "th-2", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]WorkflowRun{}
+	for _, r := range runs {
+		byID[r.ID] = r
+	}
+	if byID["wfr-3"].Status != "running" {
+		t.Fatalf("wfr-3 should remain running after rollback, got %s", byID["wfr-3"].Status)
+	}
+	if byID["wfr-4"].Status != "cancelled" {
+		t.Fatalf("wfr-4 should remain cancelled, got %s", byID["wfr-4"].Status)
+	}
+}
