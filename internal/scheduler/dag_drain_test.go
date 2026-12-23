@@ -2,13 +2,17 @@ package scheduler
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"cordloom/internal/node"
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
+	"cordloom/internal/workspace"
 )
 
 // wedgedEnsureRuntime simulates a remote worker that accepted
@@ -187,4 +191,93 @@ func TestDagSessionEnsureHonorsTurnTimeout(t *testing.T) {
 		t.Fatalf("task error = %q, want ensure session failure", tasks["a"].Error)
 	}
 	waitEngineGone(t, sched, "th-1")
+}
+
+// wedgedIntegrationReleaseExecutor simulates a remote worker that accepted
+// the post-integration worktree release but never replies:
+// ReleaseIntegrationWorktree blocks until the call's context ends. While
+// this call ran on context.Background() a wedged release pinned the engine
+// inside integrateGraph forever — pause/stop could never drain it and the
+// thread stayed dag_active ("退不出来").
+type wedgedIntegrationReleaseExecutor struct {
+	node.Executor
+	hang        atomic.Bool
+	releaseCall chan struct{}
+}
+
+func (e *wedgedIntegrationReleaseExecutor) ReleaseIntegrationWorktree(ctx context.Context, res workspace.IntegrationResult) error {
+	select {
+	case e.releaseCall <- struct{}{}:
+	default:
+	}
+	if e.hang.Load() {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return e.Executor.ReleaseIntegrationWorktree(ctx, res)
+}
+
+// A graph whose integration already merged and updated the parent must
+// still drain on pause while the remote worktree release is wedged: the
+// release runs on remoteOpCtx (bounded, detached from the engine ctx), so
+// the engine exits instead of leaking dag_active forever.
+func TestDagPauseDrainsEngineStuckInIntegrationRelease(t *testing.T) {
+	ctx := context.Background()
+	repo, _ := gitRepoForDagTest(t)
+
+	handler := func(_ context.Context, agent store.Agent, th store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if err := os.WriteFile(filepath.Join(th.WorkspacePath, "task-"+agent.ID+".txt"), []byte("work\n"), 0o644); err != nil {
+			return "", err
+		}
+		return "wrote file\n```action\n{\"action\":\"report\"}\n```", nil
+	}
+	rt := newRecRuntime(handler)
+	st, sched, wsMgr := setupContextLayerTest(t, rt)
+	if err := st.CreateThread(ctx, store.Thread{
+		ID: "th-rel", ChannelID: "ch-1", Title: "rel", WorkspacePath: repo, WorkspaceType: "dir",
+		Status: "open", TurnBudget: 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	execSpy := &wedgedIntegrationReleaseExecutor{
+		Executor:    node.NewLocalNode(wsMgr, map[string]runtime.Runtime{"mock": rt}),
+		releaseCall: make(chan struct{}, 4),
+	}
+	execSpy.hang.Store(true)
+	sched.nodeExecOverride = func(string) (node.Executor, error) { return execSpy, nil }
+
+	// Shrink the preservation-op bound so the wedged release unwinds in
+	// test time instead of the production 10-minute ceiling.
+	oldTimeout := dagRemoteOpTimeout
+	dagRemoteOpTimeout = 500 * time.Millisecond
+	defer func() { dagRemoteOpTimeout = oldTimeout }()
+
+	seedDagGraph(t, st, "th-rel", "g-rel", "executor",
+		dagTask("w1", "executor", "执行者", "write", "写一个文件"),
+	)
+	sched.launchTaskGraph(ctx, "th-rel", "g-rel")
+
+	select {
+	case <-execSpy.releaseCall:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ReleaseIntegrationWorktree was never invoked")
+	}
+
+	pauseStart := time.Now()
+	if _, err := sched.PauseTaskGraph(ctx, "th-rel", "drain test"); err != nil {
+		t.Fatalf("PauseTaskGraph: %v", err)
+	}
+	if elapsed := time.Since(pauseStart); elapsed > dagEngineDrainTimeout {
+		t.Fatalf("pause drain took %v, engine did not exit promptly", elapsed)
+	}
+	waitEngineGone(t, sched, "th-rel")
+
+	g, err := st.GetTaskGraph(ctx, "g-rel")
+	if err != nil || g.Status != "paused" {
+		t.Fatalf("graph = %+v err=%v, want paused", g, err)
+	}
+	tasks := graphTasks(t, st, "g-rel")
+	if tasks["w1"].Status != "succeeded" {
+		t.Fatalf("task w1 = %q, want succeeded", tasks["w1"].Status)
+	}
 }
