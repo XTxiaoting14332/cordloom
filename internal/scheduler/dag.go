@@ -60,6 +60,32 @@ const (
 // that could conflict with it. A var so tests can shrink it.
 var dagEngineDrainTimeout = 2 * time.Minute
 
+// dagRemoteOpTimeout bounds remote executor calls that must still run
+// while the engine drains (artifact commit, worktree release). It is
+// deliberately independent of the engine context: pause/cancel must not
+// strand committed work, but a wedged node must never pin engine exit —
+// an unbounded call here is what left graphs unable to drain.
+const dagRemoteOpTimeout = 10 * time.Minute
+
+// remoteOpCtx returns a bounded background context for remote executor
+// calls that preserve task artifacts during engine drain.
+func (e *dagEngine) remoteOpCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), dagRemoteOpTimeout)
+}
+
+// effectiveTurnTimeout resolves the per-turn wall-clock budget shared by
+// serial turns and DAG task/review turns: the test override wins, then
+// the turn_timeout_min setting (default 15m); <=0 disables the cap.
+func (s *Scheduler) effectiveTurnTimeout(ctx context.Context) time.Duration {
+	if s.turnTimeout > 0 {
+		return s.turnTimeout
+	}
+	if timeoutMin := s.store.GetSettingInt(ctx, "turn_timeout_min", 15); timeoutMin > 0 {
+		return time.Duration(timeoutMin) * time.Minute
+	}
+	return 0
+}
+
 var errTaskReportedFailure = errors.New("task reported failure")
 
 // dagSessionScope returns the synthetic thread scope that isolates a DAG
@@ -345,6 +371,12 @@ func (e *dagEngine) run() {
 		}
 		if g.Status != "active" {
 			e.stopProgress()
+			// The graph reached a terminal state outside this engine's own
+			// finalize (external cancel, supersede, store-side transition).
+			// Cancel the engine context so in-flight task turns abort
+			// promptly instead of lingering until the per-turn timeout;
+			// their guarded finishes are rejected as state conflicts.
+			e.cancel()
 			e.aggregate(g, tasks)
 			return
 		}
@@ -578,7 +610,9 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			if e.isPausing() {
 				if tw != nil {
 					if exec, eerr := e.sched.nodeExecutorFor(taskNode); eerr == nil {
-						_, _ = exec.ReleaseTaskWorktree(sctx, *tw)
+						rctx, rcancel := e.remoteOpCtx()
+						_, _ = exec.ReleaseTaskWorktree(rctx, *tw)
+						rcancel()
 					}
 				}
 				_ = e.sched.store.PauseDagTaskCheckpoint(sctx, e.graphID, t.ID, []string{"running"}, t.PauseCheckpoint, "", "", "")
@@ -628,7 +662,9 @@ func (e *dagEngine) runTask(t store.DagTask) {
 						if e.sched.gitCoAuthorEnabled(sctx) {
 							commitMsg = workspace.EnsureCoAuthorTrailer(commitMsg)
 						}
-						commit, cerr := exec.CommitTaskWorktree(sctx, *tw, commitMsg)
+						ropCtx, ropCancel := e.remoteOpCtx()
+						commit, cerr := exec.CommitTaskWorktree(ropCtx, *tw, commitMsg)
+						ropCancel()
 						if cerr != nil {
 							if isOutcomeUnknown(cerr) {
 								_ = e.finishTaskWorktree(t, tw, false, taskNode)
@@ -637,15 +673,21 @@ func (e *dagEngine) runTask(t store.DagTask) {
 								return "", nil, true
 							}
 							intStatus = "preserved"
-							_, _ = exec.ReleaseTaskWorktree(sctx, *tw)
+							rctx, rcancel := e.remoteOpCtx()
+							_, _ = exec.ReleaseTaskWorktree(rctx, *tw)
+							rcancel()
 						} else {
 							resSHA = commit.SHA
 							chgSum = commit.Summary
 							intStatus = "paused"
-							_, _ = exec.ReleaseTaskWorktree(sctx, *tw)
+							rctx, rcancel := e.remoteOpCtx()
+							_, _ = exec.ReleaseTaskWorktree(rctx, *tw)
+							rcancel()
 						}
 					} else {
-						_, _ = exec.ReleaseTaskWorktree(sctx, *tw)
+						rctx, rcancel := e.remoteOpCtx()
+						_, _ = exec.ReleaseTaskWorktree(rctx, *tw)
+						rcancel()
 					}
 				} else {
 					intStatus = "preserved"
@@ -853,7 +895,9 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 		}
 		verifyTW = &vtw
 		if filepath.Clean(verifyTW.Path) == filepath.Clean(th.WorkspacePath) {
-			_, _ = verifyExec.ReleaseTaskWorktree(context.Background(), *verifyTW)
+			vctx, vcancel := e.remoteOpCtx()
+			_, _ = verifyExec.ReleaseTaskWorktree(vctx, *verifyTW)
+			vcancel()
 			e.finishTask(fresh, "failed", writeResult, "review verify infra: verification worktree matches parent workspace")
 			return
 		}
@@ -864,7 +908,9 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 		defer func() {
 			verifyCancel()
 			<-verifyDone
-			if _, rerr := verifyExec.ReleaseTaskWorktree(context.Background(), *verifyTW); rerr != nil {
+			vctx, vcancel := e.remoteOpCtx()
+			defer vcancel()
+			if _, rerr := verifyExec.ReleaseTaskWorktree(vctx, *verifyTW); rerr != nil {
 				e.sched.logger.Warn("dag review verify worktree release failed",
 					"component", "scheduler", "graph_id", e.graphID, "task_id", fresh.ID,
 					"err", logging.Redact(rerr.Error()))
@@ -969,7 +1015,9 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 				revWS = tw.Path
 				timing.wsIsolated = true
 				defer func() {
-					_, _ = exec.ReleaseTaskWorktree(context.Background(), *revTW)
+					rctx, rcancel := e.remoteOpCtx()
+					defer rcancel()
+					_, _ = exec.ReleaseTaskWorktree(rctx, *revTW)
 				}()
 			} else if hasVerify {
 				if e.isPausing() {
@@ -996,7 +1044,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 			if revNode != e.nodeID && execErr == nil {
 				wsPathStart := time.Now()
 				if ch, cerr := e.sched.store.GetChannel(sctx, th.ChannelID); cerr == nil {
-					revWS, _ = e.nodeWorkspace(sctx, revNode, ch)
+					revWS, _ = e.nodeWorkspace(e.ctx, revNode, ch)
 				}
 				timing.wsPrepDur += time.Since(wsPathStart)
 			}
@@ -1055,7 +1103,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 
 	if hasVerify {
 		// Reject stale or drifted results before allowing either pass or rework.
-		endVer, vverErr := verifyExec.WorkspaceVersion(context.Background(), verifyTW.Path)
+		endVer, vverErr := verifyExec.WorkspaceVersion(e.ctx, verifyTW.Path)
 		endVer = strings.TrimSpace(endVer)
 		if vverErr != nil || endVer == "" || endVer != verifyStartVer {
 			msg := "review verify stale: workspace version drifted or could not be re-verified"
@@ -1441,7 +1489,7 @@ func (e *dagEngine) resolveBaseSHA() (string, bool) {
 	if err != nil {
 		return "", false // transient: let a later task retry
 	}
-	res, err := exec.RunCommand(context.Background(), th.WorkspacePath, "git rev-parse HEAD", 30)
+	res, err := exec.RunCommand(e.ctx, th.WorkspacePath, "git rev-parse HEAD", 30)
 	if err != nil || res.TimedOut {
 		// Transport failure or command timeout: inconclusive, retry on
 		// the next task — a timeout is NOT a non-git verdict.
@@ -1532,7 +1580,8 @@ func (e *dagEngine) dependencyMergeRefs(t store.DagTask) ([]string, map[string]s
 // preservation step degrades to "kept for humans", never dropped work.
 func (e *dagEngine) finishTaskWorktree(t store.DagTask, tw *workspace.TaskWorktree, succeeded bool, taskNode string) error {
 	s := e.sched
-	ctx := context.Background()
+	ctx, cancel := e.remoteOpCtx()
+	defer cancel()
 	exec, err := s.nodeExecutorFor(taskNode)
 	if err != nil {
 		return fmt.Errorf("task worktree finish: %w", err)
@@ -1705,7 +1754,16 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	var runtimeSID string
 	needEnsure := true
 	coAuthorEnabled := s.gitCoAuthorEnabled(sctx)
-	sessCtx := runtime.WithGitCoAuthorEnabled(sctx, coAuthorEnabled)
+	// Session ensure/resume runs on the engine context: pause, stop,
+	// supersede and shutdown must abort a wedged remote ensure instead of
+	// pinning the task goroutine (and therefore engine drain) forever. The
+	// same per-turn budget bounds it during normal running.
+	sessCtx := runtime.WithGitCoAuthorEnabled(ctx, coAuthorEnabled)
+	if ensureTimeout := s.effectiveTurnTimeout(sctx); ensureTimeout > 0 {
+		var cancelEnsure context.CancelFunc
+		sessCtx, cancelEnsure = context.WithTimeout(sessCtx, ensureTimeout)
+		defer cancelEnsure()
+	}
 	candidateSID := ""
 	if sessErr == nil && sess.RuntimeSessionID != "" {
 		candidateSID = sess.RuntimeSessionID
@@ -1824,10 +1882,8 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		},
 	})
 	cancelTurn := context.CancelFunc(func() {})
-	if s.turnTimeout > 0 {
-		turnCtx, cancelTurn = context.WithTimeout(turnCtx, s.turnTimeout)
-	} else if timeoutMin := s.store.GetSettingInt(sctx, "turn_timeout_min", 15); timeoutMin > 0 {
-		turnCtx, cancelTurn = context.WithTimeout(turnCtx, time.Duration(timeoutMin)*time.Minute)
+	if turnTimeout := s.effectiveTurnTimeout(sctx); turnTimeout > 0 {
+		turnCtx, cancelTurn = context.WithTimeout(turnCtx, turnTimeout)
 	}
 	var evStats dagTurnEvents
 	var runStart time.Time
@@ -1960,8 +2016,16 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		rtThread.WorkspacePath = wsOverride
 	}
 	coAuthorEnabled := s.gitCoAuthorEnabled(sctx)
+	// Review session ensure runs on the engine context with the per-turn
+	// budget — same drain guarantee as the write turn.
+	revSessCtx := runtime.WithGitCoAuthorEnabled(ctx, coAuthorEnabled)
+	if ensureTimeout := s.effectiveTurnTimeout(sctx); ensureTimeout > 0 {
+		var cancelEnsure context.CancelFunc
+		revSessCtx, cancelEnsure = context.WithTimeout(revSessCtx, ensureTimeout)
+		defer cancelEnsure()
+	}
 	sessEnsureStart := time.Now()
-	runtimeSID, err := rt.EnsureSession(runtime.WithGitCoAuthorEnabled(sctx, coAuthorEnabled), reviewer, rtThread, sysPrompt)
+	runtimeSID, err := rt.EnsureSession(revSessCtx, reviewer, rtThread, sysPrompt)
 	if err != nil {
 		return "", fmt.Errorf("ensure review session: %w", err)
 	}
@@ -2022,10 +2086,8 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		},
 	})
 	cancelTurn := context.CancelFunc(func() {})
-	if s.turnTimeout > 0 {
-		turnCtx, cancelTurn = context.WithTimeout(turnCtx, s.turnTimeout)
-	} else if timeoutMin := s.store.GetSettingInt(sctx, "turn_timeout_min", 15); timeoutMin > 0 {
-		turnCtx, cancelTurn = context.WithTimeout(turnCtx, time.Duration(timeoutMin)*time.Minute)
+	if turnTimeout := s.effectiveTurnTimeout(sctx); turnTimeout > 0 {
+		turnCtx, cancelTurn = context.WithTimeout(turnCtx, turnTimeout)
 	}
 	var evStats dagTurnEvents
 	var runStart time.Time
