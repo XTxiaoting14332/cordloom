@@ -65,7 +65,8 @@ var dagEngineDrainTimeout = 2 * time.Minute
 // deliberately independent of the engine context: pause/cancel must not
 // strand committed work, but a wedged node must never pin engine exit —
 // an unbounded call here is what left graphs unable to drain.
-const dagRemoteOpTimeout = 10 * time.Minute
+// A var so tests can shrink it.
+var dagRemoteOpTimeout = 10 * time.Minute
 
 // remoteOpCtx returns a bounded background context for remote executor
 // calls that preserve task artifacts during engine drain.
@@ -2734,7 +2735,9 @@ func (e *dagEngine) integrateGraph(tasks []store.DagTask) (string, bool, bool) {
 			res.Reason, boundRunes(strings.Join(res.Conflicts, ", "), 500)), false, false
 	case "no_changes":
 		e.setIntegrationStatus(writeTasks, "integrated")
-		_ = exec.ReleaseIntegrationWorktree(context.Background(), res)
+		rctx, rcancel := e.remoteOpCtx()
+		_ = exec.ReleaseIntegrationWorktree(rctx, res)
+		rcancel()
 		return "\n\n集成：无变更（任务分支均为祖先提交）。", true, false
 	}
 
@@ -2773,7 +2776,9 @@ func (e *dagEngine) integrateGraph(tasks []store.DagTask) (string, bool, bool) {
 		return fmt.Sprintf("\n\n集成：父工作区未更新 —— %v。集成工作区与成果已保留。", err), false, false
 	}
 	e.setIntegrationStatus(writeTasks, "integrated")
-	_ = exec.ReleaseIntegrationWorktree(context.Background(), res)
+	rctx, rcancel := e.remoteOpCtx()
+	_ = exec.ReleaseIntegrationWorktree(rctx, res)
+	rcancel()
 	report := fmt.Sprintf("\n\n集成：完成 —— %d 个任务分支已合并，父工作区快进至 %s。",
 		len(writeTasks), res.HEAD[:min(12, len(res.HEAD))])
 	if strings.TrimSpace(vreport) != "" {
