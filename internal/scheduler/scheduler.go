@@ -2063,6 +2063,14 @@ func (s *Scheduler) executeSingleTurn(
 
 	coAuthorEnabled := s.gitCoAuthorEnabled(ctx)
 	sessCtx := runtime.WithGitCoAuthorEnabled(ctx, coAuthorEnabled)
+	// Session ensure/resume shares the per-turn wall-clock budget: a
+	// wedged remote ensure must fail the turn instead of pinning the
+	// thread's serial slot forever.
+	if ensureTimeout := s.effectiveTurnTimeout(ctx); ensureTimeout > 0 {
+		var cancelEnsure context.CancelFunc
+		sessCtx, cancelEnsure = context.WithTimeout(sessCtx, ensureTimeout)
+		defer cancelEnsure()
+	}
 
 	if !needRebuild {
 		if resumer, ok := rt.(runtime.SessionResumer); ok {
