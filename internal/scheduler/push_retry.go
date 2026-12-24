@@ -61,6 +61,9 @@ func (s *Scheduler) sendPushTimeoutNotice(th store.Thread, headSHA, runID, text 
 		_ = s.sendPushNoticeDetached(th, headSHA, "push_timeout", text)
 		return
 	}
+	// A fresh timeout notice supersedes any earlier outstanding retry button:
+	// drop its record and remove the old button before writing the new token.
+	s.clearPushRetry(th.ID)
 	token := newPushRetryToken()
 	if err := s.store.UpsertThreadPushRetry(context.Background(), th.ID, token, headSHA, runID); err != nil {
 		s.logPushWarn(th, headSHA, "push_retry_upsert", err)
@@ -72,14 +75,25 @@ func (s *Scheduler) sendPushTimeoutNotice(th store.Thread, headSHA, runID, text 
 	msgID, err := pm.SendPushTimeoutMessage(nctx, th, token, text)
 	cancel()
 	if err != nil {
-		_ = s.store.DeleteThreadPushRetry(context.Background(), th.ID)
+		// Delete by (thread, token): a newer attempt may have replaced the
+		// record while this send was in flight.
+		_ = s.store.DeleteThreadPushRetryByToken(context.Background(), th.ID, token)
 		s.logPushWarn(th, headSHA, "push_retry_send", err)
 		_ = s.sendPushNoticeDetached(th, headSHA, "push_timeout", text)
 		return
 	}
 	if msgID != "" {
-		if err := s.store.UpdateThreadPushRetryMsgID(context.Background(), th.ID, msgID); err != nil {
-			s.logPushWarn(th, headSHA, "push_retry_msgid", err)
+		updated, uerr := s.store.UpdateThreadPushRetryMsgID(context.Background(), th.ID, token, msgID)
+		if uerr != nil {
+			s.logPushWarn(th, headSHA, "push_retry_msgid", uerr)
+		} else if !updated {
+			// The record was consumed or replaced while the send was in
+			// flight: the just-posted button is orphaned, clear it.
+			cctx, ccancel := context.WithTimeout(context.Background(), policy.notifyTimeout)
+			if cerr := pm.ClearPushRetryButton(cctx, th, msgID); cerr != nil {
+				s.logPushWarn(th, headSHA, "push_retry_clear_orphan", cerr)
+			}
+			ccancel()
 		}
 	}
 }
@@ -122,11 +136,14 @@ func (s *Scheduler) clearPushRetry(threadID string) {
 	}
 }
 
-// RetryTimedOutPush handles a "重试推送" button click: it validates the
-// single-use token, refuses while writes are frozen / shutting down / a push
-// is in flight, then re-runs the normal push pipeline for the thread in a
-// registered background push context. When nothing pushable remains it
-// consumes the token and posts a short notice instead.
+// RetryTimedOutPush handles a "重试推送" button click. It performs only fast
+// local validation (token/thread/channel lookup, WritesFrozen, and scheduler
+// busy state), atomically consumes the single-use token, registers a
+// background push goroutine, and returns immediately so the Discord
+// interaction ACK is never blocked by diff collection. The pre-flight diff
+// check and the push pipeline run inside the background goroutine; when
+// nothing pushable remains the token is still consumed and a short notice
+// is posted instead of a silent no-op.
 func (s *Scheduler) RetryTimedOutPush(ctx context.Context, token string) error {
 	token = strings.TrimSpace(token)
 	if token == "" || s.store == nil {
@@ -163,39 +180,9 @@ func (s *Scheduler) RetryTimedOutPush(ctx context.Context, token string) error {
 		return ErrPushRetryBusy
 	}
 
-	// Pre-flight: re-collect the diff exactly like the push pipeline does so
-	// a stale button on an already-pushed or clean tree gets a notice rather
-	// than a silent no-op. The pipeline re-collects again inside; the extra
-	// read is bounded and keeps the retry semantics honest.
-	headSHA := ""
-	pushable := false
-	if diff, derr := s.collectDiff(ctx, th.NodeID, th.WorkspacePath, th.BaseRef, 256*1024); derr == nil {
-		diff = s.narrowDiffToUnpushedBaseline(ctx, th, diff)
-		headSHA = strings.ToLower(strings.TrimSpace(diff.HeadSHA))
-		upstreamSHA := strings.ToLower(strings.TrimSpace(diff.UpstreamSHA))
-		alreadyPushed := false
-		if isValidFullCommitSHA(headSHA) {
-			if pushed, perr := s.store.HasThreadGitPushHead(ctx, th.ID, headSHA); perr == nil {
-				alreadyPushed = pushed
-			}
-		}
-		pushable = !diff.LocalSnapshot &&
-			!diff.Dirty &&
-			strings.TrimSpace(ch.RepoURL) != "" &&
-			strings.TrimSpace(diff.Commits) != "" &&
-			isValidFullCommitSHA(headSHA) &&
-			upstreamSHA != headSHA &&
-			!alreadyPushed
-	}
-
 	consumed, err := s.store.ConsumeThreadPushRetryByToken(ctx, token)
 	if err != nil {
 		return ErrPushRetryInvalid
-	}
-	if !pushable {
-		_ = s.sendPushNoticeDetached(th, headSHA, "retry_noop",
-			fmt.Sprintf("分支 `%s` 当前没有可推送的新提交，重试未执行。", th.BranchName))
-		return nil
 	}
 
 	pushCtx, cancel := context.WithCancel(context.Background())
@@ -215,7 +202,45 @@ func (s *Scheduler) RetryTimedOutPush(ctx context.Context, token string) error {
 			cancel()
 			s.unregisterPushCancel(th.ID, pushID)
 		}()
-		s.handleGitReportPushWithCtx(pushCtx, th, ch, consumed.RunID, "", true)
+		s.runPushRetryPreflight(pushCtx, th, ch, consumed)
 	}()
 	return nil
+}
+
+// runPushRetryPreflight re-collects the diff exactly like the push pipeline
+// does so a stale button on an already-pushed or clean tree gets a notice
+// rather than a silent no-op. The pipeline re-collects again inside; the
+// extra read is bounded and keeps the retry semantics honest. It runs on the
+// registered background push context so RetryTimedOutPush stays fast.
+func (s *Scheduler) runPushRetryPreflight(ctx context.Context, th store.Thread, ch store.Channel, rec store.ThreadPushRetry) {
+	headSHA := ""
+	diff, derr := s.collectDiff(ctx, th.NodeID, th.WorkspacePath, th.BaseRef, 256*1024)
+	if derr != nil {
+		s.logPushWarn(th, headSHA, "retry_collect_diff", derr)
+		_ = s.sendPushNoticeDetached(th, headSHA, "retry_collect_diff",
+			fmt.Sprintf("分支 `%s` 重试推送失败：无法收集工作区变更（%s）。", th.BranchName, sanitizePushDetail(derr)))
+		return
+	}
+	diff = s.narrowDiffToUnpushedBaseline(ctx, th, diff)
+	headSHA = strings.ToLower(strings.TrimSpace(diff.HeadSHA))
+	upstreamSHA := strings.ToLower(strings.TrimSpace(diff.UpstreamSHA))
+	alreadyPushed := false
+	if isValidFullCommitSHA(headSHA) {
+		if pushed, perr := s.store.HasThreadGitPushHead(ctx, th.ID, headSHA); perr == nil {
+			alreadyPushed = pushed
+		}
+	}
+	pushable := !diff.LocalSnapshot &&
+		!diff.Dirty &&
+		strings.TrimSpace(ch.RepoURL) != "" &&
+		strings.TrimSpace(diff.Commits) != "" &&
+		isValidFullCommitSHA(headSHA) &&
+		upstreamSHA != headSHA &&
+		!alreadyPushed
+	if !pushable {
+		_ = s.sendPushNoticeDetached(th, headSHA, "retry_noop",
+			fmt.Sprintf("分支 `%s` 当前没有可推送的新提交，重试未执行。", th.BranchName))
+		return
+	}
+	s.handleGitReportPushWithCtx(ctx, th, ch, rec.RunID, "", true)
 }

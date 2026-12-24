@@ -24,25 +24,32 @@ type retryMsgSent struct {
 // fakePushMessenger) and PushRetryMessenger for retry-button tests.
 type fakePushRetryMessenger struct {
 	fakePushMessenger
-	mu          sync.Mutex
-	timeoutMsgs []retryMsgSent
-	cleared     []string
-	sendErr     error
-	clearErr    error
-	nextMsgID   string
+	mu            sync.Mutex
+	timeoutMsgs   []retryMsgSent
+	cleared       []string
+	sendErr       error
+	clearErr      error
+	nextMsgID     string
+	onSendTimeout func()
 }
 
 func (f *fakePushRetryMessenger) SendPushTimeoutMessage(_ context.Context, _ store.Thread, token, text string) (string, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.sendErr != nil {
+		f.mu.Unlock()
 		return "", f.sendErr
 	}
 	f.timeoutMsgs = append(f.timeoutMsgs, retryMsgSent{token: token, text: text})
-	if f.nextMsgID != "" {
-		return f.nextMsgID, nil
+	msgID := f.nextMsgID
+	if msgID == "" {
+		msgID = "retry-msg-" + token
 	}
-	return "retry-msg-" + token, nil
+	cb := f.onSendTimeout
+	f.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return msgID, nil
 }
 
 func (f *fakePushRetryMessenger) ClearPushRetryButton(_ context.Context, _ store.Thread, msgID string) error {
@@ -228,8 +235,9 @@ func TestPushRetryClearedWhenNewPushStarts(t *testing.T) {
 	if err := st.UpsertThreadPushRetry(ctx, th.ID, "old-tok", headSHA, "run-old"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpdateThreadPushRetryMsgID(ctx, th.ID, "old-msg"); err != nil {
-		t.Fatal(err)
+	updated, err := st.UpdateThreadPushRetryMsgID(ctx, th.ID, "old-tok", "old-msg")
+	if err != nil || !updated {
+		t.Fatalf("UpdateThreadPushRetryMsgID: updated=%v err=%v", updated, err)
 	}
 	spy.diff = newTestDiff(headSHA)
 
@@ -312,7 +320,184 @@ func TestPushRetryNoPushableCommitsNotices(t *testing.T) {
 	if _, err := st.GetThreadPushRetryByToken(ctx, "noop-tok"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected token consumed, got %v", err)
 	}
-	if !pm.hasPush("没有可推送") {
-		t.Fatalf("expected no-pushable notice, got %v", pm.messages())
+	// The no-pushable notice is posted from the background retry goroutine.
+	deadline := time.Now().Add(3 * time.Second)
+	for !pm.hasPush("没有可推送") {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected no-pushable notice, got %v", pm.messages())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestPushRetryApprovalEntryClearsOldButton(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "8888888888888888888888888888888888888888"
+
+	st, sched, pm, spy, ch, th := setupPushRetryEnv(t, false)
+	// Seed an outstanding retry record as if an earlier attempt timed out.
+	if err := st.UpsertThreadPushRetry(ctx, th.ID, "old-tok", headSHA, "run-old"); err != nil {
+		t.Fatal(err)
+	}
+	if updated, err := st.UpdateThreadPushRetryMsgID(ctx, th.ID, "old-tok", "old-msg"); err != nil || !updated {
+		t.Fatalf("UpdateThreadPushRetryMsgID: updated=%v err=%v", updated, err)
+	}
+
+	// Manual push: the approval request blocks until released so we can
+	// observe the state while approval is still pending.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	sched.coord = approval.NewRemoteCoordinator(func(_ context.Context, _, _, _ string, _ time.Duration) (bool, string, error) {
+		close(entered)
+		<-release
+		return true, "approved", nil
+	})
+	spy.diff = newTestDiff(headSHA)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sched.handleGitReportPush(ctx, th, ch, "run-new", "done")
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("approval request not reached")
+	}
+
+	// The old retry button must already be cleared while the new approval
+	// is still pending — not only after the push executes.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, err := st.GetThreadPushRetry(ctx, th.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected old retry record cleared at approval entry, got err=%v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		found := false
+		for _, id := range pm.clearedIDs() {
+			if id == "old-msg" {
+				found = true
+			}
+		}
+		if found {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected old retry button cleared at approval entry, cleared=%v", pm.clearedIDs())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	close(release)
+	waitForPushCalls(t, spy, 1)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handleGitReportPush did not finish after approval")
+	}
+}
+
+func TestPushTimeoutSendRaceClearsOrphanButton(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "9999999999999999999999999999999999999999"
+
+	st, sched, pm, _, _, th := setupPushRetryEnv(t, true)
+	// While the timeout message send is in flight, a newer attempt replaces
+	// the record: the backfill must not stamp the new row, and the orphaned
+	// Discord button must be cleared.
+	pm.onSendTimeout = func() {
+		if err := st.UpsertThreadPushRetry(ctx, th.ID, "newer-tok", headSHA, "run-newer"); err != nil {
+			t.Errorf("UpsertThreadPushRetry in send hook: %v", err)
+		}
+	}
+
+	sched.sendPushTimeoutNotice(th, headSHA, "run-old", "timeout text")
+
+	rec, err := st.GetThreadPushRetry(ctx, th.ID)
+	if err != nil {
+		t.Fatalf("expected newer retry record to survive: %v", err)
+	}
+	if rec.Token != "newer-tok" || rec.DiscordMsgID != "" {
+		t.Fatalf("stale send stamped newer record: %+v", rec)
+	}
+	cleared := pm.clearedIDs()
+	if len(cleared) != 1 || !strings.HasPrefix(cleared[0], "retry-msg-") {
+		t.Fatalf("expected exactly one orphan button cleared, got %v", cleared)
+	}
+}
+
+func TestPushRetrySlowDiffDoesNotBlock(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	st, sched, pm, spy, _, th := setupPushRetryEnv(t, true)
+	release := make(chan struct{})
+	spy.onDiff = func(diffCtx context.Context, _, _ string, _ int) (workspace.DiffSummary, error) {
+		select {
+		case <-release:
+			return newTestDiff(headSHA), nil
+		case <-diffCtx.Done():
+			return workspace.DiffSummary{}, diffCtx.Err()
+		}
+	}
+	if err := st.UpsertThreadPushRetry(ctx, th.ID, "slow-tok", headSHA, "run-slow"); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	if err := sched.RetryTimedOutPush(ctx, "slow-tok"); err != nil {
+		t.Fatalf("RetryTimedOutPush: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("RetryTimedOutPush blocked on diff collection for %v", elapsed)
+	}
+	// The token is consumed synchronously even though the push runs later.
+	if _, err := st.GetThreadPushRetryByToken(ctx, "slow-tok"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected token consumed before return, got %v", err)
+	}
+
+	close(release)
+	waitForPushCalls(t, spy, 1)
+	// Wait for the pipeline to settle so wg cleanup is observable.
+	deadline := time.Now().Add(5 * time.Second)
+	for sched.InFlightCounts()["active_pushes"] != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("background retry push did not finish")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = pm
+}
+
+func TestPushRetryCollectDiffFailureNotices(t *testing.T) {
+	ctx := context.Background()
+
+	st, sched, pm, spy, _, th := setupPushRetryEnv(t, true)
+	spy.diffErr = errors.New("collect boom")
+	if err := st.UpsertThreadPushRetry(ctx, th.ID, "fail-tok", "", "run-fail"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.RetryTimedOutPush(ctx, "fail-tok"); err != nil {
+		t.Fatalf("RetryTimedOutPush: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !pm.hasPush("重试推送失败") {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected collect-diff failure notice, got %v", pm.messages())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	pushCalls, _ := spy.counts()
+	if pushCalls != 0 {
+		t.Fatalf("expected no push after collect failure, got %d", pushCalls)
 	}
 }
