@@ -51,6 +51,14 @@ type HistoryTrimmer interface {
 	TrimsMessageHistory() bool
 }
 
+// Summarizer is optionally implemented by runtimes that can produce a
+// stateless plain-text summary of conversation/work history through a direct
+// LLM call. It must not use sessions, tools, MCP, workspace access, or the
+// main agent's credentials/context. maxRunes <= 0 selects a runtime default.
+type Summarizer interface {
+	Summarize(ctx context.Context, model, input string, maxRunes int) (string, error)
+}
+
 type Event struct {
 	Kind string // "text" | "tool" | "plan" | "notice" | "usage" | "session_id"
 	Text string
