@@ -1382,9 +1382,19 @@ func TestThreadPushRetryLifecycle(t *testing.T) {
 		t.Fatalf("unexpected retry record: %+v", rec)
 	}
 
-	// Upsert replaces the token and clears the stored message id.
-	if err := st.UpdateThreadPushRetryMsgID(ctx, "th-retry", "msg-9"); err != nil {
-		t.Fatalf("UpdateThreadPushRetryMsgID: %v", err)
+	// Upsert replaces the token and clears the stored message id. The msgID
+	// backfill is conditional on (thread_id, token).
+	updated, err := st.UpdateThreadPushRetryMsgID(ctx, "th-retry", "tok-1", "msg-9")
+	if err != nil || !updated {
+		t.Fatalf("UpdateThreadPushRetryMsgID: updated=%v err=%v", updated, err)
+	}
+	// A mismatched token must not stamp the message ID onto the record.
+	updated, err = st.UpdateThreadPushRetryMsgID(ctx, "th-retry", "tok-wrong", "msg-x")
+	if err != nil || updated {
+		t.Fatalf("UpdateThreadPushRetryMsgID wrong token: updated=%v err=%v", updated, err)
+	}
+	if rec, err := st.GetThreadPushRetry(ctx, "th-retry"); err != nil || rec.DiscordMsgID != "msg-9" {
+		t.Fatalf("wrong-token update clobbered record: %+v err=%v", rec, err)
 	}
 	if err := st.UpsertThreadPushRetry(ctx, "th-retry", "tok-2", sha, "run-2"); err != nil {
 		t.Fatalf("UpsertThreadPushRetry replace: %v", err)
@@ -1426,6 +1436,24 @@ func TestThreadPushRetryLifecycle(t *testing.T) {
 	}
 	if _, err := st.GetThreadPushRetry(ctx, "th-retry"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected record gone after delete, got %v", err)
+	}
+
+	// DeleteThreadPushRetryByToken only removes on an exact (thread, token)
+	// match so a stale cleanup cannot drop a newer attempt's record.
+	if err := st.UpsertThreadPushRetry(ctx, "th-retry", "tok-4", sha, "run-4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteThreadPushRetryByToken(ctx, "th-retry", "tok-wrong"); err != nil {
+		t.Fatalf("DeleteThreadPushRetryByToken wrong token: %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-retry"); err != nil {
+		t.Fatalf("wrong-token delete removed record: %v", err)
+	}
+	if err := st.DeleteThreadPushRetryByToken(ctx, "th-retry", "tok-4"); err != nil {
+		t.Fatalf("DeleteThreadPushRetryByToken: %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-retry"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected record gone after token delete, got %v", err)
 	}
 }
 

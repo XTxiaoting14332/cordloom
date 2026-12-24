@@ -735,6 +735,10 @@ func (s *Scheduler) handleGitReportPushWithCtx(ctx context.Context, th store.Thr
 		waitedForApproval = true
 		timeout := time.Duration(s.store.GetSettingInt(pushCtx, "approval_timeout_min", 5)) * time.Minute
 		desc := fmt.Sprintf("推送分支 `%s` 至远端仓库（目标提交 `%s`）", th.BranchName, shortCommitSHA(headSHA))
+		// A new push request supersedes any outstanding retry button from an
+		// earlier timed-out attempt as soon as approval is requested — long
+		// before the (possibly denied or timed-out) approval resolves.
+		s.clearPushRetry(th.ID)
 		s.setPushApprovalWait(th.ID, true)
 		ok, status, reqErr := s.coord.Request(pushCtx, runID, th.ID, desc, timeout)
 		s.setPushApprovalWait(th.ID, false)

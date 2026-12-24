@@ -1923,12 +1923,19 @@ func (s *Store) UpsertThreadPushRetry(ctx context.Context, threadID, token, head
 }
 
 // UpdateThreadPushRetryMsgID stores the Discord message ID carrying the
-// retry button so later clears can remove it. No-op when the record is gone.
-func (s *Store) UpdateThreadPushRetryMsgID(ctx context.Context, threadID, msgID string) error {
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE thread_push_retries SET discord_msg_id = ? WHERE thread_id = ?
-	`, msgID, threadID)
-	return err
+// retry button so later clears can remove it. The update is conditional on
+// (thread_id, token) so a send that finishes after its record was consumed
+// or replaced cannot stamp the message ID onto a newer retry attempt.
+// Returns updated=false when no matching row exists.
+func (s *Store) UpdateThreadPushRetryMsgID(ctx context.Context, threadID, token, msgID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE thread_push_retries SET discord_msg_id = ? WHERE thread_id = ? AND token = ?
+	`, msgID, threadID, token)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func (s *Store) GetThreadPushRetry(ctx context.Context, threadID string) (ThreadPushRetry, error) {
@@ -1967,6 +1974,15 @@ func (s *Store) ConsumeThreadPushRetryByToken(ctx context.Context, token string)
 // a token; used when a newer push supersedes or a reset clears the button.
 func (s *Store) DeleteThreadPushRetry(ctx context.Context, threadID string) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM thread_push_retries WHERE thread_id = ?", threadID)
+	return err
+}
+
+// DeleteThreadPushRetryByToken removes the retry record only when both the
+// thread and token still match, so a failed send cannot delete a newer
+// retry attempt that replaced the record while the send was in flight.
+func (s *Store) DeleteThreadPushRetryByToken(ctx context.Context, threadID, token string) error {
+	_, err := s.db.ExecContext(ctx,
+		"DELETE FROM thread_push_retries WHERE thread_id = ? AND token = ?", threadID, token)
 	return err
 }
 
