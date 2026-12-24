@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -106,10 +105,12 @@ func runCLISummaryCmd(ctx context.Context, cmd *exec.Cmd, stdinText string, maxS
 	}
 	cmd.Stdin = strings.NewReader(stdinText)
 	setProcGroup(cmd)
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, "", err
-	}
+	// Route stdout through a bounded writer instead of StdoutPipe: exec
+	// drains the pipe on its own goroutine and Wait only returns after
+	// that copy finishes, so there is no read/Wait race and the cap still
+	// bounds memory while the child can always write.
+	stdoutBuf := &lockedBuffer{max: int(maxStdout)}
+	cmd.Stdout = stdoutBuf
 	stderrBuf := &lockedBuffer{max: 64 * 1024}
 	cmd.Stderr = stderrBuf
 
@@ -133,15 +134,12 @@ func runCLISummaryCmd(ctx context.Context, cmd *exec.Cmd, stdinText string, maxS
 		}
 	}()
 
-	stdout, readErr := io.ReadAll(io.LimitReader(stdoutPipe, maxStdout))
 	waitErr := <-waitCh
+	stdout := []byte(stdoutBuf.String())
 	stderr := strings.TrimSpace(stderrBuf.String())
 
 	if ctx.Err() != nil {
 		return stdout, stderr, ctx.Err()
-	}
-	if readErr != nil {
-		return stdout, stderr, fmt.Errorf("read stdout: %w", readErr)
 	}
 	if waitErr != nil {
 		return stdout, stderr, fmt.Errorf("%s exited: %w", cmd.Path, waitErr)
