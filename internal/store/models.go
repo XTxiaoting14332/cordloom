@@ -164,6 +164,20 @@ type Session struct {
 	ContextChars int64 `json:"context_chars"`
 }
 
+// SessionSummary is the persisted AI condensation of a (agent, thread)
+// session's read-but-window-evicted history. CoveredUpto is the highest
+// message id folded into the summary; Epoch records the thread reset_seq at
+// write time so summaries produced before a !reset are never mistaken for
+// current-epoch state.
+type SessionSummary struct {
+	AgentID     string `json:"agent_id"`
+	ThreadID    string `json:"thread_id"`
+	Text        string `json:"text"`
+	CoveredUpto int64  `json:"covered_upto"`
+	Epoch       int64  `json:"epoch"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
 // RunMetrics holds per-stage wall-clock timings for a run, in milliseconds.
 // Stage boundaries are disjoint so values never double-count:
 //   - queue_ms: time blocked waiting for an execution slot before the turn's

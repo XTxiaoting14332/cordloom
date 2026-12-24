@@ -2212,6 +2212,15 @@ func (s *Scheduler) executeSingleTurn(
 			maxSeenID = th.ResetSeq
 		}
 
+		// Incremental history summary: fold read messages that exited the
+		// raw rebuild window into the persisted per-(agent, thread)
+		// summary, then inject it as bounded non-authoritative context.
+		sumCfg := s.sessionSummaryConfig(ctx)
+		summaryText := ""
+		if sumCfg.enabled {
+			summaryText = s.refreshSessionSummary(ctx, th, sess, agentNames, histRes.KeptIDs, sumCfg)
+		}
+
 		sid, eErr := rt.EnsureSession(sessCtx, agent, th, sysPrompt)
 		if eErr != nil {
 			s.logger.Warn("runtime session setup failed",
@@ -2227,6 +2236,9 @@ func (s *Scheduler) executeSingleTurn(
 		budget := s.effectiveTurnBudget(ctx, th, ch)
 		wsSnap := s.collectRebuildWorkspaceContext(ctx, th)
 		var rebuildParts []string
+		if summaryText != "" {
+			rebuildParts = append(rebuildParts, prompt.BuildSummaryContext(summaryText, sumCfg.maxChars))
+		}
 		if wsSnap != "" {
 			rebuildParts = append(rebuildParts, "以下是当前工作区快照：\n\n"+wsSnap)
 		}
