@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { AlertTriangle, RefreshCw, Save } from 'lucide-react'
 import { api } from '../api'
-import { Badge, SelectField, Switch, type BadgeTone, type SelectOptionItem } from '../components/ui'
-import type { NodeInfo, NodeLoad, OverviewResponse, RuntimeInfo, SettingsMap, ToastType, UpdateStatus } from '../types'
+import { Badge, ComboboxField, SelectField, Switch, type BadgeTone, type SelectOptionItem } from '../components/ui'
+import type { ModelListResult, NodeInfo, NodeLoad, OverviewResponse, RuntimeInfo, SettingsMap, ToastType, UpdateStatus } from '../types'
 import { isNewerVersion } from '../utils'
 import { nodeStateLabel } from '../updateView'
 
@@ -36,7 +36,15 @@ const CONTEXT_SETTING_DEFAULTS: Record<string, string> = {
   session_summary_max_chars: '2000',
   session_summary_provider: '',
   session_summary_model: '',
+  session_summary_source: 'api',
+  session_summary_node: 'thread',
+  session_summary_runtime: '',
 }
+
+const CONTEXT_SOURCE_OPTIONS: SelectOptionItem[] = [
+  { value: 'api', label: '服务商 API' },
+  { value: 'runtime', label: '节点运行时' },
+]
 
 const CONTEXT_PROVIDER_OPTIONS: SelectOptionItem[] = [
   { value: '', label: '未选择' },
@@ -44,6 +52,20 @@ const CONTEXT_PROVIDER_OPTIONS: SelectOptionItem[] = [
   { value: 'anthropic', label: 'Anthropic' },
   { value: 'gemini', label: 'Gemini' },
 ]
+
+// summaryBudgetPositive reports whether a node advertises rtID with a
+// positive summarize-input budget — the only signal that means "available".
+function summaryBudgetPositive(n: NodeInfo | undefined, rtID: string): boolean {
+  return ((n?.summary_runtimes?.[rtID] ?? 0) > 0)
+}
+
+function advertisedSummaryRuntimes(n: NodeInfo | undefined): Set<string> {
+  const out = new Set<string>()
+  for (const [id, budget] of Object.entries(n?.summary_runtimes || {})) {
+    if (budget > 0) out.add(id)
+  }
+  return out
+}
 
 function contextDraftFrom(map: SettingsMap): Record<string, string> {
   const draft: Record<string, string> = {}
@@ -73,12 +95,21 @@ function validateContextDraft(d: Record<string, string>): string | null {
   if (provider && !CONTEXT_PROVIDER_OPTIONS.some((o) => o.value === provider)) {
     return '摘要服务商必须是 openai、anthropic、gemini 或留空'
   }
+  const source = (d.session_summary_source || '').trim().toLowerCase() || 'api'
+  if (source !== 'api' && source !== 'runtime') {
+    return '摘要来源必须是 api 或 runtime'
+  }
   const model = (d.session_summary_model || '').trim()
   if (model.length > 256) return '摘要模型名称最多 256 字符'
   // eslint-disable-next-line no-control-regex
   if (/[\x00-\x1f\x7f]/.test(model)) return '摘要模型名称不能包含控制字符'
-  if (d.session_summary_enabled === '1' && !provider) {
-    return '启用 AI 摘要必须选择服务商'
+  if (d.session_summary_enabled === '1') {
+    if (source === 'api' && !provider) {
+      return '启用 AI 摘要必须选择服务商'
+    }
+    if (source === 'runtime' && !(d.session_summary_runtime || '').trim()) {
+      return '启用 AI 摘要必须选择运行时'
+    }
   }
   return null
 }
@@ -170,6 +201,10 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
   const [ctxInitial, setCtxInitial] = useState<Record<string, string>>({})
   const [ctxSaving, setCtxSaving] = useState(false)
   const [ctxError, setCtxError] = useState('')
+  const [summaryModels, setSummaryModels] = useState<ModelListResult | undefined>(undefined)
+  const [summaryModelsLoading, setSummaryModelsLoading] = useState(false)
+  const [summaryModelsNote, setSummaryModelsNote] = useState('')
+  const [summaryModelManual, setSummaryModelManual] = useState(false)
   const [internalNodes, setNodes] = useState<NodeInfo[]>([])
   const [nodeLoads, setNodeLoads] = useState<Record<string, NodeLoad>>({})
   const [selectedNodeId, setSelectedNodeId] = useState<string>('all')
@@ -261,6 +296,207 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
   }, [selectedNodeId])
 
   const effectiveRuntimes = nodeRuntimes ?? runtimes
+
+  // --- Session summary source routing ---------------------------------
+  // session_summary_source=api keeps the provider path; "runtime" sends
+  // the history to a CLI summarizer on a node. The draft values are
+  // echoed verbatim — switching source/node/runtime never rewrites the
+  // stored target, it only changes which options are offered.
+  const summarySource = (ctxDraft.session_summary_source || '').trim().toLowerCase() || 'api'
+  const summaryNodeSel = (ctxDraft.session_summary_node || '').trim() || 'thread'
+  const summaryRtId = (ctxDraft.session_summary_runtime || '').trim().toLowerCase()
+
+  const summaryLocalNode = useMemo(
+    () => nodes.find((n) => n.is_local) || nodes.find((n) => n.id === 'local'),
+    [nodes],
+  )
+
+  // Runtime candidates for the selected node scope. "thread" follows the
+  // thread's bound node at run time, so the picker unions every online
+  // node's advertised budgets — availability is only a hint, never a
+  // guarantee for a given thread.
+  const summaryRuntimeScope = useMemo(() => {
+    if (summaryNodeSel === 'local') {
+      return { ids: advertisedSummaryRuntimes(summaryLocalNode), labels: new Map<string, string[]>() }
+    }
+    if (summaryNodeSel !== 'thread') {
+      const n = nodes.find((x) => x.id === summaryNodeSel)
+      return {
+        ids: n && n.online ? advertisedSummaryRuntimes(n) : new Set<string>(),
+        labels: new Map<string, string[]>(),
+      }
+    }
+    const labels = new Map<string, string[]>()
+    for (const n of nodes) {
+      if (!n.online) continue
+      for (const id of advertisedSummaryRuntimes(n)) {
+        const arr = labels.get(id) ?? []
+        arr.push(n.is_local ? '本机' : n.name || n.id)
+        labels.set(id, arr)
+      }
+    }
+    return { ids: new Set(labels.keys()), labels }
+  }, [nodes, summaryLocalNode, summaryNodeSel])
+
+  const summaryRuntimeUnavailableLabel = useMemo(() => {
+    if (!summaryRtId || summaryRuntimeScope.ids.has(summaryRtId)) return ''
+    if (summaryNodeSel === 'local') return '本机不支持'
+    if (summaryNodeSel === 'thread') return '无在线节点支持'
+    const n = nodes.find((x) => x.id === summaryNodeSel)
+    if (n && !n.online) return '节点离线'
+    return '未声明支持'
+  }, [summaryRtId, summaryRuntimeScope, summaryNodeSel, nodes])
+
+  const summaryRuntimeOptions: SelectOptionItem[] = useMemo(() => {
+    const rtById = new Map(effectiveRuntimes.map((r) => [r.id, r]))
+    const ids = [...summaryRuntimeScope.ids].sort((a, b) => {
+      const ia = effectiveRuntimes.findIndex((r) => r.id === a)
+      const ib = effectiveRuntimes.findIndex((r) => r.id === b)
+      return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib) || a.localeCompare(b)
+    })
+    const opts: SelectOptionItem[] = [{ value: '', label: '未选择' }]
+    opts.push(
+      ...ids.map((id) => {
+        const rt = rtById.get(id)
+        const nodeLabels = summaryRuntimeScope.labels.get(id)
+        const meta =
+          nodeLabels && nodeLabels.length > 0
+            ? nodeLabels.slice(0, 3).join('、') + (nodeLabels.length > 3 ? '…' : '')
+            : rt?.command || undefined
+        return { value: id, label: rt?.name || id, meta }
+      }),
+    )
+    // Keep a stale/legacy configured runtime visible (disabled) instead of
+    // silently retargeting to another runtime.
+    if (summaryRtId && !summaryRuntimeScope.ids.has(summaryRtId)) {
+      const rt = rtById.get(summaryRtId)
+      opts.push({
+        value: summaryRtId,
+        label: rt?.name || summaryRtId,
+        meta: rt?.command || undefined,
+        badge: summaryRuntimeUnavailableLabel || '不可用',
+        disabled: true,
+      })
+    }
+    return opts
+  }, [summaryRuntimeScope, effectiveRuntimes, summaryRtId, summaryRuntimeUnavailableLabel])
+
+  const summaryNodeOptions: SelectOptionItem[] = useMemo(() => {
+    const items: SelectOptionItem[] = [
+      { value: 'thread', label: '跟随子区', meta: 'Thread 绑定节点' },
+      { value: 'local', label: '本机 (Hub)', meta: 'local' },
+    ]
+    for (const n of nodes) {
+      if (n.is_local) continue
+      items.push({
+        value: n.id,
+        label: n.name || n.id,
+        meta: n.id,
+        badge: n.online ? undefined : '离线',
+      })
+    }
+    if (
+      summaryNodeSel !== 'thread' &&
+      summaryNodeSel !== 'local' &&
+      !nodes.some((n) => n.id === summaryNodeSel)
+    ) {
+      items.push({ value: summaryNodeSel, label: summaryNodeSel, meta: '已不在节点列表', badge: '未知节点' })
+    }
+    return items
+  }, [nodes, summaryNodeSel])
+
+  const summaryModelOptions = useMemo(
+    () =>
+      (summaryModels?.models || []).map((m) => ({
+        value: m.id,
+        label: m.name,
+        meta: m.id !== m.name ? m.id : undefined,
+        badge: m.is_default ? '默认' : undefined,
+      })),
+    [summaryModels],
+  )
+
+  // Stable signature of node summary capability so poll-driven `nodes`
+  // array identity changes don't retrigger model discovery.
+  const summaryCapsSig = useMemo(
+    () =>
+      nodes
+        .map((n) => {
+          const budgets = Object.entries(n.summary_runtimes || {})
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([k, v]) => `${k}=${v}`)
+            .join(',')
+          return `${n.id}:${n.online ? 1 : 0}:${budgets}`
+        })
+        .sort()
+        .join('|'),
+    [nodes],
+  )
+
+  const summaryModelsReqRef = useRef(0)
+  const summaryModelsKeyRef = useRef('')
+
+  // Model discovery for runtime-source summaries reuses the runtime
+  // models endpoint, scoped to the selected node when one is pinned.
+  // Offline/incapable targets skip the probe and show a short note
+  // instead of implying the model list reflects the run-time node.
+  useEffect(() => {
+    const active =
+      summarySource === 'runtime' && Boolean(summaryRtId) && typeof api.runtimeModels === 'function'
+    let probeNode: string | undefined
+    let skipNote = ''
+    if (active) {
+      if (summaryNodeSel === 'local') {
+        if (summaryLocalNode && !summaryBudgetPositive(summaryLocalNode, summaryRtId)) {
+          skipNote = '本机未声明该运行时的摘要能力'
+        } else {
+          probeNode = 'local'
+        }
+      } else if (summaryNodeSel !== 'thread') {
+        const n = nodes.find((x) => x.id === summaryNodeSel)
+        if (n && !n.online) {
+          skipNote = '节点离线，暂不能读取模型列表'
+        } else if (n && !summaryBudgetPositive(n, summaryRtId)) {
+          skipNote = '该节点未声明该运行时的摘要能力'
+        } else {
+          probeNode = summaryNodeSel
+        }
+      } else if (
+        nodes.length > 0 &&
+        !nodes.some((n) => n.online && summaryBudgetPositive(n, summaryRtId))
+      ) {
+        skipNote = '没有在线节点声明该运行时的摘要能力'
+      }
+    }
+    const key = `${summarySource}|${summaryNodeSel}|${summaryRtId}|${summaryCapsSig}`
+    if (key === summaryModelsKeyRef.current) return
+    summaryModelsKeyRef.current = key
+    summaryModelsReqRef.current += 1
+    setSummaryModels(undefined)
+    setSummaryModelsNote(skipNote)
+    setSummaryModelsLoading(false)
+    if (!active || skipNote) return
+    const reqId = summaryModelsReqRef.current
+    setSummaryModelsLoading(true)
+    api
+      .runtimeModels(summaryRtId, false, probeNode)
+      .then((res) => {
+        if (summaryModelsReqRef.current === reqId) setSummaryModels(res)
+      })
+      .catch((err) => {
+        if (summaryModelsReqRef.current === reqId) {
+          setSummaryModels({
+            runtime: summaryRtId,
+            models: [],
+            cached: false,
+            error: err instanceof Error ? err.message : '获取模型列表失败',
+          })
+        }
+      })
+      .finally(() => {
+        if (summaryModelsReqRef.current === reqId) setSummaryModelsLoading(false)
+      })
+  }, [summarySource, summaryNodeSel, summaryRtId, nodes, summaryLocalNode, summaryCapsSig])
 
   const nodeOptions: SelectOptionItem[] = useMemo(() => {
     const items: SelectOptionItem[] = [
@@ -922,7 +1158,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                   <b>主动滚动</b>由「会话上下文预算」驱动：会话累计投递字符超过预算时，下一回合自动重建为滚动窗口会话。<b>AI 摘要</b>只在会话重建时检查：仅累计已读且已退出原文窗口的历史，达到「摘要触发阈值」后按批次尝试压缩；摘要失败时保留已有摘要并继续普通滚动重建。
                 </p>
                 <p>
-                  重建窗口同时受「重建历史字符预算」与「重建历史条数上限」约束；未读人类指令按消息顺序优先投递，预算不足时按顺序分批延后到后续回合，只有单条指令本身放不下才中止回合。AI 摘要会把待压缩历史发送给所选服务商 API，产生额外费用且内容离开本机；无摘要时窗口外历史对 Agent 不可见。<code>!reset</code> 会取消活动批次、清空会话与摘要状态、忽略重置前的消息，但保留聊天记录。所有改动在<b>后续回合</b>生效。
+                  重建窗口同时受「重建历史字符预算」与「重建历史条数上限」约束；未读人类指令按消息顺序优先投递，预算不足时按顺序分批延后到后续回合，只有单条指令本身放不下才中止回合。AI 摘要会把待压缩历史发送给所选来源（服务商 API 或节点运行时）压缩，产生额外开销且内容可能离开本机；无摘要时窗口外历史对 Agent 不可见。<code>!reset</code> 会取消活动批次、清空会话与摘要状态、忽略重置前的消息，但保留聊天记录。所有改动在<b>后续回合</b>生效。
                 </p>
               </div>
 
@@ -1021,32 +1257,123 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
 
                 <div className="space-y-1.5">
                   <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
-                    摘要服务商
+                    摘要来源
                   </label>
                   <SelectField
-                    value={ctxDraft.session_summary_provider ?? ''}
-                    onValueChange={(v) => setCtxDraft({ ...ctxDraft, session_summary_provider: v })}
-                    options={CONTEXT_PROVIDER_OPTIONS}
+                    value={summarySource}
+                    onValueChange={(v) => setCtxDraft({ ...ctxDraft, session_summary_source: v })}
+                    options={CONTEXT_SOURCE_OPTIONS}
                     disabled={ctxDraft.session_summary_enabled !== '1'}
                   />
-                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">启用摘要时必选；凭据由该服务商运行时配置解析</p>
+                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">缺省为服务商 API</p>
                 </div>
 
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
-                    摘要模型
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={256}
-                    disabled={ctxDraft.session_summary_enabled !== '1'}
-                    placeholder="留空使用服务商默认模型"
-                    value={ctxDraft.session_summary_model ?? ''}
-                    onChange={(e) => setCtxDraft({ ...ctxDraft, session_summary_model: e.target.value })}
-                    className="w-full h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 transition-colors disabled:opacity-40"
-                  />
-                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">最多 256 字符，禁止控制字符；留空 = 服务商默认模型</p>
-                </div>
+                {summarySource === 'api' ? (
+                  <>
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
+                        摘要服务商
+                      </label>
+                      <SelectField
+                        value={ctxDraft.session_summary_provider ?? ''}
+                        onValueChange={(v) => setCtxDraft({ ...ctxDraft, session_summary_provider: v })}
+                        options={CONTEXT_PROVIDER_OPTIONS}
+                        disabled={ctxDraft.session_summary_enabled !== '1'}
+                      />
+                      <p className="text-[11px] text-[#697386] dark:text-[#768191]">启用摘要时必选；凭据由该服务商运行时配置解析</p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
+                        摘要模型
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={256}
+                        disabled={ctxDraft.session_summary_enabled !== '1'}
+                        placeholder="留空使用服务商默认模型"
+                        value={ctxDraft.session_summary_model ?? ''}
+                        onChange={(e) => setCtxDraft({ ...ctxDraft, session_summary_model: e.target.value })}
+                        className="w-full h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 transition-colors disabled:opacity-40"
+                      />
+                      <p className="text-[11px] text-[#697386] dark:text-[#768191]">最多 256 字符，禁止控制字符；留空 = 服务商默认模型</p>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
+                        摘要节点
+                      </label>
+                      <SelectField
+                        value={summaryNodeSel}
+                        onValueChange={(v) => setCtxDraft({ ...ctxDraft, session_summary_node: v })}
+                        options={summaryNodeOptions}
+                        disabled={ctxDraft.session_summary_enabled !== '1'}
+                      />
+                      <p className="text-[11px] text-[#697386] dark:text-[#768191]">
+                        {summaryNodeSel === 'thread'
+                          ? '实际由各 Thread 绑定节点执行；仅在线且声明支持的节点可用'
+                          : '历史将发送到所选节点上的运行时压缩'}
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
+                        摘要运行时
+                      </label>
+                      <SelectField
+                        value={summaryRtId}
+                        onValueChange={(v) => setCtxDraft({ ...ctxDraft, session_summary_runtime: v })}
+                        options={summaryRuntimeOptions}
+                        disabled={ctxDraft.session_summary_enabled !== '1'}
+                      />
+                      <p className="text-[11px] text-[#697386] dark:text-[#768191]">
+                        {summaryNodeSel === 'thread'
+                          ? '候选为在线节点声明支持的运行时；实际可用性由 Thread 绑定节点决定'
+                          : '仅列出目标节点声明支持的运行时'}
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5 md:col-span-2">
+                      <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
+                        摘要模型
+                      </label>
+                      {summaryModelManual || ctxDraft.session_summary_enabled !== '1' ? (
+                        <input
+                          type="text"
+                          maxLength={256}
+                          disabled={ctxDraft.session_summary_enabled !== '1'}
+                          placeholder="留空使用运行时默认模型"
+                          value={ctxDraft.session_summary_model ?? ''}
+                          onChange={(e) => setCtxDraft({ ...ctxDraft, session_summary_model: e.target.value })}
+                          className="w-full h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 transition-colors disabled:opacity-40"
+                        />
+                      ) : (
+                        <ComboboxField
+                          value={ctxDraft.session_summary_model ?? ''}
+                          onValueChange={(v) => setCtxDraft({ ...ctxDraft, session_summary_model: v })}
+                          options={summaryModelOptions}
+                          defaultOptionLabel="跟随默认"
+                          defaultOptionMeta={summaryModels?.default_model}
+                          loading={summaryModelsLoading}
+                          loadingText="正在读取模型列表..."
+                          placeholder="筛选模型..."
+                          onSelectManual={() => setSummaryModelManual(true)}
+                        />
+                      )}
+                      <p className="text-[11px] text-[#697386] dark:text-[#768191]">
+                        最多 256 字符，禁止控制字符；留空 = 运行时默认模型
+                      </p>
+                      {summaryModelsNote && (
+                        <p className="text-[11px] text-[#697386] dark:text-[#768191]">{summaryModelsNote}</p>
+                      )}
+                      {summaryModels?.error && (
+                        <p className="text-[11px] text-rose-600 dark:text-rose-400 break-all">{summaryModels.error}</p>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
 
               <div className="pt-1 border-t border-[#E3E8EE] dark:border-[#262B34] flex flex-wrap items-center justify-between gap-4">
