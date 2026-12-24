@@ -238,6 +238,22 @@ describe('SettingsView context management', () => {
     expect((screen.getByDisplayValue('4000') as HTMLInputElement).disabled).toBe(true)
   })
 
+  it('documents rebuild-only summaries, batched human delivery, and reset semantics', async () => {
+    mockApi.settings.mockResolvedValue({})
+    renderView({ updateStatus: upd() })
+
+    const section = (await screen.findByText('上下文管理')).closest('section')
+    expect(section?.textContent).toContain('只在会话重建时检查')
+    expect(section?.textContent).toContain('仅累计已读且已退出原文窗口的历史')
+    expect(section?.textContent).toContain('达到「摘要触发阈值」后按批次尝试压缩')
+    expect(section?.textContent).toContain('按顺序分批延后到后续回合')
+    expect(section?.textContent).toContain('只有单条指令本身放不下才中止回合')
+    expect(section?.textContent).toContain('摘要失败时保留已有摘要并继续普通滚动重建')
+    expect(section?.textContent).toContain('窗口外细节可能无法被 Agent 看到')
+    expect(section?.textContent).toContain('取消活动批次、清空会话与摘要状态、忽略重置前的消息，但保留聊天记录')
+    expect(section?.textContent).toContain('凭据由该服务商运行时配置解析，本页不保存密钥')
+  })
+
   it('validates ranges and requires a provider when summary is enabled', async () => {
     const toast = vi.fn()
     mockApi.settings.mockResolvedValue({ session_summary_enabled: '1', session_summary_provider: 'openai' })
