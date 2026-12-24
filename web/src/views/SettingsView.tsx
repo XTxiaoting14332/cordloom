@@ -455,7 +455,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
       } else if (summaryNodeSel !== 'thread') {
         const n = nodes.find((x) => x.id === summaryNodeSel)
         if (n && !n.online) {
-          skipNote = '节点离线，暂不能读取模型列表'
+          skipNote = '节点离线，无法读取模型列表'
         } else if (n && !summaryBudgetPositive(n, summaryRtId)) {
           skipNote = '该节点未声明该运行时的摘要能力'
         } else {
@@ -1158,7 +1158,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                   <b>主动滚动</b>由「会话上下文预算」驱动：会话累计投递字符超过预算时，下一回合自动重建为滚动窗口会话。<b>AI 摘要</b>只在会话重建时检查：仅累计已读且已退出原文窗口的历史，达到「摘要触发阈值」后按批次尝试压缩；摘要失败时保留已有摘要并继续普通滚动重建。
                 </p>
                 <p>
-                  重建窗口同时受「重建历史字符预算」与「重建历史条数上限」约束；未读人类指令按消息顺序优先投递，预算不足时按顺序分批延后到后续回合，只有单条指令本身放不下才中止回合。AI 摘要会把待压缩历史发送给所选来源（服务商 API 或节点运行时）压缩，产生额外开销且内容可能离开本机；无摘要时窗口外历史对 Agent 不可见。<code>!reset</code> 会取消活动批次、清空会话与摘要状态、忽略重置前的消息，但保留聊天记录。所有改动在<b>后续回合</b>生效。
+                  AI 摘要会将待压缩历史发送给所选来源，产生额外开销且内容可能离开本机；未启用摘要时，窗口外历史对 Agent 不可见。<code>!reset</code> 会清空会话与摘要状态并忽略重置前的消息，但保留聊天记录。所有改动在<b>后续回合</b>生效。
                 </p>
               </div>
 
