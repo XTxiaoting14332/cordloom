@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"cordloom/internal/approval"
 	"cordloom/internal/config"
@@ -31,6 +32,17 @@ const maxAPIToolRounds = 25
 // trimmed to keep prompt size predictable; the current turn's messages always
 // sit at the end and are preserved.
 const maxAPIHistoryMsgs = 60
+
+// maxAPIHistoryChars bounds the combined character volume of history message
+// text, tool-call arguments and tool results sent to the model on each call.
+// The message-count cap alone cannot stop a handful of huge tool results from
+// overflowing the provider context window, so history is additionally trimmed
+// to this budget before every model call and before it is persisted.
+const maxAPIHistoryChars = 100_000
+
+// maxAPIToolResultChars caps a single tool result before it enters the
+// session history, so one oversized output cannot consume the whole budget.
+const maxAPIToolResultChars = 32_000
 
 // TrimsMessageHistory reports that this runtime bounds its own message
 // history, so the scheduler must re-inject versioned dynamic context every
@@ -399,6 +411,12 @@ func (r *APIRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 			return "", turnCtx.Err()
 		}
 
+		bounded, berr := boundAPIHistory(working)
+		if berr != nil {
+			return "", berr
+		}
+		working = bounded
+
 		replyText, calls, usage, err := r.callModel(turnCtx, cfg, model, strings.TrimSpace(agent.Effort), sysPrompt, working, tools)
 		if err != nil {
 			return "", err
@@ -409,8 +427,12 @@ func (r *APIRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 
 		if len(calls) == 0 {
 			working = append(working, apiMsg{Role: "assistant", Text: replyText})
+			persisted, perr := boundAPIHistory(working)
+			if perr != nil {
+				return "", perr
+			}
 			r.mu.Lock()
-			sess.history = trimAPIHistory(working)
+			sess.history = persisted
 			r.mu.Unlock()
 
 			if replyText != "" && onEvent != nil {
@@ -440,6 +462,7 @@ func (r *APIRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 				onEvent(Event{Kind: "tool", Text: eventText})
 			}
 			out, isErr := r.execTool(turnCtx, agent, thread, tc, mcpState)
+			out = capAPIResultChars(out)
 			results = append(results, apiToolResult{
 				CallID:  tc.ID,
 				Name:    tc.Name,
@@ -467,6 +490,180 @@ func trimAPIHistory(msgs []apiMsg) []apiMsg {
 		start++
 	}
 	return append([]apiMsg(nil), msgs[start:]...)
+}
+
+// boundAPIHistory applies both history bounds: the message-count trim and
+// the character budget. It runs before every model call and again before the
+// history is persisted, so a resumed session can never grow without limit.
+func boundAPIHistory(msgs []apiMsg) ([]apiMsg, error) {
+	return windowAPIHistory(trimAPIHistory(msgs))
+}
+
+// apiMsgChars measures the character volume one history message contributes
+// to a provider request: text, tool-call names/arguments and tool results.
+func apiMsgChars(m apiMsg) int {
+	n := utf8.RuneCountInString(m.Text)
+	for _, tc := range m.ToolCalls {
+		n += utf8.RuneCountInString(tc.Name) + utf8.RuneCountInString(tc.ArgsJSON)
+	}
+	for _, tr := range m.ToolResults {
+		n += utf8.RuneCountInString(tr.Name) + utf8.RuneCountInString(tr.CallID) + utf8.RuneCountInString(tr.Content)
+	}
+	return n
+}
+
+// apiTurnBlocks groups history into conversation turns: each block starts at
+// a user message and runs until the next user message. A block is the coarse
+// eviction unit — dropping one removes a complete exchange while preserving
+// the user/assistant alternation every provider expects.
+func apiTurnBlocks(msgs []apiMsg) [][2]int {
+	var blocks [][2]int
+	start := -1
+	for i, m := range msgs {
+		if m.Role != "user" {
+			continue
+		}
+		if start >= 0 {
+			blocks = append(blocks, [2]int{start, i})
+		} else if i > 0 {
+			// Leading non-user messages (should not happen) form their own
+			// block so they stay visible to the eviction logic.
+			blocks = append(blocks, [2]int{0, i})
+		}
+		start = i
+	}
+	if start >= 0 {
+		blocks = append(blocks, [2]int{start, len(msgs)})
+	} else if len(msgs) > 0 {
+		blocks = append(blocks, [2]int{0, len(msgs)})
+	}
+	return blocks
+}
+
+// apiRoundUnit is a tool-call group: an assistant message carrying tool calls
+// plus the tool-result messages answering them. Evicting a unit atomically
+// keeps calls and results strictly paired for all providers.
+type apiRoundUnit struct{ start, end int }
+
+func apiRoundUnits(msgs []apiMsg) []apiRoundUnit {
+	var units []apiRoundUnit
+	for i := 0; i < len(msgs); {
+		if msgs[i].Role == "assistant" && len(msgs[i].ToolCalls) > 0 {
+			j := i + 1
+			for j < len(msgs) && msgs[j].Role == "tool" {
+				j++
+			}
+			units = append(units, apiRoundUnit{i, j})
+			i = j
+			continue
+		}
+		i++
+	}
+	return units
+}
+
+// windowAPIHistory trims history to maxAPIHistoryChars. It evicts oldest
+// complete conversation turns first, then oldest tool-call groups, always
+// keeping the current user request intact and tool calls paired with their
+// results. When the protected tail alone exceeds the budget it returns an
+// explicit error instead of emitting an oversized or invalid prompt.
+func windowAPIHistory(msgs []apiMsg) ([]apiMsg, error) {
+	total := 0
+	for _, m := range msgs {
+		total += apiMsgChars(m)
+	}
+
+	evicted := make([]bool, len(msgs))
+	if total > maxAPIHistoryChars {
+		blocks := apiTurnBlocks(msgs)
+		// The last block holds the most recent user request and the in-flight
+		// turn; everything before it is an old complete conversation.
+		for bi := 0; bi+1 < len(blocks) && total > maxAPIHistoryChars; bi++ {
+			for k := blocks[bi][0]; k < blocks[bi][1]; k++ {
+				if !evicted[k] {
+					evicted[k] = true
+					total -= apiMsgChars(msgs[k])
+				}
+			}
+		}
+		// Still over budget: evict whole tool-call groups oldest-first. A
+		// group ending at the slice tail is the freshest tool output and is
+		// kept so the in-flight turn never loses its latest results.
+		if total > maxAPIHistoryChars {
+			for _, u := range apiRoundUnits(msgs) {
+				if total <= maxAPIHistoryChars {
+					break
+				}
+				if u.end == len(msgs) || evicted[u.start] {
+					continue
+				}
+				// Never sever a group that ends exactly at its turn boundary:
+				// the next turn's user message would become adjacent to the
+				// previous user-role content and break alternation.
+				if msgs[u.end].Role == "user" {
+					continue
+				}
+				for k := u.start; k < u.end; k++ {
+					if !evicted[k] {
+						evicted[k] = true
+						total -= apiMsgChars(msgs[k])
+					}
+				}
+			}
+		}
+		if total > maxAPIHistoryChars {
+			return nil, fmt.Errorf("api history exceeds %d char budget (%d chars) and cannot be trimmed safely", maxAPIHistoryChars, total)
+		}
+	}
+
+	out := make([]apiMsg, 0, len(msgs))
+	for i, m := range msgs {
+		if !evicted[i] {
+			out = append(out, m)
+		}
+	}
+
+	// Providers expect history to open with a user message. Drop any leading
+	// non-user residue — an assistant tool-call group is removed together
+	// with its tool results so calls stay paired.
+	for len(out) > 0 && out[0].Role != "user" {
+		k := 1
+		if out[0].Role == "assistant" && len(out[0].ToolCalls) > 0 {
+			for k < len(out) && out[k].Role == "tool" {
+				k++
+			}
+		}
+		out = out[k:]
+	}
+	if len(out) == 0 && len(msgs) > 0 {
+		return nil, fmt.Errorf("api history contains no user message within the %d char budget", maxAPIHistoryChars)
+	}
+	return out, nil
+}
+
+// capAPIResultChars bounds a single tool result before it enters history.
+// Oversized content is cut on a rune boundary — never mid UTF-8 sequence —
+// and marked explicitly so the model knows the output was elided.
+func capAPIResultChars(s string) string {
+	if utf8.RuneCountInString(s) <= maxAPIToolResultChars {
+		return s
+	}
+	return truncateAPIChars(s, maxAPIToolResultChars) +
+		fmt.Sprintf("\n... [tool result truncated at %d chars]", maxAPIToolResultChars)
+}
+
+func truncateAPIChars(s string, maxChars int) string {
+	if maxChars <= 0 {
+		return ""
+	}
+	n := 0
+	for i := range s {
+		if n == maxChars {
+			return s[:i]
+		}
+		n++
+	}
+	return s
 }
 
 func (r *APIRuntime) callModel(ctx context.Context, cfg ProviderConfig, model, effort, systemPrompt string, msgs []apiMsg, tools []apiToolDef) (string, []apiToolCall, string, error) {
