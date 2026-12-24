@@ -49,6 +49,7 @@ type dagProgress struct {
 	phase        string
 	msgID        string
 	lastEdit     time.Time
+	lastSendFail time.Time
 	lastRendered string
 	tasks        map[string]*dagTaskProgressState
 }
@@ -651,6 +652,13 @@ func (p *dagProgress) render(periodic bool) time.Duration {
 			return 0
 		}
 	}
+	// Back off after a failed Messenger call: without this, a dirty event
+	// burst or the fast tick can retry a dead Discord endpoint far more
+	// often than the tick interval intends.
+	if !p.lastSendFail.IsZero() && wallNow.Sub(p.lastSendFail) < 2*dagProgressTickInterval {
+		p.mu.Unlock()
+		return 0
+	}
 	// Claim the edit slot before releasing the lock so failed sends also obey
 	// the cooldown instead of hammering an unavailable Discord API.
 	prevEdit := p.lastEdit
@@ -685,8 +693,13 @@ func (p *dagProgress) render(periodic bool) time.Duration {
 
 	if msgID == "" {
 		id, err := m.SendProgress(p.ioCtx, p.thread, p.coord, text)
+		p.mu.Lock()
+		if err != nil {
+			p.lastSendFail = time.Now()
+		} else {
+			p.lastSendFail = time.Time{}
+		}
 		if err == nil && id != "" {
-			p.mu.Lock()
 			p.msgID = id
 			p.lastRendered = text
 			stopped := p.stopped
@@ -694,12 +707,19 @@ func (p *dagProgress) render(periodic bool) time.Duration {
 			if stopped {
 				p.deleteProgress()
 			}
+		} else {
+			p.mu.Unlock()
 		}
 		return 0
 	}
 	if err := m.EditProgress(p.ioCtx, p.thread, p.coord, msgID, text); err == nil {
 		p.mu.Lock()
+		p.lastSendFail = time.Time{}
 		p.lastRendered = text
+		p.mu.Unlock()
+	} else {
+		p.mu.Lock()
+		p.lastSendFail = time.Now()
 		p.mu.Unlock()
 	}
 	return 0

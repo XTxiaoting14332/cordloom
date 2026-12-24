@@ -246,10 +246,7 @@ func (p *turnProgress) render(force bool) {
 		return
 	}
 	msgID := p.msgID
-	need := force || msgID == ""
-	if !need && time.Since(p.lastEdit) >= progressEditInterval {
-		need = true
-	}
+	need := force || time.Since(p.lastEdit) >= progressEditInterval
 	if need {
 		p.lastEdit = time.Now()
 	}
