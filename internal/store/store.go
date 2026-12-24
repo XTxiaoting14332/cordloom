@@ -196,6 +196,16 @@ CREATE TABLE IF NOT EXISTS sessions (
     PRIMARY KEY (agent_id, thread_id)
 );
 
+CREATE TABLE IF NOT EXISTS session_summaries (
+    agent_id     TEXT NOT NULL,
+    thread_id    TEXT NOT NULL,
+    summary_text TEXT NOT NULL DEFAULT '',
+    covered_upto INTEGER NOT NULL DEFAULT 0,
+    epoch        INTEGER NOT NULL DEFAULT 0,
+    updated_at   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (agent_id, thread_id)
+);
+
 CREATE TABLE IF NOT EXISTS runs (
     id             TEXT PRIMARY KEY,
     thread_id      TEXT NOT NULL,
@@ -1759,6 +1769,9 @@ func (s *Store) ResetThreadSeq(ctx context.Context, threadID string) (int64, err
 	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE thread_id = ?", threadID); err != nil {
 		return 0, err
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM session_summaries WHERE thread_id = ?", threadID); err != nil {
+		return 0, err
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM thread_git_reports WHERE thread_id = ?", threadID); err != nil {
 		return 0, err
 	}
@@ -1795,6 +1808,7 @@ func (s *Store) DeleteThread(ctx context.Context, threadID string) error {
 		"DELETE FROM approvals WHERE thread_id = ?",
 		"DELETE FROM runs WHERE thread_id = ?",
 		"DELETE FROM sessions WHERE thread_id = ?",
+		"DELETE FROM session_summaries WHERE thread_id = ?",
 		"DELETE FROM messages WHERE thread_id = ?",
 		"DELETE FROM thread_git_reports WHERE thread_id = ?",
 		"DELETE FROM thread_git_pushes WHERE thread_id = ?",
@@ -2169,6 +2183,34 @@ func (s *Store) ListThreadMessagesBefore(ctx context.Context, threadID string, b
 	return out, hasMore, nil
 }
 
+// ListSpeechMessagesRange returns up to limit speech messages with
+// afterID < id <= maxID in ascending id order — a bounded oldest-first
+// window used by incremental history summarization.
+func (s *Store) ListSpeechMessagesRange(ctx context.Context, threadID string, afterID, maxID int64, limit int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, thread_id, author_type, author_id, kind, content, COALESCE(discord_msg_id, ''), created_at
+		FROM messages
+		WHERE thread_id = ? AND id > ? AND id <= ? AND kind = 'speech'
+		ORDER BY id ASC LIMIT ?
+	`, threadID, afterID, maxID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.ID, &m.ThreadID, &m.AuthorType, &m.AuthorID, &m.Kind, &m.Content, &m.DiscordMsgID, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListRecentSpeechSince(ctx context.Context, threadID string, resetSeq int64, limit int) ([]Message, error) {
 	if limit <= 0 {
 		limit = 20
@@ -2250,6 +2292,42 @@ func (s *Store) InvalidateSessionRuntime(ctx context.Context, agentID, threadID 
 		    turns = 0, updated_at = ?
 		WHERE agent_id = ? AND thread_id = ?
 	`, time.Now().Unix(), agentID, threadID)
+	return err
+}
+
+// --- Session summaries ---
+
+func (s *Store) GetSessionSummary(ctx context.Context, agentID, threadID string) (SessionSummary, error) {
+	var sum SessionSummary
+	err := s.db.QueryRowContext(ctx, `
+		SELECT agent_id, thread_id, summary_text, covered_upto, epoch, updated_at
+		FROM session_summaries WHERE agent_id = ? AND thread_id = ?
+	`, agentID, threadID).Scan(&sum.AgentID, &sum.ThreadID, &sum.Text, &sum.CoveredUpto, &sum.Epoch, &sum.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sum, ErrNotFound
+	}
+	return sum, err
+}
+
+// PutSessionSummary upserts the (agent, thread) summary. The upsert guard
+// keeps coverage monotonic within an epoch and refuses older-epoch writes,
+// so a summarize call that resolves after a !reset cannot regress or
+// resurrect stale state.
+func (s *Store) PutSessionSummary(ctx context.Context, sum SessionSummary) error {
+	if sum.UpdatedAt == 0 {
+		sum.UpdatedAt = time.Now().Unix()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO session_summaries(agent_id, thread_id, summary_text, covered_upto, epoch, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?)
+		ON CONFLICT(agent_id, thread_id) DO UPDATE SET
+			summary_text = excluded.summary_text,
+			covered_upto = excluded.covered_upto,
+			epoch = excluded.epoch,
+			updated_at = excluded.updated_at
+		WHERE excluded.epoch > session_summaries.epoch
+		   OR (excluded.epoch = session_summaries.epoch AND excluded.covered_upto >= session_summaries.covered_upto)
+	`, sum.AgentID, sum.ThreadID, sum.Text, sum.CoveredUpto, sum.Epoch, sum.UpdatedAt)
 	return err
 }
 
