@@ -90,6 +90,14 @@ for line in sys.stdin:
         continue
     if "DIE_NOW" in text:
         os._exit(1)
+    if "DIE_STDERR" in text:
+        sys.stderr.write("claude fatal stderr marker\n")
+        sys.stderr.flush()
+        os._exit(1)
+    if "DIE_AUTH" in text:
+        sys.stderr.write("authentication required: login\n")
+        sys.stderr.flush()
+        os._exit(1)
     if "COUNT_EXIT" in text:
         # Record that the request was received (a stand-in for a real
         # side effect), then exit without emitting any result record.

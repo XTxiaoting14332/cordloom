@@ -99,8 +99,11 @@ type piProc struct {
 	turnMu     sync.Mutex
 	activeTurn *piTurn
 
-	stderrMu sync.Mutex
-	stderr   []byte
+	// stderr is a rolling tail fed by cmd.Stderr; waitErr is the cmd.Wait
+	// result, written before done closes so readers that observed done
+	// always see it.
+	stderr  *tailBuffer
+	waitErr error
 }
 
 type piResponse struct {
@@ -625,7 +628,7 @@ func (r *PiRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEve
 		r.abortAndSettle(proc, turn)
 		return "", ctx.Err()
 	case <-proc.done:
-		return "", fmt.Errorf("pi process exited: %s", proc.stderrTail())
+		return "", piProcExitError(proc, turn)
 	}
 
 	if ctx.Err() != nil {
@@ -884,10 +887,8 @@ func (r *PiRuntime) startProc(ctx context.Context, wsPath, mode, resumeKey, init
 	if err != nil {
 		return nil, err
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, err
-	}
+	stderrTail := newTailBuffer(procStderrTailBytes)
+	cmd.Stderr = stderrTail
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", r.opts.Command, err)
 	}
@@ -898,21 +899,16 @@ func (r *PiRuntime) startProc(ctx context.Context, wsPath, mode, resumeKey, init
 		stdin:   stdin,
 		done:    make(chan struct{}),
 		pending: make(map[string]chan piResponse),
+		stderr:  stderrTail,
 	}
 	tuneChildOOMScore(cmd.Process.Pid, 500)
 
-	go func() {
-		sc := bufio.NewScanner(stderr)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for sc.Scan() {
-			proc.appendStderr(sc.Bytes())
-		}
-	}()
 	go r.readLoop(proc, stdout)
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
+		proc.waitErr = waitErr
 		close(proc.done)
-		proc.failAllPending(errors.New("pi process exited"))
+		proc.failAllPending(exitError("pi process", waitErr, proc.stderrTail()))
 	}()
 	return proc, nil
 }
@@ -926,20 +922,11 @@ func (p *piProc) isDead() bool {
 	}
 }
 
-func (p *piProc) appendStderr(b []byte) {
-	p.stderrMu.Lock()
-	defer p.stderrMu.Unlock()
-	p.stderr = append(p.stderr, b...)
-	p.stderr = append(p.stderr, '\n')
-	if len(p.stderr) > 16*1024 {
-		p.stderr = append([]byte(nil), p.stderr[len(p.stderr)-16*1024:]...)
-	}
-}
-
 func (p *piProc) stderrTail() string {
-	p.stderrMu.Lock()
-	defer p.stderrMu.Unlock()
-	return strings.TrimSpace(string(p.stderr))
+	if p.stderr == nil {
+		return ""
+	}
+	return strings.TrimSpace(p.stderr.String())
 }
 
 func (r *PiRuntime) closeProc(p *piProc) {
@@ -1376,6 +1363,9 @@ func (p *piProc) call(ctx context.Context, cmdType string, fields map[string]any
 		p.pendMu.Lock()
 		delete(p.pending, id)
 		p.pendMu.Unlock()
+		if p.isDead() {
+			return nil, exitError("pi process", p.waitErr, p.stderrTail())
+		}
 		return nil, wErr
 	}
 
@@ -1401,8 +1391,28 @@ func (p *piProc) call(ctx context.Context, cmdType string, fields map[string]any
 		p.pendMu.Lock()
 		delete(p.pending, id)
 		p.pendMu.Unlock()
-		return nil, fmt.Errorf("pi process exited: %s", p.stderrTail())
+		return nil, exitError("pi process", p.waitErr, p.stderrTail())
 	}
+}
+
+// piProcExitError builds the RunTurn error for a process that died mid-turn:
+// the Wait exit status, any terminal turn error, and the stderr tail are
+// combined, with auth classification preserved.
+func piProcExitError(proc *piProc, turn *piTurn) error {
+	turnErr := turn.turnError()
+	authErr := turn.authError()
+	detail := joinErrorDetails(proc.waitErrString(), turnErr, proc.stderrTail())
+	if authErr != "" || piAuthErrorText(detail) {
+		return procExitAuthError(detail, authErr)
+	}
+	return exitError("pi process", proc.waitErr, turnErr, proc.stderrTail())
+}
+
+func (p *piProc) waitErrString() string {
+	if p.waitErr == nil {
+		return ""
+	}
+	return p.waitErr.Error()
 }
 
 func (p *piProc) failAllPending(err error) {

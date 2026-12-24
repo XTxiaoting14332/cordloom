@@ -50,6 +50,18 @@ if mode == "hang":
 elif mode == "fail":
     sys.stderr.write("boom")
     sys.exit(3)
+elif mode == "failjson":
+    print(json.dumps({"type": "message_end", "message": {
+        "role": "assistant", "stopReason": "error",
+        "errorMessage": "provider exploded",
+        "content": []}}))
+    sys.exit(1)
+elif mode == "failjsonauth":
+    print(json.dumps({"type": "message_end", "message": {
+        "role": "assistant", "stopReason": "error",
+        "errorMessage": "authentication required: login",
+        "content": []}}))
+    sys.exit(1)
 elif mode == "auth":
     sys.stderr.write("No API key found for fakeprovider.\n")
     sys.exit(1)
