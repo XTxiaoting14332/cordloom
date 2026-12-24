@@ -50,6 +50,15 @@ if mode == "hang":
 elif mode == "fail":
     sys.stderr.write("boom")
     sys.exit(3)
+elif mode == "failjson":
+    print(json.dumps({"type": "result", "subtype": "success",
+                      "is_error": True, "result": "provider exploded"}))
+    sys.exit(3)
+elif mode == "failjsonauth":
+    print(json.dumps({"type": "result", "subtype": "success",
+                      "is_error": True,
+                      "result": "authentication required: login"}))
+    sys.exit(1)
 elif mode == "auth":
     print(json.dumps({"type": "result", "subtype": "success",
                       "is_error": True,
@@ -106,6 +115,13 @@ if mode == "hang":
 elif mode == "fail":
     sys.stderr.write("boom")
     sys.exit(3)
+elif mode == "failjson":
+    print(json.dumps({"type": "error", "message": "provider exploded"}))
+    sys.exit(3)
+elif mode == "failjsonauth":
+    print(json.dumps({"type": "error",
+                      "error": {"message": "authentication required: login"}}))
+    sys.exit(1)
 elif mode == "auth":
     print(json.dumps({"type": "error", "message": "authentication required: login"}))
     sys.exit(0)

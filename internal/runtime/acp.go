@@ -113,6 +113,11 @@ type acpProc struct {
 	// tool call or reverse request; Summarize treats it as an isolation
 	// failure even though the request itself was denied.
 	summarizeDenied atomic.Bool
+
+	// stderr is the rolling cmd.Stderr tail; waitErr is the cmd.Wait
+	// result written before done closes.
+	stderr  *tailBuffer
+	waitErr error
 }
 
 type acpToolCallInfo struct {
@@ -715,10 +720,12 @@ func (a *ACPRuntime) startProcEx(ctx context.Context, wsPath string, spec acpSpa
 	if err != nil {
 		return nil, nil, err
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, nil, err
-	}
+	// Rolling stderr tail: cmd.Stderr as an io.Writer is drained by exec's
+	// own copy goroutine, so cmd.Wait() returns only after the tail is
+	// complete — no read/Wait race, and a crashed resident process keeps
+	// its newest error output for failAllPending.
+	stderrTail := newTailBuffer(procStderrTailBytes)
+	cmd.Stderr = stderrTail
 	if err := cmd.Start(); err != nil {
 		return nil, nil, fmt.Errorf("start %s: %w", a.opts.Command, err)
 	}
@@ -733,16 +740,15 @@ func (a *ACPRuntime) startProcEx(ctx context.Context, wsPath string, spec acpSpa
 		done:           make(chan struct{}),
 		pending:        make(map[string]chan rpcEnvelope),
 		summarizeGuard: spec.SummarizeGuard,
+		stderr:         stderrTail,
 	}
 
-	go func() {
-		_, _ = io.Copy(io.Discard, stderr)
-	}()
 	go a.readLoop(proc, stdout)
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
+		proc.waitErr = waitErr
 		close(proc.done)
-		proc.failAllPending(errors.New("acp process exited"))
+		proc.failAllPending(exitError("acp process", waitErr, proc.stderrTail()))
 	}()
 
 	caps := spec.ClientCapabilities
@@ -1555,6 +1561,19 @@ func (p *acpProc) isDead() bool {
 	}
 }
 
+func (p *acpProc) stderrTail() string {
+	if p.stderr == nil {
+		return ""
+	}
+	return p.stderr.String()
+}
+
+// exitErr reports the recorded process exit (Wait status + stderr tail).
+// Only call after observing done.
+func (p *acpProc) exitErr() error {
+	return exitError("acp process", p.waitErr, p.stderrTail())
+}
+
 func (p *acpProc) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	id := p.nextID.Add(1)
 	idKey := fmt.Sprintf("%d", id)
@@ -1563,7 +1582,7 @@ func (p *acpProc) call(ctx context.Context, method string, params any) (json.Raw
 	p.pendMu.Lock()
 	if p.isDead() {
 		p.pendMu.Unlock()
-		return nil, errors.New("acp process is not running")
+		return nil, p.exitErr()
 	}
 	p.pending[idKey] = ch
 	p.pendMu.Unlock()
@@ -1585,6 +1604,9 @@ func (p *acpProc) call(ctx context.Context, method string, params any) (json.Raw
 		p.pendMu.Lock()
 		delete(p.pending, idKey)
 		p.pendMu.Unlock()
+		if p.isDead() {
+			return nil, p.exitErr()
+		}
 		return nil, wErr
 	}
 

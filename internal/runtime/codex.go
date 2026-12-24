@@ -174,8 +174,8 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 	if err != nil {
 		return "", err
 	}
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
+	stderrTail := newTailBuffer(procStderrTailBytes)
+	cmd.Stderr = stderrTail
 
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("start codex: %w", err)
@@ -202,6 +202,10 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 	var resolvedCodexID string
 	var usageJSON string
 	var authErrMsg string
+	var structErrMsg string
+	var turnFailedMsg string
+	var sawTurnFailed bool
+	stdoutTail := newTailBuffer(procStderrTailBytes)
 
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
@@ -210,7 +214,12 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 		if line == "" {
 			continue
 		}
-		sid, kind, txt, usage, authErr := ParseCodexJSONLLine(line)
+		ev := parseCodexJSONLEvent(line)
+		if !ev.ok {
+			_, _ = stdoutTail.Write(append([]byte(line), '\n'))
+			continue
+		}
+		sid, kind, txt := ev.sessionID, ev.kind, ev.text
 		if sid != "" && resolvedCodexID == "" {
 			resolvedCodexID = sid
 			c.mu.Lock()
@@ -222,8 +231,17 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 				onEvent(Event{Kind: "session_id", Text: sid})
 			}
 		}
-		if authErr != "" {
-			authErrMsg = authErr
+		if ev.authErr != "" {
+			authErrMsg = ev.authErr
+		}
+		if ev.turnFailed {
+			sawTurnFailed = true
+		}
+		if ev.errMsg != "" {
+			structErrMsg = ev.errMsg
+			if ev.turnFailed {
+				turnFailedMsg = ev.errMsg
+			}
 		}
 		if kind == "text" && txt != "" {
 			finalText = txt
@@ -233,8 +251,8 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 		} else if kind == "tool" && txt != "" && onEvent != nil {
 			onEvent(Event{Kind: "tool", Text: txt})
 		}
-		if usage != "" {
-			usageJSON = usage
+		if ev.usageJSON != "" {
+			usageJSON = ev.usageJSON
 		}
 	}
 
@@ -242,18 +260,30 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 	close(doneCh)
 	close(cancelWatcher)
 
-	if authErrMsg != "" || isAuthErrorText(stderrBuf.String()) {
-		msg := authErrMsg
-		if msg == "" {
-			msg = strings.TrimSpace(stderrBuf.String())
-		}
-		return "", fmt.Errorf("%w: %s", ErrAuthRequired, msg)
+	// Combine every captured error surface — stderr tail, the latest
+	// structured error/turn.failed event, and non-JSON stdout noise — so a
+	// non-zero exit never collapses to "exit status N ()".
+	detail := joinErrorDetails(
+		stderrTail.String(),
+		structErrMsg,
+		stdoutTail.String(),
+	)
+
+	if authErrMsg != "" || isAuthErrorText(detail) {
+		return "", procExitAuthError(detail, authErrMsg)
 	}
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
 	if waitErr != nil {
-		return "", fmt.Errorf("codex exec failed: %w (%s)", waitErr, strings.TrimSpace(stderrBuf.String()))
+		return "", fmt.Errorf("codex exec failed: %w%s", waitErr, detailSuffix(detail))
+	}
+	if sawTurnFailed && strings.TrimSpace(finalText) == "" {
+		msg := turnFailedMsg
+		if msg == "" {
+			msg = "unknown error"
+		}
+		return "", fmt.Errorf("codex turn failed: %s", msg)
 	}
 	if usageJSON != "" && onEvent != nil {
 		onEvent(Event{Kind: "usage", Text: usageJSON})
@@ -347,29 +377,18 @@ func (c *CodexRuntime) Summarize(ctx context.Context, model, input string, maxRu
 
 	prompt := summarizeSystemPrompt + "\n\n" + input
 	stdout, stderr, err := runCLISummaryCmd(ctx, cmd, prompt, summarizeCLIMaxStdout)
+	finalText, errMsg, authErrMsg, stdoutTail := parseCodexSummaryJSONL(stdout)
 	if err != nil {
-		if isAuthErrorText(stderr) {
-			return "", fmt.Errorf("%w: %s", ErrAuthRequired, stderr)
+		// Non-zero exit: recover the real failure from the captured stdout
+		// JSONL (error/turn.failed events) and non-JSON stdout tail when
+		// stderr is empty, keeping auth classification intact.
+		detail := joinErrorDetails(stderr, errMsg, stdoutTail)
+		if authErrMsg != "" || isAuthErrorText(detail) {
+			return "", procExitAuthError(detail, authErrMsg)
 		}
-		return "", fmt.Errorf("summarize: %w (%s)", err, stderr)
+		return "", fmt.Errorf("summarize: %w%s", err, detailSuffix(detail))
 	}
 
-	var finalText, authErrMsg string
-	sc := bufio.NewScanner(bytes.NewReader(stdout))
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		_, kind, txt, _, authErr := ParseCodexJSONLLine(line)
-		if authErr != "" {
-			authErrMsg = authErr
-		}
-		if kind == "text" && txt != "" {
-			finalText = txt
-		}
-	}
 	if authErrMsg != "" || isAuthErrorText(stderr) {
 		msg := authErrMsg
 		if msg == "" {
@@ -394,32 +413,89 @@ func (c *CodexRuntime) Cancel(sessionID string) error {
 	return nil
 }
 
-// ParseCodexJSONLLine parses one codex exec --json line into session_id, event kind/text, usage JSON, or auth error.
-func ParseCodexJSONLLine(line string) (sessionID, kind, text, usageJSON, authErr string) {
+// codexLineEvent is the richer internal view of one codex exec --json line.
+// errMsg carries any structured error message (error / turn.failed events,
+// auth or not); authErr is set only when that message classifies as an
+// authentication failure. ok is false when the line is not a JSON object.
+type codexLineEvent struct {
+	sessionID  string
+	kind       string
+	text       string
+	usageJSON  string
+	authErr    string
+	errMsg     string
+	turnFailed bool
+	ok         bool
+}
+
+// codexEventErrorMessage extracts the human-readable message from an
+// "error"/"turn.failed" event payload, accepting a top-level "message"
+// string or an "error" field that is either a string or an object with a
+// "message" member.
+func codexEventErrorMessage(raw map[string]any, errorFirst bool) string {
+	pick := func(v any) string {
+		switch e := v.(type) {
+		case string:
+			return strings.TrimSpace(e)
+		case map[string]any:
+			if m, ok := e["message"].(string); ok {
+				return strings.TrimSpace(m)
+			}
+		}
+		return ""
+	}
+	if errorFirst {
+		if msg := pick(raw["error"]); msg != "" {
+			return msg
+		}
+		return pick(raw["message"])
+	}
+	if msg := pick(raw["message"]); msg != "" {
+		return msg
+	}
+	return pick(raw["error"])
+}
+
+// parseCodexJSONLEvent parses one codex exec --json line into the internal
+// event view used by RunTurn/Summarize.
+func parseCodexJSONLEvent(line string) codexLineEvent {
+	var ev codexLineEvent
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(line), &raw); err != nil {
-		return "", "", "", "", ""
+		return ev
 	}
+	ev.ok = true
 	typ, _ := raw["type"].(string)
 
 	switch typ {
 	case "thread.started":
 		if tid, ok := raw["thread_id"].(string); ok {
-			sessionID = tid
+			ev.sessionID = tid
 		}
 	case "session.started", "session_configured":
 		if sid, ok := raw["session_id"].(string); ok {
-			sessionID = sid
+			ev.sessionID = sid
 		}
 	case "turn.completed":
 		if u, ok := raw["usage"]; ok && u != nil {
 			if b, err := json.Marshal(u); err == nil {
-				usageJSON = string(b)
+				ev.usageJSON = string(b)
 			}
 		}
 	case "error":
-		if msg, ok := raw["message"].(string); ok && isAuthErrorText(msg) {
-			authErr = msg
+		if msg := codexEventErrorMessage(raw, false); msg != "" {
+			ev.errMsg = msg
+			if isAuthErrorText(msg) {
+				ev.authErr = msg
+			}
+		}
+	case "turn.failed":
+		ev.turnFailed = true
+		if msg := codexEventErrorMessage(raw, true); msg != "" {
+			ev.errMsg = msg
+			if isAuthErrorText(msg) {
+				ev.authErr = msg
+			}
 		}
 	case "item.completed", "item.started":
 		item, _ := raw["item"].(map[string]any)
@@ -430,20 +506,62 @@ func ParseCodexJSONLLine(line string) (sessionID, kind, text, usageJSON, authErr
 		switch itemType {
 		case "agent_message", "assistant_message", "message":
 			if txt, ok := item["text"].(string); ok && txt != "" {
-				return sessionID, "text", txt, usageJSON, authErr
+				ev.kind = "text"
+				ev.text = txt
+				return ev
 			}
 		case "command_execution", "mcp_tool_call", "file_change":
 			cmd, _ := item["command"].(string)
 			if cmd == "" {
 				cmd = itemType
 			}
-			return sessionID, "tool", cmd, usageJSON, authErr
+			ev.kind = "tool"
+			ev.text = cmd
+			return ev
 		}
 	}
 
 	if msg, ok := raw["agent_message"].(string); ok && msg != "" {
-		kind = "text"
-		text = msg
+		ev.kind = "text"
+		ev.text = msg
 	}
-	return sessionID, kind, text, usageJSON, authErr
+	return ev
+}
+
+// parseCodexSummaryJSONL scans captured `codex exec --json` stdout for the
+// summarization path: the last agent text, the latest structured error
+// message, the latest auth-classified error, and the trailing non-JSON
+// stdout noise used as a fallback detail on abnormal exit.
+func parseCodexSummaryJSONL(stdout []byte) (text, errMsg, authErr, tail string) {
+	var lastText string
+	var tailBuf tailBuffer
+	sc := bufio.NewScanner(bytes.NewReader(stdout))
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		ev := parseCodexJSONLEvent(line)
+		if !ev.ok {
+			_, _ = tailBuf.Write(append([]byte(line), '\n'))
+			continue
+		}
+		if ev.errMsg != "" {
+			errMsg = ev.errMsg
+		}
+		if ev.authErr != "" {
+			authErr = ev.authErr
+		}
+		if ev.kind == "text" && ev.text != "" {
+			lastText = ev.text
+		}
+	}
+	return lastText, errMsg, authErr, strings.TrimSpace(tailBuf.String())
+}
+
+// ParseCodexJSONLLine parses one codex exec --json line into session_id, event kind/text, usage JSON, or auth error.
+func ParseCodexJSONLLine(line string) (sessionID, kind, text, usageJSON, authErr string) {
+	ev := parseCodexJSONLEvent(line)
+	return ev.sessionID, ev.kind, ev.text, ev.usageJSON, ev.authErr
 }

@@ -118,10 +118,18 @@ func (r *PiRuntime) Summarize(ctx context.Context, model, input string, maxRunes
 
 	stdout, stderr, err := runCLISummaryCmd(ctx, cmd, input, summarizeCLIMaxStdout)
 	if err != nil {
-		if piAuthErrorText(stderr) {
-			return "", fmt.Errorf("%w: %s", ErrAuthRequired, stderr)
+		// Non-zero exit: when stderr is empty, recover the failure from the
+		// captured stdout JSONL (authErr/modelErr) or the non-JSON stdout
+		// tail so the real error is not lost behind "exited: exit status N".
+		_, modelErr, authErr := parsePiSummaryJSONL(stdout)
+		detail := joinErrorDetails(stderr, modelErr, authErr)
+		if modelErr == "" && authErr == "" {
+			detail = joinErrorDetails(detail, nonJSONLinesTail(stdout))
 		}
-		return "", fmt.Errorf("summarize: %w (%s)", err, stderr)
+		if authErr != "" || piAuthErrorText(detail) {
+			return "", procExitAuthError(detail, authErr)
+		}
+		return "", fmt.Errorf("summarize: %w%s", err, detailSuffix(detail))
 	}
 
 	summary, modelErr, authErr := parsePiSummaryJSONL(stdout)

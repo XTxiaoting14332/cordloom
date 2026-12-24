@@ -126,6 +126,22 @@ for line in sys.stdin:
                       {"type": "text_delta", "contentIndex": 0, "delta": "partial"}})
                 sys.stdout.flush()
                 os._exit(1)
+        elif mode == "exit-stderr":
+            respond(rid, t, {"disposition": "started"})
+            sys.stderr.write("pi fatal stderr marker\n")
+            sys.stderr.flush()
+            os._exit(1)
+        elif mode == "exit-turnerr":
+            respond(rid, t, {"disposition": "started"})
+            emit({"type": "message_end", "message": {"role": "assistant",
+                  "stopReason": "error", "errorMessage": "provider exploded hard"}})
+            sys.stdout.flush()
+            os._exit(1)
+        elif mode == "exit-auth":
+            respond(rid, t, {"disposition": "started"})
+            sys.stderr.write("authentication required: token expired\n")
+            sys.stderr.flush()
+            os._exit(1)
         elif mode == "extui":
             pending_ui = True
             emit({"type": "extension_ui_request", "id": "ui1",
