@@ -23,9 +23,9 @@ const (
 )
 
 var (
-	trailerLineRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*:\s`)
-	coAuthorEmailRe   = regexp.MustCompile(`(?i)^co-authored-by:.*<` + regexp.QuoteMeta(GitCoAuthorEmail) + `>(?:\s|$)`)
-	managedGitHooks   = []string{
+	trailerLineRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*:\s`)
+	coAuthorEmailRe = regexp.MustCompile(`(?i)^co-authored-by:.*<` + regexp.QuoteMeta(GitCoAuthorEmail) + `>(?:\s|$)`)
+	managedGitHooks = []string{
 		"applypatch-msg",
 		"pre-applypatch",
 		"post-applypatch",
@@ -184,6 +184,10 @@ restore_orig_git_env() {
 	fi
 }
 
+is_cordloom_hooks_dir() {
+	[ -f "$1/_dispatch.sh" ] && [ -f "$1/state" ]
+}
+
 find_orig_hook() {
 	(
 		restore_orig_git_env
@@ -204,8 +208,11 @@ find_orig_hook() {
 			dir="$(git rev-parse --git-path hooks 2>/dev/null || true)"
 		fi
 		[ -n "$dir" ] || exit 1
+		real_dir="$(cd "$dir" 2>/dev/null && pwd -P || true)"
+		if [ -n "$real_dir" ] && is_cordloom_hooks_dir "$real_dir"; then
+			exit 1
+		fi
 		if [ -n "$hooks_dir" ]; then
-			real_dir="$(cd "$dir" 2>/dev/null && pwd -P || true)"
 			real_managed="$(cd "$hooks_dir" 2>/dev/null && pwd -P || true)"
 			if [ -n "$real_dir" ] && [ -n "$real_managed" ] && [ "$real_dir" = "$real_managed" ]; then
 				exit 1
