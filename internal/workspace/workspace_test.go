@@ -871,3 +871,72 @@ func TestCollectDiffPopulatesUpstreamSHAAfterPush(t *testing.T) {
 		t.Fatalf("expected UpstreamSHA (%q) == HeadSHA (%q) after push", after.UpstreamSHA, after.HeadSHA)
 	}
 }
+
+func TestCollectDiffUpstreamFallsBackToOriginBranch(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	bare := filepath.Join(t.TempDir(), "remote.git")
+	if _, err := runGit(ctx, "", "clone", "--bare", repo, bare); err != nil {
+		t.Fatalf("clone bare: %v", err)
+	}
+	if _, err := runGit(ctx, repo, "remote", "add", "origin", bare); err != nil {
+		t.Fatalf("remote add origin: %v", err)
+	}
+
+	mgr := NewManager(t.TempDir())
+	prep, err := mgr.Prepare(ctx, "th-up-fallback", store.Channel{ID: "ch-up-fb", RepoPath: repo})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Cleanup(ctx, prep.WorkspacePath, prep.WorkspaceType) })
+
+	if err := os.WriteFile(filepath.Join(prep.WorkspacePath, "f.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, prep.WorkspacePath, "add", "f.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, prep.WorkspacePath, "commit", "-m", "add f"); err != nil {
+		t.Fatal(err)
+	}
+	sha, err := runGit(ctx, prep.WorkspacePath, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha = strings.TrimSpace(sha)
+
+	// Push without -u and fetch so refs/remotes/origin/<branch> exists while
+	// @{u} remains unconfigured.
+	if _, err := runGit(ctx, prep.WorkspacePath, "push", "origin", prep.BranchName); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	if _, err := runGit(ctx, prep.WorkspacePath, "fetch", "origin"); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if _, err := runGit(ctx, prep.WorkspacePath, "rev-parse", "--verify", "@{u}"); err == nil {
+		t.Fatal("expected @{u} to be unconfigured after push without -u")
+	}
+	if _, err := runGit(ctx, prep.WorkspacePath, "rev-parse", "--verify", "refs/remotes/origin/"+prep.BranchName); err != nil {
+		t.Fatalf("expected refs/remotes/origin/%s to exist: %v", prep.BranchName, err)
+	}
+
+	diff, err := CollectDiff(ctx, prep.WorkspacePath, prep.BaseRef, 64*1024)
+	if err != nil {
+		t.Fatalf("CollectDiff: %v", err)
+	}
+	if diff.UpstreamSHA != sha {
+		t.Fatalf("expected UpstreamSHA fallback to origin/%s = %s, got %q", prep.BranchName, sha, diff.UpstreamSHA)
+	}
+
+	// Detached HEAD: no branch name, so no origin/<branch> fallback.
+	if _, err := runGit(ctx, prep.WorkspacePath, "checkout", "--detach", "HEAD"); err != nil {
+		t.Fatalf("detach: %v", err)
+	}
+	diff, err = CollectDiff(ctx, prep.WorkspacePath, prep.BaseRef, 64*1024)
+	if err != nil {
+		t.Fatalf("CollectDiff detached: %v", err)
+	}
+	if diff.UpstreamSHA != "" {
+		t.Fatalf("expected empty UpstreamSHA on detached HEAD, got %q", diff.UpstreamSHA)
+	}
+}

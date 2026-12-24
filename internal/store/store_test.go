@@ -1295,3 +1295,68 @@ func TestSessionTurnsAndUpdatedAtRoundTrip(t *testing.T) {
 		t.Fatalf("got Turns=%d UpdatedAt=%d, want 4 / 1700000123", got.Turns, got.UpdatedAt)
 	}
 }
+
+func TestLatestThreadGitPushHead(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	got, err := st.LatestThreadGitPushHead(ctx, "th-none")
+	if err != nil {
+		t.Fatalf("LatestThreadGitPushHead empty: %v", err)
+	}
+	if got != "" {
+		t.Fatalf("expected empty head for unknown thread, got %q", got)
+	}
+
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	sha3 := strings.Repeat("3", 40)
+	for _, sha := range []string{sha1, sha2} {
+		if err := st.MarkThreadGitPushHead(ctx, "th-latest", sha); err != nil {
+			t.Fatalf("MarkThreadGitPushHead %s: %v", sha, err)
+		}
+	}
+	if err := st.MarkThreadGitPushHead(ctx, "th-other", sha3); err != nil {
+		t.Fatalf("MarkThreadGitPushHead other: %v", err)
+	}
+
+	// Deterministic ordering regardless of wall-clock second boundaries.
+	if _, err := st.db.ExecContext(ctx, "UPDATE thread_git_pushes SET pushed_at = 100 WHERE thread_id = ? AND head_sha = ?", "th-latest", sha1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, "UPDATE thread_git_pushes SET pushed_at = 200 WHERE thread_id = ? AND head_sha = ?", "th-latest", sha2); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err = st.LatestThreadGitPushHead(ctx, "th-latest")
+	if err != nil {
+		t.Fatalf("LatestThreadGitPushHead: %v", err)
+	}
+	if got != sha2 {
+		t.Fatalf("expected newest pushed head %s, got %s", sha2, got)
+	}
+
+	// Equal pushed_at: the later rowid (newest insert) wins.
+	if _, err := st.db.ExecContext(ctx, "UPDATE thread_git_pushes SET pushed_at = 200 WHERE thread_id = ? AND head_sha = ?", "th-latest", sha1); err != nil {
+		t.Fatal(err)
+	}
+	got, err = st.LatestThreadGitPushHead(ctx, "th-latest")
+	if err != nil {
+		t.Fatalf("LatestThreadGitPushHead tie: %v", err)
+	}
+	if got != sha2 {
+		t.Fatalf("expected rowid tiebreak to keep %s, got %s", sha2, got)
+	}
+
+	// Newer pushed_at wins again.
+	if _, err := st.db.ExecContext(ctx, "UPDATE thread_git_pushes SET pushed_at = 300 WHERE thread_id = ? AND head_sha = ?", "th-latest", sha1); err != nil {
+		t.Fatal(err)
+	}
+	got, err = st.LatestThreadGitPushHead(ctx, "th-latest")
+	if err != nil {
+		t.Fatalf("LatestThreadGitPushHead newer: %v", err)
+	}
+	if got != sha1 {
+		t.Fatalf("expected %s after pushed_at bump, got %s", sha1, got)
+	}
+}
