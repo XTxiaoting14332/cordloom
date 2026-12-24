@@ -1862,6 +1862,26 @@ func (s *Store) MarkThreadGitPushHead(ctx context.Context, threadID, head string
 	return err
 }
 
+// LatestThreadGitPushHead returns the head SHA of the most recently recorded
+// push for the thread, or "" when the thread has never recorded a push.
+// pushed_at has second granularity, so rowid breaks ties toward the newest row.
+func (s *Store) LatestThreadGitPushHead(ctx context.Context, threadID string) (string, error) {
+	var head string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT head_sha FROM thread_git_pushes
+		WHERE thread_id = ?
+		ORDER BY pushed_at DESC, rowid DESC
+		LIMIT 1
+	`, threadID).Scan(&head)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.ToLower(strings.TrimSpace(head)), nil
+}
+
 // --- Thread batches ---
 
 const threadBatchCols = "id, thread_id, goal, scope, acceptance, owner_agent_id, status, progress, progress_at, created_at, updated_at"

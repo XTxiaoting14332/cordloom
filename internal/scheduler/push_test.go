@@ -96,6 +96,8 @@ type spyPushExecutor struct {
 	mu           sync.Mutex
 	diff         workspace.DiffSummary
 	diffErr      error
+	onDiff       func(ctx context.Context, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error)
+	diffBases    []string
 	pushCalls    int
 	pushReqs     []workspace.PushBranchRequest
 	queryCalls   int
@@ -106,10 +108,25 @@ type spyPushExecutor struct {
 	onQuery func(ctx context.Context, req workspace.RemoteBranchRequest) (workspace.RemoteBranchStatus, error)
 }
 
-func (s *spyPushExecutor) CollectDiff(_ context.Context, _, _ string, _ int) (workspace.DiffSummary, error) {
+func (s *spyPushExecutor) CollectDiff(ctx context.Context, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error) {
+	s.mu.Lock()
+	s.diffBases = append(s.diffBases, baseRef)
+	cb := s.onDiff
+	s.mu.Unlock()
+	if cb != nil {
+		return cb(ctx, wsPath, baseRef, maxBytes)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.diff, s.diffErr
+}
+
+func (s *spyPushExecutor) bases() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.diffBases))
+	copy(out, s.diffBases)
+	return out
 }
 
 func (s *spyPushExecutor) PushBranchChecked(ctx context.Context, req workspace.PushBranchRequest) (workspace.PushBranchResult, error) {
@@ -1119,4 +1136,246 @@ func TestPushDedupAndGateRecheckAfterApproval(t *testing.T) {
 			t.Fatalf("expected active_pushes=0 after ResetThread, got %v", counts)
 		}
 	})
+}
+
+func setupUnpushedScopeScheduler(t *testing.T, threadID string) (*store.Store, *Scheduler, *fakePushMessenger, *spyPushExecutor, store.Thread, store.Channel) {
+	t.Helper()
+	ctx := context.Background()
+	st, sched, pm, spy, _ := setupPushUnitScheduler(t, true)
+	th := newTestPushThread(threadID, "agent-"+threadID)
+	if err := st.CreateThread(ctx, th); err != nil {
+		t.Fatal(err)
+	}
+	ch, err := st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st, sched, pm, spy, th, ch
+}
+
+func TestPushReportFirstPushShowsAllCommits(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "1111111111111111111111111111111111111111"
+	_, sched, pm, spy, th, ch := setupUnpushedScopeScheduler(t, "th-scope-first")
+
+	spy.diff = workspace.DiffSummary{
+		HeadSHA:     headSHA,
+		Commits:     "aaa1111 commit-alpha\nbbb2222 commit-beta",
+		Stat:        " a.txt | 1 +\n 1 file changed, 1 insertion(+)",
+		UpstreamSHA: "",
+	}
+	sched.handleGitReportPush(ctx, th, ch, "run-scope-1", "done")
+
+	if !pm.hasSystem("commit-alpha") || !pm.hasSystem("commit-beta") {
+		t.Fatalf("first push should report all commits vs base, got %v", pm.events)
+	}
+	if pushCalls, _ := spy.counts(); pushCalls != 1 {
+		t.Fatalf("expected 1 push, got %d", pushCalls)
+	}
+	if bases := spy.bases(); len(bases) != 1 || bases[0] != th.BaseRef {
+		t.Fatalf("expected single baseRef collectDiff, got %v", bases)
+	}
+}
+
+func TestPushReportScopesDiffToRecordedPushHead(t *testing.T) {
+	ctx := context.Background()
+	const (
+		headSHA = "1111111111111111111111111111111111111111"
+		pushSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+	st, sched, pm, spy, th, ch := setupUnpushedScopeScheduler(t, "th-scope-pushed")
+	if err := st.MarkThreadGitPushHead(ctx, th.ID, pushSHA); err != nil {
+		t.Fatal(err)
+	}
+
+	spy.onDiff = func(_ context.Context, _, baseRef string, _ int) (workspace.DiffSummary, error) {
+		switch baseRef {
+		case th.BaseRef:
+			return workspace.DiffSummary{
+				HeadSHA:     headSHA,
+				UpstreamSHA: pushSHA,
+				Commits:     "aaa1111 commit-alpha\nbbb2222 commit-beta",
+				Stat:        " a.txt | 2 +\n 1 file changed, 2 insertions(+)",
+				BaseSHA:     "dddddddddddddddddddddddddddddddddddddddd",
+			}, nil
+		case pushSHA:
+			return workspace.DiffSummary{
+				HeadSHA:     headSHA,
+				UpstreamSHA: pushSHA,
+				Commits:     "bbb2222 commit-beta",
+				Stat:        " b.txt | 1 +\n 1 file changed, 1 insertion(+)",
+				BaseSHA:     pushSHA,
+			}, nil
+		}
+		return workspace.DiffSummary{}, fmt.Errorf("unexpected baseRef %q", baseRef)
+	}
+
+	sched.handleGitReportPush(ctx, th, ch, "run-scope-2", "done")
+
+	if !pm.hasSystem("commit-beta") {
+		t.Fatalf("expected unpushed commit in summary, got %v", pm.events)
+	}
+	if pm.hasSystem("commit-alpha") {
+		t.Fatalf("already-pushed commit must not appear in summary, got %v", pm.events)
+	}
+	if bases := spy.bases(); len(bases) != 2 || bases[0] != th.BaseRef || bases[1] != pushSHA {
+		t.Fatalf("expected collectDiff for baseRef then push head, got %v", bases)
+	}
+	if pushCalls, _ := spy.counts(); pushCalls != 1 {
+		t.Fatalf("expected 1 push, got %d", pushCalls)
+	}
+	if req := spy.lastPushReq(); req.ExpectedSHA != headSHA {
+		t.Fatalf("expected push of head %s, got %s", headSHA, req.ExpectedSHA)
+	}
+}
+
+func TestPushReportPrefersNarrowerUpstreamBaseline(t *testing.T) {
+	ctx := context.Background()
+	const (
+		headSHA = "1111111111111111111111111111111111111111"
+		pushSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		upSHA   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	st, sched, pm, spy, th, ch := setupUnpushedScopeScheduler(t, "th-scope-upstream")
+	if err := st.MarkThreadGitPushHead(ctx, th.ID, pushSHA); err != nil {
+		t.Fatal(err)
+	}
+
+	spy.onDiff = func(_ context.Context, _, baseRef string, _ int) (workspace.DiffSummary, error) {
+		switch baseRef {
+		case th.BaseRef:
+			return workspace.DiffSummary{
+				HeadSHA:     headSHA,
+				UpstreamSHA: upSHA,
+				Commits:     "a1 commit-alpha\na2 commit-beta\na3 commit-gamma",
+				Stat:        " a.txt | 3 +",
+				BaseSHA:     "dddddddddddddddddddddddddddddddddddddddd",
+			}, nil
+		case pushSHA:
+			return workspace.DiffSummary{
+				HeadSHA:     headSHA,
+				UpstreamSHA: upSHA,
+				Commits:     "a2 commit-beta\na3 commit-gamma",
+				Stat:        " b.txt | 2 +",
+				BaseSHA:     pushSHA,
+			}, nil
+		case upSHA:
+			return workspace.DiffSummary{
+				HeadSHA:     headSHA,
+				UpstreamSHA: upSHA,
+				Commits:     "a3 commit-gamma",
+				Stat:        " c.txt | 1 +",
+				BaseSHA:     upSHA,
+			}, nil
+		}
+		return workspace.DiffSummary{}, fmt.Errorf("unexpected baseRef %q", baseRef)
+	}
+
+	sched.handleGitReportPush(ctx, th, ch, "run-scope-3", "done")
+
+	if !pm.hasSystem("commit-gamma") {
+		t.Fatalf("expected narrowest unpushed commit in summary, got %v", pm.events)
+	}
+	if pm.hasSystem("commit-beta") || pm.hasSystem("commit-alpha") {
+		t.Fatalf("wider-range commits must not appear in summary, got %v", pm.events)
+	}
+	if bases := spy.bases(); len(bases) != 3 {
+		t.Fatalf("expected collectDiff for baseRef + 2 candidates, got %v", bases)
+	}
+}
+
+func TestPushReportUsesStorePushHeadWithoutUpstream(t *testing.T) {
+	ctx := context.Background()
+	const (
+		headSHA = "1111111111111111111111111111111111111111"
+		pushSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+	st, sched, pm, spy, th, ch := setupUnpushedScopeScheduler(t, "th-scope-store-only")
+	if err := st.MarkThreadGitPushHead(ctx, th.ID, pushSHA); err != nil {
+		t.Fatal(err)
+	}
+
+	spy.onDiff = func(_ context.Context, _, baseRef string, _ int) (workspace.DiffSummary, error) {
+		if baseRef == pushSHA {
+			return workspace.DiffSummary{
+				HeadSHA: headSHA,
+				Commits: "bbb2222 commit-beta",
+				Stat:    " b.txt | 1 +",
+				BaseSHA: pushSHA,
+			}, nil
+		}
+		return workspace.DiffSummary{
+			HeadSHA: headSHA,
+			Commits: "aaa1111 commit-alpha\nbbb2222 commit-beta",
+			Stat:    " a.txt | 2 +",
+			BaseSHA: "dddddddddddddddddddddddddddddddddddddddd",
+		}, nil
+	}
+
+	sched.handleGitReportPush(ctx, th, ch, "run-scope-4", "done")
+
+	if pm.hasSystem("commit-alpha") || !pm.hasSystem("commit-beta") {
+		t.Fatalf("expected only post-push commits in summary, got %v", pm.events)
+	}
+	if bases := spy.bases(); len(bases) != 2 || bases[1] != pushSHA {
+		t.Fatalf("expected collectDiff scoped to store push head, got %v", bases)
+	}
+}
+
+func TestPushReportFallsBackToBaseRefOnStalePushHead(t *testing.T) {
+	ctx := context.Background()
+	const (
+		headSHA = "1111111111111111111111111111111111111111"
+		badSHA  = "cccccccccccccccccccccccccccccccccccccccc"
+	)
+	st, sched, pm, spy, th, ch := setupUnpushedScopeScheduler(t, "th-scope-stale")
+	// Well-formed SHA that no longer resolves in the workspace: the candidate
+	// diff reports an empty BaseSHA and must be discarded.
+	if err := st.MarkThreadGitPushHead(ctx, th.ID, badSHA); err != nil {
+		t.Fatal(err)
+	}
+
+	spy.onDiff = func(_ context.Context, _, baseRef string, _ int) (workspace.DiffSummary, error) {
+		if baseRef == badSHA {
+			return workspace.DiffSummary{HeadSHA: headSHA}, nil
+		}
+		return workspace.DiffSummary{
+			HeadSHA: headSHA,
+			Commits: "aaa1111 commit-alpha\nbbb2222 commit-beta",
+			Stat:    " a.txt | 2 +",
+			BaseSHA: "dddddddddddddddddddddddddddddddddddddddd",
+		}, nil
+	}
+
+	sched.handleGitReportPush(ctx, th, ch, "run-scope-5", "done")
+
+	if !pm.hasSystem("commit-alpha") || !pm.hasSystem("commit-beta") {
+		t.Fatalf("stale push head must fall back to baseRef diff, got %v", pm.events)
+	}
+	if bases := spy.bases(); len(bases) != 2 || bases[1] != badSHA {
+		t.Fatalf("expected stale candidate to be probed then discarded, got %v", bases)
+	}
+}
+
+func TestPushReportIgnoresMalformedPushHead(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "1111111111111111111111111111111111111111"
+	st, sched, pm, spy, th, ch := setupUnpushedScopeScheduler(t, "th-scope-malformed")
+	if err := st.MarkThreadGitPushHead(ctx, th.ID, "deadbeef"); err != nil {
+		t.Fatal(err)
+	}
+
+	spy.diff = workspace.DiffSummary{
+		HeadSHA: headSHA,
+		Commits: "aaa1111 commit-alpha",
+		Stat:    " a.txt | 1 +",
+	}
+	sched.handleGitReportPush(ctx, th, ch, "run-scope-6", "done")
+
+	if !pm.hasSystem("commit-alpha") {
+		t.Fatalf("malformed push head must fall back to baseRef diff, got %v", pm.events)
+	}
+	if bases := spy.bases(); len(bases) != 1 || bases[0] != th.BaseRef {
+		t.Fatalf("malformed push head must not trigger extra collectDiff, got %v", bases)
+	}
 }
