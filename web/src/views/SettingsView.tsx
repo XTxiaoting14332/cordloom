@@ -920,13 +920,13 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                 </p>
                 <p>
                   <b>主动滚动</b>由「会话上下文预算」驱动：当某 (Agent, Thread) 会话累计投递字符超过预算时，下一回合自动重建为滚动窗口会话；预算填 0 可关闭主动滚动。
-                  <b>摘要触发阈值</b>是另一条独立路径：单次重建窗口内待压缩的历史字符达到阈值时，尝试调用 AI 服务商生成摘要。两者互不替代，可同时启用。
+                  <b>AI 摘要</b>只在会话重建时检查：仅累计已读且已退出原文窗口的历史，达到「摘要触发阈值」后按批次尝试压缩。两者互不替代，可同时启用。
                 </p>
                 <p>
-                  重建窗口同时受「重建历史字符预算」与「重建历史条数上限」约束；重建前会检查<b>累计待淘汰的未读人类指令</b>是否超出字符预算，超限时中止该回合而不是截断指令（可用 <code>!reset</code> 恢复）。
+                  重建窗口同时受「重建历史字符预算」与「重建历史条数上限」约束；未读人类指令按消息顺序优先投递，预算不足时按顺序分批延后到后续回合，只有单条指令本身放不下才中止回合，避免截断指令。
                 </p>
                 <p>
-                  AI 摘要<b>复用所选服务商在 Agent 配置中的全局凭据</b>，WebUI 不存储任何密钥；待压缩的历史内容会发送给该服务商 API，产生额外费用且内容离开本机。摘要调用失败时回退为不带摘要的普通滚动重建，不会丢失上下文。<code>!reset</code> 会清空会话上下文与摘要状态（消息历史仍保留）。所有改动在<b>后续回合</b>生效。
+                  AI 摘要会把待压缩历史发送给所选服务商 API，产生额外费用且内容离开本机；凭据解析由该服务商运行时处理，本设置页只保存服务商与模型选择，不保存摘要密钥。摘要失败时保留已有摘要并继续普通滚动重建；若此前没有摘要，本次重建仅使用原文窗口，退出窗口的内容不会自动恢复，窗口外细节可能无法被 Agent 看到。<code>!reset</code> 会取消活动批次、清空会话与摘要状态、忽略重置前的消息，但保留聊天记录。所有改动在<b>后续回合</b>生效。
                 </p>
               </div>
 
@@ -1001,7 +1001,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                     />
                     <span className="text-xs text-[#697386] dark:text-[#768191] shrink-0 w-8">字符</span>
                   </div>
-                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">默认 4000，范围 1–1000000；待压缩历史达到该字符数时触发摘要</p>
+                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">默认 4000，范围 1–1000000；会话重建时，已退出原文窗口的已读历史达到该字符数时尝试摘要</p>
                 </div>
 
                 <div className="space-y-1.5">
@@ -1033,7 +1033,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                     options={CONTEXT_PROVIDER_OPTIONS}
                     disabled={ctxDraft.session_summary_enabled !== '1'}
                   />
-                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">启用摘要时必选；凭据使用该服务商的全局配置</p>
+                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">启用摘要时必选；凭据由该服务商运行时配置解析，本页不保存密钥</p>
                 </div>
 
                 <div className="space-y-1.5">

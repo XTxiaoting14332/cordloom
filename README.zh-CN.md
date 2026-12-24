@@ -264,7 +264,10 @@ channel = "stable"
 - **日志管理**：通过 `[log]` 配置 `format`（`text`/`json`/`logfmt`）与 `level`，敏感凭证自动脱敏；单次运行日志位于 `log_dir/<run_id>.log`。
 - **异常恢复**：进程异常重启后，未完成的运行会标记为 `interrupted`，待处理审批标记为 `cancelled`，并在 Discord 提示未消费消息。
 - **Worktree 清理**：手动清理过期 worktree 请使用 `git worktree remove --force <path>` 与 `git worktree prune`，避免直接删除目录。
-- **上下文管理**：可在 **WebUI → 系统设置 → 上下文管理** 调整会话上下文预算与重建窗口（`session_context_budget_chars` 默认 120000，填 0 关闭主动滚动；`session_rebuild_history_chars` 默认 8000、`session_rebuild_history_msgs` 默认 20），并可选启用 AI 摘要压缩（`session_summary_*`，需选择 openai/anthropic/gemini 服务商并复用其全局凭据，摘要会把待压缩历史发送给该服务商并产生额外费用，失败时回退为普通滚动重建）。字符预算均按字符数估算而非精确 token；改动在后续回合生效，`!reset` 会清空会话上下文与摘要状态。
+- **上下文管理**：可在 **WebUI → 系统设置 → 上下文管理** 调整会话上下文预算与重建窗口（`session_context_budget_chars` 默认 120000，填 0 关闭主动滚动；`session_rebuild_history_chars` 默认 8000、`session_rebuild_history_msgs` 默认 20），并可选启用 AI 摘要压缩（`session_summary_*`，仅支持 openai/anthropic/gemini）。字符预算均按字符数估算而非精确 token；改动在后续回合生效。
+  - 重建窗口同时受历史字符与条数上限约束；未读人类指令按顺序分批投递，只有单条指令放不下才阻塞回合，避免截断指令。
+  - AI 摘要只在会话重建时检查，只累计已读且已退出原文窗口的历史；达到触发阈值后按批次压缩。失败时保留已有摘要并继续普通滚动重建；若无旧摘要，本次重建仅使用原文窗口，窗口外内容不会自动恢复，可能遗忘。摘要会把待压缩历史发送给所选服务商并产生额外费用、内容离开本机；凭据由该服务商运行时配置解析，本设置页只保存服务商/模型选择，不保存摘要密钥。
+  - `!reset` 会取消活动批次、清空会话和摘要状态、忽略重置前的消息，但保留聊天记录。
 - **Git 提交署名**：可在 **WebUI → 系统设置 → Git 提交署名** 中开关「将 Cordloom 添加为共同作者」（默认关闭，通过设置项 `git_co_author_enabled` 保存为 `"1"` / `"0"`）。开启后仅影响新提交，保留原作者信息，并在提交说明末尾附加固定署名 `Co-Authored-By: Cordloom <371207117+Cordloom-Bot@users.noreply.github.com>`；无需填写邮箱或 Token，不承诺 Contributors 统计。
 
 ## 开源协议
