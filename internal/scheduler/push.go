@@ -526,6 +526,59 @@ func isDefinitePrePushRejection(err error) bool {
 		errors.Is(err, node.ErrPushTransportUnsupported)
 }
 
+func countDiffCommits(commits string) int {
+	n := 0
+	for _, line := range strings.Split(commits, "\n") {
+		if strings.TrimSpace(line) != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// narrowDiffToUnpushedBaseline re-scopes the collected diff to content not yet
+// pushed: the store's latest recorded push head and the upstream SHA are the
+// candidate baselines, and when they differ the narrower (fewest unpushed
+// commits) resolvable range wins. Threads that were never pushed — or whose
+// candidate SHAs no longer resolve — keep the original baseRef diff.
+func (s *Scheduler) narrowDiffToUnpushedBaseline(ctx context.Context, th store.Thread, diff workspace.DiffSummary) workspace.DiffSummary {
+	var candidates []string
+	seen := make(map[string]bool)
+	add := func(raw string) {
+		sha := strings.ToLower(strings.TrimSpace(raw))
+		if isValidFullCommitSHA(sha) && !seen[sha] {
+			seen[sha] = true
+			candidates = append(candidates, sha)
+		}
+	}
+	if s.store != nil {
+		if head, err := s.store.LatestThreadGitPushHead(ctx, th.ID); err != nil {
+			s.logPushWarn(th, "", "latest_push_head", err)
+		} else {
+			add(head)
+		}
+	}
+	add(diff.UpstreamSHA)
+	if len(candidates) == 0 {
+		return diff
+	}
+	best := workspace.DiffSummary{}
+	bestCommits := -1
+	for _, base := range candidates {
+		d, err := s.collectDiff(ctx, th.NodeID, th.WorkspacePath, base, 256*1024)
+		if err != nil || strings.TrimSpace(d.BaseSHA) == "" {
+			continue
+		}
+		if n := countDiffCommits(d.Commits); bestCommits < 0 || n < bestCommits {
+			best, bestCommits = d, n
+		}
+	}
+	if bestCommits < 0 {
+		return diff
+	}
+	return best
+}
+
 func isUncertainPushError(err error, pushCancelled, execTimedOut bool) bool {
 	if pushCancelled || execTimedOut {
 		return true
@@ -554,6 +607,8 @@ func (s *Scheduler) handleGitReportPushWithCtx(ctx context.Context, th store.Thr
 	diff, diffErr := s.collectDiff(ctx, th.NodeID, th.WorkspacePath, th.BaseRef, 256*1024)
 	if diffErr != nil {
 		s.logPushWarn(th, "", "collect_diff", diffErr)
+	} else {
+		diff = s.narrowDiffToUnpushedBaseline(ctx, th, diff)
 	}
 	headSHA := strings.ToLower(strings.TrimSpace(diff.HeadSHA))
 	alreadyReported := false
