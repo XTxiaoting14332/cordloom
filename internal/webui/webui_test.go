@@ -14,15 +14,18 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"cordloom/internal/approval"
 	"cordloom/internal/config"
+	"cordloom/internal/node"
 	"cordloom/internal/runtime"
 	"cordloom/internal/scheduler"
 	"cordloom/internal/store"
 	"cordloom/internal/workspace"
+	"github.com/gorilla/websocket"
 )
 
 func TestWebUIAuthMaskDeleteAndLogBoundary(t *testing.T) {
@@ -1344,5 +1347,185 @@ func TestSubmitThreadTaskBoardAPI(t *testing.T) {
 	t0 := tasks[0].(map[string]any)
 	if pool, ok := t0["agent_pool_ids"].([]any); !ok || len(pool) == 0 {
 		t.Fatalf("expected non-empty agent_pool_ids on auto task, got %v", t0["agent_pool_ids"])
+	}
+}
+
+type runtimeModelsFakeWorker struct {
+	nodeID string
+	connID string
+	fail   atomic.Bool
+	calls  chan node.Envelope
+}
+
+func connectRuntimeModelsFakeWorker(t *testing.T, hubURL, token, nodeID string, fail bool) *runtimeModelsFakeWorker {
+	t.Helper()
+	header := http.Header{}
+	header.Set("Authorization", "Bearer "+token)
+	wsURL := "ws" + strings.TrimPrefix(hubURL, "http")
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, header)
+	if err != nil {
+		if resp != nil {
+			t.Fatalf("dial worker websocket: %v (status %d)", err, resp.StatusCode)
+		}
+		t.Fatalf("dial worker websocket: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	infoPayload, err := json.Marshal(node.NodeInfo{
+		ID:       nodeID,
+		Name:     nodeID,
+		Runtimes: []string{"pi"},
+		Online:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteJSON(node.Envelope{Type: "hello", Payload: infoPayload}); err != nil {
+		t.Fatal(err)
+	}
+	var ack node.Envelope
+	if err := conn.ReadJSON(&ack); err != nil || ack.Type != "hello_ack" || ack.ConnID == "" {
+		t.Fatalf("unexpected hello_ack: %+v err=%v", ack, err)
+	}
+
+	fw := &runtimeModelsFakeWorker{
+		nodeID: nodeID,
+		connID: ack.ConnID,
+		calls:  make(chan node.Envelope, 16),
+	}
+	fw.fail.Store(fail)
+	go func() {
+		for {
+			var env node.Envelope
+			if err := conn.ReadJSON(&env); err != nil {
+				return
+			}
+			switch env.Type {
+			case "ping":
+				_ = conn.WriteJSON(node.Envelope{Type: "pong", ConnID: fw.connID})
+			case "req":
+				if env.Method != "runtime.models" {
+					continue
+				}
+				fw.calls <- env
+				respEnv := node.Envelope{Type: "resp", ID: env.ID, ConnID: fw.connID}
+				if fw.fail.Load() {
+					respEnv.Error = fw.nodeID + " probe failed"
+				} else {
+					payload, _ := json.Marshal(runtime.ModelListResult{
+						Runtime: "pi",
+						Models:  []runtime.ModelOption{{ID: "model-" + fw.nodeID, Name: "Model " + fw.nodeID}},
+					})
+					respEnv.Payload = payload
+				}
+				_ = conn.WriteJSON(respEnv)
+			}
+		}
+	}()
+	return fw
+}
+
+func waitForRuntimeModelsNode(t *testing.T, mgr *node.Manager, nodeID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := mgr.Get(nodeID); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("worker %s did not register", nodeID)
+}
+
+func TestWebUIRuntimeModelsNodeFallback(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db", "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	local := node.NewLocalNode(workspace.NewManager(filepath.Join(dir, "hub-ws")), map[string]runtime.Runtime{
+		"mock": runtime.NewMockRuntime(nil),
+	})
+	nm := node.NewManager(local, nil, "worker-tok", nil)
+	t.Cleanup(nm.Shutdown)
+	workerHub := httptest.NewServer(http.HandlerFunc(nm.HandleWorkerWS))
+	t.Cleanup(workerHub.Close)
+
+	srv := NewServer("127.0.0.1:0", "", dir, st, nil, nil, nil)
+	srv.SetNodeManager(nm)
+
+	binDir := t.TempDir()
+	piBin := filepath.Join(binDir, "pi")
+	if err := os.WriteFile(piBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	srv.SetModelDiscoverer(runtime.NewModelDiscoverer(runtime.ModelDiscovererOptions{
+		PiCommand:    "definitely-not-pi-xyz",
+		TTL:          time.Minute,
+		ProbeTimeout: 2 * time.Second,
+	}))
+
+	workerA := connectRuntimeModelsFakeWorker(t, workerHub.URL, "worker-tok", "worker-a", true)
+	workerB := connectRuntimeModelsFakeWorker(t, workerHub.URL, "worker-tok", "worker-b", false)
+	waitForRuntimeModelsNode(t, nm, "worker-a")
+	waitForRuntimeModelsNode(t, nm, "worker-b")
+	h := srv.Handler()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, path, bytes.NewBufferString(body)))
+		return rec
+	}
+
+	// node_id=all is auto mode: the local probe fails and falls back
+	// through worker-a (failure) to worker-b (success).
+	rec := doReq(http.MethodGet, "/api/runtimes/pi/models?node_id=all", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "model-worker-b") {
+		t.Fatalf("fallback probe failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := len(workerA.calls) + len(workerB.calls); got != 2 {
+		t.Fatalf("expected one probe on each worker, got a=%d b=%d", len(workerA.calls), len(workerB.calls))
+	}
+
+	// Explicit local is strict: workers must not be contacted.
+	rec = doReq(http.MethodGet, "/api/runtimes/pi/models?node_id=local", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "definitely-not-pi-xyz") {
+		t.Fatalf("explicit local probe failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := len(workerA.calls) + len(workerB.calls); got != 2 {
+		t.Fatalf("explicit local contacted workers: a=%d b=%d", len(workerA.calls), len(workerB.calls))
+	}
+
+	// Explicit worker is strict and skips the failing worker-a.
+	rec = doReq(http.MethodGet, "/api/runtimes/pi/models?node_id=worker-b", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "model-worker-b") {
+		t.Fatalf("explicit worker probe failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := len(workerA.calls); got != 1 {
+		t.Fatalf("explicit worker-b contacted worker-a %d times", got)
+	}
+
+	// POST accepts node_id in the JSON body for CLI runtimes.
+	rec = doReq(http.MethodPost, "/api/runtimes/pi/models", `{"node_id":"worker-b"}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "model-worker-b") {
+		t.Fatalf("POST node_id body probe failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// POST also accepts node_id as a query parameter.
+	rec = doReq(http.MethodPost, "/api/runtimes/pi/models?node_id=worker-a", "{}")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "worker-a probe failed") {
+		t.Fatalf("POST node_id query probe failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// When every candidate fails, the aggregate names each node and reason.
+	workerB.fail.Store(true)
+	rec = doReq(http.MethodGet, "/api/runtimes/pi/models", "")
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, `"error"`) ||
+		!strings.Contains(body, "local:") || !strings.Contains(body, "worker-a:") || !strings.Contains(body, "worker-b:") {
+		t.Fatalf("aggregate probe failure unexpected: %d %s", rec.Code, body)
 	}
 }

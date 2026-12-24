@@ -205,12 +205,12 @@ func (m *Manager) ListNodes() []NodeInfo {
 	return out
 }
 
-// FindNodeWithRuntime finds the first online remote worker (sorted by node ID)
+// FindNodesWithRuntime returns every online remote worker (sorted by node ID)
 // whose reported runtimes include rtID.
-func (m *Manager) FindNodeWithRuntime(rtID string) (Executor, string) {
+func (m *Manager) FindNodesWithRuntime(rtID string) []Executor {
 	rtID = strings.TrimSpace(rtID)
 	if rtID == "" {
-		return nil, ""
+		return nil
 	}
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.remote))
@@ -218,6 +218,7 @@ func (m *Manager) FindNodeWithRuntime(rtID string) (Executor, string) {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	out := make([]Executor, 0, len(ids))
 	for _, id := range ids {
 		rn := m.remote[id]
 		if rn == nil {
@@ -225,13 +226,23 @@ func (m *Manager) FindNodeWithRuntime(rtID string) (Executor, string) {
 		}
 		for _, r := range rn.Info().Runtimes {
 			if r == rtID {
-				m.mu.RUnlock()
-				return rn, id
+				out = append(out, rn)
+				break
 			}
 		}
 	}
 	m.mu.RUnlock()
-	return nil, ""
+	return out
+}
+
+// FindNodeWithRuntime finds the first online remote worker (sorted by node ID)
+// whose reported runtimes include rtID.
+func (m *Manager) FindNodeWithRuntime(rtID string) (Executor, string) {
+	nodes := m.FindNodesWithRuntime(rtID)
+	if len(nodes) == 0 {
+		return nil, ""
+	}
+	return nodes[0], nodes[0].Info().ID
 }
 
 // SyncThreadBypass broadcasts a thread's bypass-approval state to every
