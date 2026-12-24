@@ -916,17 +916,13 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
             <div className="p-5 space-y-5">
               <div className="rounded-md border border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA] dark:bg-[#1A1E25] px-3.5 py-2.5 text-[11px] leading-relaxed text-[#4F5B76] dark:text-[#A3ADB9] space-y-1">
                 <p>
-                  所有字符预算均按<b>字符数（rune 估算）</b>计量，不是精确 token 数；估算包含已投递的完整提示词载荷，并对身份、动态记忆/批次注入与提示词脚手架保留约 8K 字符余量。
+                  所有字符预算均按<b>字符数（rune 估算）</b>计量，非精确 token；估算包含已投递的完整提示词载荷，并对身份、动态记忆/批次注入与提示词脚手架保留约 8K 字符余量。
                 </p>
                 <p>
-                  <b>主动滚动</b>由「会话上下文预算」驱动：当某 (Agent, Thread) 会话累计投递字符超过预算时，下一回合自动重建为滚动窗口会话；预算填 0 可关闭主动滚动。
-                  <b>AI 摘要</b>只在会话重建时检查：仅累计已读且已退出原文窗口的历史，达到「摘要触发阈值」后按批次尝试压缩。两者互不替代，可同时启用。
+                  <b>主动滚动</b>由「会话上下文预算」驱动：会话累计投递字符超过预算时，下一回合自动重建为滚动窗口会话。<b>AI 摘要</b>只在会话重建时检查：仅累计已读且已退出原文窗口的历史，达到「摘要触发阈值」后按批次尝试压缩；摘要失败时保留已有摘要并继续普通滚动重建。
                 </p>
                 <p>
-                  重建窗口同时受「重建历史字符预算」与「重建历史条数上限」约束；未读人类指令按消息顺序优先投递，预算不足时按顺序分批延后到后续回合，只有单条指令本身放不下才中止回合，避免截断指令。
-                </p>
-                <p>
-                  AI 摘要会把待压缩历史发送给所选服务商 API，产生额外费用且内容离开本机；凭据解析由该服务商运行时处理，本设置页只保存服务商与模型选择，不保存摘要密钥。摘要失败时保留已有摘要并继续普通滚动重建；若此前没有摘要，本次重建仅使用原文窗口，退出窗口的内容不会自动恢复，窗口外细节可能无法被 Agent 看到。<code>!reset</code> 会取消活动批次、清空会话与摘要状态、忽略重置前的消息，但保留聊天记录。所有改动在<b>后续回合</b>生效。
+                  重建窗口同时受「重建历史字符预算」与「重建历史条数上限」约束；未读人类指令按消息顺序优先投递，预算不足时按顺序分批延后到后续回合，只有单条指令本身放不下才中止回合。AI 摘要会把待压缩历史发送给所选服务商 API，产生额外费用且内容离开本机；无摘要时窗口外历史对 Agent 不可见。<code>!reset</code> 会取消活动批次、清空会话与摘要状态、忽略重置前的消息，但保留聊天记录。所有改动在<b>后续回合</b>生效。
                 </p>
               </div>
 
@@ -1001,7 +997,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                     />
                     <span className="text-xs text-[#697386] dark:text-[#768191] shrink-0 w-8">字符</span>
                   </div>
-                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">默认 4000，范围 1–1000000；会话重建时，已退出原文窗口的已读历史达到该字符数时尝试摘要</p>
+                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">默认 4000，范围 1–1000000</p>
                 </div>
 
                 <div className="space-y-1.5">
@@ -1033,7 +1029,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
                     options={CONTEXT_PROVIDER_OPTIONS}
                     disabled={ctxDraft.session_summary_enabled !== '1'}
                   />
-                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">启用摘要时必选；凭据由该服务商运行时配置解析，本页不保存密钥</p>
+                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">启用摘要时必选；凭据由该服务商运行时配置解析</p>
                 </div>
 
                 <div className="space-y-1.5">
