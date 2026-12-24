@@ -2048,6 +2048,33 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			validated[k] = normalized
 			continue
 		}
+		if k == sessionSummarySourceKey {
+			normalized, err := normalizeSummarySource(v)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			validated[k] = normalized
+			continue
+		}
+		if k == sessionSummaryNodeKey {
+			normalized, err := s.normalizeSummaryNode(v)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			validated[k] = normalized
+			continue
+		}
+		if k == sessionSummaryRuntimeKey {
+			normalized, err := normalizeSummaryRuntime(v)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			validated[k] = normalized
+			continue
+		}
 		if allowedBool[k] {
 			switch strings.ToLower(strings.TrimSpace(v)) {
 			case "1", "true", "on", "yes":
