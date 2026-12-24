@@ -109,6 +109,10 @@ type acpProc struct {
 	// terminal/*, anything else) is denied outright because the summarizer
 	// must never touch files, terminals, MCP, or approvals.
 	summarizeGuard bool
+	// summarizeDenied records that a summarization process attempted any
+	// tool call or reverse request; Summarize treats it as an isolation
+	// failure even though the request itself was denied.
+	summarizeDenied atomic.Bool
 }
 
 type acpToolCallInfo struct {
@@ -984,6 +988,9 @@ func (a *ACPRuntime) handleNotification(p *acpProc, env rpcEnvelope) {
 			}
 		}
 	case "tool_call", "tool_call_update":
+		if p.summarizeGuard {
+			p.summarizeDenied.Store(true)
+		}
 		if p.activeTurnText.Len() > 0 {
 			p.needTextSeparator = true
 		}

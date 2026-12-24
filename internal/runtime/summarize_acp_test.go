@@ -18,10 +18,12 @@ import (
 //	perm     issue session/request_permission, then answer after our reply
 //	fs       issue fs/read_text_file, then answer after our reply
 //	toolcall emit a tool_call update, then a permission request
+//	toolonly emit a tool_call update, then answer with text (no reverse request)
 //	rpcerr   fail session/prompt with a JSON-RPC error
 //	empty    end the turn with no text
 //	hang     never answer session/prompt (for cancellation tests)
 //	badinit  fail initialize
+//	badmodel fail session/set_config_option and session/set_model
 const fakeACPSummaryScript = `#!/usr/bin/env python3
 import sys, json, os
 
@@ -77,11 +79,22 @@ for line in sys.stdin:
     elif meth == "session/new":
         dump({"session/new": msg.get("params"),
               "kimi_agent_md": os.path.exists(".kimi-code/agents/agent.md"),
-              "git_marker": os.path.exists(".git")})
-        result(mid, {"sessionId": "sum-1"})
+              "git_marker": os.path.exists(".git"),
+              "agy_agent_md": os.path.exists(".gemini-acp/config/agents/cordloom-summarizer/agent.md"),
+              "gemini_dir": os.path.isdir(".gemini-acp")})
+        if mode == "nomodel":
+            result(mid, {"sessionId": "sum-1"})
+        else:
+            result(mid, {"sessionId": "sum-1",
+                         "configOptions": [{"id": "model", "category": "model",
+                                            "currentValue": "default-model"}]})
     elif meth in ("session/set_config_option", "session/set_model"):
         dump({meth: msg.get("params")})
-        result(mid, {"configOptions": []})
+        if mode == "badmodel":
+            send({"jsonrpc": "2.0", "id": mid,
+                  "error": {"code": -32602, "message": "unknown model"}})
+        else:
+            result(mid, {"configOptions": []})
     elif meth == "session/prompt":
         dump({"prompt": msg.get("params")})
         if mode == "rpcerr":
@@ -128,6 +141,14 @@ for line in sys.stdin:
                       "options": [
                           {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
                           {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}]}})
+        elif mode == "toolonly":
+            send({"jsonrpc": "2.0", "method": "session/update",
+                  "params": {"sessionId": "sum-1", "update": {
+                      "sessionUpdate": "tool_call",
+                      "toolCallId": "tc1", "kind": "read",
+                      "title": "read_file",
+                      "rawInput": {"path": "/etc/hostname"}}}})
+            finish(mid)
         else:
             finish(mid)
     sys.stdout.flush()
@@ -172,17 +193,7 @@ func acpSummaryDump(t *testing.T, path string) []map[string]any {
 }
 
 func TestACPSummaryUnavailableClients(t *testing.T) {
-	// agy has no verified tool-less mechanism: unavailable with a reason.
-	rt := NewACPRuntime(ACPOptions{Command: "agy"})
-	if rt.SummaryAvailable() {
-		t.Fatal("agy must not report SummaryAvailable")
-	}
-	if _, err := rt.Summarize(context.Background(), "", "input", 0); err == nil ||
-		!strings.Contains(err.Error(), "agy") {
-		t.Fatalf("expected agy unavailability error, got %v", err)
-	}
-
-	// Unknown client basename.
+	// Unknown client basename: no verified tool-less isolation mechanism.
 	rt2 := NewACPRuntime(ACPOptions{Command: "some-random-cli"})
 	if rt2.SummaryAvailable() {
 		t.Fatal("unknown client must not report SummaryAvailable")
@@ -220,7 +231,7 @@ func TestACPSummarizeInputValidation(t *testing.T) {
 }
 
 func TestACPSummarizeAllSupportedClients(t *testing.T) {
-	for _, client := range []string{"devin", "opencode", "kimi"} {
+	for _, client := range []string{"devin", "opencode", "kimi", "agy"} {
 		t.Run(client, func(t *testing.T) {
 			installFakeACPClient(t, client)
 			t.Setenv("FAKE_ACP_SUM_DUMP", filepath.Join(t.TempDir(), "dump.jsonl"))
@@ -293,6 +304,20 @@ func TestACPSummarizeAllSupportedClients(t *testing.T) {
 				if sessNew["git_marker"] != true {
 					t.Fatal("kimi summarize dir must be a git work tree")
 				}
+			case "agy":
+				argv, _ := init["argv"].([]any)
+				joined := strings.Join(stringSlice(argv), " ")
+				for _, want := range []string{"--agent", "cordloom-summarizer", "--gemini-dir", "--include-default-customizations=false"} {
+					if !strings.Contains(joined, want) {
+						t.Fatalf("agy summarize must pass %s, argv=%v", want, argv)
+					}
+				}
+				if strings.Contains(joined, "--dangerously-skip-permissions") {
+					t.Fatalf("agy summarize must not skip permissions, argv=%v", argv)
+				}
+				if sessNew["agy_agent_md"] != true || sessNew["gemini_dir"] != true {
+					t.Fatalf("agy summarize dir must contain private .gemini-acp agent, records=%+v", sessNew)
+				}
 			}
 
 			// Summarize must not register sessions or warm procs.
@@ -325,8 +350,8 @@ func containsStr(xs []string, want string) bool {
 	return false
 }
 
-func TestACPSummarizeDeniesPermissionAndFS(t *testing.T) {
-	for _, mode := range []string{"perm", "fs", "toolcall"} {
+func TestACPSummarizeRejectsToolAccess(t *testing.T) {
+	for _, mode := range []string{"perm", "fs", "toolcall", "toolonly"} {
 		t.Run(mode, func(t *testing.T) {
 			installFakeACPClient(t, "devin")
 			dump := filepath.Join(t.TempDir(), "dump.jsonl")
@@ -335,12 +360,12 @@ func TestACPSummarizeDeniesPermissionAndFS(t *testing.T) {
 			rt := NewACPRuntime(ACPOptions{Command: "devin"})
 			t.Cleanup(rt.Shutdown)
 
-			out, err := rt.Summarize(context.Background(), "", "资料", 100)
-			if err != nil {
-				t.Fatalf("Summarize: %v", err)
-			}
-			if out != "SUMMARY-OK" {
-				t.Fatalf("unexpected summary %q", out)
+			// Any tool call, permission request, or fs/terminal reverse
+			// request is an isolation breach: the turn is denied AND the
+			// summary fails.
+			if _, err := rt.Summarize(context.Background(), "", "资料", 100); err == nil ||
+				!strings.Contains(err.Error(), "tool or permission") {
+				t.Fatalf("expected tool-access failure, got %v", err)
 			}
 			recs := acpSummaryDump(t, dump)
 			var reply map[string]any
@@ -348,6 +373,12 @@ func TestACPSummarizeDeniesPermissionAndFS(t *testing.T) {
 				if v, ok := r["reverse_reply"]; ok {
 					reply = v.(map[string]any)
 				}
+			}
+			if mode == "toolonly" {
+				if reply != nil {
+					t.Fatalf("toolonly should not issue a reverse request, got %+v", reply)
+				}
+				return
 			}
 			if reply == nil {
 				t.Fatal("expected a reverse-request reply record")
@@ -389,6 +420,29 @@ func TestACPSummarizeProtocolAndTurnErrors(t *testing.T) {
 		if _, err := rt.Summarize(context.Background(), "", "资料", 100); err == nil ||
 			!strings.Contains(err.Error(), "empty model response") {
 			t.Fatalf("expected empty-response error, got %v", err)
+		}
+	})
+
+	t.Run("model not advertised", func(t *testing.T) {
+		t.Setenv("FAKE_ACP_SUM_DUMP", filepath.Join(t.TempDir(), "d.jsonl"))
+		t.Setenv("FAKE_ACP_SUM_MODE", "nomodel")
+		rt := NewACPRuntime(ACPOptions{Command: "kimi"})
+		t.Cleanup(rt.Shutdown)
+		// Sessions without a model selector (e.g. devin's summarizer agent)
+		// keep their built-in model instead of probing set_model.
+		if _, err := rt.Summarize(context.Background(), "any-model", "资料", 100); err != nil {
+			t.Fatalf("expected success when model is not advertised, got %v", err)
+		}
+	})
+
+	t.Run("model selection failure", func(t *testing.T) {
+		t.Setenv("FAKE_ACP_SUM_DUMP", filepath.Join(t.TempDir(), "d.jsonl"))
+		t.Setenv("FAKE_ACP_SUM_MODE", "badmodel")
+		rt := NewACPRuntime(ACPOptions{Command: "kimi"})
+		t.Cleanup(rt.Shutdown)
+		if _, err := rt.Summarize(context.Background(), "must-fail-model", "资料", 100); err == nil ||
+			!strings.Contains(err.Error(), "must-fail-model") {
+			t.Fatalf("expected explicit model failure, got %v", err)
 		}
 	})
 
