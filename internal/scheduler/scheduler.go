@@ -49,26 +49,29 @@ type QueueSnapshot struct {
 }
 
 type threadCtrl struct {
-	running            bool
-	waitingApproval    bool
-	bypassApproval     bool
-	bypassSeq          uint64 // bumped on every !bypass toggle; orders remote sync frames
-	activeAgent        string
-	activeRunID        string
-	activeSessionID    string
-	activeRuntime      runtime.Runtime
-	waitReason         string
-	cancel             context.CancelFunc
-	doneCh             chan struct{}
-	activePushes       map[uint64]*activePush
-	pushApprovalWaits  int
-	consecutiveAgentID string
-	consecutiveCount   int
-	lastPromptMsgID    int64
-	humanPending       bool
-	pendingChain       *pendingChainTrigger
-	resetting          bool
-	cleaning           bool
+	running             bool
+	waitingApproval     bool
+	bypassApproval      bool
+	bypassSeq           uint64 // bumped on every !bypass toggle; orders remote sync frames
+	activeAgent         string
+	activeRunID         string
+	activeSessionID     string
+	activeRuntime       runtime.Runtime
+	waitReason          string
+	cancel              context.CancelFunc
+	doneCh              chan struct{}
+	activePushes        map[uint64]*activePush
+	pushApprovalWaits   int
+	consecutiveAgentID  string
+	consecutiveCount    int
+	lastPromptMsgID     int64
+	humanPending        bool
+	pendingChain        *pendingChainTrigger
+	contextRetryPending bool
+	contextRetryReason  string
+	contextRetryAgent   string
+	resetting           bool
+	cleaning            bool
 }
 
 // ThreadProtection describes whether a thread's workspace is currently
@@ -752,6 +755,9 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 	tc.consecutiveAgentID = ""
 	tc.consecutiveCount = 0
 	tc.lastPromptMsgID = msg.ID
+	tc.contextRetryPending = false
+	tc.contextRetryReason = ""
+	tc.contextRetryAgent = ""
 	s.mu.Unlock()
 
 	s.wg.Add(1)
@@ -1843,6 +1849,25 @@ func (s *Scheduler) executeSingleTurn(
 	repairMT := &turnMetrics{}
 	var lastRuntimeEnd time.Time
 	var runID string
+	contextRetryReason := ""
+	s.mu.Lock()
+	if tc.contextRetryPending {
+		contextRetryReason = tc.contextRetryReason
+		if contextRetryReason == "" {
+			contextRetryReason = "context_limit"
+		}
+		tc.contextRetryPending = false
+		tc.contextRetryReason = ""
+		tc.contextRetryAgent = agent.ID
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if tc.contextRetryAgent == agent.ID {
+			tc.contextRetryAgent = ""
+		}
+		s.mu.Unlock()
+	}()
 	// Persist stage metrics for the main run once the turn fully settles;
 	// handoff_ms covers everything after the last RunTurn returned.
 	defer func() {
@@ -1976,6 +2001,38 @@ func (s *Scheduler) executeSingleTurn(
 		needRebuild = true
 		rebuildReason = "turn_cap"
 	}
+	if contextRetryReason != "" {
+		needRebuild = true
+		rebuildReason = contextRetryReason
+	}
+
+	// Proactive context budget: estimate the next incremental payload before
+	// resuming. ContextChars is a rune estimate (see effectiveSessionContext-
+	// Budget); the reserve covers identity/dynamic layers assembled later.
+	if !needRebuild {
+		if budgetChars := s.effectiveSessionContextBudget(ctx); budgetChars > 0 {
+			estAfterID := sess.LastSeenMsgID
+			if th.ResetSeq > estAfterID {
+				estAfterID = th.ResetSeq
+			}
+			if unseen, uErr := s.store.ListMessagesSince(ctx, th.ID, estAfterID, ""); uErr == nil {
+				var promptMessages []store.Message
+				for _, msg := range unseen {
+					if msg.AuthorType == "agent" && msg.AuthorID == agent.ID {
+						continue
+					}
+					promptMessages = append(promptMessages, msg)
+				}
+				turnBudget := s.effectiveTurnBudget(ctx, th, ch)
+				incEstimate, _ := prompt.BuildIncrementalPrompt(promptMessages, agentNames, th.TurnsUsed+1, turnBudget, prompt.DefaultIncrementalBudgetRunes)
+				estimated := sess.ContextChars + int64(len([]rune(incEstimate))) + contextBudgetEstimateReserveRunes
+				if estimated > int64(budgetChars) {
+					needRebuild = true
+					rebuildReason = "context_budget"
+				}
+			}
+		}
+	}
 
 	var runtimeSID string
 	var turnPrompt string
@@ -2091,40 +2148,49 @@ func (s *Scheduler) executeSingleTurn(
 	}
 
 	if needRebuild {
-		recent, rErr := s.store.ListRecentSpeechSince(ctx, th.ID, th.ResetSeq, 20)
+		histMaxRunes := s.effectiveRebuildHistoryChars(ctx)
+		histMaxMsgs := s.effectiveRebuildHistoryMsgs(ctx)
+		scanLimit := s.effectiveRebuildHistoryScan(ctx, histMaxMsgs)
+		recent, rErr := s.store.ListRecentSpeechSince(ctx, th.ID, th.ResetSeq, scanLimit)
 		if rErr != nil {
 			s.abortTurnOnHistoryError(ctx, th, "recent history", rErr)
 			return turnOutcome{stop: true}
 		}
-		histMsgs := recent
-		// Human instructions are the authority channel: supplement any that
-		// fall outside the recent-N window so last_seen_msg_id never advances
-		// past an undelivered human message. The window holds the top-N ids,
-		// so supplemented humans are strictly older and prepend cleanly. A
-		// read failure here must abort the turn — proceeding would mark
-		// those instructions as read without delivering them.
-		humans, hErr := s.store.ListMessagesSince(ctx, th.ID, th.ResetSeq, "human")
+		// Only humans beyond this agent's cursor are undelivered authority
+		// messages; humans at/below it are read history and may roll out of
+		// the rebuild window like any other context.
+		humanFloor := sess.LastSeenMsgID
+		if th.ResetSeq > humanFloor {
+			humanFloor = th.ResetSeq
+		}
+		humans, hErr := s.store.ListMessagesSince(ctx, th.ID, humanFloor, "human")
 		if hErr != nil {
-			s.abortTurnOnHistoryError(ctx, th, "human message supplement", hErr)
+			s.abortTurnOnHistoryError(ctx, th, "undelivered human history", hErr)
 			return turnOutcome{stop: true}
 		}
-		if len(humans) > 0 {
-			inWindow := make(map[int64]struct{}, len(recent))
-			for _, m := range recent {
-				inWindow[m.ID] = struct{}{}
-			}
-			var extra []store.Message
-			for _, m := range humans {
-				if _, ok := inWindow[m.ID]; !ok {
-					extra = append(extra, m)
-				}
-			}
-			if len(extra) > 0 {
-				histMsgs = append(extra, recent...)
+		inWindow := make(map[int64]struct{}, len(recent)+len(humans))
+		for _, m := range recent {
+			inWindow[m.ID] = struct{}{}
+		}
+		histMsgs := append([]store.Message(nil), recent...)
+		for _, m := range humans {
+			if _, ok := inWindow[m.ID]; !ok {
+				histMsgs = append(histMsgs, m)
 			}
 		}
-		histText, maxID := prompt.BuildRebuildHistory(histMsgs, agentNames, 20, 8000)
-		maxSeenID = maxID
+		histRes := prompt.BuildRebuildHistoryWindow(histMsgs, agentNames, sess.LastSeenMsgID, th.ResetSeq, prompt.RebuildHistoryOptions{
+			MaxMsgs:  histMaxMsgs,
+			MaxRunes: histMaxRunes,
+		})
+		if histRes.Blocking {
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("未读人类指令超过重建历史预算（约 %d 字，预算 %d 字），已中止本回合以避免截断指令。完整原文仍保留在消息历史中；请拆分/缩短指令或调大 session_rebuild_history_chars 后重试。",
+					histRes.DeferredHumanRunes, histMaxRunes))
+			}
+			return turnOutcome{stop: true}
+		}
+		histText := histRes.Text
+		maxSeenID = histRes.SafeCursor
 		if maxSeenID < th.ResetSeq {
 			maxSeenID = th.ResetSeq
 		}
@@ -2156,6 +2222,10 @@ func (s *Scheduler) executeSingleTurn(
 			rebuildNote = "[系统: 会话闲置已过缓存窗口，已自动重建精简会话以避免冷启动重算冗长历史。]\n"
 		case "turn_cap":
 			rebuildNote = "[系统: 会话已达轮次归档上限，已自动重建精简会话以保持上下文清爽。]\n"
+		case "context_budget":
+			rebuildNote = "[系统: 会话累计上下文已达保守预算，已自动重建滚动窗口会话。]\n"
+		case "context_limit":
+			rebuildNote = "[系统: 上一回合触发运行时上下文超限，已重建精简会话后重试。]\n"
 		}
 		if len(rebuildParts) > 0 {
 			turnPrompt = strings.Join(rebuildParts, "\n\n") + fmt.Sprintf("\n\n%s[系统: 本轮已用 %d/%d 步]\n请基于以上最新进展继续你的工作。", rebuildNote, th.TurnsUsed+1, budget)
@@ -2231,6 +2301,25 @@ func (s *Scheduler) executeSingleTurn(
 	rawReply, resolvedSID, usageJSON, runID, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false, batchID, mainMT)
 	lastRuntimeEnd = time.Now()
 	if err != nil {
+		s.mu.Lock()
+		alreadyContextRetried := tc.contextRetryAgent == agent.ID
+		s.mu.Unlock()
+		if ctx.Err() == nil && contextLimitRetrySafe(err) && !alreadyContextRetried {
+			invErr := s.store.InvalidateSessionRuntime(ctx, agent.ID, th.ID)
+			if invErr == nil {
+				s.mu.Lock()
+				tc.contextRetryPending = true
+				tc.contextRetryReason = "context_limit"
+				s.mu.Unlock()
+				return turnOutcome{nextAgentID: agent.ID, nextTriggerID: triggerMsgID}
+			}
+			s.logger.Warn("failed to invalidate context-limited session",
+				"component", "scheduler",
+				"thread_id", th.ID,
+				"agent_id", agent.ID,
+				"err", logging.Redact(invErr.Error()),
+			)
+		}
 		return s.handleTurnError(ctx, th, agent, triggerMsgID, false, err)
 	}
 	if resolvedSID != "" {
@@ -2260,6 +2349,10 @@ func (s *Scheduler) executeSingleTurn(
 	if needRebuild {
 		nextTurns = 1
 	}
+	nextContextChars := sess.ContextChars + contextChars
+	if needRebuild {
+		nextContextChars = contextChars
+	}
 	_ = s.store.UpsertSession(ctx, store.Session{
 		AgentID:          agent.ID,
 		ThreadID:         th.ID,
@@ -2271,6 +2364,7 @@ func (s *Scheduler) executeSingleTurn(
 		BatchProg:        pendingBatchProg,
 		Turns:            nextTurns,
 		UpdatedAt:        s.nowTime().Unix(),
+		ContextChars:     nextContextChars,
 	})
 
 	// Check human preemption BEFORE parsing/repair so interruptions always win.
@@ -2980,6 +3074,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 
 	pg := newTurnProgress(s, tc, th, agent, runID)
 	var runStart time.Time
+	sawToolEvent := false
 	onEvent := func(ev runtime.Event) {
 		logw.event(ev)
 		if ev.Kind == "text" {
@@ -2994,6 +3089,9 @@ func (s *Scheduler) runRuntimeWithProgress(
 		case "usage":
 			usageJSON = ev.Text
 		case "tool", "plan", "text", "notice":
+			if ev.Kind == "tool" {
+				sawToolEvent = true
+			}
 			if isRepair {
 				return
 			}
@@ -3054,6 +3152,9 @@ func (s *Scheduler) runRuntimeWithProgress(
 			"timed_out", isTimedOut,
 			"error", logging.Redact(errMsg),
 		)
+		if sawToolEvent && retErr != nil {
+			retErr = &sideEffectTurnError{err: retErr}
+		}
 		return "", resolvedSID, usageJSON, runID, retErr
 	}
 
