@@ -60,6 +60,8 @@ type PiRuntime struct {
 	lifeCancel context.CancelFunc
 
 	coAuthor coAuthorHookManager
+
+	summaryProbe cliCapabilityProbe
 }
 
 // piWarmProc is an exec'd pi process awaiting its first session.
