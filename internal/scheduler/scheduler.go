@@ -1815,6 +1815,29 @@ type turnOutcome struct {
 	handoffNote   string
 }
 
+// holdHumanBacklogBoundary advances the in-memory human-preemption cursor to
+// the newest unread human instruction without touching the persisted session
+// cursor. A turn that aborts before runtime (for example an oversized human
+// instruction that cannot fit the history budget) must not be immediately
+// re-detected by runChain's stop path or the deferred humanPending followup:
+// that would loop the same explicit notice forever. Persisted LastSeenMsgID
+// still stops before the instruction, so restart/update recovery and any
+// later human message remain able to retry it.
+func holdHumanBacklogBoundary(tc *threadCtrl, msgs []store.Message) {
+	if tc == nil {
+		return
+	}
+	var maxID int64
+	for _, m := range msgs {
+		if m.AuthorType == "human" && m.ID > maxID {
+			maxID = m.ID
+		}
+	}
+	if maxID > tc.lastPromptMsgID {
+		tc.lastPromptMsgID = maxID
+	}
+}
+
 // abortTurnOnHistoryError handles a real failure reading prompt history.
 // The turn must not run on partial context: last_seen_msg_id would otherwise
 // advance past undelivered messages (including human instructions) and the
@@ -2016,16 +2039,9 @@ func (s *Scheduler) executeSingleTurn(
 				estAfterID = th.ResetSeq
 			}
 			if unseen, uErr := s.store.ListMessagesSince(ctx, th.ID, estAfterID, ""); uErr == nil {
-				var promptMessages []store.Message
-				for _, msg := range unseen {
-					if msg.AuthorType == "agent" && msg.AuthorID == agent.ID {
-						continue
-					}
-					promptMessages = append(promptMessages, msg)
-				}
 				turnBudget := s.effectiveTurnBudget(ctx, th, ch)
-				incEstimate, _ := prompt.BuildIncrementalPrompt(promptMessages, agentNames, th.TurnsUsed+1, turnBudget, prompt.DefaultIncrementalBudgetRunes)
-				estimated := sess.ContextChars + int64(len([]rune(incEstimate))) + contextBudgetEstimateReserveRunes
+				incRes := prompt.BuildIncrementalPromptWindow(unseen, agentNames, agent.ID, estAfterID, th.TurnsUsed+1, turnBudget, prompt.DefaultIncrementalBudgetRunes)
+				estimated := sess.ContextChars + int64(len([]rune(incRes.Text))) + contextBudgetEstimateReserveRunes
 				if estimated > int64(budgetChars) {
 					needRebuild = true
 					rebuildReason = "context_budget"
@@ -2183,6 +2199,7 @@ func (s *Scheduler) executeSingleTurn(
 			MaxRunes: histMaxRunes,
 		})
 		if histRes.Blocking {
+			holdHumanBacklogBoundary(tc, humans)
 			if m := s.getMessenger(); m != nil {
 				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("未读人类指令超过重建历史预算（约 %d 字，预算 %d 字），已中止本回合以避免截断指令。完整原文仍保留在消息历史中；请拆分/缩短指令或调大 session_rebuild_history_chars 后重试。",
 					histRes.DeferredHumanRunes, histMaxRunes))
@@ -2243,26 +2260,21 @@ func (s *Scheduler) executeSingleTurn(
 			s.abortTurnOnHistoryError(ctx, th, "incremental history", uErr)
 			return turnOutcome{stop: true}
 		}
-		maxSeenID = afterID
-		var promptMessages []store.Message
-		var maxID int64
-		for _, msg := range unseen {
-			if msg.ID > maxID {
-				maxID = msg.ID
+		incRes := prompt.BuildIncrementalPromptWindow(unseen, agentNames, agent.ID, afterID, th.TurnsUsed+1, budget, prompt.DefaultIncrementalBudgetRunes)
+		if incRes.Blocking {
+			holdHumanBacklogBoundary(tc, unseen)
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("未读人类指令超过增量历史预算（约 %d 字，预算 %d 字），已中止本回合以避免截断指令。完整原文仍保留在消息历史中；已读游标未推进，请拆分/缩短指令后重试。",
+					incRes.DeferredHumanRunes, prompt.DefaultIncrementalBudgetRunes))
 			}
-			if msg.AuthorType == "agent" && msg.AuthorID == agent.ID {
-				continue
-			}
-			promptMessages = append(promptMessages, msg)
+			return turnOutcome{stop: true}
 		}
-		if maxID > maxSeenID {
-			maxSeenID = maxID
+		maxSeenID = incRes.SafeCursor
+		if incRes.Text == "" {
+			turnPrompt = fmt.Sprintf("[系统: 本轮已用 %d/%d 步]\n请继续。", th.TurnsUsed+1, budget)
+		} else {
+			turnPrompt = incRes.Text
 		}
-		incText, _ := prompt.BuildIncrementalPrompt(promptMessages, agentNames, th.TurnsUsed+1, budget, prompt.DefaultIncrementalBudgetRunes)
-		if incText == "" {
-			incText = fmt.Sprintf("[系统: 本轮已用 %d/%d 步]\n请继续。", th.TurnsUsed+1, budget)
-		}
-		turnPrompt = incText
 	}
 	agent = agentForDisplay(rt, runtimeSID, agent)
 	identityPrefix := prompt.BuildTurnIdentity(agent) + "\n" + prompt.BuildAvailableActionsBlock(agent, routableAgents)
@@ -2311,7 +2323,7 @@ func (s *Scheduler) executeSingleTurn(
 				tc.contextRetryPending = true
 				tc.contextRetryReason = "context_limit"
 				s.mu.Unlock()
-				return turnOutcome{nextAgentID: agent.ID, nextTriggerID: triggerMsgID}
+				return turnOutcome{nextAgentID: agent.ID, nextTriggerID: triggerMsgID, handoffNote: handoffNote}
 			}
 			s.logger.Warn("failed to invalidate context-limited session",
 				"component", "scheduler",

@@ -606,6 +606,153 @@ func BuildIncrementalPrompt(msgs []store.Message, agentNames map[string]string, 
 	return strings.TrimSpace(b.String()), maxID
 }
 
+// IncrementalPromptResult is the bounded unseen-message payload plus the
+// cursor safety information the scheduler needs before advancing
+// LastSeenMsgID. It mirrors the rebuild window semantics: human instructions
+// are delivered complete in ascending order until the rune budget is
+// exhausted, the remainder is deferred explicitly, and SafeCursor never
+// advances past the first deferred human message.
+type IncrementalPromptResult struct {
+	Text               string
+	SafeCursor         int64
+	DeferredHumans     int
+	DeferredHumanRunes int
+	FirstDeferredID    int64
+	Blocking           bool
+}
+
+// BuildIncrementalPromptWindow formats unseen messages for a continued
+// session. msgs must be the thread messages after lastSeenMsgID; excludeAgentID
+// removes the current agent's own speech from the payload while its IDs still
+// count toward the safe cursor. Human messages are mandatory and are batched
+// by maxRunes instead of being injected as one unbounded block: the first
+// instruction that does not fit remaining budget (and every later human
+// instruction) is deferred to the next turn. Non-human entries compete for
+// the remaining budget newest-first and are cut off at the first deferred
+// human so ordering and cursor safety match the rebuild path.
+func BuildIncrementalPromptWindow(msgs []store.Message, agentNames map[string]string, excludeAgentID string, lastSeenMsgID int64, turnsUsed, turnBudget, maxRunes int) IncrementalPromptResult {
+	if maxRunes <= 0 {
+		maxRunes = DefaultIncrementalBudgetRunes
+	}
+	var mandatory, context []rebuildWindowEntry
+	var eligibleIDs []int64
+	for _, m := range msgs {
+		if m.ID <= lastSeenMsgID {
+			continue
+		}
+		eligibleIDs = append(eligibleIDs, m.ID)
+		if excludeAgentID != "" && m.AuthorType == "agent" && m.AuthorID == excludeAgentID {
+			continue
+		}
+		e, ok := formatHistoryEntry(m, agentNames)
+		if !ok {
+			continue
+		}
+		cand := rebuildWindowEntry{id: m.ID, entry: e}
+		if m.AuthorType == "human" {
+			mandatory = append(mandatory, cand)
+		} else {
+			context = append(context, cand)
+		}
+	}
+	sort.Slice(mandatory, func(i, j int) bool { return mandatory[i].id < mandatory[j].id })
+	sort.Slice(context, func(i, j int) bool { return context[i].id < context[j].id })
+
+	remaining := maxRunes
+	var chosenMandatory []rebuildWindowEntry
+	var deferred []rebuildWindowEntry
+	for i, c := range mandatory {
+		if c.entry.cost > remaining {
+			deferred = mandatory[i:]
+			break
+		}
+		chosenMandatory = append(chosenMandatory, c)
+		remaining -= c.entry.cost
+	}
+	res := IncrementalPromptResult{
+		DeferredHumans:  len(deferred),
+		FirstDeferredID: 0,
+		Blocking:        len(mandatory) > 0 && len(chosenMandatory) == 0,
+	}
+	for _, c := range deferred {
+		res.DeferredHumanRunes += c.entry.cost
+	}
+	if len(deferred) > 0 {
+		res.FirstDeferredID = deferred[0].id
+	}
+
+	cutoff := int64(-1)
+	if len(deferred) > 0 {
+		cutoff = deferred[0].id
+	}
+	var windowContext []rebuildWindowEntry
+	for _, c := range context {
+		if cutoff > 0 && c.id >= cutoff {
+			continue
+		}
+		windowContext = append(windowContext, c)
+	}
+	keptContext := make([]bool, len(windowContext))
+	for i := len(windowContext) - 1; i >= 0; i-- {
+		if windowContext[i].entry.cost > remaining {
+			continue
+		}
+		keptContext[i] = true
+		remaining -= windowContext[i].entry.cost
+	}
+
+	selected := make([]rebuildWindowEntry, 0, len(chosenMandatory)+len(windowContext))
+	selected = append(selected, chosenMandatory...)
+	for i, c := range windowContext {
+		if keptContext[i] {
+			selected = append(selected, c)
+		}
+	}
+	sort.Slice(selected, func(i, j int) bool { return selected[i].id < selected[j].id })
+	lines := make([]string, 0, len(selected))
+	for _, c := range selected {
+		lines = append(lines, c.entry.line)
+	}
+
+	parts := make([]string, 0, 3)
+	if len(lines) > 0 {
+		parts = append(parts, strings.Join(lines, "\n\n"))
+	}
+	if len(deferred) > 0 {
+		parts = append(parts, fmt.Sprintf("[系统: 增量上下文预算已满，另有 %d 条未读人类指令暂缓投递（最早消息 id=%d，约 %d 字）；完整原文仍保留在消息历史中，将在后续回合优先补发。请拆分/缩短指令。]",
+			len(deferred), deferred[0].id, res.DeferredHumanRunes))
+	}
+	if turnBudget > 0 {
+		parts = append(parts, fmt.Sprintf("[系统: 本轮已用 %d/%d 步]", turnsUsed, turnBudget))
+	}
+	res.Text = strings.Join(parts, "\n\n")
+
+	safe := lastSeenMsgID
+	if len(deferred) > 0 {
+		pred := int64(0)
+		for _, id := range eligibleIDs {
+			if id < deferred[0].id && id > pred {
+				pred = id
+			}
+		}
+		if pred > safe {
+			safe = pred
+		}
+	} else {
+		var maxID int64
+		for _, id := range eligibleIDs {
+			if id > maxID {
+				maxID = id
+			}
+		}
+		if maxID > safe {
+			safe = maxID
+		}
+	}
+	res.SafeCursor = safe
+	return res
+}
+
 // BuildRebuildHistory formats up to maxMsgs (and maxRunes) of recent speech
 // after reset_seq, using the same entry cleaning and budget selection as
 // the incremental path. Human messages bypass the recency count cap: they
