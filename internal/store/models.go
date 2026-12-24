@@ -128,6 +128,20 @@ type Thread struct {
 	UpdatedAt       int64  `json:"updated_at"`
 }
 
+// ThreadPushRetry tracks the single outstanding "retry push" button posted
+// to a thread's Discord channel after a push approval or push execution
+// timed out. One row per thread (thread_id is the PK); the token embedded in
+// the button's custom_id is the only handle RetryTimedOutPush accepts, and
+// ConsumeByToken makes the retry single-use.
+type ThreadPushRetry struct {
+	ThreadID     string `json:"thread_id"`
+	Token        string `json:"token"`
+	DiscordMsgID string `json:"discord_msg_id"`
+	HeadSHA      string `json:"head_sha"`
+	RunID        string `json:"run_id"`
+	CreatedAt    int64  `json:"created_at"`
+}
+
 type Message struct {
 	ID           int64  `json:"id"`
 	ThreadID     string `json:"thread_id"`

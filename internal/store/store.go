@@ -97,6 +97,15 @@ CREATE TABLE IF NOT EXISTS thread_git_pushes (
     PRIMARY KEY(thread_id, head_sha)
 );
 
+CREATE TABLE IF NOT EXISTS thread_push_retries (
+    thread_id      TEXT PRIMARY KEY,
+    token          TEXT NOT NULL UNIQUE,
+    discord_msg_id TEXT NOT NULL DEFAULT '',
+    head_sha       TEXT NOT NULL DEFAULT '',
+    run_id         TEXT NOT NULL DEFAULT '',
+    created_at     INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS thread_batches (
     id             TEXT PRIMARY KEY,
     thread_id      TEXT NOT NULL,
@@ -1775,6 +1784,9 @@ func (s *Store) ResetThreadSeq(ctx context.Context, threadID string) (int64, err
 	if _, err := tx.ExecContext(ctx, "DELETE FROM thread_git_reports WHERE thread_id = ?", threadID); err != nil {
 		return 0, err
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM thread_push_retries WHERE thread_id = ?", threadID); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -1812,6 +1824,7 @@ func (s *Store) DeleteThread(ctx context.Context, threadID string) error {
 		"DELETE FROM messages WHERE thread_id = ?",
 		"DELETE FROM thread_git_reports WHERE thread_id = ?",
 		"DELETE FROM thread_git_pushes WHERE thread_id = ?",
+		"DELETE FROM thread_push_retries WHERE thread_id = ?",
 		"DELETE FROM thread_batches WHERE thread_id = ?",
 		"DELETE FROM dag_tasks WHERE thread_id = ?",
 		"DELETE FROM task_graphs WHERE thread_id = ?",
@@ -1880,6 +1893,81 @@ func (s *Store) LatestThreadGitPushHead(ctx context.Context, threadID string) (s
 		return "", err
 	}
 	return strings.ToLower(strings.TrimSpace(head)), nil
+}
+
+// --- Thread push retries ---
+
+const threadPushRetryCols = "thread_id, token, discord_msg_id, head_sha, run_id, created_at"
+
+func scanThreadPushRetry(row rowScanner) (ThreadPushRetry, error) {
+	var r ThreadPushRetry
+	err := row.Scan(&r.ThreadID, &r.Token, &r.DiscordMsgID, &r.HeadSHA, &r.RunID, &r.CreatedAt)
+	return r, err
+}
+
+// UpsertThreadPushRetry records (or replaces) the thread's single outstanding
+// push-retry button token. discord_msg_id starts empty and is filled by
+// UpdateThreadPushRetryMsgID once the Discord message is actually sent.
+func (s *Store) UpsertThreadPushRetry(ctx context.Context, threadID, token, headSHA, runID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO thread_push_retries(thread_id, token, discord_msg_id, head_sha, run_id, created_at)
+		VALUES(?, ?, '', ?, ?, ?)
+		ON CONFLICT(thread_id) DO UPDATE SET
+			token = excluded.token,
+			discord_msg_id = '',
+			head_sha = excluded.head_sha,
+			run_id = excluded.run_id,
+			created_at = excluded.created_at
+	`, threadID, token, headSHA, runID, time.Now().Unix())
+	return err
+}
+
+// UpdateThreadPushRetryMsgID stores the Discord message ID carrying the
+// retry button so later clears can remove it. No-op when the record is gone.
+func (s *Store) UpdateThreadPushRetryMsgID(ctx context.Context, threadID, msgID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE thread_push_retries SET discord_msg_id = ? WHERE thread_id = ?
+	`, msgID, threadID)
+	return err
+}
+
+func (s *Store) GetThreadPushRetry(ctx context.Context, threadID string) (ThreadPushRetry, error) {
+	r, err := scanThreadPushRetry(s.db.QueryRowContext(ctx,
+		`SELECT `+threadPushRetryCols+` FROM thread_push_retries WHERE thread_id = ?`, threadID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	return r, err
+}
+
+func (s *Store) GetThreadPushRetryByToken(ctx context.Context, token string) (ThreadPushRetry, error) {
+	r, err := scanThreadPushRetry(s.db.QueryRowContext(ctx,
+		`SELECT `+threadPushRetryCols+` FROM thread_push_retries WHERE token = ?`, token))
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	return r, err
+}
+
+// ConsumeThreadPushRetryByToken atomically deletes and returns the retry
+// record for a button token, making each token single-use. Returns
+// ErrNotFound when the token is unknown or already consumed.
+func (s *Store) ConsumeThreadPushRetryByToken(ctx context.Context, token string) (ThreadPushRetry, error) {
+	r, err := scanThreadPushRetry(s.db.QueryRowContext(ctx, `
+		DELETE FROM thread_push_retries WHERE token = ?
+		RETURNING thread_id, token, discord_msg_id, head_sha, run_id, created_at
+	`, token))
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	return r, err
+}
+
+// DeleteThreadPushRetry removes the thread's retry record without consuming
+// a token; used when a newer push supersedes or a reset clears the button.
+func (s *Store) DeleteThreadPushRetry(ctx context.Context, threadID string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM thread_push_retries WHERE thread_id = ?", threadID)
+	return err
 }
 
 // --- Thread batches ---

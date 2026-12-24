@@ -746,8 +746,13 @@ func (s *Scheduler) handleGitReportPushWithCtx(ctx context.Context, th store.Thr
 			if status == "" && pushCtx.Err() != nil {
 				statusText = "已取消"
 			}
-			_ = s.sendPushNoticeDetached(th, headSHA, "approval_not_granted",
-				fmt.Sprintf("分支 `%s` 未推送（目标提交 `%s`，审批状态：%s）。", th.BranchName, shortCommitSHA(headSHA), statusText))
+			if status == "timeout" {
+				s.sendPushTimeoutNotice(th, headSHA, runID,
+					fmt.Sprintf("分支 `%s` 推送审批超时（目标提交 `%s`），未执行远端推送。可点击下方「重试推送」按钮重新发起推送。", th.BranchName, shortCommitSHA(headSHA)))
+			} else {
+				_ = s.sendPushNoticeDetached(th, headSHA, "approval_not_granted",
+					fmt.Sprintf("分支 `%s` 未推送（目标提交 `%s`，审批状态：%s）。", th.BranchName, shortCommitSHA(headSHA), statusText))
+			}
 			return
 		}
 		shouldPush = true
@@ -798,6 +803,11 @@ func (s *Scheduler) handleGitReportPushWithCtx(ctx context.Context, th store.Thr
 		return
 	}
 
+	// A new push reaching execution supersedes any outstanding retry button
+	// from an earlier timed-out attempt: drop its record and remove the
+	// button before announcing progress.
+	s.clearPushRetry(th.ID)
+
 	// Promptly notify that pushing is in progress. A non-cancellation
 	// notification failure must never abort or alter the Git push.
 	if err := s.sendPushNotice(pushCtx, th, headSHA, "progress",
@@ -838,6 +848,7 @@ func (s *Scheduler) handleGitReportPushWithCtx(ctx context.Context, th store.Thr
 		verify := s.reconcileRemoteBranch(th, headSHA, policy, policy.reconcileMaxAttempts)
 		if verify.state == remoteVerifyMatched {
 			persistErr := s.markPushHead(th, headSHA, policy)
+			s.clearPushRetry(th.ID)
 			msg := s.buildPushConfirmedMessage(th, ch, headSHA, pushRes, nil, persistErr)
 			_ = s.sendPushNoticeDetached(th, headSHA, "confirmed", msg)
 			return
@@ -890,8 +901,16 @@ func (s *Scheduler) handleGitReportPushWithCtx(ctx context.Context, th store.Thr
 		verify := s.reconcileRemoteBranch(th, headSHA, policy, policy.reconcileMaxAttempts)
 		if verify.state == remoteVerifyMatched {
 			persistErr := s.markPushHead(th, headSHA, policy)
+			s.clearPushRetry(th.ID)
 			msg := s.buildPushConfirmedMessage(th, ch, headSHA, pushRes, errors.New(cause), persistErr)
 			_ = s.sendPushNoticeDetached(th, headSHA, "reconciled_confirmed", msg)
+			return
+		}
+		if execTimedOut {
+			// Push execution timed out and the remote could not confirm the
+			// target: offer a manual retry button instead of a dead-end notice.
+			s.sendPushTimeoutNotice(th, headSHA, runID,
+				s.buildUncertainPushMessage(th, headSHA, cause, verify)+"可点击下方「重试推送」按钮重新发起推送。")
 			return
 		}
 		msg := s.buildUncertainPushMessage(th, headSHA, cause, verify)
@@ -913,6 +932,7 @@ func (s *Scheduler) handleGitReportPushWithCtx(ctx context.Context, th store.Thr
 	verify := s.reconcileRemoteBranch(th, headSHA, policy, 1)
 	if verify.state == remoteVerifyMatched {
 		persistErr := s.markPushHead(th, headSHA, policy)
+		s.clearPushRetry(th.ID)
 		msg := s.buildPushConfirmedMessage(th, ch, headSHA, pushRes, pushErr, persistErr)
 		_ = s.sendPushNoticeDetached(th, headSHA, "error_but_remote_confirmed", msg)
 		return
