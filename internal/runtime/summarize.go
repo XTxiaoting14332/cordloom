@@ -13,9 +13,12 @@ const (
 	// summarizeDefaultMaxRunes bounds the summary when the caller passes
 	// maxRunes <= 0.
 	summarizeDefaultMaxRunes = 4000
-	// summarizeMaxInputChars caps the history material sent to the model so
+	// SummarizeMaxInputRunes caps the history material sent to the model so
 	// one oversized transcript cannot overflow the provider context window.
-	summarizeMaxInputChars = 100_000
+	// Summarize rejects larger inputs instead of silently truncating them:
+	// callers that track coverage must know exactly which messages reached
+	// the model.
+	SummarizeMaxInputRunes = 100_000
 	// summarizeTimeout bounds a single summary call when the caller's
 	// context carries no earlier deadline.
 	summarizeTimeout = 2 * time.Minute
@@ -47,9 +50,8 @@ func (r *APIRuntime) Summarize(ctx context.Context, model, input string, maxRune
 	if input == "" {
 		return "", errors.New("summarize: empty input")
 	}
-	if utf8.RuneCountInString(input) > summarizeMaxInputChars {
-		input = truncateAPIChars(input, summarizeMaxInputChars) +
-			"\n... [history truncated for summarization]"
+	if utf8.RuneCountInString(input) > SummarizeMaxInputRunes {
+		return "", fmt.Errorf("summarize: input exceeds %d runes", SummarizeMaxInputRunes)
 	}
 
 	cfg := r.summarizeProviderConfig(ctx)
@@ -75,6 +77,13 @@ func (r *APIRuntime) Summarize(ctx context.Context, model, input string, maxRune
 		return "", errors.New("summarize: empty model response")
 	}
 	return boundSummaryRunes(summary, maxRunes), nil
+}
+
+// SummarizeInputBudget reports the maximum rune count of input Summarize
+// accepts. Callers batching history for summarization use it to size each
+// batch so no message is silently dropped by the runtime.
+func (r *APIRuntime) SummarizeInputBudget() int {
+	return SummarizeMaxInputRunes
 }
 
 // summarizeProviderConfig resolves the global provider credentials for

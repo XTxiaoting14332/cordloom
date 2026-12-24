@@ -1090,6 +1090,16 @@ func FormatSummaryEntry(m store.Message, agentNames map[string]string) (string, 
 // coverage cursor assumes every scanned message up to the last included
 // one is represented.
 func BuildSummaryInput(prevSummary string, historyLines []string, maxRunes int) string {
+	out, _ := BuildSummaryInputPlanned(prevSummary, historyLines, maxRunes)
+	return out
+}
+
+// BuildSummaryInputPlanned is BuildSummaryInput plus the number of leading
+// history lines that were fully included in the returned input. The caller
+// uses it to advance its coverage cursor only across messages whose lines
+// are guaranteed to reach the model — a line that did not fit is never
+// counted as summarized.
+func BuildSummaryInputPlanned(prevSummary string, historyLines []string, maxRunes int) (string, int) {
 	if maxRunes <= 0 {
 		maxRunes = 12000
 	}
@@ -1111,6 +1121,7 @@ func BuildSummaryInput(prevSummary string, historyLines []string, maxRunes int) 
 		budget = 0
 	}
 	var hist strings.Builder
+	included := 0
 	for _, line := range historyLines {
 		cost := len([]rune(line)) + 2
 		if cost > budget {
@@ -1119,9 +1130,10 @@ func BuildSummaryInput(prevSummary string, historyLines []string, maxRunes int) 
 		hist.WriteString(line)
 		hist.WriteString("\n\n")
 		budget -= cost
+		included++
 	}
 	out := b.String() + hist.String()
-	return BoundRunes(out, maxRunes)
+	return BoundRunes(out, maxRunes), included
 }
 
 // BuildSummaryContext formats the persisted summary as a bounded,
