@@ -215,6 +215,143 @@ describe('SettingsView update section', () => {
   })
 })
 
+describe('SettingsView context management', () => {
+  it('loads persisted values with defaults for missing keys', async () => {
+    mockApi.settings.mockResolvedValue({
+      session_context_budget_chars: '50000',
+      session_rebuild_history_chars: '9000',
+      turn_budget: '30',
+    })
+    renderView({ updateStatus: upd() })
+
+    expect(await screen.findByText('上下文管理')).toBeTruthy()
+    const budget = screen.getByDisplayValue('50000') as HTMLInputElement
+    expect(budget.value).toBe('50000')
+    expect((screen.getByDisplayValue('9000') as HTMLInputElement).value).toBe('9000')
+    // Defaults for absent keys.
+    expect((screen.getByDisplayValue('20') as HTMLInputElement).value).toBe('20')
+    expect((screen.getByDisplayValue('4000') as HTMLInputElement).value).toBe('4000')
+    expect((screen.getByDisplayValue('2000') as HTMLInputElement).value).toBe('2000')
+    // Summary switch defaults to off; summary-only fields are disabled.
+    const sw = screen.getByRole('switch', { name: '启用 AI 摘要压缩' })
+    expect(sw.getAttribute('aria-checked')).toBe('false')
+    expect((screen.getByDisplayValue('4000') as HTMLInputElement).disabled).toBe(true)
+  })
+
+  it('validates ranges and requires a provider when summary is enabled', async () => {
+    const toast = vi.fn()
+    mockApi.settings.mockResolvedValue({ session_summary_enabled: '1', session_summary_provider: 'openai' })
+    renderView({ updateStatus: upd(), toast })
+
+    const budget = (await screen.findByDisplayValue('120000')) as HTMLInputElement
+    fireEvent.change(budget, { target: { value: '20000000' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存上下文设置' }))
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.stringContaining('会话上下文预算'), 'err'))
+    expect(mockApi.saveSettings).not.toHaveBeenCalled()
+
+    // Enable summary without provider -> blocked client-side.
+    mockApi.settings.mockResolvedValue({})
+    cleanup()
+    renderView({ updateStatus: upd(), toast })
+    const sw = await screen.findByRole('switch', { name: '启用 AI 摘要压缩' })
+    fireEvent.click(sw)
+    fireEvent.click(screen.getByRole('button', { name: '保存上下文设置' }))
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith('启用 AI 摘要必须选择服务商', 'err'),
+    )
+    expect(mockApi.saveSettings).not.toHaveBeenCalled()
+  })
+
+  it('saves only context keys and echoes the server response', async () => {
+    const toast = vi.fn()
+    mockApi.settings.mockResolvedValue({
+      session_context_budget_chars: '120000',
+      session_summary_enabled: '1',
+      session_summary_provider: 'openai',
+      session_summary_model: 'gpt-5-mini',
+    })
+    mockApi.saveSettings.mockResolvedValue({
+      session_context_budget_chars: '60000',
+      session_summary_enabled: '1',
+      session_summary_provider: 'anthropic',
+      session_summary_model: 'claude-haiku-4-5',
+    })
+    renderView({ updateStatus: upd(), toast })
+
+    const budget = (await screen.findByDisplayValue('120000')) as HTMLInputElement
+    fireEvent.change(budget, { target: { value: '60000' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存上下文设置' }))
+
+    await waitFor(() => expect(mockApi.saveSettings).toHaveBeenCalledTimes(1))
+    const payload = mockApi.saveSettings.mock.calls[0][0]
+    // Only the 8 context keys are sent — other settings are never overwritten.
+    expect(Object.keys(payload).sort()).toEqual(
+      [
+        'session_context_budget_chars',
+        'session_rebuild_history_chars',
+        'session_rebuild_history_msgs',
+        'session_summary_enabled',
+        'session_summary_max_chars',
+        'session_summary_model',
+        'session_summary_provider',
+        'session_summary_trigger_chars',
+      ].sort(),
+    )
+    expect(payload.session_context_budget_chars).toBe('60000')
+    expect(payload.session_summary_enabled).toBe('1')
+    expect(payload.session_summary_provider).toBe('openai')
+    expect(toast).toHaveBeenCalledWith('上下文管理设置已保存', 'ok')
+    // Echo: the persisted provider/model from the response are shown.
+    await waitFor(() => expect(screen.getByDisplayValue('claude-haiku-4-5')).toBeTruthy())
+  })
+
+  it('shows server error feedback and keeps draft on save failure', async () => {
+    const toast = vi.fn()
+    mockApi.settings.mockResolvedValue({})
+    mockApi.saveSettings.mockRejectedValueOnce(new Error('unknown setting keys: session_summary_provider'))
+    renderView({ updateStatus: upd(), toast })
+
+    const budget = (await screen.findByDisplayValue('120000')) as HTMLInputElement
+    fireEvent.change(budget, { target: { value: '80000' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存上下文设置' }))
+
+    await waitFor(() => expect(mockApi.saveSettings).toHaveBeenCalledTimes(1))
+    const payload = mockApi.saveSettings.mock.calls[0][0]
+    expect(Object.keys(payload).sort()).toEqual(
+      [
+        'session_context_budget_chars',
+        'session_rebuild_history_chars',
+        'session_rebuild_history_msgs',
+        'session_summary_enabled',
+        'session_summary_max_chars',
+        'session_summary_model',
+        'session_summary_provider',
+        'session_summary_trigger_chars',
+      ].sort(),
+    )
+    expect(payload.session_context_budget_chars).toBe('80000')
+    expect(payload.turn_budget).toBeUndefined()
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    expect(screen.getByText('unknown setting keys: session_summary_provider')).toBeTruthy()
+    // Draft is preserved for retry.
+    expect((screen.getByDisplayValue('80000') as HTMLInputElement).value).toBe('80000')
+  })
+
+  it('rejects control characters in summary model', async () => {
+    const toast = vi.fn()
+    mockApi.settings.mockResolvedValue({ session_summary_enabled: '1', session_summary_provider: 'openai' })
+    renderView({ updateStatus: upd(), toast })
+
+    const model = (await screen.findByPlaceholderText('留空使用服务商默认模型')) as HTMLInputElement
+    fireEvent.change(model, { target: { value: 'bad\x07model' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存上下文设置' }))
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith('摘要模型名称不能包含控制字符', 'err'),
+    )
+    expect(mockApi.saveSettings).not.toHaveBeenCalled()
+  })
+})
+
 describe('SettingsView git co-author setting', () => {
   const CO_AUTHOR_TRAILER = 'Co-Authored-By: Cordloom <371207117+Cordloom-Bot@users.noreply.github.com>'
 
