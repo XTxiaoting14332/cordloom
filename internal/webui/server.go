@@ -2004,9 +2004,10 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		"acp_idle_timeout_min": true,
 	}
 	allowedBool := map[string]bool{
-		roleSyncSettingKey:      true,
-		"update_enabled":        true,
-		"git_co_author_enabled": true,
+		roleSyncSettingKey:       true,
+		"update_enabled":         true,
+		"git_co_author_enabled":  true,
+		sessionSummaryEnabledKey: true,
 	}
 	validated := make(map[string]string, len(body))
 	var unknown []string
@@ -2018,6 +2019,33 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			validated[k] = strconv.Itoa(n)
+			continue
+		}
+		if _, ok := contextIntSettingRules[k]; ok {
+			normalized, err := normalizeContextIntSetting(k, v)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			validated[k] = normalized
+			continue
+		}
+		if k == sessionSummaryProviderKey {
+			normalized, err := normalizeSummaryProvider(v)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			validated[k] = normalized
+			continue
+		}
+		if k == sessionSummaryModelKey {
+			normalized, err := normalizeSummaryModel(v)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			validated[k] = normalized
 			continue
 		}
 		if allowedBool[k] {
@@ -2047,6 +2075,17 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		sort.Strings(unknown)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("unknown setting keys: %s", strings.Join(unknown, ", "))})
 		return
+	}
+	if contextSettingTouched(body) {
+		current, err := s.store.GetAllSettings(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := validateEffectiveSummarySettings(current, validated); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 	}
 	if err := s.store.SetSettings(r.Context(), validated); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
