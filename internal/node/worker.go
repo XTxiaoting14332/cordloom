@@ -166,6 +166,11 @@ type Worker struct {
 	// updater while a version switch is in flight: every connection —
 	// present and future — rejects new work until the process exits.
 	updateHold atomic.Bool
+	// summaryBusy enforces the per-node single summarization slot across
+	// ALL hub connections this worker serves: at most one compaction task
+	// runs at a time and additional requests fail immediately instead of
+	// queueing or borrowing main-agent execution slots.
+	summaryBusy atomic.Bool
 }
 
 type workerConnCtxKey struct{}
@@ -199,13 +204,16 @@ type workerConn struct {
 	hold atomic.Bool
 	// reqs counts in-flight request handlers (workspace.*/runtime.*
 	// RPCs) for the idle_status report.
-	reqs     atomic.Int64
-	turnMu   sync.Mutex
-	turns    map[string]context.CancelFunc // runID -> cancel
-	sessTurn map[string]context.CancelFunc // sessionID -> cancel
+	reqs          atomic.Int64
+	turnMu        sync.Mutex
+	turns         map[string]context.CancelFunc // runID -> cancel
+	sessTurn      map[string]context.CancelFunc // sessionID -> cancel
 	execMu        sync.Mutex
 	execs         map[string]context.CancelFunc // execID -> cancel (workspace.exec)
 	execDead      map[string]struct{}           // cancel seen before exec registered
+	sumMu         sync.Mutex
+	summaries     map[string]context.CancelFunc // summarizeID -> cancel (runtime.summarize)
+	sumDead       map[string]struct{}           // cancel seen before summarize registered
 	pushMu        sync.Mutex
 	pushes        map[string]context.CancelFunc // opID -> cancel (push_checked / remote_ref)
 	pushDead      map[string]struct{}           // cancel seen before push op registered
@@ -232,18 +240,20 @@ type bypassState struct {
 
 func newWorkerConn(w *Worker, conn *websocket.Conn, ctx context.Context, cancel context.CancelFunc) *workerConn {
 	return &workerConn{
-		w:        w,
-		conn:     conn,
-		ctx:      ctx,
-		cancel:   cancel,
-		appWait:  make(map[string]chan approvalRespPayload),
-		turns:    make(map[string]context.CancelFunc),
-		sessTurn: make(map[string]context.CancelFunc),
-		execs:    make(map[string]context.CancelFunc),
-		execDead: make(map[string]struct{}),
-		pushes:   make(map[string]context.CancelFunc),
-		pushDead: make(map[string]struct{}),
-		bypass:   make(map[string]bypassState),
+		w:         w,
+		conn:      conn,
+		ctx:       ctx,
+		cancel:    cancel,
+		appWait:   make(map[string]chan approvalRespPayload),
+		turns:     make(map[string]context.CancelFunc),
+		sessTurn:  make(map[string]context.CancelFunc),
+		execs:     make(map[string]context.CancelFunc),
+		execDead:  make(map[string]struct{}),
+		summaries: make(map[string]context.CancelFunc),
+		sumDead:   make(map[string]struct{}),
+		pushes:    make(map[string]context.CancelFunc),
+		pushDead:  make(map[string]struct{}),
+		bypass:    make(map[string]bypassState),
 	}
 }
 
@@ -429,6 +439,7 @@ func (w *Worker) nodeInfo() NodeInfo {
 		OS:              goruntime.GOOS,
 		Arch:            goruntime.GOARCH,
 		Runtimes:        rts,
+		SummaryRuntimes: detectSummaryRuntimes(w.runtimes),
 		Online:          true,
 		ProtocolVersion: NodeProtocolVersion,
 		Version:         w.cfg.Version,
@@ -544,6 +555,7 @@ func (wc *workerConn) close() {
 	wc.cancel()
 	wc.cancelAllApprovals()
 	wc.cancelAllTurns()
+	wc.cancelAllSummaries()
 	wc.cancelAllPushes()
 	_ = wc.conn.Close()
 }
@@ -932,6 +944,57 @@ func (wc *workerConn) cancelExec(execID string) {
 	}
 }
 
+// registerSummary records the cancel func for a running runtime.summarize
+// and reports whether a cancel envelope for this summarizeID arrived before
+// registration (tombstoned) — in that case the caller must cancel the fresh
+// task context immediately.
+func (wc *workerConn) registerSummary(summarizeID string, cancel context.CancelFunc) bool {
+	wc.sumMu.Lock()
+	defer wc.sumMu.Unlock()
+	wc.summaries[summarizeID] = cancel
+	_, dead := wc.sumDead[summarizeID]
+	delete(wc.sumDead, summarizeID)
+	return dead
+}
+
+// unregisterSummary removes a finished summarize task from the active map.
+func (wc *workerConn) unregisterSummary(summarizeID string) {
+	wc.sumMu.Lock()
+	delete(wc.summaries, summarizeID)
+	wc.sumMu.Unlock()
+}
+
+// cancelSummary cancels a running summarize task, or tombstones the id so a
+// cancel overtaking registration still fires immediately. Tombstones are
+// capped so stray cancels cannot grow the map unboundedly.
+func (wc *workerConn) cancelSummary(summarizeID string) {
+	if summarizeID == "" {
+		return
+	}
+	wc.sumMu.Lock()
+	cancel := wc.summaries[summarizeID]
+	if cancel == nil && len(wc.sumDead) < 1024 {
+		wc.sumDead[summarizeID] = struct{}{}
+	}
+	wc.sumMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (wc *workerConn) cancelAllSummaries() {
+	wc.sumMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(wc.summaries))
+	for id, fn := range wc.summaries {
+		cancels = append(cancels, fn)
+		delete(wc.summaries, id)
+	}
+	wc.sumMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
 const maxPushCancelTombstones = 1024
 
 // registerPush records the cancel func for a running workspace.push_checked or
@@ -1041,6 +1104,10 @@ func (wc *workerConn) handleReq(env Envelope) {
 			code = errCodePushOutcomeUnknown
 		} else if errors.Is(err, ErrPushTransportUnsupported) {
 			code = errCodePushUnsupported
+		} else if errors.Is(err, errSummaryUnavailable) {
+			code = errCodeSummaryUnavailable
+		} else if errors.Is(err, errSummaryBusy) {
+			code = errCodeSummaryBusy
 		}
 		_ = wc.writeEnvelope(Envelope{
 			Type:      msgTypeResp,
@@ -1551,6 +1618,70 @@ func (wc *workerConn) handleReq(env Envelope) {
 		if rt, ok := w.runtimes[req.Runtime]; ok && req.SessionID != "" {
 			_ = rt.Cancel(req.SessionID)
 		}
+		replyOK(nil)
+
+	case methodRuntimeSummarize:
+		var req summarizeReq
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		rt, ok := w.runtimes[req.Runtime]
+		if !ok {
+			replyErr(fmt.Errorf("runtime %q not available on node %s", req.Runtime, w.cfg.NodeID))
+			return
+		}
+		// Re-validate capability and input budget on every request: the
+		// advertised SummaryRuntimes map is only a hint and runtimes may
+		// have changed since hello.
+		s, budget, ok := summaryRuntimeCapable(req.Runtime, rt)
+		if !ok {
+			replyErr(fmt.Errorf("%w: %s", errSummaryUnavailable, req.Runtime))
+			return
+		}
+		if _, err := validateSummaryInput(req.Input, budget); err != nil {
+			replyErr(err)
+			return
+		}
+		// Per-node single summarization slot, independent of the main
+		// agent execution slots: busy fails immediately, never queues.
+		if !w.summaryBusy.CompareAndSwap(false, true) {
+			replyErr(errSummaryBusy)
+			return
+		}
+		defer w.summaryBusy.Store(false)
+
+		// The task context derives from the connection context, so a
+		// worker disconnect terminates the actual summarization; the
+		// timeout bounds execution even if the runtime ignores ctx.
+		sumCtx, sumCancel := context.WithTimeout(ctx, summaryExecTimeout)
+		defer sumCancel()
+		if req.SummarizeID != "" {
+			dead := wc.registerSummary(req.SummarizeID, sumCancel)
+			defer func() {
+				wc.unregisterSummary(req.SummarizeID)
+				sumCancel()
+			}()
+			if dead {
+				sumCancel()
+				replyErr(context.Canceled)
+				return
+			}
+		}
+		out, err := s.Summarize(sumCtx, req.Model, req.Input, normalizeSummaryMaxRunes(req.MaxRunes))
+		if err != nil {
+			replyErr(err)
+			return
+		}
+		replyOK(summarizeResp{Summary: boundSummaryOutput(out)})
+
+	case methodRuntimeSummarizeCancel:
+		var req summarizeCancelReq
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			replyErr(err)
+			return
+		}
+		wc.cancelSummary(req.SummarizeID)
 		replyOK(nil)
 
 	case methodNodeIdleStatus:

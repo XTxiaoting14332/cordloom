@@ -825,6 +825,12 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 			if resp.ErrorCode == errCodePushUnsupported {
 				return fmt.Errorf("%w: %s", ErrPushTransportUnsupported, resp.Error)
 			}
+			if resp.ErrorCode == errCodeSummaryUnavailable {
+				return fmt.Errorf("%w: %s", ErrSummaryUnsupported, resp.Error)
+			}
+			if resp.ErrorCode == errCodeSummaryBusy {
+				return fmt.Errorf("%w: %s", ErrSummaryBusy, resp.Error)
+			}
 			return errors.New(resp.Error)
 		}
 		if out != nil && len(resp.Payload) > 0 {
@@ -1112,6 +1118,63 @@ func (rn *RemoteNode) DiscoverModels(ctx context.Context, rtID string, refresh b
 	var out runtime.ModelListResult
 	err := rn.call(ctx, methodRuntimeModels, runtimeModelsReq{Runtime: rtID, Refresh: refresh}, &out)
 	return out, err
+}
+
+// Summarize proxies a stateless summarization call to the remote worker.
+// The node must advertise rtID in SummaryRuntimes — old workers omit the
+// field and fail fast here without touching the wire. The hub re-checks
+// the advertised input budget before sending so oversized payloads never
+// leave the process; the worker re-validates capability and budget again
+// on arrival. A caller-side cancel or deadline relays runtime.summarize_cancel
+// on an independent bounded context so the remote task actually stops; a
+// full disconnect kills it via the worker's connection context.
+func (rn *RemoteNode) Summarize(ctx context.Context, rtID, model, input string, maxRunes int) (string, error) {
+	info := rn.Info()
+	budget, ok := info.SummaryRuntimes[rtID]
+	if !ok || budget <= 0 {
+		return "", fmt.Errorf("%w: %s", ErrSummaryUnsupported, rtID)
+	}
+	if _, err := validateSummaryInput(input, budget); err != nil {
+		return "", err
+	}
+	maxRunes = normalizeSummaryMaxRunes(maxRunes)
+
+	callCtx, cancel := context.WithTimeout(ctx, summaryExecTimeout+30*time.Second)
+	defer cancel()
+
+	sumID := fmt.Sprintf("wsum-%s-%d", rn.connID, rn.mgr.reqSeq.Add(1))
+	var out summarizeResp
+	err := rn.call(callCtx, methodRuntimeSummarize, summarizeReq{
+		Runtime:     rtID,
+		Model:       model,
+		Input:       input,
+		MaxRunes:    maxRunes,
+		SummarizeID: sumID,
+	}, &out)
+	if err != nil {
+		if callCtx.Err() != nil || ctx.Err() != nil {
+			// The request may already be executing remotely; relay the
+			// cancel on a fresh bounded context (the call context is
+			// dead). A vanished connection needs no relay — the worker's
+			// connection context already terminated the task.
+			cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cerr := rn.call(cctx, methodRuntimeSummarizeCancel, summarizeCancelReq{SummarizeID: sumID}, nil)
+			ccancel()
+			if cerr != nil {
+				rn.mgr.logger.Warn("remote summarize cancel failed",
+					"component", "node",
+					"node_id", rn.info.ID,
+					"summarize_id", sumID,
+					"err", cerr,
+				)
+			}
+		}
+		if strings.Contains(err.Error(), "unknown method") {
+			return "", fmt.Errorf("%w: %v", ErrSummaryUnsupported, err)
+		}
+		return "", err
+	}
+	return boundSummaryOutput(out.Summary), nil
 }
 
 func (rn *RemoteNode) WriteInboxFile(ctx context.Context, wsPath, msgID, filename string, data []byte) (string, error) {
