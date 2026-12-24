@@ -816,6 +816,10 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 					res.GraphID, res.Succeeded, res.Pending, res.Checkpointed))
 			}
 		}
+		if err == nil {
+			s.noteSystemEvent(ctx, threadID, fmt.Sprintf("（系统提示）人类执行了 !pause：任务图 `%s` 已暂停（已完成 %d，待继续 %d，含断点 %d）。请勿继续推进该任务图；恢复需等待 `!resume` 或新的人工指令。",
+				res.GraphID, res.Succeeded, res.Pending, res.Checkpointed))
+		}
 	case "!resume":
 		res, err := s.ResumeTaskGraph(ctx, threadID)
 		if m := s.getMessenger(); m != nil {
@@ -835,6 +839,10 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("▶️ 任务图 `%s` 已恢复调度（保留已完成 %d，待执行 %d，含断点 %d）。",
 					res.GraphID, res.Succeeded, res.Pending, res.Checkpointed))
 			}
+		}
+		if err == nil {
+			s.noteSystemEvent(ctx, threadID, fmt.Sprintf("（系统提示）人类执行了 !resume：任务图 `%s` 已恢复调度（保留已完成 %d，待执行 %d）。请基于最新人工指令继续推进。",
+				res.GraphID, res.Succeeded, res.Pending))
 		}
 	case "!status":
 		ch, _ := s.store.GetChannel(ctx, th.ChannelID)
@@ -889,6 +897,9 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 			default:
 				_ = m.SendSystemMessage(ctx, th, "已确认重新执行上一次中断回合。")
 			}
+		}
+		if err == nil {
+			s.noteSystemEvent(ctx, threadID, "（系统提示）人类执行了 !retry：已确认重试上一次「执行结果未知」的中断回合。请基于本次重跑的结果继续；若远端实际已生效请勿重复执行其副作用。")
 		}
 	case "!confirm":
 		err := s.ResolveUnknownThread(ctx, threadID)
@@ -948,6 +959,11 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 				_ = m.SendSystemMessage(ctx, th, "🛡️ 已关闭当前子区 **Bypass 免审批模式**，高风险操作将恢复人类审批。")
 			}
 		}
+		state := "关闭"
+		if enabled {
+			state = "开启"
+		}
+		s.noteSystemEvent(ctx, threadID, fmt.Sprintf("（系统提示）人类执行了 !bypass：免审批模式已%s。请按最新审批策略行事。", state))
 	case "!reset":
 		if err := s.ResetThread(ctx, threadID); err != nil {
 			return err
@@ -1166,14 +1182,23 @@ func (s *Scheduler) ResolveUnknownThread(ctx context.Context, threadID string) e
 	// Leave an explicit note in the thread history so the next turn (including
 	// session-rebuild paths that replay recent speech) knows the interrupted
 	// turn was confirmed handled and must not be executed again.
+	s.noteSystemEvent(ctx, threadID, "（系统提示）上一回合因执行节点断线结果未知，已由人类确认为「已生效/已处理」。请勿重复执行该回合的原始指令；如需继续请基于后续新消息推进。")
+	return nil
+}
+
+// noteSystemEvent persists a compact system-authored speech note so the
+// next turn — incremental window or session rebuild — can perceive a
+// control command's effect. author_type 'system' keeps it invisible to
+// the human-only scans (unconsumed-human resume, preemption, consumption
+// boundary), so it can never trigger or steer work by itself.
+func (s *Scheduler) noteSystemEvent(ctx context.Context, threadID, content string) {
 	_, _, _ = s.store.InsertMessage(ctx, store.Message{
 		ThreadID:   threadID,
 		AuthorType: "system",
 		AuthorID:   "system",
 		Kind:       "speech",
-		Content:    "（系统提示）上一回合因执行节点断线结果未知，已由人类确认为「已生效/已处理」。请勿重复执行该回合的原始指令；如需继续请基于后续新消息推进。",
+		Content:    content,
 	})
-	return nil
 }
 
 // StopThread cancels any active/queued/waiting turn for the given thread,
@@ -1224,9 +1249,26 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 		}
 	}
 
-	if !running && !verifyActive && !dagActive && !pushActive {
+	// A leftover 'active' batch is stoppable work even with no live turn:
+	// without this, !stop on an otherwise idle thread would report "nothing
+	// to stop" and keep injecting stale batch constraints into later turns.
+	batchActive := false
+	if _, berr := s.store.ActiveThreadBatch(context.Background(), threadID); berr == nil {
+		batchActive = true
+	}
+
+	if !running && !verifyActive && !dagActive && !pushActive && !batchActive {
 		return false
 	}
+	// Cancel active batches so the next turn hits the one-time batch
+	// invalidation notice instead of re-injecting stale goal/scope/
+	// acceptance constraints. Also drop a system note into history BEFORE
+	// the stop boundary: it sits at/below cancel_seq so human-only scans
+	// (unconsumed-human resume, preemption) never see it, while the session
+	// cursor still delivers it in the next turn's incremental/rebuild
+	// window. ResetThread's reset_seq then masks it like any older note.
+	_ = s.store.CancelActiveThreadBatches(context.Background(), threadID)
+	s.noteSystemEvent(context.Background(), threadID, "（系统提示）人类执行了 !stop/停止操作：运行中的回合、后台验证任务、任务图及当前活动批次均已终止或取消。请勿假设此前任务仍在运行；如需继续请等待新的人工指令或批次下发。")
 	// Persist the cancellation boundary before releasing the turn: every
 	// message already stored when the stop lands is cancelled work and
 	// must never be resurrected by restart recovery, worker-online resume
