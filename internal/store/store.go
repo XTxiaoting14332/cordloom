@@ -192,6 +192,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     batch_prog         TEXT NOT NULL DEFAULT '',
     turns              INTEGER NOT NULL DEFAULT 0,
     updated_at         INTEGER NOT NULL DEFAULT 0,
+    context_chars      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (agent_id, thread_id)
 );
 
@@ -461,21 +462,21 @@ func (s *Store) SeedIfEmpty(ctx context.Context, cfg *config.Config, defaultRunt
 				defAgent = "planner"
 			}
 			ch := Channel{
-				ID:                  fmt.Sprintf("ch-%d", i+1),
-				DiscordChannelID:    sc.DiscordChannelID,
-				Name:                sc.Name,
-				DefaultAgentID:      defAgent,
-				NodeID:              normalizeNodeID(sc.NodeID),
-				RepoURL:             sc.RepoURL,
+				ID:                   fmt.Sprintf("ch-%d", i+1),
+				DiscordChannelID:     sc.DiscordChannelID,
+				Name:                 sc.Name,
+				DefaultAgentID:       defAgent,
+				NodeID:               normalizeNodeID(sc.NodeID),
+				RepoURL:              sc.RepoURL,
 				RepoPath:             sc.RepoPath,
 				LocalWorktreeEnabled: sc.LocalWorktreeEnabled,
 				CopyFiles:            sc.CopyFiles,
-				SetupCmd:            sc.SetupCmd,
-				AutoPushBranch:      sc.AutoPushBranch,
-				ChannelPrompt:       sc.ChannelPrompt,
-				TurnBudget:          sc.TurnBudget,
-				VerifyTasks:         verifyTasksFromConfig(sc.VerifyTasks),
-				VerifyMaxConcurrent: sc.VerifyMaxConcurrent,
+				SetupCmd:             sc.SetupCmd,
+				AutoPushBranch:       sc.AutoPushBranch,
+				ChannelPrompt:        sc.ChannelPrompt,
+				TurnBudget:           sc.TurnBudget,
+				VerifyTasks:          verifyTasksFromConfig(sc.VerifyTasks),
+				VerifyMaxConcurrent:  sc.VerifyMaxConcurrent,
 			}
 			if err := s.CreateChannel(ctx, ch); err != nil {
 				return err
@@ -2204,10 +2205,10 @@ func (s *Store) GetSession(ctx context.Context, agentID, threadID string) (Sessi
 	err := s.db.QueryRowContext(ctx, `
 		SELECT agent_id, thread_id, runtime_session_id, prompt_hash, last_seen_msg_id,
 		       COALESCE(mem_hash, ''), COALESCE(batch_stable, ''), COALESCE(batch_prog, ''),
-		       COALESCE(turns, 0), COALESCE(updated_at, 0)
+		       COALESCE(turns, 0), COALESCE(updated_at, 0), COALESCE(context_chars, 0)
 		FROM sessions WHERE agent_id = ? AND thread_id = ?
 	`, agentID, threadID).Scan(&sess.AgentID, &sess.ThreadID, &sess.RuntimeSessionID, &sess.PromptHash, &sess.LastSeenMsgID,
-		&sess.MemHash, &sess.BatchStable, &sess.BatchProg, &sess.Turns, &sess.UpdatedAt)
+		&sess.MemHash, &sess.BatchStable, &sess.BatchProg, &sess.Turns, &sess.UpdatedAt, &sess.ContextChars)
 	if errors.Is(err, sql.ErrNoRows) {
 		return sess, ErrNotFound
 	}
@@ -2220,8 +2221,8 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO sessions(agent_id, thread_id, runtime_session_id, prompt_hash, last_seen_msg_id,
-		                     mem_hash, batch_stable, batch_prog, turns, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		                     mem_hash, batch_stable, batch_prog, turns, updated_at, context_chars)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(agent_id, thread_id) DO UPDATE SET
 			runtime_session_id = excluded.runtime_session_id,
 			prompt_hash = excluded.prompt_hash,
@@ -2230,9 +2231,25 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 			batch_stable = excluded.batch_stable,
 			batch_prog = excluded.batch_prog,
 			turns = excluded.turns,
-			updated_at = excluded.updated_at
+			updated_at = excluded.updated_at,
+			context_chars = excluded.context_chars
 	`, sess.AgentID, sess.ThreadID, sess.RuntimeSessionID, sess.PromptHash, sess.LastSeenMsgID,
-		sess.MemHash, sess.BatchStable, sess.BatchProg, sess.Turns, sess.UpdatedAt)
+		sess.MemHash, sess.BatchStable, sess.BatchProg, sess.Turns, sess.UpdatedAt, sess.ContextChars)
+	return err
+}
+
+// InvalidateSessionRuntime marks the persisted runtime session unusable while
+// preserving LastSeenMsgID (and the dynamic-layer hashes). Used when the
+// runtime reports an explicit context-limit failure: the next turn must
+// rebuild from the durable message window instead of resuming a session whose
+// context can no longer accept prompts.
+func (s *Store) InvalidateSessionRuntime(ctx context.Context, agentID, threadID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE sessions
+		SET runtime_session_id = '', prompt_hash = '', context_chars = 0,
+		    turns = 0, updated_at = ?
+		WHERE agent_id = ? AND thread_id = ?
+	`, time.Now().Unix(), agentID, threadID)
 	return err
 }
 
@@ -2692,6 +2709,7 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"sessions", "batch_prog", "ALTER TABLE sessions ADD COLUMN batch_prog TEXT NOT NULL DEFAULT ''"},
 		{"sessions", "turns", "ALTER TABLE sessions ADD COLUMN turns INTEGER NOT NULL DEFAULT 0"},
 		{"sessions", "updated_at", "ALTER TABLE sessions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"},
+		{"sessions", "context_chars", "ALTER TABLE sessions ADD COLUMN context_chars INTEGER NOT NULL DEFAULT 0"},
 		{"dag_tasks", "base_sha", "ALTER TABLE dag_tasks ADD COLUMN base_sha TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "task_branch", "ALTER TABLE dag_tasks ADD COLUMN task_branch TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "workspace_path", "ALTER TABLE dag_tasks ADD COLUMN workspace_path TEXT NOT NULL DEFAULT ''"},

@@ -57,22 +57,22 @@ const DefaultVerifyMaxConcurrent = 4
 const DefaultVerifyTimeoutSec = 300
 
 type Channel struct {
-	ID                  string       `json:"id"`
-	DiscordChannelID    string       `json:"discord_channel_id"`
-	Name                string       `json:"name"`
-	DefaultAgentID      string       `json:"default_agent_id"`
-	NodeID              string       `json:"node_id"`
-	WebhookURL          string       `json:"webhook_url"`
-	RepoURL             string       `json:"repo_url"`
+	ID                   string       `json:"id"`
+	DiscordChannelID     string       `json:"discord_channel_id"`
+	Name                 string       `json:"name"`
+	DefaultAgentID       string       `json:"default_agent_id"`
+	NodeID               string       `json:"node_id"`
+	WebhookURL           string       `json:"webhook_url"`
+	RepoURL              string       `json:"repo_url"`
 	RepoPath             string       `json:"repo_path"`
 	LocalWorktreeEnabled bool         `json:"local_worktree_enabled"`
 	CopyFiles            string       `json:"copy_files"`
-	SetupCmd            string       `json:"setup_cmd"`
-	AutoPushBranch      bool         `json:"auto_push_branch"`
-	ChannelPrompt       string       `json:"channel_prompt"`
-	TurnBudget          int          `json:"turn_budget"`
-	VerifyTasks         []VerifyTask `json:"verify_tasks"`
-	VerifyMaxConcurrent int          `json:"verify_max_concurrent"` // 0 = DefaultVerifyMaxConcurrent
+	SetupCmd             string       `json:"setup_cmd"`
+	AutoPushBranch       bool         `json:"auto_push_branch"`
+	ChannelPrompt        string       `json:"channel_prompt"`
+	TurnBudget           int          `json:"turn_budget"`
+	VerifyTasks          []VerifyTask `json:"verify_tasks"`
+	VerifyMaxConcurrent  int          `json:"verify_max_concurrent"` // 0 = DefaultVerifyMaxConcurrent
 }
 
 // EnabledVerifyTasks returns the channel's enabled verification tasks.
@@ -156,9 +156,12 @@ type Session struct {
 	BatchProg   string `json:"batch_prog"`
 	// Turns counts consecutive turns executed on this runtime session since
 	// creation/rebuild; UpdatedAt stores the unix timestamp of the last
-	// completed turn for cold-wake cache-window detection.
-	Turns     int   `json:"turns"`
-	UpdatedAt int64 `json:"updated_at"`
+	// completed turn for cold-wake cache-window detection. ContextChars is
+	// the cumulative rune estimate of prompt context delivered to this
+	// runtime session; it resets whenever the session is rebuilt.
+	Turns        int   `json:"turns"`
+	UpdatedAt    int64 `json:"updated_at"`
+	ContextChars int64 `json:"context_chars"`
 }
 
 // RunMetrics holds per-stage wall-clock timings for a run, in milliseconds.
@@ -219,7 +222,8 @@ type RunMetrics struct {
 	// session receives for the first time. ContextPath is "rebuild" or
 	// "incremental"; RebuildReason is empty for incremental turns and
 	// otherwise explains why the session was rebuilt (new_session,
-	// prompt_changed, resume_failed, resume_unsupported).
+	// prompt_changed, resume_failed, resume_unsupported, cold_wake,
+	// turn_cap, context_budget, context_limit).
 	ContextChars  int64  `json:"context_chars,omitempty"`
 	SystemChars   int64  `json:"system_chars,omitempty"`
 	ContextPath   string `json:"context_path,omitempty"`

@@ -648,6 +648,180 @@ func BuildRebuildHistory(msgs []store.Message, agentNames map[string]string, max
 	return strings.Join(selectHistoryEntries(entries, maxRunes), "\n\n"), maxID
 }
 
+const (
+	// DefaultRebuildHistoryRunes bounds the formatted rebuild history payload.
+	// The estimate is rune-based: one rune per Unicode code point in the
+	// formatted "[speaker] content" lines, not bytes and not provider tokens.
+	DefaultRebuildHistoryRunes = 8000
+	// DefaultRebuildHistoryMaxMsgs bounds how many evictable context entries
+	// the rebuild window keeps before the rune budget is applied. It matches
+	// the previous fixed recent-20 window for non-mandatory entries.
+	DefaultRebuildHistoryMaxMsgs = 20
+)
+
+// RebuildHistoryOptions controls the rolling rebuild window. MaxRunes is the
+// total rune budget shared by mandatory undelivered human instructions and the
+// evictable context window; MaxMsgs caps only the evictable context entries.
+type RebuildHistoryOptions struct {
+	MaxMsgs  int
+	MaxRunes int
+}
+
+// RebuildHistoryResult is the bounded history payload plus the cursor safety
+// information the scheduler needs before advancing LastSeenMsgID.
+type RebuildHistoryResult struct {
+	Text               string
+	SafeCursor         int64
+	DeferredHumans     int
+	DeferredHumanRunes int
+	FirstDeferredID    int64
+	Blocking           bool
+}
+
+type rebuildWindowEntry struct {
+	id        int64
+	mandatory bool
+	entry     historyEntry
+}
+
+// BuildRebuildHistoryWindow separates already-read history from human
+// instructions this agent has not seen (id > lastSeenMsgID). Read messages —
+// including human messages at or below lastSeenMsgID — compete for a rolling
+// newest-first window bounded by both MaxMsgs and MaxRunes. Undelivered human
+// messages are mandatory: they are kept complete in ascending order until the
+// rune budget is exhausted, then the remainder is deferred instead of being
+// silently truncated. SafeCursor never advances past the first deferred human
+// instruction, so the next turn redelivers it (and everything after it).
+func BuildRebuildHistoryWindow(msgs []store.Message, agentNames map[string]string, lastSeenMsgID, resetSeq int64, opts RebuildHistoryOptions) RebuildHistoryResult {
+	if opts.MaxRunes <= 0 {
+		opts.MaxRunes = DefaultRebuildHistoryRunes
+	}
+	if opts.MaxMsgs <= 0 {
+		opts.MaxMsgs = DefaultRebuildHistoryMaxMsgs
+	}
+	var mandatory, context []rebuildWindowEntry
+	var eligibleIDs []int64
+	for _, m := range msgs {
+		if resetSeq > 0 && m.ID <= resetSeq {
+			continue
+		}
+		eligibleIDs = append(eligibleIDs, m.ID)
+		e, ok := formatHistoryEntry(m, agentNames)
+		if !ok {
+			continue
+		}
+		cand := rebuildWindowEntry{id: m.ID, entry: e}
+		if m.AuthorType == "human" && m.ID > lastSeenMsgID {
+			cand.mandatory = true
+			mandatory = append(mandatory, cand)
+		} else {
+			context = append(context, cand)
+		}
+	}
+	sort.Slice(mandatory, func(i, j int) bool { return mandatory[i].id < mandatory[j].id })
+	sort.Slice(context, func(i, j int) bool { return context[i].id < context[j].id })
+
+	remaining := opts.MaxRunes
+	var chosenMandatory []rebuildWindowEntry
+	var deferred []rebuildWindowEntry
+	for i, c := range mandatory {
+		if c.entry.cost > remaining {
+			deferred = mandatory[i:]
+			break
+		}
+		chosenMandatory = append(chosenMandatory, c)
+		remaining -= c.entry.cost
+	}
+	res := RebuildHistoryResult{
+		DeferredHumans:  len(deferred),
+		FirstDeferredID: 0,
+		Blocking:        len(mandatory) > 0 && len(chosenMandatory) == 0,
+	}
+	for _, c := range deferred {
+		res.DeferredHumanRunes += c.entry.cost
+	}
+	if len(deferred) > 0 {
+		res.FirstDeferredID = deferred[0].id
+	}
+
+	cutoff := int64(-1)
+	if len(deferred) > 0 {
+		cutoff = deferred[0].id
+	}
+	var windowContext []rebuildWindowEntry
+	for _, c := range context {
+		if cutoff > 0 && c.id >= cutoff {
+			continue
+		}
+		windowContext = append(windowContext, c)
+	}
+	if len(windowContext) > opts.MaxMsgs {
+		windowContext = windowContext[len(windowContext)-opts.MaxMsgs:]
+	}
+	keptContext := make([]bool, len(windowContext))
+	contextRunes := 0
+	for i := len(windowContext) - 1; i >= 0; i-- {
+		if windowContext[i].entry.cost > remaining {
+			continue
+		}
+		keptContext[i] = true
+		remaining -= windowContext[i].entry.cost
+		contextRunes += windowContext[i].entry.cost
+	}
+
+	selected := make([]rebuildWindowEntry, 0, len(chosenMandatory)+len(windowContext))
+	selected = append(selected, chosenMandatory...)
+	for i, c := range windowContext {
+		if keptContext[i] {
+			selected = append(selected, c)
+		}
+	}
+	sort.Slice(selected, func(i, j int) bool { return selected[i].id < selected[j].id })
+	lines := make([]string, 0, len(selected))
+	for _, c := range selected {
+		lines = append(lines, c.entry.line)
+	}
+	text := strings.Join(lines, "\n\n")
+	if len(deferred) > 0 {
+		notice := fmt.Sprintf("[系统: 上下文窗口已满，另有 %d 条未读人类指令暂缓投递（最早消息 id=%d，约 %d 字）；完整原文仍保留在消息历史中，将在后续回合优先补发。可调大 session_rebuild_history_chars 或拆分指令。]",
+			len(deferred), deferred[0].id, res.DeferredHumanRunes)
+		if text != "" {
+			text += "\n\n" + notice
+		} else {
+			text = notice
+		}
+	}
+	res.Text = text
+
+	safe := lastSeenMsgID
+	if resetSeq > safe {
+		safe = resetSeq
+	}
+	if len(deferred) > 0 {
+		pred := int64(0)
+		for _, id := range eligibleIDs {
+			if id < deferred[0].id && id > pred {
+				pred = id
+			}
+		}
+		if pred > safe {
+			safe = pred
+		}
+	} else {
+		var maxID int64
+		for _, id := range eligibleIDs {
+			if id > maxID {
+				maxID = id
+			}
+		}
+		if maxID > safe {
+			safe = maxID
+		}
+	}
+	res.SafeCursor = safe
+	return res
+}
+
 // WorkspaceRebuildSnapshot carries compact workspace state injected on
 // session rebuilds (Constructed Initial Context) so cold-woken agents
 // orient immediately without re-reading the repository from scratch.
