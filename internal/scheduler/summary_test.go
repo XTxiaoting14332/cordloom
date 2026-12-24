@@ -24,6 +24,7 @@ type fakeSummarizer struct {
 	models   []string
 	maxRunes []int
 	handler  func(input string) (string, error)
+	budget   int
 }
 
 func newFakeSummarizer(h runtime.MockHandler) *fakeSummarizer {
@@ -41,6 +42,12 @@ func (f *fakeSummarizer) Summarize(_ context.Context, model, input string, maxRu
 		return h(input)
 	}
 	return "fake-summary", nil
+}
+
+func (f *fakeSummarizer) SummarizeInputBudget() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.budget
 }
 
 func (f *fakeSummarizer) calls() int {
@@ -345,17 +352,8 @@ func TestSessionSummaryWindowBoundaryAndUnreadFidelity(t *testing.T) {
 		t.Fatalf("unread human instruction leaked into summary input")
 	}
 	row, _ = st.GetSessionSummary(ctx, "executor", "th-1")
-	if row.CoveredUpto != keptMsg.ID {
-		t.Fatalf("coverage=%d want %d", row.CoveredUpto, keptMsg.ID)
-	}
-	// Drain the rest; coverage must stop before the unread message.
-	for i := 0; i < 4 && row.CoveredUpto < newer.ID; i++ {
-		got = sched.refreshSessionSummary(ctx, th, summarySession(newer.ID), summaryAgentNames, nil, cfg)
-		if got != "fake-summary" {
-			t.Fatalf("drain returned %q", got)
-		}
-		row, _ = st.GetSessionSummary(ctx, "executor", "th-1")
-	}
+	// Both ex-window messages fit one summary input, so coverage advances
+	// across both — but must stop before the unread message.
 	if row.CoveredUpto != newer.ID {
 		t.Fatalf("coverage=%d want %d (must stop before unread %d)", row.CoveredUpto, newer.ID, unread.ID)
 	}
@@ -537,5 +535,160 @@ func TestSessionSummaryInjectedOnRebuild(t *testing.T) {
 	}
 	if !foundRow {
 		t.Fatal("no session summary persisted")
+	}
+}
+
+func TestSessionSummaryScanBeyondPageStaysBelowThreshold(t *testing.T) {
+	st, sched, sum := setupSummaryTest(t)
+	ctx := context.Background()
+	th, _ := st.GetThread(ctx, "th-1")
+
+	// 250 short messages exceed the old single-page scan bound but their
+	// accumulated runes stay below the configured trigger: no paid call.
+	var last store.Message
+	for i := 0; i < 250; i++ {
+		last = insertSpeech(t, st, "th-1", "human", "u", fmt.Sprintf("短-%d", i))
+	}
+	cfg := summaryTestConfig()
+	cfg.trigger = 20000
+	got := sched.refreshSessionSummary(ctx, th, summarySession(last.ID), summaryAgentNames, nil, cfg)
+	if got != "" {
+		t.Fatalf("expected no summary below threshold, got %q", got)
+	}
+	if n := sum.calls(); n != 0 {
+		t.Fatalf("Summarize called %d times below threshold across pages", n)
+	}
+	if _, err := st.GetSessionSummary(ctx, "executor", "th-1"); err != store.ErrNotFound {
+		t.Fatalf("unexpected summary row: %v", err)
+	}
+}
+
+func TestSessionSummaryCrossPageReachesThreshold(t *testing.T) {
+	st, sched, sum := setupSummaryTest(t)
+	ctx := context.Background()
+	th, _ := st.GetThread(ctx, "th-1")
+	cfg := summaryTestConfig() // trigger 60
+
+	// Threshold is only reached on a later page (>200 messages scanned).
+	var last store.Message
+	for i := 0; i < 210; i++ {
+		last = insertSpeech(t, st, "th-1", "human", "u", "x")
+	}
+	got := sched.refreshSessionSummary(ctx, th, summarySession(last.ID), summaryAgentNames, nil, cfg)
+	if got != "fake-summary" || sum.calls() != 1 {
+		t.Fatalf("cross-page threshold should trigger once: got=%q calls=%d", got, sum.calls())
+	}
+	row, err := st.GetSessionSummary(ctx, "executor", "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.CoveredUpto != last.ID {
+		t.Fatalf("coverage=%d want %d", row.CoveredUpto, last.ID)
+	}
+}
+
+func TestSessionSummaryBatchesByRuntimeBudget(t *testing.T) {
+	st, sched, sum := setupSummaryTest(t)
+	ctx := context.Background()
+	th, _ := st.GetThread(ctx, "th-1")
+	cfg := summaryTestConfig()
+	sum.budget = 3000 // tiny runtime budget forces batching without huge inserts
+
+	var ids []int64
+	for i := 0; i < 10; i++ {
+		m := insertSpeech(t, st, "th-1", "human", "u", strings.Repeat("批", 400))
+		ids = append(ids, m.ID)
+	}
+	lastID := ids[9]
+
+	got := sched.refreshSessionSummary(ctx, th, summarySession(lastID), summaryAgentNames, nil, cfg)
+	if got != "fake-summary" || sum.calls() != 1 {
+		t.Fatalf("expected one batched call, got=%q calls=%d", got, sum.calls())
+	}
+	in := sum.lastInput()
+	if n := len([]rune(in)); n > 3000 {
+		t.Fatalf("summary input %d runes exceeds runtime budget 3000", n)
+	}
+	row, _ := st.GetSessionSummary(ctx, "executor", "th-1")
+	if row.CoveredUpto <= ids[0] || row.CoveredUpto >= lastID {
+		t.Fatalf("coverage=%d should cover a strict prefix below %d", row.CoveredUpto, lastID)
+	}
+	firstCovered := row.CoveredUpto
+
+	// Second rebuild digests the remaining backlog; prev summary is reused.
+	got = sched.refreshSessionSummary(ctx, th, summarySession(lastID), summaryAgentNames, nil, cfg)
+	if got != "fake-summary" || sum.calls() != 2 {
+		t.Fatalf("expected follow-up call, got=%q calls=%d", got, sum.calls())
+	}
+	if !strings.Contains(sum.lastInput(), "此前摘要：\nfake-summary") {
+		t.Fatalf("follow-up input missing previous summary")
+	}
+	row, _ = st.GetSessionSummary(ctx, "executor", "th-1")
+	if row.CoveredUpto != lastID {
+		t.Fatalf("final coverage=%d want %d", row.CoveredUpto, lastID)
+	}
+	if firstCovered >= row.CoveredUpto {
+		t.Fatal("coverage did not advance across batches")
+	}
+}
+
+func TestSessionSummaryOversizedHistoryBatchesWithChinese(t *testing.T) {
+	st, sched, sum := setupSummaryTest(t)
+	ctx := context.Background()
+	th, _ := st.GetThread(ctx, "th-1")
+	cfg := summaryTestConfig()
+
+	// ~120k runes of Chinese history across many messages — beyond the
+	// 100k runtime input budget — plus a persisted previous summary.
+	var ids []int64
+	for i := 0; i < 60; i++ {
+		m := insertSpeech(t, st, "th-1", "human", "u", fmt.Sprintf("任务-%d-%s", i, strings.Repeat("中", 1800)))
+		ids = append(ids, m.ID)
+	}
+	lastID := ids[59]
+
+	got := sched.refreshSessionSummary(ctx, th, summarySession(lastID), summaryAgentNames, nil, cfg)
+	if got != "fake-summary" || sum.calls() != 1 {
+		t.Fatalf("expected first batch call, got=%q calls=%d", got, sum.calls())
+	}
+	in := sum.lastInput()
+	if n := len([]rune(in)); n > runtime.SummarizeMaxInputRunes {
+		t.Fatalf("summary input %d runes exceeds runtime budget %d", n, runtime.SummarizeMaxInputRunes)
+	}
+	if !strings.Contains(in, "中") {
+		t.Fatal("summary input missing Chinese history")
+	}
+	row, _ := st.GetSessionSummary(ctx, "executor", "th-1")
+	if row.CoveredUpto <= ids[0] || row.CoveredUpto >= lastID {
+		t.Fatalf("coverage=%d should be a strict prefix below %d", row.CoveredUpto, lastID)
+	}
+
+	// A failing call must not advance the cursor past the failed batch.
+	sum.handler = func(string) (string, error) { return "", errors.New("boom") }
+	before := row.CoveredUpto
+	got = sched.refreshSessionSummary(ctx, th, summarySession(lastID), summaryAgentNames, nil, cfg)
+	if got != "fake-summary" {
+		t.Fatalf("failure should keep previous summary, got %q", got)
+	}
+	row, _ = st.GetSessionSummary(ctx, "executor", "th-1")
+	if row.CoveredUpto != before {
+		t.Fatalf("coverage advanced on failure: %d -> %d", before, row.CoveredUpto)
+	}
+
+	// Recovery drains the remaining backlog over follow-up rebuilds.
+	sum.handler = nil
+	for i := 0; i < 10 && row.CoveredUpto < lastID; i++ {
+		got = sched.refreshSessionSummary(ctx, th, summarySession(lastID), summaryAgentNames, nil, cfg)
+		if got != "fake-summary" {
+			t.Fatalf("drain returned %q", got)
+		}
+		row, _ = st.GetSessionSummary(ctx, "executor", "th-1")
+	}
+	if row.CoveredUpto != lastID {
+		t.Fatalf("backlog not drained: coverage=%d want %d", row.CoveredUpto, lastID)
+	}
+	// Later calls carried the previous summary forward (旧摘要复用).
+	if !strings.Contains(sum.lastInput(), "此前摘要：") {
+		t.Fatal("drain input missing previous summary")
 	}
 }

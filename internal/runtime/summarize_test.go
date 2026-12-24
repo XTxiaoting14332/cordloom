@@ -277,3 +277,31 @@ func TestAPIRuntimeSummarizeErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestAPIRuntimeSummarizeRejectsOversizedInput(t *testing.T) {
+	called := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": "ok"}}},
+		})
+	}))
+	defer srv.Close()
+
+	rt := NewAPIRuntime(APIRuntimeOptions{
+		Provider: "openai",
+		ConfigFn: func(context.Context, string) ProviderConfig {
+			return ProviderConfig{APIKey: "k", BaseURL: srv.URL}
+		},
+	})
+	oversize := strings.Repeat("汉", SummarizeMaxInputRunes+1)
+	if _, err := rt.Summarize(context.Background(), "m", oversize, 100); err == nil {
+		t.Fatal("expected error for oversized input instead of silent truncation")
+	}
+	if called {
+		t.Fatal("provider must not be called with oversized input")
+	}
+	if got := rt.SummarizeInputBudget(); got != SummarizeMaxInputRunes {
+		t.Fatalf("SummarizeInputBudget=%d want %d", got, SummarizeMaxInputRunes)
+	}
+}
