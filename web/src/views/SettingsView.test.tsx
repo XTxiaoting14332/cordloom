@@ -249,9 +249,9 @@ describe('SettingsView context management', () => {
     expect(section?.textContent).toContain('按顺序分批延后到后续回合')
     expect(section?.textContent).toContain('只有单条指令本身放不下才中止回合')
     expect(section?.textContent).toContain('摘要失败时保留已有摘要并继续普通滚动重建')
-    expect(section?.textContent).toContain('窗口外细节可能无法被 Agent 看到')
+    expect(section?.textContent).toContain('无摘要时窗口外历史对 Agent 不可见')
     expect(section?.textContent).toContain('取消活动批次、清空会话与摘要状态、忽略重置前的消息，但保留聊天记录')
-    expect(section?.textContent).toContain('凭据由该服务商运行时配置解析，本页不保存密钥')
+    expect(section?.textContent).toContain('凭据由该服务商运行时配置解析')
   })
 
   it('validates ranges and requires a provider when summary is enabled', async () => {
