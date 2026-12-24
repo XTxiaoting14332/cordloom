@@ -225,16 +225,24 @@ func TestCommandSuccessSystemNotesVisibleNextTurn(t *testing.T) {
 	for i := 0; i < 400 && sched.dagEngineFor("th-1") != nil; i++ {
 		time.Sleep(10 * time.Millisecond)
 	}
-
-	if err := sched.HandleHumanMessage(ctx, "th-1", "@执行者 收尾", "m-cn5"); err != nil {
-		t.Fatal(err)
-	}
 	waitIdle(t, sched, "th-1")
-	mu.Lock()
-	execPrompts = append([]string(nil), prompts["executor"]...)
-	mu.Unlock()
-	lastExec = execPrompts[len(execPrompts)-1]
-	if !strings.Contains(lastExec, "人类执行了 !resume") || !strings.Contains(lastExec, "g-note") {
-		t.Fatalf("executor prompt missing resume note:\n%s", lastExec)
+
+	var lastPlanner string
+	for i := 0; i < 400; i++ {
+		mu.Lock()
+		if ps := prompts["planner"]; len(ps) > 0 {
+			lastPlanner = ps[len(ps)-1]
+		}
+		mu.Unlock()
+		if lastPlanner != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if lastPlanner == "" {
+		t.Fatal("expected coordinator turn after resume")
+	}
+	if !strings.Contains(lastPlanner, "人类执行了 !resume") || !strings.Contains(lastPlanner, "g-note") {
+		t.Fatalf("coordinator prompt missing resume note:\n%s", lastPlanner)
 	}
 }
