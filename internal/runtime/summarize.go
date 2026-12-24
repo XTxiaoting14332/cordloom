@@ -86,6 +86,13 @@ func (r *APIRuntime) SummarizeInputBudget() int {
 	return SummarizeMaxInputRunes
 }
 
+// SummaryAvailable reports whether the runtime can serve stateless
+// summarization at all. The API runtime always can; per-call credential
+// resolution still happens inside Summarize.
+func (r *APIRuntime) SummaryAvailable() bool {
+	return true
+}
+
 // summarizeProviderConfig resolves the global provider credentials for
 // summarization: the runtime's ConfigFn first, then env vars and the
 // canonical base URL via ResolveProviderConfig for any missing field.
