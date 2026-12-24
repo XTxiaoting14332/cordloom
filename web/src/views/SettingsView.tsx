@@ -27,6 +27,62 @@ interface ProbeState {
 const CO_AUTHOR_SETTING_KEY = 'git_co_author_enabled'
 const CO_AUTHOR_TRAILER = 'Co-Authored-By: Cordloom <371207117+Cordloom-Bot@users.noreply.github.com>'
 
+const CONTEXT_SETTING_DEFAULTS: Record<string, string> = {
+  session_context_budget_chars: '120000',
+  session_rebuild_history_chars: '8000',
+  session_rebuild_history_msgs: '20',
+  session_summary_enabled: '0',
+  session_summary_trigger_chars: '4000',
+  session_summary_max_chars: '2000',
+  session_summary_provider: '',
+  session_summary_model: '',
+}
+
+const CONTEXT_PROVIDER_OPTIONS: SelectOptionItem[] = [
+  { value: '', label: '未选择' },
+  { value: 'openai', label: 'OpenAI' },
+  { value: 'anthropic', label: 'Anthropic' },
+  { value: 'gemini', label: 'Gemini' },
+]
+
+function contextDraftFrom(map: SettingsMap): Record<string, string> {
+  const draft: Record<string, string> = {}
+  for (const [k, def] of Object.entries(CONTEXT_SETTING_DEFAULTS)) {
+    draft[k] = k in map ? map[k] : def
+  }
+  return draft
+}
+
+function validateContextDraft(d: Record<string, string>): string | null {
+  const intIn = (key: string, label: string, min: number, max: number, allowZero: boolean): string | null => {
+    const raw = (d[key] || '').trim()
+    if (!/^\d+$/.test(raw)) return `${label}必须是整数`
+    const n = Number(raw)
+    if (n < min || n > max || (!allowZero && n === 0)) {
+      return `${label}需在 ${min}–${max} 之间${allowZero && min === 0 ? '（0 表示关闭）' : ''}`
+    }
+    return null
+  }
+  let err = intIn('session_context_budget_chars', '会话上下文预算', 0, 10000000, true)
+  if (!err) err = intIn('session_rebuild_history_chars', '重建历史字符预算', 1, 1000000, false)
+  if (!err) err = intIn('session_rebuild_history_msgs', '重建历史条数上限', 1, 10000, false)
+  if (!err) err = intIn('session_summary_trigger_chars', '摘要触发阈值', 1, 1000000, false)
+  if (!err) err = intIn('session_summary_max_chars', '摘要最大字符数', 1, 32000, false)
+  if (err) return err
+  const provider = (d.session_summary_provider || '').trim()
+  if (provider && !CONTEXT_PROVIDER_OPTIONS.some((o) => o.value === provider)) {
+    return '摘要服务商必须是 openai、anthropic、gemini 或留空'
+  }
+  const model = (d.session_summary_model || '').trim()
+  if (model.length > 256) return '摘要模型名称最多 256 字符'
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1f\x7f]/.test(model)) return '摘要模型名称不能包含控制字符'
+  if (d.session_summary_enabled === '1' && !provider) {
+    return '启用 AI 摘要必须选择服务商'
+  }
+  return null
+}
+
 const SETTING_FIELDS = [
   {
     key: 'max_concurrent_runs',
@@ -110,6 +166,10 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
   const [coAuthorEnabled, setCoAuthorEnabled] = useState(false)
   const [coAuthorSaving, setCoAuthorSaving] = useState(false)
   const [coAuthorError, setCoAuthorError] = useState('')
+  const [ctxDraft, setCtxDraft] = useState<Record<string, string>>({})
+  const [ctxInitial, setCtxInitial] = useState<Record<string, string>>({})
+  const [ctxSaving, setCtxSaving] = useState(false)
+  const [ctxError, setCtxError] = useState('')
   const [internalNodes, setNodes] = useState<NodeInfo[]>([])
   const [nodeLoads, setNodeLoads] = useState<Record<string, NodeLoad>>({})
   const [selectedNodeId, setSelectedNodeId] = useState<string>('all')
@@ -137,6 +197,9 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
         setValues(res)
         setInitial(res)
         setCoAuthorEnabled(res[CO_AUTHOR_SETTING_KEY] === '1')
+        const ctx = contextDraftFrom(res)
+        setCtxDraft(ctx)
+        setCtxInitial(ctx)
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : '加载设置失败'
@@ -399,6 +462,40 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
       toast(msg, 'err')
     } finally {
       setCoAuthorSaving(false)
+    }
+  }
+
+  const ctxDirty = Object.keys(CONTEXT_SETTING_DEFAULTS).some(
+    (k) => (ctxDraft[k] ?? '') !== (ctxInitial[k] ?? ''),
+  )
+
+  async function handleCtxSave() {
+    const err = validateContextDraft(ctxDraft)
+    if (err) {
+      setCtxError(err)
+      toast(err, 'err')
+      return
+    }
+    setCtxSaving(true)
+    setCtxError('')
+    try {
+      const payload: SettingsMap = {}
+      for (const k of Object.keys(CONTEXT_SETTING_DEFAULTS)) {
+        payload[k] = (ctxDraft[k] || '').trim()
+      }
+      const updated = await api.saveSettings(payload)
+      const next = contextDraftFrom({ ...ctxInitial, ...updated })
+      setCtxDraft(next)
+      setCtxInitial(next)
+      setCtxError('')
+      toast('上下文管理设置已保存', 'ok')
+      await onRefresh()
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '保存上下文设置失败'
+      setCtxError(msg)
+      toast(msg, 'err')
+    } finally {
+      setCtxSaving(false)
     }
   }
 
@@ -805,6 +902,192 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
             </button>
           </div>
         </form>
+
+        {/* Context management */}
+        <section className="stripe-card overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-4">
+            <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">上下文管理</h2>
+            {ctxDirty && <Badge tone="amber">未保存</Badge>}
+          </div>
+
+          {loading ? (
+            <div className="p-5 text-xs text-[#697386] dark:text-[#768191]">加载配置中...</div>
+          ) : (
+            <div className="p-5 space-y-5">
+              <div className="rounded-md border border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA] dark:bg-[#1A1E25] px-3.5 py-2.5 text-[11px] leading-relaxed text-[#4F5B76] dark:text-[#A3ADB9] space-y-1">
+                <p>
+                  所有字符预算均按<b>字符数（rune 估算）</b>计量，不是精确 token 数；估算包含已投递的完整提示词载荷，并对身份、动态记忆/批次注入与提示词脚手架保留约 8K 字符余量。
+                </p>
+                <p>
+                  <b>主动滚动</b>由「会话上下文预算」驱动：当某 (Agent, Thread) 会话累计投递字符超过预算时，下一回合自动重建为滚动窗口会话；预算填 0 可关闭主动滚动。
+                  <b>摘要触发阈值</b>是另一条独立路径：单次重建窗口内待压缩的历史字符达到阈值时，尝试调用 AI 服务商生成摘要。两者互不替代，可同时启用。
+                </p>
+                <p>
+                  重建窗口同时受「重建历史字符预算」与「重建历史条数上限」约束；重建前会检查<b>累计待淘汰的未读人类指令</b>是否超出字符预算，超限时中止该回合而不是截断指令（可用 <code>!reset</code> 恢复）。
+                </p>
+                <p>
+                  AI 摘要<b>复用所选服务商在 Agent 配置中的全局凭据</b>，WebUI 不存储任何密钥；待压缩的历史内容会发送给该服务商 API，产生额外费用且内容离开本机。摘要调用失败时回退为不带摘要的普通滚动重建，不会丢失上下文。<code>!reset</code> 会清空会话上下文与摘要状态（消息历史仍保留）。所有改动在<b>后续回合</b>生效。
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
+                    会话上下文预算
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={0}
+                      max={10000000}
+                      value={ctxDraft.session_context_budget_chars ?? ''}
+                      onChange={(e) => setCtxDraft({ ...ctxDraft, session_context_budget_chars: e.target.value })}
+                      className="w-full h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 tabular-nums transition-colors"
+                    />
+                    <span className="text-xs text-[#697386] dark:text-[#768191] shrink-0 w-8">字符</span>
+                  </div>
+                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">默认 120000；0 关闭主动滚动，上限 10000000</p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
+                    重建历史字符预算
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      max={1000000}
+                      value={ctxDraft.session_rebuild_history_chars ?? ''}
+                      onChange={(e) => setCtxDraft({ ...ctxDraft, session_rebuild_history_chars: e.target.value })}
+                      className="w-full h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 tabular-nums transition-colors"
+                    />
+                    <span className="text-xs text-[#697386] dark:text-[#768191] shrink-0 w-8">字符</span>
+                  </div>
+                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">默认 8000，范围 1–1000000</p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
+                    重建历史条数上限
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      max={10000}
+                      value={ctxDraft.session_rebuild_history_msgs ?? ''}
+                      onChange={(e) => setCtxDraft({ ...ctxDraft, session_rebuild_history_msgs: e.target.value })}
+                      className="w-full h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 tabular-nums transition-colors"
+                    />
+                    <span className="text-xs text-[#697386] dark:text-[#768191] shrink-0 w-8">条</span>
+                  </div>
+                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">默认 20，范围 1–10000</p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
+                    摘要触发阈值
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      max={1000000}
+                      disabled={ctxDraft.session_summary_enabled !== '1'}
+                      value={ctxDraft.session_summary_trigger_chars ?? ''}
+                      onChange={(e) => setCtxDraft({ ...ctxDraft, session_summary_trigger_chars: e.target.value })}
+                      className="w-full h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 tabular-nums transition-colors disabled:opacity-40"
+                    />
+                    <span className="text-xs text-[#697386] dark:text-[#768191] shrink-0 w-8">字符</span>
+                  </div>
+                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">默认 4000，范围 1–1000000；待压缩历史达到该字符数时触发摘要</p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
+                    摘要最大字符数
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      max={32000}
+                      disabled={ctxDraft.session_summary_enabled !== '1'}
+                      value={ctxDraft.session_summary_max_chars ?? ''}
+                      onChange={(e) => setCtxDraft({ ...ctxDraft, session_summary_max_chars: e.target.value })}
+                      className="w-full h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 tabular-nums transition-colors disabled:opacity-40"
+                    />
+                    <span className="text-xs text-[#697386] dark:text-[#768191] shrink-0 w-8">字符</span>
+                  </div>
+                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">默认 2000，范围 1–32000</p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
+                    摘要服务商
+                  </label>
+                  <SelectField
+                    value={ctxDraft.session_summary_provider ?? ''}
+                    onValueChange={(v) => setCtxDraft({ ...ctxDraft, session_summary_provider: v })}
+                    options={CONTEXT_PROVIDER_OPTIONS}
+                    disabled={ctxDraft.session_summary_enabled !== '1'}
+                  />
+                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">启用摘要时必选；凭据使用该服务商的全局配置</p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-[#4F5B76] dark:text-[#A3ADB9]">
+                    摘要模型
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={256}
+                    disabled={ctxDraft.session_summary_enabled !== '1'}
+                    placeholder="留空使用服务商默认模型"
+                    value={ctxDraft.session_summary_model ?? ''}
+                    onChange={(e) => setCtxDraft({ ...ctxDraft, session_summary_model: e.target.value })}
+                    className="w-full h-9 px-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#0D0F12] text-[13px] font-mono text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 transition-colors disabled:opacity-40"
+                  />
+                  <p className="text-[11px] text-[#697386] dark:text-[#768191]">最多 256 字符，禁止控制字符；留空 = 服务商默认模型</p>
+                </div>
+              </div>
+
+              <div className="pt-1 border-t border-[#E3E8EE] dark:border-[#262B34] flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-2.5">
+                  <Switch
+                    checked={ctxDraft.session_summary_enabled === '1'}
+                    disabled={ctxSaving}
+                    label="启用 AI 摘要压缩"
+                    onCheckedChange={(next) =>
+                      setCtxDraft({ ...ctxDraft, session_summary_enabled: next ? '1' : '0' })
+                    }
+                  />
+                  <span className="text-xs font-medium text-[#1A1F36] dark:text-[#F1F3F6]">启用 AI 摘要压缩</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCtxSave()}
+                  disabled={ctxSaving || !ctxDirty}
+                  className="h-8.5 px-3.5 rounded-md bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition-colors"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {ctxSaving ? '保存中...' : '保存上下文设置'}
+                </button>
+              </div>
+
+              {ctxError && (
+                <div
+                  role="alert"
+                  className="rounded-md border border-rose-200/80 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-500/10 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span className="break-all">{ctxError}</span>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
 
         {/* Git commit co-author attribution */}
         <section className="stripe-card overflow-hidden">
