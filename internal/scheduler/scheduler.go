@@ -2201,7 +2201,7 @@ func (s *Scheduler) executeSingleTurn(
 		if histRes.Blocking {
 			holdHumanBacklogBoundary(tc, humans)
 			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("未读人类指令超过重建历史预算（约 %d 字，预算 %d 字），已中止本回合以避免截断指令。完整原文仍保留在消息历史中；请拆分/缩短指令或调大 session_rebuild_history_chars 后重试。",
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("未读人类指令超过重建历史预算（约 %d 字，预算 %d 字），已中止本回合以避免截断指令。该超长消息仍是未读指令，会继续阻塞其后所有消息，仅拆分重发无法绕过。恢复方式：发送 `!reset` 重置上下文（清空会话、取消活动批次、忽略重置前的消息，历史记录仍保留），然后将指令拆分后重新发送；若希望保留上下文，也可先调大 session_rebuild_history_chars 使该指令可完整投递。",
 					histRes.DeferredHumanRunes, histMaxRunes))
 			}
 			return turnOutcome{stop: true}
@@ -2264,7 +2264,7 @@ func (s *Scheduler) executeSingleTurn(
 		if incRes.Blocking {
 			holdHumanBacklogBoundary(tc, unseen)
 			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("未读人类指令超过增量历史预算（约 %d 字，预算 %d 字），已中止本回合以避免截断指令。完整原文仍保留在消息历史中；已读游标未推进，请拆分/缩短指令后重试。",
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("未读人类指令超过增量历史预算（约 %d 字，预算 %d 字），已中止本回合以避免截断指令，已读游标未推进。该超长消息仍是未读指令，会继续阻塞其后所有消息，仅拆分重发无法绕过。恢复方式：发送 `!reset` 重置上下文（清空会话、取消活动批次、忽略重置前的消息，历史记录仍保留），然后将指令拆分后重新发送。",
 					incRes.DeferredHumanRunes, prompt.DefaultIncrementalBudgetRunes))
 			}
 			return turnOutcome{stop: true}
