@@ -1360,3 +1360,101 @@ func TestLatestThreadGitPushHead(t *testing.T) {
 		t.Fatalf("expected %s after pushed_at bump, got %s", sha1, got)
 	}
 }
+
+func TestThreadPushRetryLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-retry")
+
+	if _, err := st.GetThreadPushRetry(ctx, "th-retry"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing retry, got %v", err)
+	}
+
+	sha := strings.Repeat("a", 40)
+	if err := st.UpsertThreadPushRetry(ctx, "th-retry", "tok-1", sha, "run-1"); err != nil {
+		t.Fatalf("UpsertThreadPushRetry: %v", err)
+	}
+	rec, err := st.GetThreadPushRetry(ctx, "th-retry")
+	if err != nil {
+		t.Fatalf("GetThreadPushRetry: %v", err)
+	}
+	if rec.Token != "tok-1" || rec.HeadSHA != sha || rec.RunID != "run-1" || rec.DiscordMsgID != "" || rec.CreatedAt == 0 {
+		t.Fatalf("unexpected retry record: %+v", rec)
+	}
+
+	// Upsert replaces the token and clears the stored message id.
+	if err := st.UpdateThreadPushRetryMsgID(ctx, "th-retry", "msg-9"); err != nil {
+		t.Fatalf("UpdateThreadPushRetryMsgID: %v", err)
+	}
+	if err := st.UpsertThreadPushRetry(ctx, "th-retry", "tok-2", sha, "run-2"); err != nil {
+		t.Fatalf("UpsertThreadPushRetry replace: %v", err)
+	}
+	rec, err = st.GetThreadPushRetry(ctx, "th-retry")
+	if err != nil {
+		t.Fatalf("GetThreadPushRetry after upsert: %v", err)
+	}
+	if rec.Token != "tok-2" || rec.RunID != "run-2" || rec.DiscordMsgID != "" {
+		t.Fatalf("upsert did not replace record: %+v", rec)
+	}
+
+	byToken, err := st.GetThreadPushRetryByToken(ctx, "tok-2")
+	if err != nil || byToken.ThreadID != "th-retry" {
+		t.Fatalf("GetThreadPushRetryByToken: %+v err=%v", byToken, err)
+	}
+	if _, err := st.GetThreadPushRetryByToken(ctx, "tok-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected stale token gone, got %v", err)
+	}
+
+	// Consume is atomic and single-use.
+	consumed, err := st.ConsumeThreadPushRetryByToken(ctx, "tok-2")
+	if err != nil || consumed.ThreadID != "th-retry" {
+		t.Fatalf("ConsumeThreadPushRetryByToken: %+v err=%v", consumed, err)
+	}
+	if _, err := st.ConsumeThreadPushRetryByToken(ctx, "tok-2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected second consume to fail, got %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-retry"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected record gone after consume, got %v", err)
+	}
+
+	// Delete removes without needing a token.
+	if err := st.UpsertThreadPushRetry(ctx, "th-retry", "tok-3", sha, "run-3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteThreadPushRetry(ctx, "th-retry"); err != nil {
+		t.Fatalf("DeleteThreadPushRetry: %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-retry"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected record gone after delete, got %v", err)
+	}
+}
+
+func TestThreadPushRetryCleanedOnResetAndDelete(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-rs")
+	createBatchTestThread(t, ctx, st, "th-rd")
+	sha := strings.Repeat("b", 40)
+	for _, id := range []string{"th-rs", "th-rd"} {
+		if err := st.UpsertThreadPushRetry(ctx, id, "tok-"+id, sha, "run-x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := st.ResetThreadSeq(ctx, "th-rs"); err != nil {
+		t.Fatalf("ResetThreadSeq: %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-rs"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected retry cleared on ResetThreadSeq, got %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-rd"); err != nil {
+		t.Fatalf("other thread retry must survive: %v", err)
+	}
+
+	if err := st.DeleteThread(ctx, "th-rd"); err != nil {
+		t.Fatalf("DeleteThread: %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-rd"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected retry cleared on DeleteThread, got %v", err)
+	}
+}

@@ -1359,6 +1359,10 @@ func (s *Scheduler) ResetThread(ctx context.Context, threadID string) error {
 		}
 	}
 
+	// A reset supersedes any outstanding push-retry button: drop the record
+	// and remove the button before the store cleanup below wipes the row.
+	s.clearPushRetry(threadID)
+
 	resetSeq, err := s.store.ResetThreadSeq(ctx, threadID)
 	if err != nil {
 		return err

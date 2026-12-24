@@ -135,6 +135,7 @@ func NewClient(
 
 	dg.AddHandler(c.onMessageCreate)
 	dg.AddHandler(c.onReactionAdd)
+	dg.AddHandler(c.onInteractionCreate)
 	c.session = dg
 	c.roleMgr = NewRoleManager(st, dg, logger)
 	return c, nil

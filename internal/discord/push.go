@@ -166,7 +166,8 @@ func (c *Client) SendPushMessage(ctx context.Context, thread store.Thread, text 
 			}
 			reqCtx, cancelReq := mergeContext(queueCtx, sendCtx)
 			defer cancelReq()
-			return c.sendPushChunks(reqCtx, policy, channelID, chunks, &inFlight)
+			_, err := c.sendPushChunks(reqCtx, policy, channelID, chunks, nil, &inFlight)
+			return err
 		},
 	})
 	if err == nil {
@@ -191,17 +192,24 @@ func (c *Client) SendPushMessage(ctx context.Context, thread store.Thread, text 
 	})
 }
 
-func (c *Client) sendPushChunks(reqCtx context.Context, policy pushPolicy, channelID string, chunks []string, inFlight *atomic.Bool) error {
+func (c *Client) sendPushChunks(reqCtx context.Context, policy pushPolicy, channelID string, chunks []string, lastComponents []discordgo.MessageComponent, inFlight *atomic.Bool) (string, error) {
 	total := len(chunks)
+	var lastMsgID string
 	for i, chunk := range chunks {
-		if err := c.sendPushChunkWithRetry(reqCtx, policy, channelID, chunk, i+1, total, inFlight); err != nil {
-			return err
+		var comps []discordgo.MessageComponent
+		if i == total-1 {
+			comps = lastComponents
 		}
+		id, err := c.sendPushChunkWithRetry(reqCtx, policy, channelID, chunk, comps, i+1, total, inFlight)
+		if err != nil {
+			return lastMsgID, err
+		}
+		lastMsgID = id
 	}
-	return nil
+	return lastMsgID, nil
 }
 
-func (c *Client) sendPushChunkWithRetry(reqCtx context.Context, policy pushPolicy, channelID, content string, chunkIdx, total int, inFlight *atomic.Bool) error {
+func (c *Client) sendPushChunkWithRetry(reqCtx context.Context, policy pushPolicy, channelID, content string, components []discordgo.MessageComponent, chunkIdx, total int, inFlight *atomic.Bool) (string, error) {
 	logger := c.pushLogger()
 	unarchived := false
 	transientAttempts := 0
@@ -209,13 +217,13 @@ func (c *Client) sendPushChunkWithRetry(reqCtx context.Context, policy pushPolic
 
 	for {
 		if err := reqCtx.Err(); err != nil {
-			return ctxErrToPushError(err, false, chunkIdx, total, totalAttempts)
+			return "", ctxErrToPushError(err, false, chunkIdx, total, totalAttempts)
 		}
 
 		totalAttempts++
-		res := c.doPushPost(reqCtx, policy.requestTimeout, channelID, content, inFlight)
+		res := c.doPushPost(reqCtx, policy.requestTimeout, channelID, content, components, inFlight)
 		if res.err == nil {
-			return nil
+			return res.msgID, nil
 		}
 
 		// Explicit archived thread rejection (HTTP 400 + code 50083): Discord
@@ -229,7 +237,7 @@ func (c *Client) sendPushChunkWithRetry(reqCtx context.Context, policy pushPolic
 					pErr.total = total
 					pErr.attempts = totalAttempts
 				}
-				return unErr
+				return "", unErr
 			}
 			continue
 		}
@@ -238,7 +246,7 @@ func (c *Client) sendPushChunkWithRetry(reqCtx context.Context, policy pushPolic
 		}
 
 		if res.kind != pushErrRetryable {
-			return &pushSendError{
+			return "", &pushSendError{
 				kind:     res.kind,
 				status:   res.status,
 				code:     res.code,
@@ -251,7 +259,7 @@ func (c *Client) sendPushChunkWithRetry(reqCtx context.Context, policy pushPolic
 		}
 
 		if transientAttempts >= policy.maxRetries {
-			return &pushSendError{
+			return "", &pushSendError{
 				kind:     pushErrRetryable,
 				status:   res.status,
 				code:     res.code,
@@ -271,7 +279,7 @@ func (c *Client) sendPushChunkWithRetry(reqCtx context.Context, policy pushPolic
 			} else {
 				msg += "; retry delay exceeds timeout budget"
 			}
-			return &pushSendError{
+			return "", &pushSendError{
 				kind:     pushErrRetryable,
 				status:   res.status,
 				code:     res.code,
@@ -299,7 +307,7 @@ func (c *Client) sendPushChunkWithRetry(reqCtx context.Context, policy pushPolic
 		case <-timer.C:
 		case <-reqCtx.Done():
 			timer.Stop()
-			return ctxErrToPushError(reqCtx.Err(), false, chunkIdx, total, totalAttempts)
+			return "", ctxErrToPushError(reqCtx.Err(), false, chunkIdx, total, totalAttempts)
 		}
 	}
 }
@@ -309,6 +317,7 @@ type pushAttemptResult struct {
 	status        int
 	code          int
 	msg           string
+	msgID         string
 	retryAfter    time.Duration
 	hasRetryAfter bool
 	err           error
@@ -317,8 +326,12 @@ type pushAttemptResult struct {
 // doPushPost sends one Discord REST POST /channels/{id}/messages request
 // directly through the session's HTTP client, bypassing discordgo's hidden
 // 429/502 retries and non-cancellable ratelimiter sleeps.
-func (c *Client) doPushPost(reqCtx context.Context, reqTimeout time.Duration, channelID, content string, inFlight *atomic.Bool) pushAttemptResult {
-	body, err := json.Marshal(map[string]string{"content": content})
+func (c *Client) doPushPost(reqCtx context.Context, reqTimeout time.Duration, channelID, content string, components []discordgo.MessageComponent, inFlight *atomic.Bool) pushAttemptResult {
+	payload := map[string]any{"content": content}
+	if len(components) > 0 {
+		payload["components"] = components
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return pushAttemptResult{kind: pushErrPermanent, msg: c.redactPushText(err.Error()), err: err}
 	}
@@ -361,7 +374,11 @@ func (c *Client) doPushPost(reqCtx context.Context, reqTimeout time.Duration, ch
 
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
-		return pushAttemptResult{}
+		var out struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(respBody, &out)
+		return pushAttemptResult{msgID: out.ID}
 	}
 	return c.classifyHTTPError(resp.StatusCode, resp.Header, respBody)
 }
