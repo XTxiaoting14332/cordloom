@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"cordloom/internal/node"
 	"cordloom/internal/prompt"
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
@@ -23,6 +24,23 @@ const (
 	// independently of the turn deadline so a slow summary never stalls
 	// the rebuild it feeds.
 	sessionSummaryCallTimeout = 20 * time.Second
+	// sessionSummaryCallConcurrency caps scheduler-wide in-flight summary
+	// calls. It is an independent mechanism: summary work never queues on
+	// or waits for the main agent execution slots, and a saturated pool
+	// skips the rebuild's summary instead of blocking the turn.
+	sessionSummaryCallConcurrency = 3
+
+	// sessionSummarySourceAPI routes summarization through a configured
+	// API runtime provider (session_summary_provider) — the historical
+	// behavior and the default when session_summary_source is unset.
+	sessionSummarySourceAPI = "api"
+	// sessionSummarySourceRuntime routes summarization through a
+	// node.SummaryExecutor on an execution node, using one of the
+	// installed CLI runtimes advertised in NodeInfo.SummaryRuntimes.
+	sessionSummarySourceRuntime = "runtime"
+	// sessionSummaryNodeThread binds runtime-mode summarization to the
+	// thread's own execution node (the default).
+	sessionSummaryNodeThread = "thread"
 )
 
 // sessionSummaryProviders is the closed set of runtime providers allowed
@@ -48,8 +66,14 @@ type summarizeInputBudgeter interface {
 }
 
 type sessionSummaryConfig struct {
-	enabled  bool
+	enabled bool
+	// source selects the summarization backend: sessionSummarySourceAPI
+	// (default) uses provider; sessionSummarySourceRuntime uses a
+	// node.SummaryExecutor with rtID on the node selected by nodeSel.
+	source   string
 	provider string
+	nodeSel  string // "thread" (default) | "local" | worker node ID
+	rtID     string // runtime mode only: CLI runtime ID
 	model    string
 	trigger  int
 	maxChars int
@@ -57,6 +81,8 @@ type sessionSummaryConfig struct {
 
 func (s *Scheduler) sessionSummaryConfig(ctx context.Context) sessionSummaryConfig {
 	cfg := sessionSummaryConfig{
+		source:   sessionSummarySourceAPI,
+		nodeSel:  sessionSummaryNodeThread,
 		trigger:  prompt.DefaultSessionSummaryTriggerChars,
 		maxChars: prompt.DefaultSessionSummaryMaxChars,
 	}
@@ -69,15 +95,45 @@ func (s *Scheduler) sessionSummaryConfig(ctx context.Context) sessionSummaryConf
 	if !cfg.enabled {
 		return cfg
 	}
-	provider := ""
-	if v, ok := s.store.GetSetting(ctx, "session_summary_provider"); ok {
-		provider = strings.ToLower(strings.TrimSpace(v))
+	if v, ok := s.store.GetSetting(ctx, "session_summary_source"); ok {
+		switch src := strings.ToLower(strings.TrimSpace(v)); src {
+		case "":
+			// Missing/empty keeps the api default.
+		case sessionSummarySourceAPI, sessionSummarySourceRuntime:
+			cfg.source = src
+		default:
+			cfg.enabled = false
+			return cfg
+		}
 	}
-	if !sessionSummaryProviders[provider] {
-		cfg.enabled = false
-		return cfg
+	if cfg.source == sessionSummarySourceRuntime {
+		if v, ok := s.store.GetSetting(ctx, "session_summary_node"); ok {
+			if n := strings.TrimSpace(v); n != "" {
+				cfg.nodeSel = n
+			}
+		}
+		rt := ""
+		if v, ok := s.store.GetSetting(ctx, "session_summary_runtime"); ok {
+			rt = strings.ToLower(strings.TrimSpace(v))
+		}
+		// Only installed CLI runtimes may serve node-side summarization;
+		// mock and API providers are excluded by the shared whitelist.
+		if node.CLIBinaryForRuntime(rt) == "" {
+			cfg.enabled = false
+			return cfg
+		}
+		cfg.rtID = rt
+	} else {
+		provider := ""
+		if v, ok := s.store.GetSetting(ctx, "session_summary_provider"); ok {
+			provider = strings.ToLower(strings.TrimSpace(v))
+		}
+		if !sessionSummaryProviders[provider] {
+			cfg.enabled = false
+			return cfg
+		}
+		cfg.provider = provider
 	}
-	cfg.provider = provider
 	if v, ok := s.store.GetSetting(ctx, "session_summary_model"); ok {
 		cfg.model = strings.TrimSpace(v)
 	}
@@ -150,19 +206,9 @@ func (s *Scheduler) refreshSessionSummary(ctx context.Context, th store.Thread, 
 
 	// Resolve the summarizer up front: its input budget decides how much
 	// exited history a single paid call can carry.
-	sumRT, ok := s.runtimes[cfg.provider]
+	summarize, inputBudget, ok := s.sessionSummaryCaller(ctx, th, cfg)
 	if !ok {
 		return prevText
-	}
-	summarizer, ok := sumRT.(historySummarizer)
-	if !ok {
-		return prevText
-	}
-	inputBudget := runtime.SummarizeMaxInputRunes
-	if b, ok := summarizer.(summarizeInputBudgeter); ok {
-		if n := b.SummarizeInputBudget(); n > 0 {
-			inputBudget = n
-		}
 	}
 
 	// Bounded paginated scan, oldest first. scanRuneCap keeps the
@@ -269,13 +315,25 @@ func (s *Scheduler) refreshSessionSummary(ctx context.Context, th store.Thread, 
 		coveredID = cands[lineCand[included-1]].id
 	}
 
+	// Independent summary concurrency: the call runs under its own
+	// bounded pool and never waits on the main agent execution slot. A
+	// saturated pool skips this rebuild's summary — the cursor stays put
+	// and the rebuild proceeds with the previous summary.
+	select {
+	case s.summarySem <- struct{}{}:
+	default:
+		s.logger.Debug("session summary skipped; summary concurrency saturated",
+			"component", "scheduler", "thread_id", th.ID, "agent_id", sess.AgentID)
+		return prevText
+	}
 	sctx, cancel := context.WithTimeout(ctx, sessionSummaryCallTimeout)
-	out, serr := summarizer.Summarize(sctx, cfg.model, input, cfg.maxChars)
+	out, serr := summarize(sctx, cfg.model, input, cfg.maxChars)
+	<-s.summarySem
 	cancel()
 	if serr != nil {
 		s.logger.Warn("session summary call failed; keeping previous summary",
 			"component", "scheduler", "thread_id", th.ID, "agent_id", sess.AgentID,
-			"provider", cfg.provider, "err", serr)
+			"source", cfg.source, "provider", cfg.provider, "node", cfg.nodeSel, "runtime", cfg.rtID, "err", serr)
 		return prevText
 	}
 	text := strings.TrimSpace(prompt.BoundRunes(out, cfg.maxChars))
@@ -294,4 +352,73 @@ func (s *Scheduler) refreshSessionSummary(ctx context.Context, th store.Thread, 
 		return prevText
 	}
 	return text
+}
+
+// sessionSummaryCaller resolves the summarization backend selected by
+// cfg.source and returns the call closure plus the input rune budget that
+// bounds one Summarize payload. ok=false means "no summary this rebuild":
+// the caller keeps the previous summary and never advances the cursor.
+// Runtime mode never falls back to another node, runtime, or the paid
+// API path — an unavailable target simply skips the summary.
+func (s *Scheduler) sessionSummaryCaller(ctx context.Context, th store.Thread, cfg sessionSummaryConfig) (func(context.Context, string, string, int) (string, error), int, bool) {
+	if cfg.source == sessionSummarySourceRuntime {
+		return s.runtimeSummaryCaller(ctx, th, cfg)
+	}
+	sumRT, ok := s.runtimes[cfg.provider]
+	if !ok {
+		return nil, 0, false
+	}
+	summarizer, ok := sumRT.(historySummarizer)
+	if !ok {
+		return nil, 0, false
+	}
+	inputBudget := runtime.SummarizeMaxInputRunes
+	if b, ok := summarizer.(summarizeInputBudgeter); ok {
+		if n := b.SummarizeInputBudget(); n > 0 {
+			inputBudget = n
+		}
+	}
+	return summarizer.Summarize, inputBudget, true
+}
+
+// runtimeSummaryCaller resolves a node.SummaryExecutor for runtime-mode
+// summarization. The target node follows session_summary_node: "thread"
+// (default) uses the thread's bound node, "local" the Hub node, anything
+// else an explicit worker ID. Paused, update-held, offline, or
+// capability-less targets degrade to ok=false — never rerouted.
+func (s *Scheduler) runtimeSummaryCaller(_ context.Context, th store.Thread, cfg sessionSummaryConfig) (func(context.Context, string, string, int) (string, error), int, bool) {
+	nodeID := node.NormalizeNodeID(cfg.nodeSel)
+	if strings.EqualFold(cfg.nodeSel, sessionSummaryNodeThread) {
+		nodeID = node.NormalizeNodeID(th.NodeID)
+	}
+	// Honor coordinated-upgrade pauses and worker-reported update states:
+	// a held node skips this rebuild's summary and retries on a later one.
+	if reason, held := s.nodeSchedulingHeld(nodeID); held {
+		s.logger.Debug("session summary skipped; node scheduling held",
+			"component", "scheduler", "thread_id", th.ID, "node_id", nodeID, "reason", reason)
+		return nil, 0, false
+	}
+	exec, err := s.nodeExecutorFor(nodeID)
+	if err != nil {
+		s.logger.Warn("session summary node unavailable; keeping previous summary",
+			"component", "scheduler", "thread_id", th.ID, "node_id", nodeID, "err", err)
+		return nil, 0, false
+	}
+	se, ok := exec.(node.SummaryExecutor)
+	if !ok {
+		return nil, 0, false
+	}
+	// The advertised SummaryRuntimes budget is the authoritative input
+	// bound; old workers omitting the runtime ID are unsupported.
+	budget := exec.Info().SummaryRuntimes[cfg.rtID]
+	if budget <= 0 {
+		return nil, 0, false
+	}
+	if budget > runtime.SummarizeMaxInputRunes {
+		budget = runtime.SummarizeMaxInputRunes
+	}
+	rtID := cfg.rtID
+	return func(callCtx context.Context, model, input string, maxRunes int) (string, error) {
+		return se.Summarize(callCtx, rtID, model, input, maxRunes)
+	}, budget, true
 }

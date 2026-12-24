@@ -103,6 +103,16 @@ type acpProc struct {
 	activeAgent       store.Agent
 	activeWS          string
 	toolCalls         map[string]acpToolCallInfo
+
+	// summarizeGuard is set on throwaway summarization processes: every
+	// client→agent reverse request (fs/*, session/request_permission,
+	// terminal/*, anything else) is denied outright because the summarizer
+	// must never touch files, terminals, MCP, or approvals.
+	summarizeGuard bool
+	// summarizeDenied records that a summarization process attempted any
+	// tool call or reverse request; Summarize treats it as an isolation
+	// failure even though the request itself was denied.
+	summarizeDenied atomic.Bool
 }
 
 type acpToolCallInfo struct {
@@ -655,38 +665,74 @@ func (a *ACPRuntime) spawnProc(ctx context.Context, wsPath string) (*acpProc, er
 // startProc execs and initializes an ACP process without touching session
 // idle accounting; used both by spawnProc and by warm-process top-up.
 func (a *ACPRuntime) startProc(ctx context.Context, wsPath string) (*acpProc, error) {
-	cmd := exec.Command(a.opts.Command, a.opts.Args...)
+	proc, _, err := a.startProcEx(ctx, wsPath, acpSpawnSpec{})
+	return proc, err
+}
+
+// acpSpawnSpec overrides the process launch parameters for callers that need
+// an ACP process with different argv, environment, or advertised client
+// capabilities than the session runtime's defaults (e.g. the isolated
+// summarization process).
+type acpSpawnSpec struct {
+	// Args replaces opts.Args; nil keeps opts.Args.
+	Args []string
+	// Env replaces the resident env (os.Environ + co-author hooks); nil keeps
+	// the default. Summarize passes a scrubbed env plus its own additions.
+	Env []string
+	// ClientCapabilities replaces the advertised initialize
+	// clientCapabilities; nil keeps the default fs read/write advertisement.
+	ClientCapabilities map[string]any
+	// SummarizeGuard marks the proc so every client→agent reverse request is
+	// denied outright instead of being routed through workspace/approval
+	// handling.
+	SummarizeGuard bool
+}
+
+// startProcEx execs and initializes an ACP process without touching session
+// idle accounting; used both by spawnProc and by warm-process top-up.
+// It returns the raw initialize result so callers can inspect agentInfo.
+func (a *ACPRuntime) startProcEx(ctx context.Context, wsPath string, spec acpSpawnSpec) (*acpProc, json.RawMessage, error) {
+	args := spec.Args
+	if args == nil {
+		args = a.opts.Args
+	}
+	env := spec.Env
+	if env == nil {
+		env = a.coAuthor.envForResident(ctx, os.Environ())
+	}
+	cmd := exec.Command(a.opts.Command, args...)
 	if wsPath != "" {
 		cmd.Dir = wsPath
 	}
-	cmd.Env = a.coAuthor.envForResident(ctx, os.Environ())
+	cmd.Env = env
 	setProcGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start %s: %w", a.opts.Command, err)
+		return nil, nil, fmt.Errorf("start %s: %w", a.opts.Command, err)
 	}
 
 	pgid := cmd.Process.Pid
 	tuneChildOOMScore(cmd.Process.Pid, 500)
 
 	proc := &acpProc{
-		cmd:     cmd,
-		pgid:    pgid,
-		stdin:   stdin,
-		done:    make(chan struct{}),
-		pending: make(map[string]chan rpcEnvelope),
+		cmd:            cmd,
+		pgid:           pgid,
+		stdin:          stdin,
+		done:           make(chan struct{}),
+		pending:        make(map[string]chan rpcEnvelope),
+		summarizeGuard: spec.SummarizeGuard,
 	}
 
 	go func() {
@@ -699,14 +745,18 @@ func (a *ACPRuntime) startProc(ctx context.Context, wsPath string) (*acpProc, er
 		proc.failAllPending(errors.New("acp process exited"))
 	}()
 
-	_, err = proc.call(ctx, "initialize", map[string]any{
-		"protocolVersion": 1,
-		"clientCapabilities": map[string]any{
+	caps := spec.ClientCapabilities
+	if caps == nil {
+		caps = map[string]any{
 			"fs": map[string]any{
 				"readTextFile":  true,
 				"writeTextFile": true,
 			},
-		},
+		}
+	}
+	initResp, err := proc.call(ctx, "initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": caps,
 		"clientInfo": map[string]any{
 			"name":    "agent-channel",
 			"version": "0.1.0",
@@ -714,9 +764,9 @@ func (a *ACPRuntime) startProc(ctx context.Context, wsPath string) (*acpProc, er
 	})
 	if err != nil {
 		a.closeProc(proc)
-		return nil, fmt.Errorf("acp initialize: %w", err)
+		return nil, nil, fmt.Errorf("acp initialize: %w", err)
 	}
-	return proc, nil
+	return proc, initResp, nil
 }
 
 func (a *ACPRuntime) closeProc(p *acpProc) {
@@ -938,6 +988,9 @@ func (a *ACPRuntime) handleNotification(p *acpProc, env rpcEnvelope) {
 			}
 		}
 	case "tool_call", "tool_call_update":
+		if p.summarizeGuard {
+			p.summarizeDenied.Store(true)
+		}
 		if p.activeTurnText.Len() > 0 {
 			p.needTextSeparator = true
 		}
@@ -994,6 +1047,10 @@ func (a *ACPRuntime) handleNotification(p *acpProc, env rpcEnvelope) {
 }
 
 func (a *ACPRuntime) handleReverseRequest(p *acpProc, env rpcEnvelope) {
+	if p.summarizeGuard {
+		a.denySummarizeReverseRequest(p, env)
+		return
+	}
 	p.turnMu.Lock()
 	turnCtx := p.activeTurnCtx
 	agent := p.activeAgent

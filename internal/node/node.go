@@ -10,7 +10,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
@@ -41,6 +43,17 @@ var ErrStorageRPCUnsupported = errors.New("execution node does not support stora
 // push_transport capability. Callers must not silently fall back to legacy
 // unchecked workspace.push.
 var ErrPushTransportUnsupported = errors.New("execution node does not support bounded push transport; upgrade worker")
+
+// ErrSummaryUnsupported is returned when summarization is requested on a
+// node that does not advertise the runtime in SummaryRuntimes (old workers
+// omit the field entirely, so absence always means unsupported).
+var ErrSummaryUnsupported = errors.New("execution node does not support summarization for this runtime; upgrade worker")
+
+// ErrSummaryBusy is returned when a node already runs its single allowed
+// summarization task. Summaries never queue and never share the main agent
+// execution slots — a busy node fails fast so the caller can pick another
+// node or retry later.
+var ErrSummaryBusy = errors.New("execution node is already running a summarization task")
 
 // InFlightDisconnectError indicates a request was written to the worker WebSocket
 // and the connection closed before its response was received.
@@ -106,16 +119,22 @@ type NodeCapabilities struct {
 
 // NodeInfo describes an execution node (either the local Hub or a connected remote Worker).
 type NodeInfo struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Hostname    string   `json:"hostname"`
-	OS          string   `json:"os"`
-	Arch        string   `json:"arch"`
-	Runtimes    []string `json:"runtimes"`
-	Online      bool     `json:"online"`
-	IsLocal     bool     `json:"is_local"`
-	ConnectedAt int64    `json:"connected_at,omitempty"`
-	LastSeen    int64    `json:"last_seen,omitempty"`
+	ID       string   `json:"id"`
+	Name     string   `json:"name"`
+	Hostname string   `json:"hostname"`
+	OS       string   `json:"os"`
+	Arch     string   `json:"arch"`
+	Runtimes []string `json:"runtimes"`
+	// SummaryRuntimes maps a runtime ID to the maximum rune count of
+	// summarize input that runtime accepts on this node. It is populated
+	// only for installed CLI runtimes that implement the summarizer
+	// capability with confirmed isolation (SummaryAvailable); old workers
+	// omit the field and callers must treat every runtime as unsupported.
+	SummaryRuntimes map[string]int `json:"summary_runtimes,omitempty"`
+	Online          bool           `json:"online"`
+	IsLocal         bool           `json:"is_local"`
+	ConnectedAt     int64          `json:"connected_at,omitempty"`
+	LastSeen        int64          `json:"last_seen,omitempty"`
 	// ProtocolVersion/Capabilities are omitted by old workers; the Hub
 	// records them verbatim so capability snapshots stay auditable.
 	ProtocolVersion int              `json:"protocol_version,omitempty"`
@@ -214,6 +233,141 @@ func DetectAvailableRuntimes(runtimes map[string]runtime.Runtime) []string {
 	return out
 }
 
+// Private structural interfaces describing the summarizer capability a
+// runtime may expose. They mirror runtime.Summarizer /
+// SummarizeInputBudget / SummaryAvailable without importing new exported
+// node-facing types, so this package compiles independently of whichever
+// runtime implementations choose to satisfy them.
+type summarizeRuntime interface {
+	Summarize(ctx context.Context, model, input string, maxRunes int) (string, error)
+}
+
+type summarizeBudgetRuntime interface {
+	SummarizeInputBudget() int
+}
+
+type summarizeAvailableRuntime interface {
+	SummaryAvailable() bool
+}
+
+const (
+	// summaryDefaultMaxRunes matches the runtime-side default when the
+	// caller passes maxRunes <= 0.
+	summaryDefaultMaxRunes = 4000
+	// summaryMaxOutputRunes caps both the requested maxRunes and the rune
+	// length of the returned summary so a summarize RPC can never stream
+	// an unbounded payload back over the worker connection.
+	summaryMaxOutputRunes = 32_000
+	// summaryExecTimeout bounds one summarize execution end to end on
+	// both hub and worker sides; disconnect and explicit cancel still
+	// terminate the underlying task earlier.
+	summaryExecTimeout = 3 * time.Minute
+)
+
+var (
+	// errSummaryUnavailable is the worker-side sentinel for "this runtime
+	// cannot serve summarize here" (not a known CLI, binary missing,
+	// capability absent, or isolation unconfirmed). It maps onto
+	// errCodeSummaryUnavailable on the wire.
+	errSummaryUnavailable = errors.New("summarization is not available for this runtime")
+	// errSummaryBusy is the worker-side sentinel for the per-node single
+	// summarization slot being occupied; it maps onto errCodeSummaryBusy.
+	errSummaryBusy = errors.New("summarization already in progress on this node")
+)
+
+// summaryRuntimeCapable reports whether rtID's runtime may serve
+// summarization on this machine: the ID must be one of the installed,
+// isolation-capable CLI runtimes (mock and API providers are excluded),
+// its CLI binary must be on PATH, and the runtime must satisfy all three
+// structural summarizer interfaces with SummaryAvailable() == true.
+// On success it returns the runtime and its advertised input rune budget.
+func summaryRuntimeCapable(rtID string, rt runtime.Runtime) (summarizeRuntime, int, bool) {
+	bin, ok := cliBinaryByRuntime[rtID]
+	if !ok {
+		return nil, 0, false
+	}
+	if _, err := exec.LookPath(bin); err != nil {
+		return nil, 0, false
+	}
+	s, ok1 := rt.(summarizeRuntime)
+	b, ok2 := rt.(summarizeBudgetRuntime)
+	a, ok3 := rt.(summarizeAvailableRuntime)
+	if !ok1 || !ok2 || !ok3 || !a.SummaryAvailable() {
+		return nil, 0, false
+	}
+	budget := b.SummarizeInputBudget()
+	if budget <= 0 {
+		return nil, 0, false
+	}
+	return s, budget, true
+}
+
+// detectSummaryRuntimes advertises rtID -> input rune budget for every
+// runtime that passes summaryRuntimeCapable. The returned map is nil when
+// nothing qualifies so NodeInfo omits the field entirely.
+func detectSummaryRuntimes(runtimes map[string]runtime.Runtime) map[string]int {
+	var out map[string]int
+	for id, rt := range runtimes {
+		if _, budget, ok := summaryRuntimeCapable(id, rt); ok {
+			if out == nil {
+				out = make(map[string]int)
+			}
+			out[id] = budget
+		}
+	}
+	return out
+}
+
+// normalizeSummaryMaxRunes clamps a caller-supplied output bound into
+// [1, summaryMaxOutputRunes], applying the shared default for non-positive
+// values.
+func normalizeSummaryMaxRunes(maxRunes int) int {
+	if maxRunes <= 0 {
+		return summaryDefaultMaxRunes
+	}
+	if maxRunes > summaryMaxOutputRunes {
+		return summaryMaxOutputRunes
+	}
+	return maxRunes
+}
+
+// boundSummaryOutput truncates s to at most summaryMaxOutputRunes runes on
+// a rune boundary. Summaries already carry their own bound; this is the
+// protocol-level safety net.
+func boundSummaryOutput(s string) string {
+	r := []rune(s)
+	if len(r) <= summaryMaxOutputRunes {
+		return s
+	}
+	return string(r[:summaryMaxOutputRunes])
+}
+
+// validateSummaryInput enforces the request-side limits shared by the
+// local executor and the worker RPC handler: non-empty input, the runtime
+// input budget, and the absolute protocol cap. It returns the validated
+// rune count.
+func validateSummaryInput(input string, budget int) (int, error) {
+	runes := utf8.RuneCountInString(input)
+	if runes == 0 {
+		return 0, errors.New("summarize: empty input")
+	}
+	capRunes := min(budget, runtime.SummarizeMaxInputRunes)
+	if runes > capRunes {
+		return 0, fmt.Errorf("summarize: input %d runes exceeds budget %d", runes, capRunes)
+	}
+	return runes, nil
+}
+
+// SummaryExecutor is an optional Executor capability for running a
+// stateless summarization call on the node. It is deliberately NOT part of
+// Executor so existing implementations (and old remote workers) keep
+// working; callers must type-assert and treat absence as unsupported.
+// maxRunes <= 0 selects the runtime default; values above
+// summaryMaxOutputRunes are clamped.
+type SummaryExecutor interface {
+	Summarize(ctx context.Context, rtID, model, input string, maxRunes int) (string, error)
+}
+
 // NormalizeNodeID returns LocalNodeID when nodeID is blank.
 func NormalizeNodeID(nodeID string) string {
 	nodeID = strings.TrimSpace(nodeID)
@@ -230,6 +384,10 @@ type LocalNode struct {
 	info      NodeInfo
 	discMu    sync.Mutex
 	modelDisc *runtime.ModelDiscoverer
+	// summaryBusy enforces the per-node single summarization slot: at
+	// most one compaction task runs locally at a time and a busy node
+	// fails fast instead of queueing or borrowing agent slots.
+	summaryBusy atomic.Bool
 }
 
 // NewLocalNode constructs a LocalNode wrapping the Hub's workspace manager and runtimes.
@@ -247,6 +405,7 @@ func NewLocalNode(wsMgr *workspace.Manager, runtimes map[string]runtime.Runtime)
 			OS:              goruntime.GOOS,
 			Arch:            goruntime.GOARCH,
 			Runtimes:        rtNames,
+			SummaryRuntimes: detectSummaryRuntimes(runtimes),
 			Online:          true,
 			IsLocal:         true,
 			ConnectedAt:     now,
@@ -426,6 +585,37 @@ func (l *LocalNode) RunCommand(ctx context.Context, wsPath, command string, time
 func (l *LocalNode) Runtime(name string) (runtime.Runtime, bool) {
 	rt, ok := l.runtimes[name]
 	return rt, ok
+}
+
+// Summarize runs a stateless summarization call on a local runtime. It
+// re-validates capability and input budget on every call (the advertised
+// SummaryRuntimes map is only a hint), occupies the node's single
+// summarization slot without touching agent execution slots, and bounds
+// the call by summaryExecTimeout plus the caller's context.
+func (l *LocalNode) Summarize(ctx context.Context, rtID, model, input string, maxRunes int) (string, error) {
+	rt, ok := l.runtimes[rtID]
+	if !ok {
+		return "", fmt.Errorf("runtime %q not available on node %s", rtID, LocalNodeID)
+	}
+	s, budget, ok := summaryRuntimeCapable(rtID, rt)
+	if !ok {
+		return "", fmt.Errorf("%w: %s", ErrSummaryUnsupported, rtID)
+	}
+	if _, err := validateSummaryInput(input, budget); err != nil {
+		return "", err
+	}
+	if !l.summaryBusy.CompareAndSwap(false, true) {
+		return "", ErrSummaryBusy
+	}
+	defer l.summaryBusy.Store(false)
+
+	callCtx, cancel := context.WithTimeout(ctx, summaryExecTimeout)
+	defer cancel()
+	out, err := s.Summarize(callCtx, model, input, normalizeSummaryMaxRunes(maxRunes))
+	if err != nil {
+		return "", err
+	}
+	return boundSummaryOutput(out), nil
 }
 
 func (l *LocalNode) DiscoverModels(ctx context.Context, rtID string, refresh bool) (runtime.ModelListResult, error) {

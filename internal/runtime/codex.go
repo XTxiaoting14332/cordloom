@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -38,6 +39,8 @@ type CodexRuntime struct {
 
 	mu       sync.Mutex
 	sessions map[string]*codexSess
+
+	summaryProbe cliCapabilityProbe
 
 	coAuthor coAuthorHookManager
 }
@@ -256,6 +259,129 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 		onEvent(Event{Kind: "usage", Text: usageJSON})
 	}
 	return strings.TrimSpace(finalText), nil
+}
+
+// codexSummaryRequiredFlags are the `codex exec --help` capabilities the
+// summarization path relies on. `--tools` is the tool-disable flag: codex
+// has no documented equivalent of claude's `--tools ""`, so a version
+// without it cannot prove the model has no shell/MCP/app tools and must
+// report SummaryAvailable() == false. Verified against codex-cli 0.177.4:
+// `tools.disable_defaults` is rejected as an unknown config field and no
+// feature flag removes the exec tool (see openai/codex#58662), so current
+// releases correctly probe as unavailable — the read-only sandbox alone
+// does not satisfy the no-tools requirement.
+var codexSummaryRequiredFlags = []string{
+	"--json",
+	"--ignore-user-config",
+	"--ephemeral",
+	"--skip-git-repo-check",
+	"--sandbox",
+	"--tools",
+}
+
+// codexSummaryArgs builds the fully isolated `codex exec` invocation used
+// for stateless summarization. It never reuses agent sessions or the
+// workspace: a fresh temp dir is the cwd, user config (MCP servers, hooks,
+// model providers) is not loaded while CODEX_HOME auth still applies,
+// nothing is persisted to disk, approvals are off, the sandbox is
+// read-only, and --tools "" removes the entire tool surface. The history
+// payload itself travels on stdin via the trailing `-` prompt argument.
+func (c *CodexRuntime) codexSummaryArgs(model string) []string {
+	args := []string{
+		"exec",
+		"--json",
+		"--tools", "",
+		"--ignore-user-config",
+		"--ephemeral",
+		"--skip-git-repo-check",
+		"-c", `approval_policy="never"`,
+		"-s", "read-only",
+	}
+	if model != "" {
+		args = append(args, "-m", model)
+	}
+	args = append(args, "-")
+	return args
+}
+
+// SummaryAvailable reports whether the installed codex CLI supports every
+// isolation flag codexSummaryArgs needs. The probe is a single cached
+// `codex exec --help` invocation — no model call, no side effects.
+func (c *CodexRuntime) SummaryAvailable() bool {
+	return c.summaryProbe.check(c.command, []string{"exec", "--help"}, codexSummaryRequiredFlags)
+}
+
+// SummarizeInputBudget reports the rune budget for one Summarize input.
+func (c *CodexRuntime) SummarizeInputBudget() int {
+	return SummarizeMaxInputRunes
+}
+
+// Summarize performs one stateless summarization through `codex exec` in
+// a throwaway temp directory. It is only reachable when SummaryAvailable
+// confirms the CLI can disable its tool surface; otherwise it fails fast
+// rather than silently degrading to a sandboxed-but-tooled agent.
+func (c *CodexRuntime) Summarize(ctx context.Context, model, input string, maxRunes int) (string, error) {
+	if maxRunes <= 0 {
+		maxRunes = summarizeDefaultMaxRunes
+	}
+	input, err := checkCLISummaryInput(input)
+	if err != nil {
+		return "", err
+	}
+	if !c.SummaryAvailable() {
+		return "", fmt.Errorf("codex CLI %s cannot guarantee tool-free summarization", c.command)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, summarizeTimeout)
+	defer cancel()
+
+	dir, err := os.MkdirTemp("", "codex-summary-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+
+	cmd := exec.Command(c.command, c.codexSummaryArgs(model)...)
+	cmd.Dir = dir
+	cmd.Env = os.Environ()
+
+	prompt := summarizeSystemPrompt + "\n\n" + input
+	stdout, stderr, err := runCLISummaryCmd(ctx, cmd, prompt, summarizeCLIMaxStdout)
+	if err != nil {
+		if isAuthErrorText(stderr) {
+			return "", fmt.Errorf("%w: %s", ErrAuthRequired, stderr)
+		}
+		return "", fmt.Errorf("summarize: %w (%s)", err, stderr)
+	}
+
+	var finalText, authErrMsg string
+	sc := bufio.NewScanner(bytes.NewReader(stdout))
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		_, kind, txt, _, authErr := ParseCodexJSONLLine(line)
+		if authErr != "" {
+			authErrMsg = authErr
+		}
+		if kind == "text" && txt != "" {
+			finalText = txt
+		}
+	}
+	if authErrMsg != "" || isAuthErrorText(stderr) {
+		msg := authErrMsg
+		if msg == "" {
+			msg = stderr
+		}
+		return "", fmt.Errorf("%w: %s", ErrAuthRequired, msg)
+	}
+	summary := strings.TrimSpace(finalText)
+	if summary == "" {
+		return "", errors.New("summarize: empty model response")
+	}
+	return boundSummaryRunes(summary, maxRunes), nil
 }
 
 func (c *CodexRuntime) Cancel(sessionID string) error {

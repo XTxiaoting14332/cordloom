@@ -61,6 +61,8 @@ type ClaudeRuntime struct {
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
 
+	summaryProbe cliCapabilityProbe
+
 	coAuthor coAuthorHookManager
 }
 
@@ -520,6 +522,124 @@ turnDone:
 		return "", fmt.Errorf("claude error: %s", turnErrMsg)
 	}
 	return strings.TrimSpace(finalText), nil
+}
+
+// claudeSummaryRequiredFlags are the `claude --help` capabilities the
+// summarization path relies on. `--tools ""` removes the entire built-in
+// tool surface (documented in --help), `--safe-mode` disables hooks,
+// plugins, MCP servers, skills and CLAUDE.md while keeping normal auth,
+// `--strict-mcp-config` ignores every MCP configuration source, and
+// `--no-session-persistence` keeps the call from writing session files.
+// A version missing any of these cannot prove tool-free summarization and
+// must report SummaryAvailable() == false.
+var claudeSummaryRequiredFlags = []string{
+	"-p",
+	"--print",
+	"--output-format",
+	"--tools",
+	"--system-prompt",
+	"--safe-mode",
+	"--strict-mcp-config",
+	"--no-session-persistence",
+}
+
+// claudeSummaryArgs builds the fully isolated one-shot `claude -p`
+// invocation used for stateless summarization. It never reuses resident
+// agent sessions or the workspace: a fresh temp dir is the cwd (no
+// project settings, CLAUDE.md, or .claude state), the history payload
+// travels on stdin, all built-in tools are disabled, MCP/plugins/hooks/
+// skills/CLAUDE.md are off via --safe-mode + --strict-mcp-config, and no
+// session is persisted. --system-prompt replaces the agent persona with
+// the shared summarizeSystemPrompt.
+func (c *ClaudeRuntime) claudeSummaryArgs(model string) []string {
+	args := []string{
+		"-p",
+		"--output-format", "json",
+		"--tools", "",
+		"--safe-mode",
+		"--strict-mcp-config",
+		"--no-session-persistence",
+		"--system-prompt", summarizeSystemPrompt,
+	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	return args
+}
+
+// SummaryAvailable reports whether the installed claude CLI supports every
+// isolation flag claudeSummaryArgs needs. The probe is a single cached
+// `claude --help` invocation — no model call, no side effects.
+func (c *ClaudeRuntime) SummaryAvailable() bool {
+	return c.summaryProbe.check(c.opts.Command, []string{"--help"}, claudeSummaryRequiredFlags)
+}
+
+// SummarizeInputBudget reports the rune budget for one Summarize input.
+func (c *ClaudeRuntime) SummarizeInputBudget() int {
+	return SummarizeMaxInputRunes
+}
+
+// Summarize performs one stateless summarization through `claude -p` in a
+// throwaway temp directory, reusing only the node's CLI login state. It
+// is only reachable when SummaryAvailable confirms the CLI can disable
+// its tool surface; otherwise it fails fast rather than silently
+// degrading to a toold agent.
+func (c *ClaudeRuntime) Summarize(ctx context.Context, model, input string, maxRunes int) (string, error) {
+	if maxRunes <= 0 {
+		maxRunes = summarizeDefaultMaxRunes
+	}
+	input, err := checkCLISummaryInput(input)
+	if err != nil {
+		return "", err
+	}
+	if !c.SummaryAvailable() {
+		return "", fmt.Errorf("claude CLI %s cannot guarantee tool-free summarization", c.opts.Command)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, summarizeTimeout)
+	defer cancel()
+
+	dir, err := os.MkdirTemp("", "claude-summary-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+
+	cmd := exec.Command(c.opts.Command, c.claudeSummaryArgs(model)...)
+	cmd.Dir = dir
+	cmd.Env = os.Environ()
+
+	stdout, stderr, err := runCLISummaryCmd(ctx, cmd, input, summarizeCLIMaxStdout)
+	if err != nil {
+		if isAuthErrorText(stderr) {
+			return "", fmt.Errorf("%w: %s", ErrAuthRequired, stderr)
+		}
+		return "", fmt.Errorf("summarize: %w (%s)", err, stderr)
+	}
+
+	// --output-format json emits exactly one result record; reuse the
+	// stream parser so auth-error detection stays identical to RunTurn.
+	_, typ, events, _, errText, isAuth := parseClaudeStreamLineAll(strings.TrimSpace(string(stdout)))
+	if typ != "result" {
+		return "", fmt.Errorf("summarize: unexpected claude output (type %q): %.200s", typ, stderr)
+	}
+	if isAuth {
+		return "", fmt.Errorf("%w: %s", ErrAuthRequired, errText)
+	}
+	if errText != "" {
+		return "", fmt.Errorf("claude error: %s", errText)
+	}
+	var finalText string
+	for _, ev := range events {
+		if ev.Kind == "text" && ev.Text != "" {
+			finalText = ev.Text
+		}
+	}
+	summary := strings.TrimSpace(finalText)
+	if summary == "" {
+		return "", errors.New("summarize: empty model response")
+	}
+	return boundSummaryRunes(summary, maxRunes), nil
 }
 
 // claudeStdinRetryable reports whether a failed stdin write provably

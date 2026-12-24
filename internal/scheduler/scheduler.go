@@ -275,6 +275,12 @@ type Scheduler struct {
 	// or inject a node.Executor for both DAG and workflow operations.
 	nodeExecOverride func(nodeID string) (node.Executor, error)
 
+	// summarySem is the independent summary-call pool: bounded
+	// concurrency for session summarization that never occupies or waits
+	// on the main agent execution slots. Acquisition is non-blocking — a
+	// saturated pool skips the rebuild's summary instead of stalling it.
+	summarySem chan struct{}
+
 	// pushSeq issues monotonic IDs for active git push registrations; pushOpts
 	// overrides push timeout/reconcile/notify policy in tests.
 	pushSeq  uint64
@@ -296,6 +302,7 @@ func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordi
 		pausedNodes:         make(map[string]string),
 		expectedRestartConn: make(map[string]string),
 		dagEngines:          make(map[string]*dagEngine),
+		summarySem:          make(chan struct{}, sessionSummaryCallConcurrency),
 	}
 	s.workflow = workflow.New(st, s.workflowNodeExec, nil)
 	s.workflow.SetBatchDoneHandler(s.onWorkflowBatchDone)
