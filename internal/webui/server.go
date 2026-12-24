@@ -632,6 +632,131 @@ func (s *Server) handleListRuntimes(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func normalizeRuntimeModelNodeID(raw string) string {
+	id := strings.TrimSpace(raw)
+	if id == "all" {
+		return ""
+	}
+	return id
+}
+
+func (s *Server) modelDiscoverer() *runtime.ModelDiscoverer {
+	if s.modelDisc == nil {
+		s.modelDisc = runtime.NewModelDiscoverer(runtime.ModelDiscovererOptions{
+			ProviderConfigFn: func(ctx context.Context, provider string) runtime.ProviderConfig {
+				return s.resolveProviderConfig(ctx, provider)
+			},
+		})
+	}
+	return s.modelDisc
+}
+
+func (s *Server) discoverRuntimeModels(ctx context.Context, rtID string, refresh bool) (runtime.ModelListResult, error) {
+	return s.modelDiscoverer().Discover(ctx, rtID, refresh)
+}
+
+type runtimeModelProbeCandidate struct {
+	nodeID string
+	probe  func() (runtime.ModelListResult, error)
+}
+
+type runtimeModelProbeFailure struct {
+	nodeID string
+	res    runtime.ModelListResult
+	err    error
+}
+
+func (s *Server) probeRuntimeModelsOnNode(ctx context.Context, nodeID, rtID string, refresh bool) (runtime.ModelListResult, error) {
+	if node.NormalizeNodeID(nodeID) == node.LocalNodeID {
+		return s.discoverRuntimeModels(ctx, rtID, refresh)
+	}
+	if s.nodeMgr == nil {
+		return runtime.ModelListResult{Runtime: rtID}, fmt.Errorf("%w: %s", node.ErrNodeOffline, node.NormalizeNodeID(nodeID))
+	}
+	execNode, err := s.nodeMgr.Get(nodeID)
+	if err != nil {
+		return runtime.ModelListResult{Runtime: rtID}, err
+	}
+	return execNode.DiscoverModels(ctx, rtID, refresh)
+}
+
+func (s *Server) probeCLIModelsWithFallback(ctx context.Context, rtID, bin string, refresh bool) (runtime.ModelListResult, error) {
+	remotes := s.nodeMgr.FindNodesWithRuntime(rtID)
+	_, lookErr := exec.LookPath(bin)
+	if lookErr != nil && len(remotes) == 0 {
+		return s.discoverRuntimeModels(ctx, rtID, refresh)
+	}
+
+	disc := s.modelDiscoverer()
+	candidates := []runtimeModelProbeCandidate{{nodeID: node.LocalNodeID}}
+	if lookErr == nil {
+		candidates[0].probe = func() (runtime.ModelListResult, error) {
+			return disc.Discover(ctx, rtID, refresh)
+		}
+	} else {
+		missingErr := fmt.Errorf("%s not found: %w", bin, lookErr)
+		candidates[0].probe = func() (runtime.ModelListResult, error) {
+			return runtime.ModelListResult{Runtime: rtID}, missingErr
+		}
+	}
+	for _, remote := range remotes {
+		execNode := remote
+		nodeID := execNode.Info().ID
+		if nodeID == "" {
+			nodeID = "unknown"
+		}
+		candidates = append(candidates, runtimeModelProbeCandidate{
+			nodeID: nodeID,
+			probe: func() (runtime.ModelListResult, error) {
+				return execNode.DiscoverModels(ctx, rtID, refresh)
+			},
+		})
+	}
+
+	failures := make([]runtimeModelProbeFailure, 0, len(candidates))
+	for _, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			return runtime.ModelListResult{Runtime: rtID, Error: err.Error()}, err
+		}
+		res, err := candidate.probe()
+		if err == nil {
+			return res, nil
+		}
+		if ctx.Err() != nil {
+			if res.Runtime == "" {
+				res.Runtime = rtID
+			}
+			return res, ctx.Err()
+		}
+		failures = append(failures, runtimeModelProbeFailure{nodeID: candidate.nodeID, res: res, err: err})
+	}
+
+	if len(failures) == 1 {
+		res := failures[0].res
+		if res.Runtime == "" {
+			res.Runtime = rtID
+		}
+		return res, failures[0].err
+	}
+	parts := make([]string, 0, len(failures))
+	for _, failure := range failures {
+		parts = append(parts, fmt.Sprintf("%s: %v", failure.nodeID, failure.err))
+	}
+	aggErr := errors.New(strings.Join(parts, "; "))
+	return runtime.ModelListResult{Runtime: rtID, Error: aggErr.Error()}, aggErr
+}
+
+func (s *Server) probeRuntimeModels(ctx context.Context, rtID, nodeID string, refresh bool) (runtime.ModelListResult, error) {
+	nodeID = normalizeRuntimeModelNodeID(nodeID)
+	if nodeID != "" {
+		return s.probeRuntimeModelsOnNode(ctx, nodeID, rtID, refresh)
+	}
+	if bin := node.CLIBinaryForRuntime(rtID); bin != "" && s.nodeMgr != nil {
+		return s.probeCLIModelsWithFallback(ctx, rtID, bin, refresh)
+	}
+	return s.discoverRuntimeModels(ctx, rtID, refresh)
+}
+
 func (s *Server) handleListRuntimeModels(w http.ResponseWriter, r *http.Request) {
 	rtID := strings.TrimSpace(r.PathValue("id"))
 	switch rtID {
@@ -643,41 +768,9 @@ func (s *Server) handleListRuntimeModels(w http.ResponseWriter, r *http.Request)
 
 	qRefresh := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh")))
 	forceRefresh := qRefresh == "1" || qRefresh == "true"
-	reqNodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	reqNodeID := r.URL.Query().Get("node_id")
 
-	// If caller requested a specific remote node, probe directly on that worker.
-	if reqNodeID != "" && reqNodeID != node.LocalNodeID && s.nodeMgr != nil {
-		execNode, err := s.nodeMgr.Get(reqNodeID)
-		if err != nil {
-			writeModelProbeResult(w, rtID, runtime.ModelListResult{Runtime: rtID}, err)
-			return
-		}
-		res, err := execNode.DiscoverModels(r.Context(), rtID, forceRefresh)
-		writeModelProbeResult(w, rtID, res, err)
-		return
-	}
-
-	// If this is a CLI runtime not installed locally on the Hub, automatically
-	// delegate model discovery to an online remote worker that has it installed.
-	if reqNodeID == "" && s.nodeMgr != nil {
-		if bin := node.CLIBinaryForRuntime(rtID); bin != "" {
-			if _, lookErr := exec.LookPath(bin); lookErr != nil {
-				if remoteExec, _ := s.nodeMgr.FindNodeWithRuntime(rtID); remoteExec != nil {
-					res, err := remoteExec.DiscoverModels(r.Context(), rtID, forceRefresh)
-					writeModelProbeResult(w, rtID, res, err)
-					return
-				}
-			}
-		}
-	}
-
-	disc := s.modelDisc
-	if disc == nil {
-		disc = runtime.NewModelDiscoverer(runtime.ModelDiscovererOptions{})
-		s.modelDisc = disc
-	}
-
-	res, err := disc.Discover(r.Context(), rtID, forceRefresh)
+	res, err := s.probeRuntimeModels(r.Context(), rtID, reqNodeID, forceRefresh)
 	writeModelProbeResult(w, rtID, res, err)
 }
 
@@ -694,17 +787,17 @@ func (s *Server) handleProbeRuntimeModels(w http.ResponseWriter, r *http.Request
 		APIBaseURL string `json:"api_base_url"`
 		APIKey     string `json:"api_key"`
 		AgentID    string `json:"agent_id"`
+		NodeID     string `json:"node_id"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
-
-	disc := s.modelDisc
-	if disc == nil {
-		disc = runtime.NewModelDiscoverer(runtime.ModelDiscovererOptions{})
-		s.modelDisc = disc
+	reqNodeID := normalizeRuntimeModelNodeID(r.URL.Query().Get("node_id"))
+	if reqNodeID == "" {
+		reqNodeID = req.NodeID
 	}
 
 	switch rtID {
 	case "openai", "anthropic", "gemini":
+		disc := s.modelDiscoverer()
 		key := strings.TrimSpace(req.APIKey)
 		if strings.Contains(key, "***") {
 			key = ""
@@ -736,7 +829,7 @@ func (s *Server) handleProbeRuntimeModels(w http.ResponseWriter, r *http.Request
 		writeModelProbeResult(w, rtID, res, err)
 		return
 	default:
-		res, err := disc.Discover(r.Context(), rtID, true)
+		res, err := s.probeRuntimeModels(r.Context(), rtID, reqNodeID, true)
 		writeModelProbeResult(w, rtID, res, err)
 	}
 }
