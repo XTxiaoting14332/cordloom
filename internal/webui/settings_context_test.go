@@ -62,6 +62,9 @@ func TestWebUIContextSettingsMissingKeysAndRoundTrip(t *testing.T) {
 		"session_summary_max_chars",
 		"session_summary_provider",
 		"session_summary_model",
+		"session_summary_source",
+		"session_summary_node",
+		"session_summary_runtime",
 	} {
 		if got, ok := initial[key]; ok {
 			t.Fatalf("fresh setting %s = %q, want absent so frontend can apply defaults", key, got)
@@ -233,6 +236,108 @@ func TestWebUIContextSettingsSummaryPartialUpdate(t *testing.T) {
 	rec = putContextSettings(t, h, `{"session_summary_enabled":"1"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("re-enable without provider: expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestWebUIContextSettingsSummarySourceRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	_, st, h := newContextSettingsTestServer(t)
+
+	rec := putContextSettings(t, h, `{
+		"session_summary_source":" RUNTIME ",
+		"session_summary_node":"",
+		"session_summary_runtime":" Claude "
+	}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT summary source settings: %d %s", rec.Code, rec.Body.String())
+	}
+	for key, want := range map[string]string{
+		"session_summary_source":  "runtime",
+		"session_summary_node":    "thread",
+		"session_summary_runtime": "claude",
+	} {
+		if got, ok := st.GetSetting(ctx, key); !ok || got != want {
+			t.Fatalf("store %s = %q (ok=%v), want %q", key, got, ok, want)
+		}
+	}
+
+	// "local" (the Hub node ID) and explicit worker-shaped IDs are the
+	// only other accepted node selectors; unknown workers are rejected.
+	if rec := putContextSettings(t, h, `{"session_summary_node":"local"}`); rec.Code != http.StatusOK {
+		t.Fatalf("node=local: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = putContextSettings(t, h, `{"session_summary_node":"worker-99","turn_budget":"9"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown worker node: expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	if got, ok := st.GetSetting(ctx, "turn_budget"); ok {
+		t.Fatalf("rejected node batch wrote turn_budget=%q", got)
+	}
+}
+
+func TestWebUIContextSettingsSummarySourceInvalid(t *testing.T) {
+	cases := []struct {
+		name string
+		pair string
+	}{
+		{name: "source", pair: `"session_summary_source":"azure"`},
+		{name: "runtime mock", pair: `"session_summary_runtime":"mock"`},
+		{name: "runtime api provider", pair: `"session_summary_runtime":"openai"`},
+		{name: "runtime unknown", pair: `"session_summary_runtime":"bogus-cli"`},
+		{name: "node unknown", pair: `"session_summary_node":"ghost"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			_, st, h := newContextSettingsTestServer(t)
+			rec := putContextSettings(t, h, `{"turn_budget":"66",`+tc.pair+`}`)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d %s", rec.Code, rec.Body.String())
+			}
+			if got, ok := st.GetSetting(ctx, "turn_budget"); ok {
+				t.Fatalf("invalid batch wrote turn_budget=%q", got)
+			}
+		})
+	}
+}
+
+func TestWebUIContextSettingsSummaryRuntimeMode(t *testing.T) {
+	ctx := context.Background()
+	_, st, h := newContextSettingsTestServer(t)
+
+	// Runtime mode needs a valid CLI runtime, not a provider.
+	rec := putContextSettings(t, h, `{"session_summary_enabled":"1","session_summary_source":"runtime","turn_budget":"31"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("enable runtime without runtime: expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	if got, ok := st.GetSetting(ctx, "turn_budget"); ok {
+		t.Fatalf("rejected enable batch wrote turn_budget=%q", got)
+	}
+
+	// A runtime-only batch is valid even with no provider configured.
+	if rec := putContextSettings(t, h, `{"session_summary_source":"runtime","session_summary_runtime":"kimi","session_summary_node":"local"}`); rec.Code != http.StatusOK {
+		t.Fatalf("set runtime+node: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := putContextSettings(t, h, `{"session_summary_enabled":"1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("enable runtime mode with stored runtime: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Switching back to api mode in one batch requires a provider.
+	rec = putContextSettings(t, h, `{"session_summary_source":"api"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("switch to api without provider: expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := putContextSettings(t, h, `{"session_summary_source":"api","session_summary_provider":"gemini"}`); rec.Code != http.StatusOK {
+		t.Fatalf("switch to api with provider: %d %s", rec.Code, rec.Body.String())
+	}
+	// Provider is now required again; clearing it while enabled fails.
+	rec = putContextSettings(t, h, `{"session_summary_provider":""}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("clear provider in api mode: expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Disabling lifts both requirements; runtime fields may be cleared.
+	if rec := putContextSettings(t, h, `{"session_summary_enabled":"0","session_summary_provider":"","session_summary_runtime":""}`); rec.Code != http.StatusOK {
+		t.Fatalf("disable and clear: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
