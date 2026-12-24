@@ -42,6 +42,9 @@ func TestContextRetryClassifierBoundaries(t *testing.T) {
 		errors.New("token limit"),
 		errors.New("too many tokens"),
 		errors.New("the response exceeds the maximum output length"),
+		// generic request-size wording that does not name the context window
+		errors.New("the request exceeds the allowed size"),
+		errors.New("your request exceeds the maximum allowed payload size"),
 		// output / generation parameter limits
 		errors.New("openai HTTP 400: max_tokens is too large"),
 		errors.New("max_completion_tokens exceeds the allowed maximum"),

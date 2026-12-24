@@ -123,7 +123,6 @@ var contextLimitPatterns = []string{
 	"request too large",
 	"request_too_large",
 	"request entity too large",
-	"request exceeds the",
 	"http 413",
 	"status 413",
 	"status code 413",
