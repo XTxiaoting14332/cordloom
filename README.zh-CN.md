@@ -264,9 +264,10 @@ channel = "stable"
 - **日志管理**：通过 `[log]` 配置 `format`（`text`/`json`/`logfmt`）与 `level`，敏感凭证自动脱敏；单次运行日志位于 `log_dir/<run_id>.log`。
 - **异常恢复**：进程异常重启后，未完成的运行会标记为 `interrupted`，待处理审批标记为 `cancelled`，并在 Discord 提示未消费消息。
 - **Worktree 清理**：手动清理过期 worktree 请使用 `git worktree remove --force <path>` 与 `git worktree prune`，避免直接删除目录。
-- **上下文管理**：可在 **WebUI → 系统设置 → 上下文管理** 调整会话上下文预算与重建窗口（`session_context_budget_chars` 默认 120000，填 0 关闭主动滚动；`session_rebuild_history_chars` 默认 8000、`session_rebuild_history_msgs` 默认 20），并可选启用 AI 摘要压缩（`session_summary_*`，仅支持 openai/anthropic/gemini）。字符预算均按字符数估算而非精确 token；改动在后续回合生效。
+- **上下文管理**：可在 **WebUI → 系统设置 → 上下文管理** 调整会话上下文预算与重建窗口（`session_context_budget_chars` 默认 120000，填 0 关闭主动滚动；`session_rebuild_history_chars` 默认 8000、`session_rebuild_history_msgs` 默认 20），并可选启用 AI 摘要压缩（`session_summary_*`）。字符预算均按字符数估算而非精确 token；改动在后续回合生效。
   - 重建窗口同时受历史字符与条数上限约束；未读人类指令按顺序分批投递，只有单条指令放不下才阻塞回合，避免截断指令。
-  - AI 摘要只在会话重建时检查，只累计已读且已退出原文窗口的历史；达到触发阈值后按批次压缩。失败时保留已有摘要并继续普通滚动重建；无旧摘要时本次重建仅使用原文窗口，窗口外历史对 Agent 不可见。摘要会把待压缩历史发送给所选服务商，产生额外费用且内容离开本机；凭据由该服务商运行时配置解析。
+  - AI 摘要只在会话重建时检查，只累计已读且已退出原文窗口的历史；达到触发阈值后按批次压缩。失败时保留已有摘要并继续普通滚动重建；无旧摘要时本次重建仅使用原文窗口，窗口外历史对 Agent 不可见。摘要会把待压缩历史发送给所选后端，产生额外费用且内容离开本机；凭据由该后端运行时配置解析。
+  - **摘要后端**（`session_summary_source`）：`api`（默认）将历史发送给付费服务商运行时（`session_summary_provider` = openai/anthropic/gemini，可选 `session_summary_model`）。`runtime` 改为在执行节点上运行无状态、无工具的摘要器：`session_summary_runtime` 选择已安装的 CLI 运行时（claude/codex/pi/acp/devin/opencode/kimi —— 仅当 CLI 二进制存在且工具隔离已确认时才会被节点声明支持），`session_summary_node` 选择目标节点（`thread` = 跟随子区绑定节点，`local` = Hub 本机，或指定 Worker 节点 ID），`session_summary_model` 可选固定节点声明的模型。节点通过 `/api/nodes` 的 `summary_runtimes` 声明各运行时的输入预算；无法保证隔离时该运行时不会被声明，目标不可用、离线或为旧版 Worker 时仅跳过本次摘要，绝不自动切换到其他节点、运行时或付费 API 路径。每个节点同时只运行一个摘要任务；繁忙或失败均保留旧摘要与覆盖游标。
   - `!reset` 会取消活动批次、清空会话和摘要状态、忽略重置前的消息。
 - **Git 提交署名**：可在 **WebUI → 系统设置 → Git 提交署名** 中开关「将 Cordloom 添加为共同作者」（默认关闭，通过设置项 `git_co_author_enabled` 保存为 `"1"` / `"0"`）。开启后仅影响新提交，保留原作者信息，并在提交说明末尾附加固定署名 `Co-Authored-By: Cordloom <371207117+Cordloom-Bot@users.noreply.github.com>`；无需填写邮箱或 Token，不承诺 Contributors 统计。
 
