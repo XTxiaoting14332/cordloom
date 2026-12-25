@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"cordloom/internal/approval"
 	"cordloom/internal/config"
@@ -1377,5 +1378,85 @@ func TestPushReportIgnoresMalformedPushHead(t *testing.T) {
 	}
 	if bases := spy.bases(); len(bases) != 1 || bases[0] != th.BaseRef {
 		t.Fatalf("malformed push head must not trigger extra collectDiff, got %v", bases)
+	}
+}
+
+func TestGitReportSummaryHelpersPreserveShortInput(t *testing.T) {
+	commits := "abc1234 first commit\ndef5678 second commit"
+	if got := formatGitReportCommits(commits); got != commits {
+		t.Fatalf("short commits must be preserved, got %q want %q", got, commits)
+	}
+	stat := " a.txt | 1 +\n 1 file changed, 1 insertion(+)"
+	if got := formatGitReportStat(stat); got != stat {
+		t.Fatalf("short stat must be preserved, got %q want %q", got, stat)
+	}
+	parts := []string{
+		"**提交记录**：\n```\n" + commits + "\n```",
+		"**变更统计**：\n```\n" + stat + "\n```",
+		"🔎 WebUI Diff 审阅：http://127.0.0.1:8787/#diff/th-1",
+	}
+	want := strings.Join(parts, "\n")
+	if got := boundedGitReportSummary(parts); got != want {
+		t.Fatalf("short summary must keep original layout, got %q want %q", got, want)
+	}
+}
+
+func TestPushReportSummaryStaysSingleBoundedMessage(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "1111111111111111111111111111111111111111"
+	_, sched, pm, spy, th, ch := setupUnpushedScopeScheduler(t, "th-summary-bounds")
+	sched.SetWebUIPublicURL("http://127.0.0.1:8787")
+
+	commitLines := []string{"deadbeef " + strings.Repeat("x", 1000)}
+	for i := 2; i <= 12; i++ {
+		commitLines = append(commitLines, fmt.Sprintf("c%02d commit-%02d", i, i))
+	}
+	var statLines []string
+	for i := 1; i <= 15; i++ {
+		statLines = append(statLines, fmt.Sprintf(" file%02d.txt | %d +", i, i))
+	}
+	statLines = append(statLines, "", " 15 files changed, 105 insertions(+)")
+
+	spy.diff = workspace.DiffSummary{
+		HeadSHA:       headSHA,
+		Commits:       strings.Join(commitLines, "\n"),
+		Stat:          strings.Join(statLines, "\n"),
+		Patch:         "diff --git a/a.txt b/a.txt\n+hello\n",
+		LineCount:     5,
+		LocalSnapshot: true,
+	}
+	sched.handleGitReportPush(ctx, th, ch, "run-summary-bounds", "done")
+
+	var systemMsgs []string
+	for _, event := range pm.events {
+		if event.kind == "system" {
+			systemMsgs = append(systemMsgs, event.content)
+		}
+	}
+	if len(systemMsgs) != 1 {
+		t.Fatalf("expected exactly one Git summary message, got %d: %v", len(systemMsgs), systemMsgs)
+	}
+	msg := systemMsgs[0]
+	if got := utf8.RuneCountInString(msg); got > gitReportSummaryMaxRunes {
+		t.Fatalf("Git summary exceeds Discord single-message budget: %d runes", got)
+	}
+	for _, want := range []string{
+		"**提交记录**",
+		"另有 7 条提交已省略",
+		"部分提交内容已截断",
+		"**变更统计**",
+		"另有 15 行变更明细已省略",
+		"15 files changed",
+		"```diff",
+		"WebUI Diff 审阅",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("Git summary missing %q:\n%s", want, msg)
+		}
+	}
+	for _, unwanted := range []string{"commit-06", "file06.txt", strings.Repeat("x", 200)} {
+		if strings.Contains(msg, unwanted) {
+			t.Fatalf("Git summary leaked omitted content %q:\n%s", unwanted, msg)
+		}
 	}
 }

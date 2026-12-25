@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"cordloom/internal/logging"
 	"cordloom/internal/node"
@@ -44,6 +45,19 @@ const (
 	// defaultPushPersistTimeout bounds MarkThreadGitPushHead persistence in a
 	// detached short-timeout context after remote confirmation.
 	defaultPushPersistTimeout = 5 * time.Second
+)
+
+const (
+	// gitReportSummaryMaxRunes keeps the whole Git report to a single Discord
+	// message (below the 1950-rune chunking threshold used by SendSystemMessage).
+	gitReportSummaryMaxRunes            = 1800
+	gitReportSummaryMaxCommits          = 5
+	gitReportSummaryMaxCommitLineRunes  = 120
+	gitReportSummaryMaxCommitBlockRunes = 760
+	gitReportSummaryMaxStatLines        = 8
+	gitReportSummaryMaxStatBlockRunes   = 520
+	gitReportSummaryMaxStatLineRunes    = 120
+	gitReportSummaryMaxStatSummaries    = 3
 )
 
 type pushPolicy struct {
@@ -536,6 +550,203 @@ func countDiffCommits(commits string) int {
 	return n
 }
 
+func gitReportRuneCount(s string) int {
+	return utf8.RuneCountInString(s)
+}
+
+func truncateGitReportText(s string, max int, suffix string) string {
+	if max <= 0 {
+		return ""
+	}
+	if gitReportRuneCount(s) <= max {
+		return s
+	}
+	suffixRunes := []rune(suffix)
+	if len(suffixRunes) >= max {
+		return string(suffixRunes[:max])
+	}
+	keep := max - len(suffixRunes)
+	runes := []rune(s)
+	if keep > len(runes) {
+		keep = len(runes)
+	}
+	if keep <= 0 {
+		return suffix
+	}
+	return string(runes[:keep]) + suffix
+}
+
+func nonEmptyGitReportLines(s string) []string {
+	var lines []string
+	for _, line := range strings.Split(s, "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func formatGitReportCommits(commits string) string {
+	lines := nonEmptyGitReportLines(commits)
+	compact := len(lines) > gitReportSummaryMaxCommits
+	if !compact {
+		for _, line := range lines {
+			if gitReportRuneCount(line) > gitReportSummaryMaxCommitLineRunes {
+				compact = true
+				break
+			}
+		}
+	}
+	if !compact && gitReportRuneCount(commits) <= gitReportSummaryMaxCommitBlockRunes {
+		return commits
+	}
+
+	shown := make([]string, 0, gitReportSummaryMaxCommits)
+	omitted := 0
+	truncated := false
+	for i, line := range lines {
+		if i >= gitReportSummaryMaxCommits {
+			omitted++
+			continue
+		}
+		if gitReportRuneCount(line) > gitReportSummaryMaxCommitLineRunes {
+			shown = append(shown, truncateGitReportText(line, gitReportSummaryMaxCommitLineRunes, "…"))
+			truncated = true
+		} else {
+			shown = append(shown, line)
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString(strings.Join(shown, "\n"))
+	if omitted > 0 {
+		fmt.Fprintf(&b, "\n另有 %d 条提交已省略", omitted)
+	}
+	if truncated {
+		b.WriteString("\n部分提交内容已截断")
+	}
+	out := b.String()
+	if gitReportRuneCount(out) > gitReportSummaryMaxCommitBlockRunes {
+		out = truncateGitReportText(out, gitReportSummaryMaxCommitBlockRunes, "\n…（提交记录已截断）")
+	}
+	return out
+}
+
+func isGitStatSummaryLine(line string) bool {
+	t := strings.TrimSpace(line)
+	if t == "" || strings.Contains(t, "|") {
+		return false
+	}
+	return strings.Contains(t, " file changed") ||
+		strings.Contains(t, " files changed") ||
+		strings.Contains(t, " insertion") ||
+		strings.Contains(t, " deletion")
+}
+
+func formatGitReportStat(stat string) string {
+	lines := nonEmptyGitReportLines(stat)
+	if len(lines) <= gitReportSummaryMaxStatLines && gitReportRuneCount(stat) <= gitReportSummaryMaxStatBlockRunes {
+		return stat
+	}
+
+	var summaries []string
+	omittedDetails := 0
+	for _, line := range lines {
+		if isGitStatSummaryLine(line) {
+			summaries = append(summaries, line)
+		} else {
+			omittedDetails++
+		}
+	}
+	if len(summaries) == 0 {
+		return truncateGitReportText(
+			fmt.Sprintf("变更统计过长，已省略 %d 行明细", len(lines)),
+			gitReportSummaryMaxStatBlockRunes,
+			"…",
+		)
+	}
+
+	hiddenSummaries := 0
+	if len(summaries) > gitReportSummaryMaxStatSummaries {
+		hiddenSummaries = len(summaries) - gitReportSummaryMaxStatSummaries
+		summaries = summaries[len(summaries)-gitReportSummaryMaxStatSummaries:]
+	}
+
+	var b strings.Builder
+	if omittedDetails > 0 {
+		fmt.Fprintf(&b, "另有 %d 行变更明细已省略\n", omittedDetails)
+	}
+	if hiddenSummaries > 0 {
+		fmt.Fprintf(&b, "另有 %d 行变更汇总已省略\n", hiddenSummaries)
+	}
+	for i, line := range summaries {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(truncateGitReportText(strings.TrimSpace(line), gitReportSummaryMaxStatLineRunes, "…"))
+	}
+	out := b.String()
+	if gitReportRuneCount(out) > gitReportSummaryMaxStatBlockRunes {
+		out = truncateGitReportText(out, gitReportSummaryMaxStatBlockRunes, "\n…（变更统计已截断）")
+	}
+	return out
+}
+
+func withoutGitReportPartPrefix(parts []string, prefix string) []string {
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if !strings.HasPrefix(part, prefix) {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func boundedGitReportSummary(parts []string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	tryJoin := func(ps []string) (string, bool) {
+		if len(ps) == 0 {
+			return "", false
+		}
+		msg := strings.Join(ps, "\n")
+		if gitReportRuneCount(msg) <= gitReportSummaryMaxRunes {
+			return msg, true
+		}
+		return "", false
+	}
+	if msg, ok := tryJoin(parts); ok {
+		return msg
+	}
+
+	noDiff := withoutGitReportPartPrefix(parts, "```diff\n")
+	if msg, ok := tryJoin(noDiff); ok {
+		return msg
+	}
+	noCommits := withoutGitReportPartPrefix(noDiff, "**提交记录**")
+	if msg, ok := tryJoin(noCommits); ok {
+		return msg
+	}
+	noStat := withoutGitReportPartPrefix(noCommits, "**变更统计**")
+	if msg, ok := tryJoin(noStat); ok {
+		return msg
+	}
+	var linkParts []string
+	for _, part := range noStat {
+		if strings.HasPrefix(part, "🔎 WebUI") {
+			linkParts = append(linkParts, part)
+		}
+	}
+	if msg, ok := tryJoin(linkParts); ok {
+		return msg
+	}
+	if len(linkParts) > 0 {
+		return truncateGitReportText(strings.Join(linkParts, "\n"), gitReportSummaryMaxRunes, "…")
+	}
+	return truncateGitReportText(strings.Join(noDiff, "\n"), gitReportSummaryMaxRunes, "\n…（Git 汇报过长已截断）")
+}
+
 // narrowDiffToUnpushedBaseline re-scopes the collected diff to content not yet
 // pushed: the store's latest recorded push head and the upstream SHA are the
 // candidate baselines, and when they differ the narrower (fewest unpushed
@@ -624,10 +835,10 @@ func (s *Scheduler) handleGitReportPushWithCtx(ctx context.Context, th store.Thr
 	if !alreadyReported {
 		if diffErr == nil {
 			if diff.Commits != "" && !agentTextCoversCommits(reportText, diff.Commits) {
-				summaryParts = append(summaryParts, "**提交记录**：\n```\n"+diff.Commits+"\n```")
+				summaryParts = append(summaryParts, "**提交记录**：\n```\n"+formatGitReportCommits(diff.Commits)+"\n```")
 			}
 			if diff.Stat != "" {
-				summaryParts = append(summaryParts, "**变更统计**：\n```\n"+diff.Stat+"\n```")
+				summaryParts = append(summaryParts, "**变更统计**：\n```\n"+formatGitReportStat(diff.Stat)+"\n```")
 			}
 			// Inline diff block only for small, clean changes (<= 35 lines & <= 1400 bytes)
 			if !diff.Truncated && diff.LineCount > 0 && diff.LineCount <= 35 && len(diff.Patch) <= 1400 {
@@ -642,7 +853,7 @@ func (s *Scheduler) handleGitReportPushWithCtx(ctx context.Context, th store.Thr
 	summaryHandled := len(summaryParts) == 0
 	if len(summaryParts) > 0 {
 		if m := s.getMessenger(); m != nil {
-			err := m.SendSystemMessage(ctx, th, strings.Join(summaryParts, "\n"))
+			err := m.SendSystemMessage(ctx, th, boundedGitReportSummary(summaryParts))
 			if err != nil {
 				s.logPushWarn(th, headSHA, "send_diff_summary", err)
 			}
