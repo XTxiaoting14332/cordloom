@@ -1401,6 +1401,39 @@ func TestGitReportSummaryHelpersPreserveShortInput(t *testing.T) {
 	}
 }
 
+func TestFormatGitReportStatKeepsLeadingSummaries(t *testing.T) {
+	statLines := []string{
+		" tracked1.go | 10 +",
+		" tracked2.go | 10 +",
+		" tracked3.go | 10 +",
+		" tracked4.go | 10 +",
+		" tracked5.go | 10 +",
+		" tracked6.go | 10 +",
+		" 6 files changed, 60 insertions(+)",
+		" /dev/null => untracked1.go | 1 +",
+		" 1 file changed, 1 insertion(+)",
+		" /dev/null => untracked2.go | 1 +",
+		" 1 file changed, 1 insertion(+)",
+		" /dev/null => untracked3.go | 1 +",
+		" 1 file changed, 1 insertion(+)",
+		" /dev/null => untracked4.go | 1 +",
+		" 1 file changed, 1 insertion(+)",
+	}
+	got := formatGitReportStat(strings.Join(statLines, "\n"))
+	if !strings.Contains(got, "6 files changed, 60 insertions(+)") {
+		t.Fatalf("tracked aggregate summary must be kept, got %q", got)
+	}
+	if !strings.Contains(got, "另有 2 行变更汇总已省略") {
+		t.Fatalf("hidden untracked summaries must be counted, got %q", got)
+	}
+	if strings.Contains(got, "untracked4.go") {
+		t.Fatalf("file detail lines must stay omitted, got %q", got)
+	}
+	if strings.Index(got, "6 files changed") > strings.Index(got, "1 file changed") {
+		t.Fatalf("tracked aggregate must precede untracked summaries, got %q", got)
+	}
+}
+
 func TestPushReportSummaryStaysSingleBoundedMessage(t *testing.T) {
 	ctx := context.Background()
 	const headSHA = "1111111111111111111111111111111111111111"

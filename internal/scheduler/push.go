@@ -669,7 +669,7 @@ func formatGitReportStat(stat string) string {
 	hiddenSummaries := 0
 	if len(summaries) > gitReportSummaryMaxStatSummaries {
 		hiddenSummaries = len(summaries) - gitReportSummaryMaxStatSummaries
-		summaries = summaries[len(summaries)-gitReportSummaryMaxStatSummaries:]
+		summaries = summaries[:gitReportSummaryMaxStatSummaries]
 	}
 
 	var b strings.Builder
