@@ -15,6 +15,7 @@ import (
 
 	"cordloom/internal/activity"
 	"cordloom/internal/approval"
+	"cordloom/internal/dag"
 	"cordloom/internal/logging"
 	"cordloom/internal/node"
 	"cordloom/internal/prompt"
@@ -48,6 +49,11 @@ type QueueSnapshot struct {
 	Threads       []ThreadQueueInfo `json:"threads"`
 }
 
+// maxDispatchSpecRetries bounds how many times a dispatch rejected for
+// dag.ErrInvalidSpec is automatically returned to the same dispatcher for
+// correction (total attempts = 1 initial + maxDispatchSpecRetries).
+const maxDispatchSpecRetries = 2
+
 type threadCtrl struct {
 	running             bool
 	waitingApproval     bool
@@ -64,6 +70,8 @@ type threadCtrl struct {
 	pushApprovalWaits   int
 	consecutiveAgentID  string
 	consecutiveCount    int
+	dispatchRetryAgent  string
+	dispatchRetryCount  int
 	lastPromptMsgID     int64
 	humanPending        bool
 	pendingChain        *pendingChainTrigger
@@ -761,6 +769,8 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 	tc.doneCh = make(chan struct{})
 	tc.consecutiveAgentID = ""
 	tc.consecutiveCount = 0
+	tc.dispatchRetryAgent = ""
+	tc.dispatchRetryCount = 0
 	tc.lastPromptMsgID = msg.ID
 	tc.contextRetryPending = false
 	tc.contextRetryReason = ""
@@ -1114,6 +1124,8 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 	tc.doneCh = make(chan struct{})
 	tc.consecutiveAgentID = ""
 	tc.consecutiveCount = 0
+	tc.dispatchRetryAgent = ""
+	tc.dispatchRetryCount = 0
 	tc.lastPromptMsgID = 0
 	tc.pendingChain = nil
 	s.mu.Unlock()
@@ -1374,6 +1386,8 @@ func (s *Scheduler) ResetThread(ctx context.Context, threadID string) error {
 	if tc := s.threads[threadID]; tc != nil {
 		tc.consecutiveAgentID = ""
 		tc.consecutiveCount = 0
+		tc.dispatchRetryAgent = ""
+		tc.dispatchRetryCount = 0
 		tc.humanPending = false
 		tc.pendingChain = nil
 		tc.lastPromptMsgID = resetSeq
@@ -1718,6 +1732,8 @@ func (s *Scheduler) startPendingHumanFollowup(threadID string, seenID int64) {
 	tc.doneCh = make(chan struct{})
 	tc.consecutiveAgentID = ""
 	tc.consecutiveCount = 0
+	tc.dispatchRetryAgent = ""
+	tc.dispatchRetryCount = 0
 	tc.lastPromptMsgID = nextTrig
 	tc.humanPending = false
 	s.mu.Unlock()
@@ -1844,6 +1860,8 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 					s.mu.Lock()
 					tc.consecutiveAgentID = ""
 					tc.consecutiveCount = 0
+					tc.dispatchRetryAgent = ""
+					tc.dispatchRetryCount = 0
 					s.mu.Unlock()
 					nextAgentID = preemptAgent.ID
 					curTriggerID = nextTrig
@@ -1852,6 +1870,12 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 				}
 			}
 			return
+		}
+		if outcome.nextAgentID != agent.ID {
+			s.mu.Lock()
+			tc.dispatchRetryAgent = ""
+			tc.dispatchRetryCount = 0
+			s.mu.Unlock()
 		}
 		nextAgentID = outcome.nextAgentID
 		curHandoffNote = outcome.handoffNote
@@ -2463,6 +2487,8 @@ func (s *Scheduler) executeSingleTurn(
 		s.mu.Lock()
 		tc.consecutiveAgentID = ""
 		tc.consecutiveCount = 0
+		tc.dispatchRetryAgent = ""
+		tc.dispatchRetryCount = 0
 		s.mu.Unlock()
 		return turnOutcome{nextAgentID: preemptAgent.ID, nextTriggerID: nextTrig}
 	}
@@ -2500,6 +2526,12 @@ func (s *Scheduler) executeSingleTurn(
 			}
 			_ = s.store.CompleteRun(ctx, runID, "done", "preempted", "", usageJSON, time.Now().Unix(), mainMT.runtimeDuration())
 			_ = s.store.ResetThreadTurns(ctx, th.ID)
+			s.mu.Lock()
+			tc.consecutiveAgentID = ""
+			tc.consecutiveCount = 0
+			tc.dispatchRetryAgent = ""
+			tc.dispatchRetryCount = 0
+			s.mu.Unlock()
 			return turnOutcome{nextAgentID: preemptAgent.ID, nextTriggerID: nextTrig}
 		}
 		if rErr == nil {
@@ -2548,6 +2580,8 @@ func (s *Scheduler) executeSingleTurn(
 		s.mu.Lock()
 		tc.consecutiveAgentID = ""
 		tc.consecutiveCount = 0
+		tc.dispatchRetryAgent = ""
+		tc.dispatchRetryCount = 0
 		s.mu.Unlock()
 		return turnOutcome{nextAgentID: preemptAgent.ID, nextTriggerID: nextTrig}
 	}
@@ -2633,9 +2667,42 @@ func (s *Scheduler) executeSingleTurn(
 			s.logger.Warn("dispatch rejected",
 				"component", "scheduler", "thread_id", th.ID, "agent_id", agent.ID,
 				"err", logging.Redact(derr.Error()))
+			if errors.Is(derr, dag.ErrInvalidSpec) {
+				s.mu.Lock()
+				if tc.dispatchRetryAgent == agent.ID {
+					tc.dispatchRetryCount++
+				} else {
+					tc.dispatchRetryAgent = agent.ID
+					tc.dispatchRetryCount = 1
+				}
+				attempt := tc.dispatchRetryCount
+				s.mu.Unlock()
+				if attempt <= maxDispatchSpecRetries {
+					s.postDAGNotice(ctx, th, fmt.Sprintf("任务图派发被拒绝：%v。已自动退回「%s」修正重派（第 %d/%d 次自动重试）。", derr, agent.Name, attempt, maxDispatchSpecRetries))
+					return turnOutcome{
+						nextAgentID: agent.ID,
+						handoffNote: fmt.Sprintf("[系统: 任务图派发被拒绝]\n原因：%v\n\n请修正任务定义（例如检查 goal 长度上限 %d 字、任务 ID、依赖关系、Agent 名称、node/pool/reviewer/verify 配置等）后重新输出 dispatch 动作块，或改用 handoff 串行协作。当前为第 %d/%d 次自动重试。", derr, dag.MaxGoalRunes, attempt, maxDispatchSpecRetries),
+					}
+				}
+				s.mu.Lock()
+				tc.dispatchRetryAgent = ""
+				tc.dispatchRetryCount = 0
+				s.mu.Unlock()
+				_ = s.store.UpdateThreadStatus(ctx, th.ID, "waiting_human")
+				s.postDAGNotice(ctx, th, fmt.Sprintf("任务图派发被拒绝：%v。已自动重试 %d 次仍未通过，已暂停并等待人类介入。", derr, maxDispatchSpecRetries))
+				return turnOutcome{stop: true}
+			}
+			s.mu.Lock()
+			tc.dispatchRetryAgent = ""
+			tc.dispatchRetryCount = 0
+			s.mu.Unlock()
 			s.postDAGNotice(ctx, th, fmt.Sprintf("任务图派发被拒绝：%v。请修正任务定义后重试，或改用 handoff 串行协作。", derr))
 			return turnOutcome{stop: true}
 		}
+		s.mu.Lock()
+		tc.dispatchRetryAgent = ""
+		tc.dispatchRetryCount = 0
+		s.mu.Unlock()
 		s.postDAGNotice(ctx, th, fmt.Sprintf("任务图 `%s` 已启动：%d 个任务将按依赖关系调度（只读任务并行、写任务互斥），全部结束后汇总给「%s」。", graphID, nTasks, agent.Name))
 		return turnOutcome{stop: true}
 

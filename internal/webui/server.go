@@ -1534,7 +1534,7 @@ func (s *Server) handleSubmitThreadTaskBoard(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var req scheduler.SubmitBoardRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

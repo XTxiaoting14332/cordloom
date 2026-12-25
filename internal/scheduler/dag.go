@@ -2477,6 +2477,8 @@ func (s *Scheduler) triggerChainForMessage(threadID, agentID string, msgID int64
 	tc.doneCh = make(chan struct{})
 	tc.consecutiveAgentID = ""
 	tc.consecutiveCount = 0
+	tc.dispatchRetryAgent = ""
+	tc.dispatchRetryCount = 0
 	tc.lastPromptMsgID = msgID
 	s.mu.Unlock()
 
@@ -2962,7 +2964,7 @@ type SubmitBoardResult struct {
 // launches/appends to the thread's engine.
 func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatcher store.Agent, _ []store.Agent, act *prompt.ActionBlock) (graphID string, taskCount int, err error) {
 	if act == nil || act.Dispatch == nil {
-		return "", 0, fmt.Errorf("dispatch action carries no task graph")
+		return "", 0, dag.WrapInvalidSpec(fmt.Errorf("dispatch action carries no task graph"))
 	}
 	tasks := make([]BoardTaskInput, 0, len(act.Dispatch.Tasks))
 	for _, dt := range act.Dispatch.Tasks {
@@ -2981,7 +2983,7 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 	}
 	verifyTasks, verr := prompt.ActionVerifyToStore(act.Dispatch.Verify)
 	if verr != nil {
-		return "", 0, fmt.Errorf("invalid verify config: %w", verr)
+		return "", 0, dag.WrapInvalidSpec(fmt.Errorf("invalid verify config: %w", verr))
 	}
 	res, err := s.SubmitBoardTasks(ctx, th.ID, SubmitBoardRequest{
 		Tasks:              tasks,
@@ -2998,7 +3000,7 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 // threadID, either creating a new active task graph or appending to the live one.
 func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req SubmitBoardRequest) (SubmitBoardResult, error) {
 	if len(req.Tasks) == 0 {
-		return SubmitBoardResult{}, fmt.Errorf("dispatch action carries no task graph")
+		return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("dispatch action carries no task graph"))
 	}
 	s.mu.Lock()
 	shuttingDown := s.shuttingDown
@@ -3139,7 +3141,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 	}
 
 	if liveEngine != nil && len(existingTasks)+len(normalized) > store.MaxTotalBoardTasks {
-		return SubmitBoardResult{}, fmt.Errorf("task board would exceed %d cards", store.MaxTotalBoardTasks)
+		return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task board would exceed %d cards", store.MaxTotalBoardTasks))
 	}
 
 	poolsByIndex := make(map[int][]store.Agent)
@@ -3157,7 +3159,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 			for _, ref := range dt.Pool {
 				a, aerr := resolveOne(ref)
 				if aerr != nil {
-					return SubmitBoardResult{}, fmt.Errorf("task %q pool: %w", dt.ID, aerr)
+					return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %q pool: %w", dt.ID, aerr))
 				}
 				if !seenMember[a.ID] {
 					seenMember[a.ID] = true
@@ -3177,7 +3179,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 				members = append(members, unionSet...)
 			}
 			if len(members) == 0 {
-				return SubmitBoardResult{}, fmt.Errorf("task %q auto pool has no enabled agents on online nodes", dt.ID)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %q auto pool has no enabled agents on online nodes", dt.ID))
 			}
 			poolsByIndex[-1] = members
 			poolsByTaskID[dt.ID] = members
@@ -3185,7 +3187,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 		if dt.Reviewer != "" && !strings.EqualFold(dt.Reviewer, "auto") {
 			ra, rerr := resolveOne(dt.Reviewer)
 			if rerr != nil {
-				return SubmitBoardResult{}, fmt.Errorf("task %q reviewer: %w", dt.ID, rerr)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %q reviewer: %w", dt.ID, rerr))
 			}
 			reviewerByTaskID[dt.ID] = ra.ID
 			retriesByTaskID[dt.ID] = dt.MaxRetries
@@ -3196,10 +3198,10 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 		if len(dt.Verify) > 0 {
 			stVerify, verr := prompt.ActionVerifyToStore(dt.Verify)
 			if verr != nil {
-				return SubmitBoardResult{}, fmt.Errorf("task %q verify: %w", dt.ID, verr)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %q verify: %w", dt.ID, verr))
 			}
 			if reviewerByTaskID[dt.ID] == "" {
-				return SubmitBoardResult{}, fmt.Errorf("task %q verify requires single-card review (review=true or reviewer)", dt.ID)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %q verify requires single-card review (review=true or reviewer)", dt.ID))
 			}
 			verifyByTaskID[dt.ID] = stVerify
 		}
@@ -3294,11 +3296,11 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 		}
 		validatedNew = append(validatedNew, t)
 		if len(verifyByTaskID[t.ID]) > 0 && t.Access != "write" {
-			return SubmitBoardResult{}, fmt.Errorf("task %s verify is only allowed for write tasks (got %s)", t.ID, t.Access)
+			return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s verify is only allowed for write tasks (got %s)", t.ID, t.Access))
 		}
 		hint := nodeHints[t.ID]
 		if hint != "" && hint != dagAutoNodeHint && hint != bound && g.HasTransitiveWriteDep(t.ID) {
-			return SubmitBoardResult{}, fmt.Errorf("task %s depends on write tasks whose result branches only exist on workspace node %s; pin it there or use \"auto\"", t.ID, bound)
+			return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s depends on write tasks whose result branches only exist on workspace node %s; pin it there or use \"auto\"", t.ID, bound))
 		}
 		poolMembers := poolsByTaskID[t.ID]
 		switch {
@@ -3312,10 +3314,10 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 					}
 				}
 				if !okAny {
-					return SubmitBoardResult{}, fmt.Errorf("task %s pool has no agent available on node %s", t.ID, bound)
+					return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s pool has no agent available on node %s", t.ID, bound))
 				}
 			} else if findAgentByID(t.AgentID, routableAgents).ID == "" {
-				return SubmitBoardResult{}, fmt.Errorf("task %s agent %q is not available on node %s", t.ID, t.AgentName, bound)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s agent %q is not available on node %s", t.ID, t.AgentName, bound))
 			}
 		case hint != dagAutoNodeHint:
 			if cands, cerr := s.dagNodeCandidates(ctx); cerr == nil {
@@ -3328,7 +3330,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 					}
 				}
 				if info == nil {
-					return SubmitBoardResult{}, fmt.Errorf("task %s pins unknown or offline node %q", t.ID, hint)
+					return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s pins unknown or offline node %q", t.ID, hint))
 				}
 				if len(poolMembers) > 0 {
 					var lastCapErr error
@@ -3343,7 +3345,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 						}
 					}
 					if !okAny {
-						return SubmitBoardResult{}, fmt.Errorf("task %s pool: %w", t.ID, lastCapErr)
+						return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s pool: %w", t.ID, lastCapErr))
 					}
 				} else {
 					agent, aerr := s.store.GetAgent(ctx, t.AgentID)
@@ -3352,7 +3354,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 					}
 					tt := store.DagTask{ID: t.ID, Access: t.Access}
 					if cerr := checkDagNodeCapability(*info, tt, agent, bound); cerr != nil {
-						return SubmitBoardResult{}, fmt.Errorf("task %s: %w", t.ID, cerr)
+						return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s: %w", t.ID, cerr))
 					}
 				}
 			}
@@ -3388,7 +3390,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 
 	if len(req.Verify) > 0 {
 		if len(req.Verify) > prompt.MaxDynamicVerifyTasks {
-			return SubmitBoardResult{}, fmt.Errorf("at most %d dynamic verify tasks allowed, got %d", prompt.MaxDynamicVerifyTasks, len(req.Verify))
+			return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("at most %d dynamic verify tasks allowed, got %d", prompt.MaxDynamicVerifyTasks, len(req.Verify)))
 		}
 		seenNames := make(map[string]bool, len(req.Verify))
 		for i := range req.Verify {
@@ -3396,14 +3398,14 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 			v.Name = strings.TrimSpace(v.Name)
 			v.Command = strings.TrimSpace(v.Command)
 			if v.Name == "" || len(v.Name) > 64 {
-				return SubmitBoardResult{}, fmt.Errorf("verify[%d]: invalid name %q", i, v.Name)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("verify[%d]: invalid name %q", i, v.Name))
 			}
 			if seenNames[v.Name] {
-				return SubmitBoardResult{}, fmt.Errorf("verify: duplicate name %q", v.Name)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("verify: duplicate name %q", v.Name))
 			}
 			seenNames[v.Name] = true
 			if v.Command == "" || len(v.Command) > 4096 {
-				return SubmitBoardResult{}, fmt.Errorf("verify[%d] (%s): invalid command", i, v.Name)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("verify[%d] (%s): invalid command", i, v.Name))
 			}
 			v.Enabled = true
 			if v.Trigger == "" {
@@ -3425,7 +3427,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 					continue
 				}
 				if len(merged) >= prompt.MaxDynamicVerifyTasks {
-					return SubmitBoardResult{}, fmt.Errorf("at most %d dynamic verify tasks allowed on one graph", prompt.MaxDynamicVerifyTasks)
+					return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("at most %d dynamic verify tasks allowed on one graph", prompt.MaxDynamicVerifyTasks))
 				}
 				merged = append(merged, t)
 				seenName[t.Name] = true

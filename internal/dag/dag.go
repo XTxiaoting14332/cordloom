@@ -6,6 +6,7 @@
 package dag
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -151,7 +152,39 @@ const DefaultMaxTasks = 16
 // MaxGoalRunes caps one task goal; dispatch goals are instructions, not
 // documents — oversized goals are rejected rather than truncated so the
 // executor always sees the complete intent.
-const MaxGoalRunes = 2000
+const MaxGoalRunes = 16000
+
+// ErrInvalidSpec marks task-graph dispatch errors caused by an invalid spec
+// or task/agent/verify configuration that the dispatching agent can fix and
+// resubmit. Guardrail, lifecycle, concurrency, and storage errors must NOT
+// wrap ErrInvalidSpec so automatic retry never bypasses safety checks.
+var ErrInvalidSpec = errors.New("invalid task graph spec")
+
+type invalidSpecError struct {
+	err error
+}
+
+func (e invalidSpecError) Error() string { return e.err.Error() }
+func (e invalidSpecError) Unwrap() error { return e.err }
+func (e invalidSpecError) Is(target error) bool {
+	return target == ErrInvalidSpec
+}
+
+// WrapInvalidSpec tags err as ErrInvalidSpec while preserving err.Error()
+// verbatim and keeping err in the unwrap chain.
+func WrapInvalidSpec(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrInvalidSpec) {
+		return err
+	}
+	return invalidSpecError{err: err}
+}
+
+func invalidSpecf(format string, args ...any) error {
+	return invalidSpecError{err: fmt.Errorf(format, args...)}
+}
 
 // AgentResolver maps an agent reference (name or @id) to an enabled agent.
 // Implementations must reject unknown or disabled agents; the scheduler
@@ -179,10 +212,10 @@ func Validate(spec Spec, resolve AgentResolver, opts Options) (*Graph, error) {
 		maxTasks = DefaultMaxTasks
 	}
 	if len(spec.Tasks) == 0 {
-		return nil, fmt.Errorf("dispatch contains no tasks")
+		return nil, invalidSpecf("dispatch contains no tasks")
 	}
 	if len(spec.Tasks) > maxTasks {
-		return nil, fmt.Errorf("dispatch has %d tasks, limit is %d", len(spec.Tasks), maxTasks)
+		return nil, invalidSpecf("dispatch has %d tasks, limit is %d", len(spec.Tasks), maxTasks)
 	}
 
 	byID := make(map[string]int, len(spec.Tasks))
@@ -190,29 +223,29 @@ func Validate(spec Spec, resolve AgentResolver, opts Options) (*Graph, error) {
 	for i, ts := range spec.Tasks {
 		id := strings.TrimSpace(ts.ID)
 		if id == "" {
-			return nil, fmt.Errorf("task %d has empty id", i+1)
+			return nil, invalidSpecf("task %d has empty id", i+1)
 		}
 		if len(id) > 64 {
-			return nil, fmt.Errorf("task %q id too long", id)
+			return nil, invalidSpecf("task %q id too long", id)
 		}
 		if _, dup := byID[id]; dup {
-			return nil, fmt.Errorf("duplicate task id %q", id)
+			return nil, invalidSpecf("duplicate task id %q", id)
 		}
 		byID[id] = i
 		goal := strings.TrimSpace(ts.Goal)
 		if goal == "" {
-			return nil, fmt.Errorf("task %q has empty goal", id)
+			return nil, invalidSpecf("task %q has empty goal", id)
 		}
-		if len([]rune(goal)) > MaxGoalRunes {
-			return nil, fmt.Errorf("task %q goal exceeds %d chars", id, MaxGoalRunes)
+		if n := len([]rune(goal)); n > MaxGoalRunes {
+			return nil, invalidSpecf("task %q goal exceeds %d chars (got %d)", id, MaxGoalRunes, n)
 		}
 		agentRef := strings.TrimSpace(ts.Agent)
 		if agentRef == "" {
-			return nil, fmt.Errorf("task %q has empty agent", id)
+			return nil, invalidSpecf("task %q has empty agent", id)
 		}
 		agentID, agentName, readOnly, err := resolve(agentRef)
 		if err != nil {
-			return nil, fmt.Errorf("task %q agent %q: %w", id, agentRef, err)
+			return nil, invalidSpecf("task %q agent %q: %w", id, agentRef, err)
 		}
 		// Deps are normalized now; existence/self checks run after all ids
 		// are collected so forward references are allowed.
@@ -240,10 +273,10 @@ func Validate(spec Spec, resolve AgentResolver, opts Options) (*Graph, error) {
 	for i := range tasks {
 		for _, d := range tasks[i].Deps {
 			if d == tasks[i].ID {
-				return nil, fmt.Errorf("task %q depends on itself", tasks[i].ID)
+				return nil, invalidSpecf("task %q depends on itself", tasks[i].ID)
 			}
 			if _, ok := byID[d]; !ok {
-				return nil, fmt.Errorf("task %q depends on unknown task %q", tasks[i].ID, d)
+				return nil, invalidSpecf("task %q depends on unknown task %q", tasks[i].ID, d)
 			}
 		}
 	}
@@ -291,7 +324,7 @@ func checkAcyclic(tasks []Task) error {
 			}
 		}
 		sort.Strings(stuck)
-		return fmt.Errorf("task graph contains a dependency cycle involving: %s", strings.Join(stuck, ", "))
+		return invalidSpecf("task graph contains a dependency cycle involving: %s", strings.Join(stuck, ", "))
 	}
 	return nil
 }
