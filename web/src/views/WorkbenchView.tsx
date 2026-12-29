@@ -571,10 +571,7 @@ export function WorkbenchView({
   const pendingBottomScrollRef = useRef<{ threadId: string; emptyToTop: boolean } | null>(null)
   const stickToBottomRef = useRef(true)
   const prevMsgContextRef = useRef<{ threadId: string; visible: boolean; scrollMode: ScrollMode; isMobile: boolean } | null>(null)
-  const lastViewportSizeRef = useRef<{ w: number; h: number }>({
-    w: typeof window !== 'undefined' ? window.innerWidth : 0,
-    h: typeof window !== 'undefined' ? window.innerHeight : 0,
-  })
+  const layoutModeRef = useRef<ViewportMode>({ isMobile, isShortLandscape })
   const latestMessagesMetaRef = useRef<{ threadId: string; count: number; lastId: number; lastContent: string }>({
     threadId: '',
     count: 0,
@@ -897,26 +894,28 @@ export function WorkbenchView({
   const pendingScrollRestore = useRef<ScrollSnapshot | null>(null)
   const curThreadId = selectedThread?.id || ''
 
+  const isBreakpointTransitionPending = useCallback(() => {
+    const live = readViewportMode()
+    return live.isMobile !== layoutModeRef.current.isMobile || live.isShortLandscape !== layoutModeRef.current.isShortLandscape
+  }, [])
+
   const handleDesktopMsgScroll = useCallback(() => {
     if (scrollMode !== 'el') return
-    if (typeof window !== 'undefined' && (window.innerWidth !== lastViewportSizeRef.current.w || window.innerHeight !== lastViewportSizeRef.current.h)) {
-      return
-    }
+    if (isBreakpointTransitionPending()) return
     stickToBottomRef.current = isConversationNearBottom('el', msgScrollRef.current)
     const anchor = captureVisibleMessageAnchor('el', msgScrollRef.current)
     if (anchor && activeThreadRef.current) {
       visibleAnchorRef.current = { threadId: activeThreadRef.current, anchor }
     }
-  }, [scrollMode])
+  }, [scrollMode, isBreakpointTransitionPending])
 
   useEffect(() => {
     if (scrollMode !== 'doc' || !isConversationVisible) return
     const handleWindowScroll = () => {
-      // Ignore synthetic scroll events fired by browser reflow mid-resize so
-      // they do not clobber the reader's saved message anchor before layout sync.
-      if (typeof window !== 'undefined' && (window.innerWidth !== lastViewportSizeRef.current.w || window.innerHeight !== lastViewportSizeRef.current.h)) {
-        return
-      }
+      // Ignore synthetic scroll events fired by browser reflow during a real
+      // cross-breakpoint switch before React commits the new mode and restores
+      // the saved message anchor; never block same-breakpoint resizes.
+      if (isBreakpointTransitionPending()) return
       stickToBottomRef.current = isConversationNearBottom('doc', msgScrollRef.current)
       const anchor = captureVisibleMessageAnchor('doc', msgScrollRef.current)
       if (anchor && activeThreadRef.current) {
@@ -925,7 +924,7 @@ export function WorkbenchView({
     }
     window.addEventListener('scroll', handleWindowScroll, { passive: true })
     return () => window.removeEventListener('scroll', handleWindowScroll)
-  }, [scrollMode, isConversationVisible])
+  }, [scrollMode, isConversationVisible, isBreakpointTransitionPending])
 
   useLayoutEffect(() => {
     const prevCtx = prevMsgContextRef.current
@@ -935,9 +934,7 @@ export function WorkbenchView({
     const layoutModeChanged = Boolean(prevCtx && prevCtx.isMobile !== isMobile)
     const viewportModeChanged = scrollModeChanged || layoutModeChanged
     prevMsgContextRef.current = { threadId: curThreadId, visible: isConversationVisible, scrollMode, isMobile }
-    if (typeof window !== 'undefined') {
-      lastViewportSizeRef.current = { w: window.innerWidth, h: window.innerHeight }
-    }
+    layoutModeRef.current = { isMobile, isShortLandscape }
 
     if (!isConversationVisible || !curThreadId) {
       pendingBottomScrollRef.current = null
@@ -1023,7 +1020,7 @@ export function WorkbenchView({
       const updatedAnchor = captureVisibleMessageAnchor(scrollMode, msgScrollRef.current)
       if (updatedAnchor) visibleAnchorRef.current = { threadId: curThreadId, anchor: updatedAnchor }
     }
-  }, [messages, loadedMessagesThreadId, curThreadId, isConversationVisible, scrollMode, isMobile, msgScrollEl])
+  }, [messages, loadedMessagesThreadId, curThreadId, isConversationVisible, scrollMode, isMobile, isShortLandscape, msgScrollEl])
 
   const loadEarlierMessages = useCallback(async () => {
     const tid = activeThreadRef.current
