@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -606,8 +605,8 @@ func (d *ModelDiscoverer) probeClaude(ctx context.Context) (ModelListResult, err
 		_ = stdin.Close()
 		return ModelListResult{}, err
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderrTail := newTailBuffer(procStderrTailBytes)
+	cmd.Stderr = stderrTail
 
 	if err := cmd.Start(); err != nil {
 		return ModelListResult{}, fmt.Errorf("start %s: %w", d.claudeCmd, err)
@@ -615,8 +614,9 @@ func (d *ModelDiscoverer) probeClaude(ctx context.Context) (ModelListResult, err
 	pgid := cmd.Process.Pid
 	tuneChildOOMScore(pgid, 500)
 	doneCh := make(chan struct{})
+	waitErrCh := make(chan error, 1)
 	go func() {
-		_ = cmd.Wait()
+		waitErrCh <- cmd.Wait()
 		close(doneCh)
 	}()
 
@@ -636,6 +636,7 @@ func (d *ModelDiscoverer) probeClaude(ctx context.Context) (ModelListResult, err
 	defer cleanup()
 
 	linesCh := make(chan string, 16)
+	nonJSONTail := newTailBuffer(procStderrTailBytes)
 	go func() {
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -660,9 +661,19 @@ func (d *ModelDiscoverer) probeClaude(ctx context.Context) (ModelListResult, err
 			return ModelListResult{}, ctx.Err()
 		case line, ok := <-linesCh:
 			if !ok {
-				errTxt := strings.TrimSpace(stderr.String())
-				if errTxt != "" {
-					return ModelListResult{}, fmt.Errorf("claude exited: %s", errTxt)
+				var werr error
+				select {
+				case werr = <-waitErrCh:
+				case <-time.After(3 * time.Second):
+				}
+				detail := joinErrorDetails(strings.TrimSpace(stderrTail.String()),
+					strings.TrimSpace(nonJSONTail.String()))
+				if werr != nil {
+					return ModelListResult{}, fmt.Errorf("claude probe exited: %w%s",
+						werr, detailSuffix(detail))
+				}
+				if detail != "" {
+					return ModelListResult{}, fmt.Errorf("claude probe exited (%s)", detail)
 				}
 				return ModelListResult{}, errors.New("claude probe exited without response")
 			}
@@ -684,6 +695,7 @@ func (d *ModelDiscoverer) probeClaude(ctx context.Context) (ModelListResult, err
 				} `json:"response"`
 			}
 			if err := json.Unmarshal([]byte(line), &env); err != nil {
+				_, _ = nonJSONTail.Write(append([]byte(line), '\n'))
 				continue
 			}
 			if env.Type != "control_response" || env.Response.RequestID != "req-1" {
@@ -945,7 +957,11 @@ type probeProc struct {
 	pgid   int
 	stdin  io.WriteCloser
 	done   chan struct{}
-	stderr bytes.Buffer
+	stderr *tailBuffer
+	// stdoutTail keeps non-JSON stdout noise; waitErr is the cmd.Wait
+	// result written before done closes.
+	stdoutTail *tailBuffer
+	waitErr    error
 
 	msgCh chan probeRPCMsg
 	errCh chan error
@@ -974,14 +990,18 @@ func startProbeProc(command string, args []string, dir string) (*probeProc, func
 		return nil, nil, err
 	}
 
+	stderrTail := newTailBuffer(procStderrTailBytes)
+	stdoutTail := newTailBuffer(procStderrTailBytes)
 	p := &probeProc{
-		cmd:   cmd,
-		stdin: stdin,
-		done:  make(chan struct{}),
-		msgCh: make(chan probeRPCMsg, 32),
-		errCh: make(chan error, 1),
+		cmd:        cmd,
+		stdin:      stdin,
+		done:       make(chan struct{}),
+		stderr:     stderrTail,
+		stdoutTail: stdoutTail,
+		msgCh:      make(chan probeRPCMsg, 32),
+		errCh:      make(chan error, 1),
 	}
-	cmd.Stderr = &p.stderr
+	cmd.Stderr = stderrTail
 
 	if err := cmd.Start(); err != nil {
 		return nil, nil, fmt.Errorf("start %s: %w", command, err)
@@ -999,6 +1019,7 @@ func startProbeProc(command string, args []string, dir string) (*probeProc, func
 			}
 			var msg probeRPCMsg
 			if err := json.Unmarshal([]byte(line), &msg); err != nil {
+				_, _ = stdoutTail.Write(append([]byte(line), '\n'))
 				continue
 			}
 			p.msgCh <- msg
@@ -1007,9 +1028,10 @@ func startProbeProc(command string, args []string, dir string) (*probeProc, func
 	}()
 
 	go func() {
-		err := cmd.Wait()
+		waitErr := cmd.Wait()
+		p.waitErr = waitErr
 		close(p.done)
-		p.errCh <- err
+		p.errCh <- waitErr
 	}()
 
 	var once sync.Once
@@ -1052,7 +1074,13 @@ func (p *probeProc) call(ctx context.Context, id int, method string, params any)
 		return nil, err
 	}
 	if _, err := p.stdin.Write(append(b, '\n')); err != nil {
-		return nil, err
+		select {
+		case <-p.done:
+			return nil, exitError("probe process", p.waitErr,
+				p.stderr.String(), p.stdoutTail.String())
+		default:
+			return nil, err
+		}
 	}
 
 	wantID := fmt.Sprintf("%d", id)
@@ -1062,11 +1090,15 @@ func (p *probeProc) call(ctx context.Context, id int, method string, params any)
 			return nil, ctx.Err()
 		case msg, ok := <-p.msgCh:
 			if !ok {
-				errTxt := strings.TrimSpace(p.stderr.String())
-				if errTxt != "" {
-					return nil, fmt.Errorf("probe process exited: %s", errTxt)
+				// stdout ended; give cmd.Wait a moment to record the exit
+				// status, then report exit error + stderr/stdout tails.
+				select {
+				case <-p.done:
+					return nil, exitError("probe process", p.waitErr,
+						p.stderr.String(), p.stdoutTail.String())
+				case <-time.After(3 * time.Second):
+					return nil, errors.New("probe process exited")
 				}
-				return nil, errors.New("probe process exited")
 			}
 			gotID := strings.TrimSpace(string(msg.ID))
 			if gotID != wantID {
@@ -1086,7 +1118,11 @@ type piProbeProc struct {
 	pgid   int
 	stdin  io.WriteCloser
 	done   chan struct{}
-	stderr bytes.Buffer
+	stderr *tailBuffer
+	// stdoutTail keeps non-JSON stdout noise; waitErr is the cmd.Wait
+	// result written before done closes.
+	stdoutTail *tailBuffer
+	waitErr    error
 
 	msgCh chan piProbeMsg
 }
@@ -1117,13 +1153,17 @@ func startPiProbeProc(command string, args []string, dir string) (*piProbeProc, 
 		return nil, nil, err
 	}
 
+	stderrTail := newTailBuffer(procStderrTailBytes)
+	stdoutTail := newTailBuffer(procStderrTailBytes)
 	p := &piProbeProc{
-		cmd:   cmd,
-		stdin: stdin,
-		done:  make(chan struct{}),
-		msgCh: make(chan piProbeMsg, 64),
+		cmd:        cmd,
+		stdin:      stdin,
+		done:       make(chan struct{}),
+		stderr:     stderrTail,
+		stdoutTail: stdoutTail,
+		msgCh:      make(chan piProbeMsg, 64),
 	}
-	cmd.Stderr = &p.stderr
+	cmd.Stderr = stderrTail
 
 	if err := cmd.Start(); err != nil {
 		return nil, nil, fmt.Errorf("start %s: %w", command, err)
@@ -1141,6 +1181,7 @@ func startPiProbeProc(command string, args []string, dir string) (*piProbeProc, 
 			}
 			var msg piProbeMsg
 			if err := json.Unmarshal([]byte(line), &msg); err != nil {
+				_, _ = stdoutTail.Write(append([]byte(line), '\n'))
 				continue
 			}
 			p.msgCh <- msg
@@ -1149,7 +1190,8 @@ func startPiProbeProc(command string, args []string, dir string) (*piProbeProc, 
 	}()
 
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
+		p.waitErr = waitErr
 		close(p.done)
 	}()
 
@@ -1179,7 +1221,13 @@ func (p *piProbeProc) call(ctx context.Context, id, cmdType string, fields map[s
 		return nil, err
 	}
 	if _, err := p.stdin.Write(append(b, '\n')); err != nil {
-		return nil, err
+		select {
+		case <-p.done:
+			return nil, exitError("pi probe", p.waitErr,
+				p.stderr.String(), p.stdoutTail.String())
+		default:
+			return nil, err
+		}
 	}
 	for {
 		select {
@@ -1187,11 +1235,13 @@ func (p *piProbeProc) call(ctx context.Context, id, cmdType string, fields map[s
 			return nil, ctx.Err()
 		case msg, ok := <-p.msgCh:
 			if !ok {
-				errTxt := strings.TrimSpace(p.stderr.String())
-				if errTxt != "" {
-					return nil, fmt.Errorf("pi probe exited: %s", errTxt)
+				select {
+				case <-p.done:
+					return nil, exitError("pi probe", p.waitErr,
+						p.stderr.String(), p.stdoutTail.String())
+				case <-time.After(3 * time.Second):
+					return nil, errors.New("pi probe exited")
 				}
-				return nil, errors.New("pi probe exited")
 			}
 			if msg.Type != "response" || msg.ID != id {
 				continue

@@ -1295,3 +1295,194 @@ func TestSessionTurnsAndUpdatedAtRoundTrip(t *testing.T) {
 		t.Fatalf("got Turns=%d UpdatedAt=%d, want 4 / 1700000123", got.Turns, got.UpdatedAt)
 	}
 }
+
+func TestLatestThreadGitPushHead(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	got, err := st.LatestThreadGitPushHead(ctx, "th-none")
+	if err != nil {
+		t.Fatalf("LatestThreadGitPushHead empty: %v", err)
+	}
+	if got != "" {
+		t.Fatalf("expected empty head for unknown thread, got %q", got)
+	}
+
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	sha3 := strings.Repeat("3", 40)
+	for _, sha := range []string{sha1, sha2} {
+		if err := st.MarkThreadGitPushHead(ctx, "th-latest", sha); err != nil {
+			t.Fatalf("MarkThreadGitPushHead %s: %v", sha, err)
+		}
+	}
+	if err := st.MarkThreadGitPushHead(ctx, "th-other", sha3); err != nil {
+		t.Fatalf("MarkThreadGitPushHead other: %v", err)
+	}
+
+	// Deterministic ordering regardless of wall-clock second boundaries.
+	if _, err := st.db.ExecContext(ctx, "UPDATE thread_git_pushes SET pushed_at = 100 WHERE thread_id = ? AND head_sha = ?", "th-latest", sha1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, "UPDATE thread_git_pushes SET pushed_at = 200 WHERE thread_id = ? AND head_sha = ?", "th-latest", sha2); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err = st.LatestThreadGitPushHead(ctx, "th-latest")
+	if err != nil {
+		t.Fatalf("LatestThreadGitPushHead: %v", err)
+	}
+	if got != sha2 {
+		t.Fatalf("expected newest pushed head %s, got %s", sha2, got)
+	}
+
+	// Equal pushed_at: the later rowid (newest insert) wins.
+	if _, err := st.db.ExecContext(ctx, "UPDATE thread_git_pushes SET pushed_at = 200 WHERE thread_id = ? AND head_sha = ?", "th-latest", sha1); err != nil {
+		t.Fatal(err)
+	}
+	got, err = st.LatestThreadGitPushHead(ctx, "th-latest")
+	if err != nil {
+		t.Fatalf("LatestThreadGitPushHead tie: %v", err)
+	}
+	if got != sha2 {
+		t.Fatalf("expected rowid tiebreak to keep %s, got %s", sha2, got)
+	}
+
+	// Newer pushed_at wins again.
+	if _, err := st.db.ExecContext(ctx, "UPDATE thread_git_pushes SET pushed_at = 300 WHERE thread_id = ? AND head_sha = ?", "th-latest", sha1); err != nil {
+		t.Fatal(err)
+	}
+	got, err = st.LatestThreadGitPushHead(ctx, "th-latest")
+	if err != nil {
+		t.Fatalf("LatestThreadGitPushHead newer: %v", err)
+	}
+	if got != sha1 {
+		t.Fatalf("expected %s after pushed_at bump, got %s", sha1, got)
+	}
+}
+
+func TestThreadPushRetryLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-retry")
+
+	if _, err := st.GetThreadPushRetry(ctx, "th-retry"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing retry, got %v", err)
+	}
+
+	sha := strings.Repeat("a", 40)
+	if err := st.UpsertThreadPushRetry(ctx, "th-retry", "tok-1", sha, "run-1"); err != nil {
+		t.Fatalf("UpsertThreadPushRetry: %v", err)
+	}
+	rec, err := st.GetThreadPushRetry(ctx, "th-retry")
+	if err != nil {
+		t.Fatalf("GetThreadPushRetry: %v", err)
+	}
+	if rec.Token != "tok-1" || rec.HeadSHA != sha || rec.RunID != "run-1" || rec.DiscordMsgID != "" || rec.CreatedAt == 0 {
+		t.Fatalf("unexpected retry record: %+v", rec)
+	}
+
+	// Upsert replaces the token and clears the stored message id. The msgID
+	// backfill is conditional on (thread_id, token).
+	updated, err := st.UpdateThreadPushRetryMsgID(ctx, "th-retry", "tok-1", "msg-9")
+	if err != nil || !updated {
+		t.Fatalf("UpdateThreadPushRetryMsgID: updated=%v err=%v", updated, err)
+	}
+	// A mismatched token must not stamp the message ID onto the record.
+	updated, err = st.UpdateThreadPushRetryMsgID(ctx, "th-retry", "tok-wrong", "msg-x")
+	if err != nil || updated {
+		t.Fatalf("UpdateThreadPushRetryMsgID wrong token: updated=%v err=%v", updated, err)
+	}
+	if rec, err := st.GetThreadPushRetry(ctx, "th-retry"); err != nil || rec.DiscordMsgID != "msg-9" {
+		t.Fatalf("wrong-token update clobbered record: %+v err=%v", rec, err)
+	}
+	if err := st.UpsertThreadPushRetry(ctx, "th-retry", "tok-2", sha, "run-2"); err != nil {
+		t.Fatalf("UpsertThreadPushRetry replace: %v", err)
+	}
+	rec, err = st.GetThreadPushRetry(ctx, "th-retry")
+	if err != nil {
+		t.Fatalf("GetThreadPushRetry after upsert: %v", err)
+	}
+	if rec.Token != "tok-2" || rec.RunID != "run-2" || rec.DiscordMsgID != "" {
+		t.Fatalf("upsert did not replace record: %+v", rec)
+	}
+
+	byToken, err := st.GetThreadPushRetryByToken(ctx, "tok-2")
+	if err != nil || byToken.ThreadID != "th-retry" {
+		t.Fatalf("GetThreadPushRetryByToken: %+v err=%v", byToken, err)
+	}
+	if _, err := st.GetThreadPushRetryByToken(ctx, "tok-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected stale token gone, got %v", err)
+	}
+
+	// Consume is atomic and single-use.
+	consumed, err := st.ConsumeThreadPushRetryByToken(ctx, "tok-2")
+	if err != nil || consumed.ThreadID != "th-retry" {
+		t.Fatalf("ConsumeThreadPushRetryByToken: %+v err=%v", consumed, err)
+	}
+	if _, err := st.ConsumeThreadPushRetryByToken(ctx, "tok-2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected second consume to fail, got %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-retry"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected record gone after consume, got %v", err)
+	}
+
+	// Delete removes without needing a token.
+	if err := st.UpsertThreadPushRetry(ctx, "th-retry", "tok-3", sha, "run-3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteThreadPushRetry(ctx, "th-retry"); err != nil {
+		t.Fatalf("DeleteThreadPushRetry: %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-retry"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected record gone after delete, got %v", err)
+	}
+
+	// DeleteThreadPushRetryByToken only removes on an exact (thread, token)
+	// match so a stale cleanup cannot drop a newer attempt's record.
+	if err := st.UpsertThreadPushRetry(ctx, "th-retry", "tok-4", sha, "run-4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteThreadPushRetryByToken(ctx, "th-retry", "tok-wrong"); err != nil {
+		t.Fatalf("DeleteThreadPushRetryByToken wrong token: %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-retry"); err != nil {
+		t.Fatalf("wrong-token delete removed record: %v", err)
+	}
+	if err := st.DeleteThreadPushRetryByToken(ctx, "th-retry", "tok-4"); err != nil {
+		t.Fatalf("DeleteThreadPushRetryByToken: %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-retry"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected record gone after token delete, got %v", err)
+	}
+}
+
+func TestThreadPushRetryCleanedOnResetAndDelete(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-rs")
+	createBatchTestThread(t, ctx, st, "th-rd")
+	sha := strings.Repeat("b", 40)
+	for _, id := range []string{"th-rs", "th-rd"} {
+		if err := st.UpsertThreadPushRetry(ctx, id, "tok-"+id, sha, "run-x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := st.ResetThreadSeq(ctx, "th-rs"); err != nil {
+		t.Fatalf("ResetThreadSeq: %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-rs"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected retry cleared on ResetThreadSeq, got %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-rd"); err != nil {
+		t.Fatalf("other thread retry must survive: %v", err)
+	}
+
+	if err := st.DeleteThread(ctx, "th-rd"); err != nil {
+		t.Fatalf("DeleteThread: %v", err)
+	}
+	if _, err := st.GetThreadPushRetry(ctx, "th-rd"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected retry cleared on DeleteThread, got %v", err)
+	}
+}

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"cordloom/internal/dag"
 	"cordloom/internal/prompt"
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
@@ -2976,4 +2978,253 @@ func TestDagDynamicVerifyPassAndFail(t *testing.T) {
 
 	t.Run("pass", func(t *testing.T) { runCase(t, "pass", "true", true) })
 	t.Run("fail", func(t *testing.T) { runCase(t, "fail", "false", false) })
+}
+
+func TestDispatchErrorClassification(t *testing.T) {
+	ctx := context.Background()
+	rt := newRecRuntime(func(ctx context.Context, agent store.Agent, th store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+		return "ok\n```action\n{\"action\":\"report\"}\n```", nil
+	})
+	st, sched, _ := setupContextLayerTest(t, rt)
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	planner, err := st.GetAgent(ctx, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Spec errors must satisfy errors.Is(err, dag.ErrInvalidSpec) and keep original text.
+	specCases := []struct {
+		name  string
+		act   *prompt.ActionBlock
+		match string
+	}{
+		{"nil dispatch", &prompt.ActionBlock{Action: "dispatch"}, "carries no task graph"},
+		{"empty tasks", &prompt.ActionBlock{Action: "dispatch", Dispatch: &prompt.ActionDispatch{}}, "carries no task graph"},
+		{"unknown pool", &prompt.ActionBlock{Action: "dispatch", Dispatch: &prompt.ActionDispatch{
+			Tasks: []prompt.ActionDispatchTask{{ID: "t1", Pool: []string{"ghost"}, Goal: "g"}},
+		}}, "pool:"},
+		{"unknown reviewer", &prompt.ActionBlock{Action: "dispatch", Dispatch: &prompt.ActionDispatch{
+			Tasks: []prompt.ActionDispatchTask{{ID: "t1", Agent: "executor", Reviewer: "ghost", Goal: "g"}},
+		}}, "reviewer:"},
+		{"verify without review", &prompt.ActionBlock{Action: "dispatch", Dispatch: &prompt.ActionDispatch{
+			Tasks: []prompt.ActionDispatchTask{{ID: "t1", Agent: "executor", Goal: "g", Verify: []prompt.ActionVerifyTask{{Command: "go test"}}}},
+		}}, "requires single-card review"},
+		{"verify on read task", &prompt.ActionBlock{Action: "dispatch", Dispatch: &prompt.ActionDispatch{
+			Tasks: []prompt.ActionDispatchTask{{ID: "t1", Agent: "reviewer", Goal: "g", Review: true, Verify: []prompt.ActionVerifyTask{{Command: "go test"}}}},
+		}}, "only allowed for write tasks"},
+		{"invalid node", &prompt.ActionBlock{Action: "dispatch", Dispatch: &prompt.ActionDispatch{
+			Tasks: []prompt.ActionDispatchTask{{ID: "t1", Agent: "executor", Goal: "g", Node: "nonexistent-node"}},
+		}}, "unknown or offline node"},
+		{"invalid graph verify", &prompt.ActionBlock{Action: "dispatch", Dispatch: &prompt.ActionDispatch{
+			Tasks:  []prompt.ActionDispatchTask{{ID: "t1", Agent: "executor", Goal: "g"}},
+			Verify: []prompt.ActionVerifyTask{{Command: "   "}},
+		}}, "invalid verify config"},
+		{"goal too long", &prompt.ActionBlock{Action: "dispatch", Dispatch: &prompt.ActionDispatch{
+			Tasks: []prompt.ActionDispatchTask{{ID: "t1", Agent: "executor", Goal: strings.Repeat("字", dag.MaxGoalRunes+1)}},
+		}}, fmt.Sprintf("%d", dag.MaxGoalRunes+1)},
+	}
+	for _, tc := range specCases {
+		t.Run("spec_"+tc.name, func(t *testing.T) {
+			_, _, derr := sched.dispatchGraph(ctx, th, planner, []store.Agent{planner}, tc.act)
+			if derr == nil {
+				t.Fatalf("expected error")
+			}
+			if !errors.Is(derr, dag.ErrInvalidSpec) {
+				t.Fatalf("expected dag.ErrInvalidSpec, got %v", derr)
+			}
+			if !strings.Contains(derr.Error(), tc.match) {
+				t.Fatalf("error %q missing %q", derr.Error(), tc.match)
+			}
+		})
+	}
+
+	// Guardrail / lifecycle errors must NOT match dag.ErrInvalidSpec.
+	validAct := &prompt.ActionBlock{
+		Action: "dispatch",
+		Dispatch: &prompt.ActionDispatch{
+			Tasks: []prompt.ActionDispatchTask{{ID: "t1", Agent: "executor", Goal: "ok"}},
+		},
+	}
+
+	t.Run("guardrail_draining", func(t *testing.T) {
+		sched.mu.Lock()
+		sched.updateDraining = true
+		sched.mu.Unlock()
+		defer func() {
+			sched.mu.Lock()
+			sched.updateDraining = false
+			sched.mu.Unlock()
+		}()
+		_, _, derr := sched.dispatchGraph(ctx, th, planner, []store.Agent{planner}, validAct)
+		if derr == nil || !strings.Contains(derr.Error(), "draining") {
+			t.Fatalf("expected draining error, got %v", derr)
+		}
+		if errors.Is(derr, dag.ErrInvalidSpec) {
+			t.Fatalf("draining error must not match dag.ErrInvalidSpec: %v", derr)
+		}
+	})
+
+	t.Run("guardrail_paused_graph", func(t *testing.T) {
+		if err := st.CreateTaskGraph(ctx, store.TaskGraph{
+			ID:                 "g-paused-cls",
+			ThreadID:           "th-1",
+			CoordinatorAgentID: "planner",
+			Status:             "paused",
+		}, []store.DagTask{dagTask("p1", "executor", "执行者", "write", "paused")}); err != nil {
+			t.Fatal(err)
+		}
+		_, _, derr := sched.dispatchGraph(ctx, th, planner, []store.Agent{planner}, validAct)
+		if !errors.Is(derr, store.ErrGraphPaused) {
+			t.Fatalf("expected store.ErrGraphPaused, got %v", derr)
+		}
+		if errors.Is(derr, dag.ErrInvalidSpec) {
+			t.Fatalf("paused graph error must not match dag.ErrInvalidSpec: %v", derr)
+		}
+	})
+}
+
+func TestDispatchInvalidSpecAutoRetryAndRecovers(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var plannerCalls int
+	var retryPrompts []string
+
+	rt := newRecRuntime(func(ctx context.Context, agent store.Agent, th store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			mu.Lock()
+			plannerCalls++
+			call := plannerCalls
+			if call > 1 {
+				retryPrompts = append(retryPrompts, p)
+			}
+			mu.Unlock()
+			if call == 1 {
+				return "派发任务图\n```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"ghost\",\"goal\":\"do work\"}]}}\n```", nil
+			}
+			return "已修正重新派发\n```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"reviewer\",\"goal\":\"inspect\"}]}}\n```", nil
+		}
+		return "done\n```action\n{\"action\":\"report\"}\n```", nil
+	})
+	st, sched, _ := setupContextLayerTest(t, rt)
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 请派发任务", "m-dr-recover"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	mu.Lock()
+	calls := plannerCalls
+	prompts := append([]string(nil), retryPrompts...)
+	mu.Unlock()
+
+	if calls != 2 {
+		t.Fatalf("plannerCalls = %d, want 2 (1 rejected + 1 corrected)", calls)
+	}
+	if len(prompts) != 1 || !strings.Contains(prompts[0], "ghost") || !strings.Contains(prompts[0], "1/2") {
+		t.Fatalf("expected retry prompt to carry rejection reason and 1/2 count, got %q", prompts)
+	}
+	graphs, err := st.ListTaskGraphs(ctx, "th-1", 10)
+	if err != nil || len(graphs) != 1 {
+		t.Fatalf("expected 1 persisted graph, got %+v err=%v", graphs, err)
+	}
+	waitDagTerminal(t, st, graphs[0].ID)
+	waitIdle(t, sched, "th-1")
+
+	sched.mu.Lock()
+	tc := sched.threads["th-1"]
+	remCount := 0
+	remAgent := ""
+	if tc != nil {
+		remCount = tc.dispatchRetryCount
+		remAgent = tc.dispatchRetryAgent
+	}
+	sched.mu.Unlock()
+	if remCount != 0 || remAgent != "" {
+		t.Fatalf("expected retry counter cleared after success, got agent=%q count=%d", remAgent, remCount)
+	}
+}
+
+func TestDispatchInvalidSpecAutoRetryExhaustedWaitingHuman(t *testing.T) {
+	ctx := context.Background()
+	var plannerCalls atomic.Int32
+
+	rt := newRecRuntime(func(ctx context.Context, agent store.Agent, th store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			plannerCalls.Add(1)
+			return "派发\n```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"ghost\",\"goal\":\"bad\"}]}}\n```", nil
+		}
+		return "ok\n```action\n{\"action\":\"report\"}\n```", nil
+	})
+	st, sched, _ := setupContextLayerTest(t, rt)
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 请派发任务", "m-dr-exhaust"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	if got := plannerCalls.Load(); got != 3 {
+		t.Fatalf("plannerCalls = %d, want 3 (1 initial + 2 auto retries)", got)
+	}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "waiting_human" {
+		t.Fatalf("thread status = %q, want waiting_human", th.Status)
+	}
+	msgs, err := st.ListMessagesSince(ctx, "th-1", 0, "system")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundExhausted := false
+	for _, m := range msgs {
+		if strings.Contains(m.Content, "已自动重试 2 次") {
+			foundExhausted = true
+			break
+		}
+	}
+	if !foundExhausted {
+		t.Fatalf("expected exhausted retry notice in system messages, got %+v", msgs)
+	}
+}
+
+func TestDispatchGuardrailErrorDoesNotAutoRetry(t *testing.T) {
+	ctx := context.Background()
+	var plannerCalls atomic.Int32
+
+	rt := newRecRuntime(func(ctx context.Context, agent store.Agent, th store.Thread, _, p string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			plannerCalls.Add(1)
+			return "派发\n```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"reviewer\",\"goal\":\"inspect\"}]}}\n```", nil
+		}
+		return "ok\n```action\n{\"action\":\"report\"}\n```", nil
+	})
+	st, sched, _ := setupContextLayerTest(t, rt)
+	if err := st.CreateTaskGraph(ctx, store.TaskGraph{
+		ID:                 "g-paused-no-retry",
+		ThreadID:           "th-1",
+		CoordinatorAgentID: "planner",
+		Status:             "paused",
+	}, []store.DagTask{dagTask("p1", "executor", "执行者", "write", "paused")}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@规划者 请派发任务", "m-dr-guard"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, sched, "th-1")
+
+	if got := plannerCalls.Load(); got != 1 {
+		t.Fatalf("plannerCalls = %d, want 1 (guardrail error must not auto retry)", got)
+	}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status == "waiting_human" {
+		t.Fatalf("guardrail rejection must not set waiting_human, got %q", th.Status)
+	}
 }

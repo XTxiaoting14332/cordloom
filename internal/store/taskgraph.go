@@ -32,22 +32,31 @@ func scanTaskGraph(row rowScanner) (TaskGraph, error) {
 }
 
 const dagTaskCols = `graph_id, id, thread_id, goal, agent_id, agent_name, agent_pool, access, deps,
-	status, result, run_id, error, reviewer_agent_id, max_retries, retry_count, review_feedback, pause_checkpoint,
+	status, result, run_id, error, reviewer_agent_id, max_retries, retry_count, review_feedback, pause_checkpoint, verify_tasks,
 	base_sha, task_branch, workspace_path, result_sha, change_summary, integration_status,
 	node_hint, assigned_node, assign_reason, node_snapshot, assigned_at, lease_owner,
 	lease_expires_at, migrate_attempts, created_at, started_at, finished_at`
 
 func scanDagTask(row rowScanner) (DagTask, error) {
 	var t DagTask
+	var verifyJSON string
 	err := row.Scan(&t.GraphID, &t.ID, &t.ThreadID, &t.Goal, &t.AgentID,
 		&t.AgentName, &t.AgentPool, &t.Access, &t.Deps, &t.Status, &t.Result, &t.RunID,
-		&t.Error, &t.ReviewerAgentID, &t.MaxRetries, &t.RetryCount, &t.ReviewFeedback, &t.PauseCheckpoint,
+		&t.Error, &t.ReviewerAgentID, &t.MaxRetries, &t.RetryCount, &t.ReviewFeedback, &t.PauseCheckpoint, &verifyJSON,
 		&t.BaseSHA, &t.TaskBranch, &t.WorkspacePath, &t.ResultSHA,
 		&t.ChangeSummary, &t.IntegrationStatus, &t.NodeHint, &t.AssignedNode,
 		&t.AssignReason, &t.NodeSnapshot, &t.AssignedAt, &t.LeaseOwner,
 		&t.LeaseExpireAt, &t.MigrateTries,
 		&t.CreatedAt, &t.StartedAt, &t.FinishedAt)
-	return t, err
+	if err != nil {
+		return t, err
+	}
+	verifyTasks, err := unmarshalVerifyTasks(verifyJSON)
+	if err != nil {
+		return t, fmt.Errorf("dag task %s/%s: invalid verify_tasks: %w", t.GraphID, t.ID, err)
+	}
+	t.VerifyTasks = verifyTasks
+	return t, nil
 }
 
 // CreateTaskGraph inserts a graph and its tasks atomically. Like batches,
@@ -203,15 +212,19 @@ func insertTaskGraphTx(ctx context.Context, tx sqlTx, g TaskGraph, tasks []DagTa
 		if t.AgentPool == "" {
 			t.AgentPool = "[]"
 		}
+		taskVerifyJSON, err := marshalVerifyTasks(t.VerifyTasks)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO dag_tasks(graph_id, id, thread_id, goal, agent_id, agent_name, agent_pool, access, deps,
-				status, result, run_id, error, reviewer_agent_id, max_retries, retry_count, review_feedback,
+				status, result, run_id, error, reviewer_agent_id, max_retries, retry_count, review_feedback, verify_tasks,
 				node_hint, assigned_node, assign_reason,
 				node_snapshot, assigned_at, lease_owner, lease_expires_at, migrate_attempts,
 				created_at, started_at, finished_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, t.GraphID, t.ID, t.ThreadID, t.Goal, t.AgentID, t.AgentName, t.AgentPool, t.Access, t.Deps,
-			t.Status, t.Result, t.RunID, t.Error, t.ReviewerAgentID, t.MaxRetries, t.RetryCount, t.ReviewFeedback,
+			t.Status, t.Result, t.RunID, t.Error, t.ReviewerAgentID, t.MaxRetries, t.RetryCount, t.ReviewFeedback, taskVerifyJSON,
 			t.NodeHint, t.AssignedNode, t.AssignReason,
 			t.NodeSnapshot, t.AssignedAt, t.LeaseOwner, t.LeaseExpireAt, t.MigrateTries,
 			t.CreatedAt, t.StartedAt, t.FinishedAt); err != nil {
@@ -426,6 +439,25 @@ func (s *Store) StartDagTask(ctx context.Context, graphID, taskID, runID string)
 	})
 }
 
+// SetDagTaskRunID links a running or in_review task to the run_id whose row
+// has already been persisted in runs. Guarded so paused, requeued, or
+// terminal tasks are never overwritten.
+func (s *Store) SetDagTaskRunID(ctx context.Context, graphID, taskID, runID string) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"running", "in_review"},
+			"run_id = ?",
+			runID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
 // dagLeaseTTLSeconds bounds how long an assignment lease stays fresh
 // after claim/start. It is an observability horizon, not an eviction
 // timer: expiry marks a claim stale for audit and node-loss handling.
@@ -574,15 +606,19 @@ func (s *Store) AppendDagTasks(ctx context.Context, graphID string, tasks []DagT
 			if t.AgentPool == "" {
 				t.AgentPool = "[]"
 			}
+			taskVerifyJSON, err := marshalVerifyTasks(t.VerifyTasks)
+			if err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO dag_tasks(graph_id, id, thread_id, goal, agent_id, agent_name, agent_pool, access, deps,
-					status, result, run_id, error, reviewer_agent_id, max_retries, retry_count, review_feedback,
+					status, result, run_id, error, reviewer_agent_id, max_retries, retry_count, review_feedback, verify_tasks,
 					node_hint, assigned_node, assign_reason,
 					node_snapshot, assigned_at, lease_owner, lease_expires_at, migrate_attempts,
 					created_at, started_at, finished_at)
-				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`, graphID, t.ID, threadID, t.Goal, t.AgentID, t.AgentName, t.AgentPool, t.Access, t.Deps,
-				t.Status, t.Result, t.RunID, t.Error, t.ReviewerAgentID, t.MaxRetries, t.RetryCount, t.ReviewFeedback,
+				t.Status, t.Result, t.RunID, t.Error, t.ReviewerAgentID, t.MaxRetries, t.RetryCount, t.ReviewFeedback, taskVerifyJSON,
 				t.NodeHint, t.AssignedNode, t.AssignReason,
 				t.NodeSnapshot, t.AssignedAt, t.LeaseOwner, t.LeaseExpireAt, t.MigrateTries,
 				t.CreatedAt, t.StartedAt, t.FinishedAt); err != nil {

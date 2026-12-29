@@ -269,6 +269,77 @@ func TestBuildRebuildHistoryStripsActions(t *testing.T) {
 	}
 }
 
+func TestBuildRebuildHistoryWindowReadHumansRoll(t *testing.T) {
+	names := map[string]string{"exec": "执行者"}
+	msgs := []store.Message{
+		{ID: 1, AuthorType: "human", Content: "READ-HUMAN-OLD 已读旧指令"},
+		{ID: 2, AuthorType: "agent", AuthorID: "exec", Content: "旧进度"},
+		{ID: 3, AuthorType: "human", Content: "READ-HUMAN-NEW 已读新指令"},
+		{ID: 4, AuthorType: "agent", AuthorID: "exec", Content: "新进度"},
+		{ID: 5, AuthorType: "human", Content: "UNDELIVERED-KEEP 未读指令"},
+	}
+	// lastSeen=4: ids <=4 are read history (evictable), id5 is undelivered.
+	res := BuildRebuildHistoryWindow(msgs, names, 4, 0, RebuildHistoryOptions{MaxMsgs: 2, MaxRunes: 200})
+	if res.Blocking {
+		t.Fatal("unexpected blocking result")
+	}
+	if !strings.Contains(res.Text, "UNDELIVERED-KEEP") {
+		t.Fatalf("undelivered human missing:\n%s", res.Text)
+	}
+	if !strings.Contains(res.Text, "READ-HUMAN-NEW") {
+		t.Fatalf("newest read context should be kept:\n%s", res.Text)
+	}
+	if strings.Contains(res.Text, "READ-HUMAN-OLD") {
+		t.Fatalf("oldest read history should roll out:\n%s", res.Text)
+	}
+	if res.SafeCursor != 5 {
+		t.Fatalf("safe cursor = %d, want 5", res.SafeCursor)
+	}
+}
+
+func TestBuildRebuildHistoryWindowDefersOverflowHuman(t *testing.T) {
+	names := map[string]string{"exec": "执行者"}
+	msgs := []store.Message{
+		{ID: 1, AuthorType: "human", Content: "UNDELIVERED-H1 第一条未读指令"},
+		{ID: 2, AuthorType: "agent", AuthorID: "exec", Content: "中间进度"},
+		{ID: 3, AuthorType: "human", Content: "UNDELIVERED-H2 第二条未读指令"},
+	}
+	// Budget fits H1 plus a little context but not H2.
+	res := BuildRebuildHistoryWindow(msgs, names, 0, 0, RebuildHistoryOptions{MaxMsgs: 10, MaxRunes: 45})
+	if res.Blocking {
+		t.Fatal("partial delivery should not block")
+	}
+	if !strings.Contains(res.Text, "UNDELIVERED-H1") || strings.Contains(res.Text, "UNDELIVERED-H2") {
+		t.Fatalf("unexpected deferred split:\n%s", res.Text)
+	}
+	if res.DeferredHumans != 1 || res.FirstDeferredID != 3 {
+		t.Fatalf("deferred=%d first=%d", res.DeferredHumans, res.FirstDeferredID)
+	}
+	if !strings.Contains(res.Text, "暂缓投递") || !strings.Contains(res.Text, "session_rebuild_history_chars") {
+		t.Fatalf("missing explicit overflow notice:\n%s", res.Text)
+	}
+	if res.SafeCursor >= 3 {
+		t.Fatalf("cursor must not pass deferred human, got %d", res.SafeCursor)
+	}
+
+	// Next turn: H1 is now read, H2 becomes the mandatory undelivered human.
+	res2 := BuildRebuildHistoryWindow(msgs, names, res.SafeCursor, 0, RebuildHistoryOptions{MaxMsgs: 10, MaxRunes: 45})
+	if !strings.Contains(res2.Text, "UNDELIVERED-H2") {
+		t.Fatalf("deferred human not delivered next turn:\n%s", res2.Text)
+	}
+	if res2.SafeCursor != 3 {
+		t.Fatalf("second safe cursor = %d, want 3", res2.SafeCursor)
+	}
+}
+
+func TestBuildRebuildHistoryWindowBlockingSingleHuman(t *testing.T) {
+	msgs := []store.Message{{ID: 7, AuthorType: "human", Content: strings.Repeat("长", 100)}}
+	res := BuildRebuildHistoryWindow(msgs, nil, 0, 0, RebuildHistoryOptions{MaxMsgs: 10, MaxRunes: 20})
+	if !res.Blocking || res.DeferredHumans != 1 || res.SafeCursor != 0 {
+		t.Fatalf("expected blocking with cursor held: %+v", res)
+	}
+}
+
 func TestBuildRebuildWorkspaceContext(t *testing.T) {
 	if got := BuildRebuildWorkspaceContext(WorkspaceRebuildSnapshot{Branch: "feat/x"}, 2500); got != "" {
 		t.Fatalf("expected empty snapshot when no activity present, got %q", got)

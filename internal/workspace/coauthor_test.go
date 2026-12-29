@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func runGitWithEnv(t *testing.T, dir string, env []string, args ...string) (string, error) {
@@ -401,6 +402,48 @@ func TestGitCoAuthorHooksPreservesUserHooksAndExistingGitConfigEnv(t *testing.T)
 	mustGitWithEnv(t, repo, env, "add", "y.txt")
 	if _, err := runGitWithEnv(t, repo, env, "commit", "-m", "should fail"); err == nil {
 		t.Fatal("expected commit to fail when user pre-commit exits non-zero")
+	}
+}
+
+func TestGitCoAuthorDispatchDoesNotChainManagedHooksDir(t *testing.T) {
+	outer, err := NewGitCoAuthorHooks(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outer.Close()
+	inner, err := NewGitCoAuthorHooks(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inner.Close()
+
+	marker := filepath.Join(t.TempDir(), "outer-ran")
+	writeExecutable(t, filepath.Join(outer.Dir(), "post-index-change"), "#!/bin/sh\ntouch '"+marker+"'\n")
+
+	env := make([]string, 0, len(os.Environ())+3)
+	for _, entry := range os.Environ() {
+		k, _, _ := strings.Cut(entry, "=")
+		if k == "GIT_CONFIG_COUNT" || strings.HasPrefix(k, "GIT_CONFIG_KEY_") || strings.HasPrefix(k, "GIT_CONFIG_VALUE_") || strings.HasPrefix(k, "CORDLOOM_GIT_COAUTHOR_") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env,
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=core.hooksPath",
+		"GIT_CONFIG_VALUE_0="+outer.Dir(),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", filepath.Join(inner.Dir(), "_dispatch.sh"), "post-index-change", "0", "0")
+	cmd.Dir = t.TempDir()
+	cmd.Env = env
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("dispatch did not exit cleanly: %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("dispatch chained into another Cordloom managed hooks dir")
 	}
 }
 

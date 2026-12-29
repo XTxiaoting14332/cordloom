@@ -21,8 +21,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
+	"cordloom/internal/logging"
 	"cordloom/internal/node"
 	"cordloom/internal/store"
 	"cordloom/internal/workspace"
@@ -49,6 +52,7 @@ type Manager struct {
 	cancels     map[string]context.CancelFunc // run ID -> cancel
 	taskSem     map[string]*taskSlot          // "channel\x00task" -> instance semaphore
 	batches     map[string]*batchTracker      // trigger group ID -> completion tracker
+	runSeq      atomic.Int64
 	wg          sync.WaitGroup
 	onBatchDone func(ctx context.Context, threadID, summary string)
 }
@@ -100,19 +104,38 @@ type TriggerResult struct {
 	Failed  string // infrastructure failure — must be surfaced, never silent
 }
 
-// configHash fingerprints the enabled task set so config edits invalidate
-// cached results even when the workspace tree is unchanged.
-func configHash(tasks []store.VerifyTask) string {
+const (
+	triggerDagReview         = "dag_review"
+	configNamespaceDagReview = "dag_review\x00"
+	maxDagReviewReportRunes  = 1200
+)
+
+func enabledTasks(tasks []store.VerifyTask) []store.VerifyTask {
 	var enabled []store.VerifyTask
 	for _, t := range tasks {
 		if t.Enabled {
 			enabled = append(enabled, t)
 		}
 	}
+	return enabled
+}
+
+// configHash fingerprints the enabled task set so config edits invalidate
+// cached results even when the workspace tree is unchanged.
+func configHash(tasks []store.VerifyTask) string {
+	return configHashWithNamespace("", tasks)
+}
+
+func configHashWithNamespace(namespace string, tasks []store.VerifyTask) string {
+	enabled := enabledTasks(tasks)
 	sort.Slice(enabled, func(i, j int) bool { return enabled[i].Name < enabled[j].Name })
 	b, _ := json.Marshal(enabled)
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])[:16]
+	h := sha256.New()
+	if namespace != "" {
+		h.Write([]byte(namespace))
+	}
+	h.Write(b)
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 // Trigger evaluates the channel's verification tasks for a handoff event and
@@ -316,33 +339,8 @@ func (m *Manager) launch(th store.Thread, task store.VerifyTask, run store.Workf
 			timeout = store.DefaultVerifyTimeoutSec
 		}
 		res, err := exec.RunCommand(runCtx, th.WorkspacePath, task.Command, timeout)
-		status := "success"
-		switch {
-		case errors.Is(err, context.Canceled):
-			status = "cancelled"
-		case errors.Is(err, context.DeadlineExceeded):
-			status = "timeout"
-		case err != nil:
-			if isNodeDisconnect(err) {
-				status = "interrupted"
-			} else {
-				status = "error"
-			}
-		case res.TimedOut:
-			status = "timeout"
-		case res.ExitCode != 0:
-			status = "failed"
-		}
-		out := res.OutputTail
-		if err != nil {
-			if out == "" {
-				out = err.Error()
-			}
-			if isUnsupportedWorkerErr(err) {
-				out = "worker does not support automated verification (upgrade the worker node): " + out
-			}
-		}
-		m.finish(run.ID, status, res.ExitCode, res.DurationMs, store.SanitizeWorkflowOutput(out, 4096))
+		status := classifyCommandStatus(res, err)
+		m.finish(run.ID, status, res.ExitCode, res.DurationMs, formatCommandOutputTail(res, err))
 	}()
 }
 
@@ -389,6 +387,564 @@ func (m *Manager) VerifyTasksSync(ctx context.Context, th store.Thread, wsPath, 
 		return "", true
 	}
 	return m.verifyTaskSet(ctx, th, wsPath, trigger, tasks)
+}
+
+// VerifyDagReview synchronously verifies an explicit task list inside the
+// independent review workspace wsPath on the thread's bound execution node.
+// It is intended to be called by the scheduler in its own goroutine and never
+// occupies an agent execution slot.
+//
+// Runs are persisted with trigger "dag_review" under an isolated config
+// namespace so single-card review results can never satisfy channel or
+// graph-level integration gates. Empty enabled config is a no-op; non-empty
+// config fails closed on invalid workspaces, unavailable nodes, version probe
+// errors, workspace mutations, cancellations, or required persistence/task
+// failures. The returned report contains only a redacted, bounded summary.
+func (m *Manager) VerifyDagReview(ctx context.Context, th store.Thread, ch store.Channel, wsPath string, tasks []store.VerifyTask) (report string, ok bool) {
+	enabled := enabledTasks(tasks)
+	if len(enabled) == 0 {
+		return "", true
+	}
+	wsPath = strings.TrimSpace(wsPath)
+	if wsPath == "" {
+		return "审查验证：工作区路径为空或无效", false
+	}
+	if ctx.Err() != nil {
+		return "审查验证：已取消", false
+	}
+	if m.store == nil {
+		return "审查验证：存储不可用", false
+	}
+	if m.getExec == nil {
+		return "审查验证：执行节点不可用", false
+	}
+	nodeID := node.NormalizeNodeID(th.NodeID)
+	exec, err := m.getExec(nodeID)
+	if err != nil || exec == nil {
+		detail := "executor unavailable"
+		if err != nil {
+			detail = sanitizeReportLine(err.Error(), 200)
+		}
+		return "审查验证：执行节点不可用：" + detail, false
+	}
+	version, err := exec.WorkspaceVersion(ctx, wsPath)
+	if err != nil {
+		return "审查验证：无法获取工作区版本：" + sanitizeReportLine(probeErrHint(err).Error(), 200), false
+	}
+	version = strings.TrimSpace(version)
+	if version == "" {
+		return "审查验证：工作区版本为空，无法确认内容版本", false
+	}
+	if ctx.Err() != nil {
+		return "审查验证：已取消", false
+	}
+
+	cfgHash := configHashWithNamespace(configNamespaceDagReview, enabled)
+
+	// Only reuse valid successful runs matching this thread, complete
+	// workspace version, isolated dag_review config hash, and trigger.
+	prior, err := m.store.LatestSuccessfulWorkflowRunsForVersion(ctx, th.ID, version, cfgHash)
+	if err != nil {
+		m.logger.Warn("dag review workflow dedup lookup failed", "component", "workflow", "thread_id", th.ID, "err", err)
+		prior = nil
+	}
+
+	type taskOutcome struct {
+		line           string
+		requiredFailed string
+		optionalFailed string
+		ranID          string
+		cancelled      bool
+		pendingSuccess bool
+		handedOff      bool
+		required       bool
+		safeName       string
+		exitCode       int
+		durationMs     int64
+		tail           string
+	}
+	outcomes := make([]taskOutcome, len(enabled))
+
+	type pendingTask struct {
+		idx  int
+		task store.VerifyTask
+		run  store.WorkflowRun
+	}
+	var pending []pendingTask
+	base := time.Now().UnixNano()
+	seq := m.runSeq.Add(1)
+
+	for i, t := range enabled {
+		safeName := sanitizeReportLine(t.Name, 80)
+		if r, ok := prior[t.Name]; ok &&
+			r.ThreadID == th.ID &&
+			r.WorkspaceVersion == version &&
+			r.ConfigHash == cfgHash &&
+			r.Trigger == triggerDagReview &&
+			r.Status == "success" {
+			outcomes[i] = taskOutcome{line: fmt.Sprintf("- %s：复用已验证结果", safeName)}
+			continue
+		}
+		if ctx.Err() != nil {
+			outcomes[i] = taskOutcome{cancelled: true}
+			break
+		}
+		run := store.WorkflowRun{
+			ID:               fmt.Sprintf("wfr-%d-%d-%d", base, seq, i),
+			ThreadID:         th.ID,
+			ChannelID:        th.ChannelID,
+			TaskName:         t.Name,
+			ConfigHash:       cfgHash,
+			WorkspaceVersion: version,
+			NodeID:           nodeID,
+			Status:           "queued",
+			Trigger:          triggerDagReview,
+		}
+		if err := m.store.CreateWorkflowRun(ctx, run); err != nil {
+			m.logger.Warn("create dag review workflow run failed", "component", "workflow", "thread_id", th.ID, "task", t.Name, "err", err)
+			if ctx.Err() != nil {
+				outcomes[i] = taskOutcome{cancelled: true}
+				break
+			}
+			label := safeName + "(记录失败)"
+			out := taskOutcome{line: "- " + label}
+			if t.Required {
+				out.requiredFailed = label
+			} else {
+				out.optionalFailed = label
+			}
+			outcomes[i] = out
+			continue
+		}
+		pending = append(pending, pendingTask{idx: i, task: t, run: run})
+	}
+
+	// If cancelled while creating runs, mark any queued rows terminal and stop.
+	if ctx.Err() != nil {
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelCleanup()
+		for _, p := range pending {
+			_ = m.store.UpdateWorkflowRunStatus(cleanupCtx, p.run.ID, "cancelled", 0, 0, "cancelled before verification started")
+		}
+		var lines []string
+		for _, o := range outcomes {
+			if o.line != "" {
+				lines = append(lines, o.line)
+			}
+		}
+		return formatDagReviewReport(lines, "审查验证：已取消", maxDagReviewReportRunes), false
+	}
+
+	if len(pending) > 0 {
+		verifyCtx, verifyCancel := context.WithCancel(ctx)
+		defer verifyCancel()
+
+		batchCap := ch.VerifyMaxConcurrent
+		if batchCap <= 0 {
+			batchCap = store.DefaultVerifyMaxConcurrent
+		}
+		batchSem := make(chan struct{}, batchCap)
+
+		var wg sync.WaitGroup
+		for _, p := range pending {
+			p := p
+			runCtx, cancel := context.WithCancel(verifyCtx)
+			m.mu.Lock()
+			m.cancels[p.run.ID] = cancel
+			m.wg.Add(1)
+			m.mu.Unlock()
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+				defer m.wg.Done()
+				safeName := sanitizeReportLine(p.task.Name, 80)
+				handoffPending := false
+				defer func() {
+					cancelInDefer := false
+					m.mu.Lock()
+					if handoffPending && runCtx.Err() == nil && verifyCtx.Err() == nil {
+						// Keep this run cancellable and tracked by m.wg until the
+						// post-run version check confirms and publishes its outcome.
+						m.cancels[p.run.ID] = verifyCancel
+						m.wg.Add(1)
+						outcomes[p.idx].handedOff = true
+					} else {
+						delete(m.cancels, p.run.ID)
+						if handoffPending {
+							cancelInDefer = true
+						}
+					}
+					m.mu.Unlock()
+					cancel()
+					if cancelInDefer {
+						cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+						defer cancelCleanup()
+						o := &outcomes[p.idx]
+						if cerr := m.store.UpdateWorkflowRunStatus(cleanupCtx, o.ranID, "cancelled", o.exitCode, o.durationMs,
+							"cancelled before verification result was confirmed"); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+							m.logger.Warn("cancel pending dag review run failed", "component", "workflow", "run_id", o.ranID, "err", cerr)
+						}
+						o.pendingSuccess = false
+						o.cancelled = true
+						o.line = fmt.Sprintf("- %s：cancelled", safeName)
+					}
+				}()
+
+				release, acquired := m.acquireTaskSlot(runCtx, p.run.ChannelID, p.task, batchSem)
+				if !acquired {
+					cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancelCleanup()
+					if cerr := m.store.UpdateWorkflowRunStatus(cleanupCtx, p.run.ID, "cancelled", 0, 0, "cancelled while waiting for a concurrency slot"); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+						m.logger.Warn("cancel queued dag review run failed", "component", "workflow", "run_id", p.run.ID, "err", cerr)
+					}
+					outcomes[p.idx] = taskOutcome{line: fmt.Sprintf("- %s：cancelled", safeName), cancelled: true}
+					return
+				}
+				defer release()
+
+				if runCtx.Err() != nil {
+					cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancelCleanup()
+					if cerr := m.store.UpdateWorkflowRunStatus(cleanupCtx, p.run.ID, "cancelled", 0, 0, "cancelled before verification started"); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+						m.logger.Warn("cancel queued dag review run failed", "component", "workflow", "run_id", p.run.ID, "err", cerr)
+					}
+					outcomes[p.idx] = taskOutcome{line: fmt.Sprintf("- %s：cancelled", safeName), cancelled: true}
+					return
+				}
+
+				if err := m.store.MarkWorkflowRunRunning(runCtx, p.run.ID); err != nil {
+					m.logger.Warn("mark dag review workflow run running failed", "component", "workflow", "run_id", p.run.ID, "err", err)
+					cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancelCleanup()
+					if cerr := m.store.UpdateWorkflowRunStatus(cleanupCtx, p.run.ID, "error", 0, 0,
+						"run lifecycle record failed; result unverifiable"); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+						m.logger.Warn("dag review workflow run zombie cleanup failed", "component", "workflow", "run_id", p.run.ID, "err", cerr)
+					}
+					label := safeName + "(状态记录失败)"
+					out := taskOutcome{line: "- " + label}
+					if p.task.Required {
+						out.requiredFailed = label
+					} else {
+						out.optionalFailed = label
+					}
+					outcomes[p.idx] = out
+					return
+				}
+
+				timeout := p.task.TimeoutSec
+				if timeout <= 0 {
+					timeout = store.DefaultVerifyTimeoutSec
+				}
+				res, rerr := exec.RunCommand(runCtx, wsPath, p.task.Command, timeout)
+				status := classifyCommandStatus(res, rerr)
+				if status == "success" && runCtx.Err() != nil {
+					if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+						status = "timeout"
+					} else {
+						status = "cancelled"
+					}
+				}
+				tail := formatCommandOutputTail(res, rerr)
+				if status == "success" {
+					// Defer persisting 'success' until the post-run workspace
+					// version check confirms the tree is unchanged; keeping the
+					// row 'running' prevents concurrent callers from reusing an
+					// unconfirmed result and lets cancellation win atomically.
+					outcomes[p.idx] = taskOutcome{
+						line:           fmt.Sprintf("- %s：%s", safeName, status),
+						ranID:          p.run.ID,
+						pendingSuccess: true,
+						required:       p.task.Required,
+						safeName:       safeName,
+						exitCode:       res.ExitCode,
+						durationMs:     res.DurationMs,
+						tail:           tail,
+					}
+					handoffPending = true
+					return
+				}
+
+				cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancelCleanup()
+				if uerr := m.store.UpdateWorkflowRunStatus(cleanupCtx, p.run.ID, status, res.ExitCode, res.DurationMs, tail); uerr != nil {
+					if status == "cancelled" && errors.Is(uerr, store.ErrNotFound) {
+						// CancelThread already marked the row cancelled concurrently — cancel wins.
+						outcomes[p.idx] = taskOutcome{
+							line:      fmt.Sprintf("- %s：cancelled", safeName),
+							ranID:     p.run.ID,
+							cancelled: true,
+						}
+						return
+					}
+					m.logger.Warn("update dag review workflow run status failed", "component", "workflow", "run_id", p.run.ID, "err", uerr)
+					if cerr := m.store.UpdateWorkflowRunStatus(cleanupCtx, p.run.ID, "error", res.ExitCode, res.DurationMs,
+						"terminal state record failed; result unverifiable"); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+						m.logger.Warn("dag review workflow run zombie cleanup failed", "component", "workflow", "run_id", p.run.ID, "err", cerr)
+					}
+					label := safeName + "(结果记录失败)"
+					out := taskOutcome{line: "- " + label, ranID: p.run.ID}
+					if p.task.Required {
+						out.requiredFailed = label
+					} else {
+						out.optionalFailed = label
+					}
+					outcomes[p.idx] = out
+					return
+				}
+
+				out := taskOutcome{
+					line:      fmt.Sprintf("- %s：%s", safeName, status),
+					ranID:     p.run.ID,
+					cancelled: status == "cancelled",
+				}
+				label := safeName + "(" + status + ")"
+				if p.task.Required {
+					out.requiredFailed = label
+				} else {
+					out.optionalFailed = label
+				}
+				outcomes[p.idx] = out
+			}()
+		}
+		wg.Wait()
+		defer func() {
+			var ids []string
+			for _, o := range outcomes {
+				if o.handedOff {
+					ids = append(ids, o.ranID)
+				}
+			}
+			if len(ids) > 0 {
+				m.mu.Lock()
+				for _, id := range ids {
+					delete(m.cancels, id)
+				}
+				m.mu.Unlock()
+				for range ids {
+					m.wg.Done()
+				}
+			}
+		}()
+
+		var pendingSuccessIdx []int
+		var ranIDs []string
+		anyCancelled := false
+		for i, o := range outcomes {
+			if o.ranID != "" {
+				ranIDs = append(ranIDs, o.ranID)
+			}
+			if o.pendingSuccess {
+				pendingSuccessIdx = append(pendingSuccessIdx, i)
+			}
+			if o.cancelled {
+				anyCancelled = true
+			}
+		}
+
+		cancelPending := func() {
+			if len(pendingSuccessIdx) == 0 {
+				return
+			}
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelCleanup()
+			for _, idx := range pendingSuccessIdx {
+				o := &outcomes[idx]
+				if cerr := m.store.UpdateWorkflowRunStatus(cleanupCtx, o.ranID, "cancelled", o.exitCode, o.durationMs,
+					"cancelled before verification result was confirmed"); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+					m.logger.Warn("cancel pending dag review run failed", "component", "workflow", "run_id", o.ranID, "err", cerr)
+				}
+				o.pendingSuccess = false
+				o.cancelled = true
+				o.line = fmt.Sprintf("- %s：cancelled", o.safeName)
+			}
+		}
+
+		rejectPending := func(reason string) bool {
+			if len(pendingSuccessIdx) == 0 {
+				return true
+			}
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelCleanup()
+			allOK := true
+			for _, idx := range pendingSuccessIdx {
+				o := &outcomes[idx]
+				tail := reason
+				if o.tail != "" {
+					tail = o.tail + "\n" + reason
+				}
+				if uerr := m.store.UpdateWorkflowRunStatus(cleanupCtx, o.ranID, "failed", o.exitCode, o.durationMs, tail); uerr != nil {
+					if errors.Is(uerr, store.ErrNotFound) {
+						o.pendingSuccess = false
+						o.cancelled = true
+						o.line = fmt.Sprintf("- %s：cancelled", o.safeName)
+						anyCancelled = true
+						continue
+					}
+					allOK = false
+					m.logger.Warn("reject pending dag review run failed", "component", "workflow", "run_id", o.ranID, "err", uerr)
+					if cerr := m.store.UpdateWorkflowRunStatus(cleanupCtx, o.ranID, "error", o.exitCode, o.durationMs,
+						"terminal state record failed; result unverifiable"); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+						m.logger.Warn("dag review workflow run zombie cleanup failed", "component", "workflow", "run_id", o.ranID, "err", cerr)
+					}
+				}
+				o.pendingSuccess = false
+			}
+			return allOK
+		}
+
+		buildSummary := func() (lines, requiredFailed, optionalFailed []string, cancelled bool) {
+			cancelled = anyCancelled
+			for _, o := range outcomes {
+				if o.line != "" {
+					lines = append(lines, o.line)
+				}
+				if o.requiredFailed != "" {
+					requiredFailed = append(requiredFailed, o.requiredFailed)
+				}
+				if o.optionalFailed != "" {
+					optionalFailed = append(optionalFailed, o.optionalFailed)
+				}
+				if o.cancelled {
+					cancelled = true
+				}
+			}
+			return lines, requiredFailed, optionalFailed, cancelled
+		}
+
+		if verifyCtx.Err() != nil || anyCancelled {
+			cancelPending()
+			lines, _, _, _ := buildSummary()
+			return formatDagReviewReport(lines, "审查验证：已取消", maxDagReviewReportRunes), false
+		}
+
+		// Post-run version check: confirm the tree is unchanged before writing
+		// any pending success status to SQLite.
+		if len(ranIDs) > 0 {
+			v2, verr := exec.WorkspaceVersion(verifyCtx, wsPath)
+			if verifyCtx.Err() != nil {
+				cancelPending()
+				lines, _, _, _ := buildSummary()
+				return formatDagReviewReport(lines, "审查验证：已取消", maxDagReviewReportRunes), false
+			}
+			v2 = strings.TrimSpace(v2)
+			if verr != nil || v2 == "" {
+				invOK := rejectPending("workspace version could not be re-verified")
+				lines, _, _, cancelled := buildSummary()
+				if cancelled {
+					return formatDagReviewReport(lines, "审查验证：已取消", maxDagReviewReportRunes), false
+				}
+				footer := "审查验证：无法复核工作区版本"
+				if verr != nil {
+					footer += "：" + sanitizeReportLine(probeErrHint(verr).Error(), 200)
+				}
+				if !invOK {
+					footer += "（成功记录作废失败）"
+				}
+				return formatDagReviewReport(lines, footer, maxDagReviewReportRunes), false
+			}
+			if v2 != version {
+				invOK := rejectPending("verify command modified the workspace tree")
+				lines, _, _, cancelled := buildSummary()
+				if cancelled {
+					return formatDagReviewReport(lines, "审查验证：已取消", maxDagReviewReportRunes), false
+				}
+				footer := "审查验证：验证命令改写了工作区内容，结果已作废"
+				if !invOK {
+					footer += "（成功记录作废失败）"
+				}
+				return formatDagReviewReport(lines, footer, maxDagReviewReportRunes), false
+			}
+		}
+
+		if verifyCtx.Err() != nil {
+			cancelPending()
+			lines, _, _, _ := buildSummary()
+			return formatDagReviewReport(lines, "审查验证：已取消", maxDagReviewReportRunes), false
+		}
+
+		if len(pendingSuccessIdx) > 0 {
+			batch := make([]store.WorkflowRunOutcome, 0, len(pendingSuccessIdx))
+			for _, idx := range pendingSuccessIdx {
+				o := outcomes[idx]
+				batch = append(batch, store.WorkflowRunOutcome{
+					ID:         o.ranID,
+					Status:     "success",
+					ExitCode:   o.exitCode,
+					DurationMs: o.durationMs,
+					OutputTail: o.tail,
+				})
+			}
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelCleanup()
+			if uerr := m.store.FinalizeWorkflowRuns(cleanupCtx, batch); uerr != nil {
+				if errors.Is(uerr, store.ErrNotFound) {
+					cancelPending()
+					lines, _, _, _ := buildSummary()
+					return formatDagReviewReport(lines, "审查验证：已取消", maxDagReviewReportRunes), false
+				}
+				m.logger.Warn("publish dag review workflow run successes failed", "component", "workflow", "err", uerr)
+				for _, idx := range pendingSuccessIdx {
+					o := &outcomes[idx]
+					if cerr := m.store.UpdateWorkflowRunStatus(cleanupCtx, o.ranID, "error", o.exitCode, o.durationMs,
+						"terminal state record failed; result unverifiable"); cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+						m.logger.Warn("dag review workflow run zombie cleanup failed", "component", "workflow", "run_id", o.ranID, "err", cerr)
+					}
+					label := o.safeName + "(结果记录失败)"
+					o.line = "- " + label
+					o.pendingSuccess = false
+					if o.required {
+						o.requiredFailed = label
+					} else {
+						o.optionalFailed = label
+					}
+				}
+			} else {
+				for _, idx := range pendingSuccessIdx {
+					outcomes[idx].pendingSuccess = false
+				}
+			}
+		}
+
+		lines, requiredFailed, optionalFailed, cancelled := buildSummary()
+		switch {
+		case verifyCtx.Err() != nil || cancelled:
+			return formatDagReviewReport(lines, "审查验证：已取消", maxDagReviewReportRunes), false
+		case len(requiredFailed) > 0:
+			return formatDagReviewReport(lines, "必需验证未通过："+strings.Join(requiredFailed, "、"), maxDagReviewReportRunes), false
+		case len(optionalFailed) > 0:
+			return formatDagReviewReport(lines, "可选验证未通过（不阻断审查）："+strings.Join(optionalFailed, "、"), maxDagReviewReportRunes), true
+		default:
+			return formatDagReviewReport(lines, "", maxDagReviewReportRunes), true
+		}
+	}
+
+	var lines, requiredFailed, optionalFailed []string
+	anyCancelled := false
+	for _, o := range outcomes {
+		if o.line != "" {
+			lines = append(lines, o.line)
+		}
+		if o.requiredFailed != "" {
+			requiredFailed = append(requiredFailed, o.requiredFailed)
+		}
+		if o.optionalFailed != "" {
+			optionalFailed = append(optionalFailed, o.optionalFailed)
+		}
+		if o.cancelled {
+			anyCancelled = true
+		}
+	}
+	switch {
+	case ctx.Err() != nil || anyCancelled:
+		return formatDagReviewReport(lines, "审查验证：已取消", maxDagReviewReportRunes), false
+	case len(requiredFailed) > 0:
+		return formatDagReviewReport(lines, "必需验证未通过："+strings.Join(requiredFailed, "、"), maxDagReviewReportRunes), false
+	case len(optionalFailed) > 0:
+		return formatDagReviewReport(lines, "可选验证未通过（不阻断审查）："+strings.Join(optionalFailed, "、"), maxDagReviewReportRunes), true
+	default:
+		return formatDagReviewReport(lines, "", maxDagReviewReportRunes), true
+	}
 }
 
 func (m *Manager) verifyTaskSet(ctx context.Context, th store.Thread, wsPath, trigger string, tasks []store.VerifyTask) (report string, ok bool) {
@@ -477,32 +1033,9 @@ func (m *Manager) verifyTaskSet(ctx context.Context, th store.Thread, wsPath, tr
 			timeout = store.DefaultVerifyTimeoutSec
 		}
 		res, rerr := exec.RunCommand(ctx, wsPath, t.Command, timeout)
-		status := "success"
-		switch {
-		case errors.Is(rerr, context.Canceled):
-			status = "cancelled"
-		case errors.Is(rerr, context.DeadlineExceeded):
-			status = "timeout"
-		case rerr != nil:
-			if isNodeDisconnect(rerr) {
-				status = "interrupted"
-			} else {
-				status = "error"
-			}
-		case res.TimedOut:
-			status = "timeout"
-		case res.ExitCode != 0:
-			status = "failed"
-		}
-		out := res.OutputTail
-		if rerr != nil && out == "" {
-			out = rerr.Error()
-		}
-		if isUnsupportedWorkerErr(rerr) {
-			out = "worker does not support automated verification (upgrade the worker node): " + out
-		}
+		status := classifyCommandStatus(res, rerr)
 		if uerr := m.store.UpdateWorkflowRunStatus(context.Background(), run.ID, status, res.ExitCode, res.DurationMs,
-			store.SanitizeWorkflowOutput(out, 4096)); uerr != nil {
+			formatCommandOutputTail(res, rerr)); uerr != nil {
 			// The terminal state could not be persisted: the command ran
 			// but its result is unverifiable — never report it as passed.
 			m.logger.Warn("update workflow run status failed", "component", "workflow", "run_id", run.ID, "err", uerr)
@@ -573,6 +1106,127 @@ func (m *Manager) verifyTaskSet(ctx context.Context, th store.Thread, wsPath, tr
 	default:
 		return b.String(), true
 	}
+}
+
+// classifyCommandStatus maps a command execution result/error to a workflow
+// run status.
+func classifyCommandStatus(res workspace.CommandResult, err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case err != nil:
+		if isNodeDisconnect(err) {
+			return "interrupted"
+		}
+		return "error"
+	case res.TimedOut:
+		return "timeout"
+	case res.ExitCode != 0:
+		return "failed"
+	default:
+		return "success"
+	}
+}
+
+func formatCommandOutputTail(res workspace.CommandResult, err error) string {
+	out := res.OutputTail
+	if err != nil {
+		if out == "" {
+			out = err.Error()
+		}
+		if isUnsupportedWorkerErr(err) {
+			out = "worker does not support automated verification (upgrade the worker node): " + out
+		}
+	}
+	return store.SanitizeWorkflowOutput(out, 4096)
+}
+
+// sanitizeReportLine collapses control/ANSI/newline characters, redacts
+// recognizable credentials, and caps the result to maxRunes runes.
+func sanitizeReportLine(raw string, maxRunes int) string {
+	s := store.SanitizeWorkflowOutput(raw, 4096)
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	s = strings.Join(strings.Fields(s), " ")
+	if maxRunes > 0 && utf8.RuneCountInString(s) > maxRunes {
+		r := []rune(s)
+		if maxRunes <= 1 {
+			return "…"
+		}
+		s = string(r[:maxRunes-1]) + "…"
+	}
+	return s
+}
+
+// formatDagReviewReport builds a redacted, rune-bounded summary report while
+// preserving the authoritative footer verdict when task lines are long.
+func formatDagReviewReport(lines []string, footer string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = maxDagReviewReportRunes
+	}
+	footer = logging.Redact(strings.TrimSpace(footer))
+	footerRunes := utf8.RuneCountInString(footer)
+	if footerRunes > maxRunes {
+		r := []rune(footer)
+		if maxRunes <= 1 {
+			return "…"
+		}
+		return string(r[:maxRunes-1]) + "…"
+	}
+
+	if len(lines) == 0 {
+		return footer
+	}
+
+	bodyBudget := maxRunes
+	if footer != "" {
+		bodyBudget = maxRunes - footerRunes - 1
+	}
+	if bodyBudget <= 0 {
+		return footer
+	}
+
+	var kept []string
+	used := 0
+	omitted := 0
+	for i, line := range lines {
+		clean := logging.Redact(strings.TrimSpace(line))
+		lineLen := utf8.RuneCountInString(clean)
+		sep := 0
+		if len(kept) > 0 {
+			sep = 1
+		}
+		remaining := len(lines) - i
+		reserveNote := 0
+		if remaining > 1 {
+			reserveNote = utf8.RuneCountInString(fmt.Sprintf("…(其余 %d 项省略)", remaining)) + 1
+		}
+		if used+sep+lineLen+reserveNote > bodyBudget && (remaining > 1 || used+sep+lineLen > bodyBudget) {
+			omitted = remaining
+			break
+		}
+		kept = append(kept, clean)
+		used += sep + lineLen
+	}
+	if omitted > 0 {
+		note := fmt.Sprintf("…(其余 %d 项省略)", omitted)
+		if used+1+utf8.RuneCountInString(note) <= bodyBudget {
+			kept = append(kept, note)
+		} else if len(kept) == 0 && utf8.RuneCountInString(note) <= bodyBudget {
+			kept = append(kept, note)
+		}
+	}
+
+	body := strings.Join(kept, "\n")
+	if footer == "" {
+		return body
+	}
+	if body == "" {
+		return footer
+	}
+	return body + "\n" + footer
 }
 
 // hasWorkspaceChanges mirrors the trigger predicate: commits, a diff stat,

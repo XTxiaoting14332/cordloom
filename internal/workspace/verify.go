@@ -27,9 +27,10 @@ const maxCommandOutput = 64 * 1024
 // tailBuffer keeps only the last maxBytes of written data so verbose commands
 // cannot exhaust memory; the head is discarded as it streams.
 type tailBuffer struct {
-	mu    sync.Mutex
-	buf   []byte
-	limit int
+	mu        sync.Mutex
+	buf       []byte
+	limit     int
+	truncated bool
 }
 
 func newTailBuffer(limit int) *tailBuffer {
@@ -42,6 +43,7 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 	t.buf = append(t.buf, p...)
 	if len(t.buf) > t.limit {
 		t.buf = append([]byte(nil), t.buf[len(t.buf)-t.limit:]...)
+		t.truncated = true
 	}
 	return len(p), nil
 }
@@ -50,6 +52,12 @@ func (t *tailBuffer) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return string(t.buf)
+}
+
+func (t *tailBuffer) Truncated() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.truncated
 }
 
 // RunCommand executes a shell command inside wsPath on this machine with a
