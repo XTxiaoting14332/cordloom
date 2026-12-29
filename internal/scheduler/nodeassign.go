@@ -39,6 +39,17 @@ const dagAutoNodeHint = "auto"
 // the engine requeues the claim and retries once the node resumes.
 var errNodePaused = errors.New("execution node paused for upgrade")
 
+// errNodeOffline marks an assignment decision deferred because the required
+// node is known but not currently schedulable as an online candidate —
+// unreachable (worker disconnected) or caught mid-reconnect between the
+// candidate and known-node snapshots. Like errNodePaused it is NOT a task
+// failure: the engine returns the claim to 'pending' and retries —
+// unattended recovery waits for the worker's auto-reconnect instead of
+// failing the whole graph on a transient drop. It is only produced when
+// the node's last-known capabilities still satisfy the task, so a node
+// that genuinely cannot serve the work fails fast.
+var errNodeOffline = errors.New("execution node offline")
+
 // normalizeNodeHint canonicalizes the dispatch node hint. "" and
 // "auto" (case-insensitive) are keywords; anything else is an explicit
 // node id kept verbatim — capability checks at assign time produce the
@@ -84,7 +95,7 @@ func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t st
 	bound := node.NormalizeNodeID(th.NodeID)
 	hint := strings.TrimSpace(t.NodeHint)
 
-	cands, err := s.dagNodeCandidates(ctx)
+	cands, known, err := s.dagNodeCandidates(ctx)
 	if err != nil {
 		return dagAssignment{}, err
 	}
@@ -96,6 +107,21 @@ func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t st
 	pick := func(id, reason string) (dagAssignment, error) {
 		c := byID[id]
 		if c == nil {
+			// A KNOWN node that is not an online candidate defers like
+			// a paused node — while its last-known capabilities still
+			// satisfy the task. This covers both the offline case and
+			// the narrow race where the node reconnected between the
+			// candidate snapshot and this lookup (online nodes are
+			// always candidates, so "known but not a candidate" can
+			// only mean unreachable-or-just-reconnected). Unknown
+			// nodes and known nodes that cannot serve the work keep
+			// failing fast.
+			if k := s.knownNodeInfo(id); k != nil {
+				if err := checkDagNodeCapability(*k, t, agent, bound); err != nil {
+					return dagAssignment{}, fmt.Errorf("node %s cannot run task %s: %w", id, t.ID, err)
+				}
+				return dagAssignment{}, fmt.Errorf("%w: %s", errNodeOffline, id)
+			}
 			return dagAssignment{}, fmt.Errorf("node %s is not online", id)
 		}
 		if c.paused {
@@ -155,6 +181,15 @@ func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t st
 		if best == nil {
 			if sawPaused {
 				return dagAssignment{}, fmt.Errorf("%w: all capable nodes paused for upgrade", errNodePaused)
+			}
+			// No ONLINE node can serve the task, but a known offline
+			// node still could — defer so unattended recovery waits for
+			// its reconnect instead of failing the graph on a drop. `known`
+			// is the SAME node snapshot the candidates were built from,
+			// so a worker reconnecting mid-evaluation cannot fall between
+			// two separate ListNodes reads and fail the task outright.
+			if anyKnownOfflineCapableNode(known, t, agent, bound) {
+				return dagAssignment{}, fmt.Errorf("%w: no online node can run task %s", errNodeOffline, t.ID)
 			}
 			return dagAssignment{}, fmt.Errorf("no online node can run task %s (runtime %q, access %s)", t.ID, agent.Runtime, t.Access)
 		}
@@ -302,6 +337,10 @@ func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
 	for threadID := range frozenThreads {
 		s.freezeThreadForUnknownOutcome(threadID, nodeID)
 	}
+	// Slot waiters bound to the dead node must re-evaluate NOW — parked
+	// on a freed slot or a stale pause reason they would otherwise keep
+	// waiting without ever showing the offline state or its notice.
+	s.notifySlots()
 	s.wakeDagEngines()
 }
 
@@ -411,9 +450,13 @@ func (s *Scheduler) wakeDagEngines() {
 }
 
 // dagNodeCandidates enumerates online execution nodes with their current
-// load signals. Without a node manager (single-process tests) the Hub
-// local node is the only candidate, synthesized from scheduler state.
-func (s *Scheduler) dagNodeCandidates(ctx context.Context) ([]nodeCandidate, error) {
+// load signals, plus the FULL known-node snapshot (online and offline)
+// both views were built from in a single ListNodes read. Without a node
+// manager (single-process tests) the Hub local node is the only entry,
+// synthesized from scheduler state. Returning the shared snapshot lets
+// callers reason about offline nodes without a second query that could
+// observe a different connection generation.
+func (s *Scheduler) dagNodeCandidates(ctx context.Context) ([]nodeCandidate, []node.NodeInfo, error) {
 	var infos []node.NodeInfo
 	if nm := s.getNodeMgr(); nm != nil {
 		infos = nm.ListNodes()
@@ -466,5 +509,42 @@ func (s *Scheduler) dagNodeCandidates(ctx context.Context) ([]nodeCandidate, err
 		out = append(out, c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].info.ID < out[j].info.ID })
-	return out, nil
+	return out, infos, nil
+}
+
+// knownNodeInfo returns the Manager's latest NodeInfo for a node it has
+// ever seen — online or not — or nil when the node is unknown or no node
+// manager is configured. Online entries come from the live connection's
+// hello snapshot; offline entries are the last-known capabilities
+// retained after disconnect, so capability checks still evaluate the
+// node's most recently advertised features.
+func (s *Scheduler) knownNodeInfo(nodeID string) *node.NodeInfo {
+	nm := s.getNodeMgr()
+	if nm == nil {
+		return nil
+	}
+	for _, info := range nm.ListNodes() {
+		if info.ID == nodeID {
+			cp := info
+			return &cp
+		}
+	}
+	return nil
+}
+
+// anyKnownOfflineCapableNode reports whether the shared node snapshot
+// contains at least one known-but-offline node that could still serve
+// the task under its last-known capabilities — the 'auto' allocator's
+// defer signal when every ONLINE candidate is exhausted. Local nodes
+// never qualify (they are always online).
+func anyKnownOfflineCapableNode(infos []node.NodeInfo, t store.DagTask, agent store.Agent, bound string) bool {
+	for _, info := range infos {
+		if info.Online || info.IsLocal {
+			continue
+		}
+		if checkDagNodeCapability(info, t, agent, bound) == nil {
+			return true
+		}
+	}
+	return false
 }

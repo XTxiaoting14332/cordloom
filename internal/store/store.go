@@ -725,7 +725,13 @@ type queryRower interface {
 }
 
 func (s *Store) listThreadsWithUnconsumedHuman(ctx context.Context, q queryRower) ([]Thread, error) {
-	tRows, err := q.QueryContext(ctx, unconsumedHumanThreadsQuery)
+	return s.listThreadsMatching(ctx, q, unconsumedHumanThreadsQuery)
+}
+
+// listThreadsMatching runs a thread-select query using the shared thread
+// column list and scanThread row mapping.
+func (s *Store) listThreadsMatching(ctx context.Context, q queryRower, query string, args ...any) ([]Thread, error) {
+	tRows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -746,6 +752,27 @@ func (s *Store) listThreadsWithUnconsumedHuman(ctx context.Context, q queryRower
 // resume after a restart or an aborted update drain.
 func (s *Store) ListThreadsWithUnconsumedHuman(ctx context.Context) ([]Thread, error) {
 	return s.listThreadsWithUnconsumedHuman(ctx, s.db)
+}
+
+// outcomeUnknownThreadsForNodeQuery selects threads frozen in
+// outcome_unknown whose lost work is attributable to nodeID — either the
+// thread's own bound node or a DAG task claimed by it. Used for the
+// node-reconnect reminder so humans revisit pending !confirm/!retry
+// decisions after an unattended outage.
+const outcomeUnknownThreadsForNodeQuery = `
+	SELECT t.id, t.channel_id, t.discord_thread_id, t.title, t.workspace_path, t.workspace_type,
+	       t.branch_name, t.base_ref, t.node_id, t.status, t.turn_budget, t.turns_used, t.reset_seq, t.cancel_seq, t.created_at, t.updated_at
+	FROM threads t
+	WHERE t.status = 'outcome_unknown'
+	  AND (t.node_id = ? OR EXISTS (
+	    SELECT 1 FROM dag_tasks d
+	    WHERE d.thread_id = t.id AND d.assigned_node = ? AND d.status = 'outcome_unknown'))
+`
+
+// ListOutcomeUnknownThreadsForNode returns outcome_unknown threads whose
+// freeze is attributable to the given execution node.
+func (s *Store) ListOutcomeUnknownThreadsForNode(ctx context.Context, nodeID string) ([]Thread, error) {
+	return s.listThreadsMatching(ctx, s.db, outcomeUnknownThreadsForNodeQuery, nodeID, nodeID)
 }
 
 // HumanConsumptionBoundary returns the newest message ID definitely consumed

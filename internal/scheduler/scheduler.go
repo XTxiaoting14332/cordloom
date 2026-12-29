@@ -376,8 +376,14 @@ func (s *Scheduler) SetNodeManager(m *node.Manager) {
 		// A worker that was offline at startup resume time gets another
 		// chance here: unconsumed human messages bound to it were left
 		// pending and are re-driven once the node is reachable again.
+		// Slot waiters parked on the offline hold and DAG engines
+		// deferring assignment on this node are woken at the same time,
+		// and threads still frozen for human verification get a reminder.
 		m.AddOnNodeOnline(func(nodeID string) {
+			s.notifySlots()
+			s.wakeDagEngines()
 			s.ResumeUnconsumedHumanWork(context.Background())
+			s.notifyOutcomeUnknownThreads(context.Background(), nodeID)
 		})
 		// Worker-reported update phases change assignment eligibility
 		// (a node mid-roll must not receive new work from ANY hub) —
@@ -603,6 +609,43 @@ func (s *Scheduler) resumeNodeAvailable(nodeID string) bool {
 	}
 	_, err := nm.Get(nodeID)
 	return err == nil
+}
+
+// notifyThreadNodeOffline posts a one-time notice when a serial turn
+// starts waiting for its bound node to reconnect — the queue waitReason
+// is only visible in the WebUI, so Discord-side users need the same
+// signal they got when the turn used to fail fast.
+func (s *Scheduler) notifyThreadNodeOffline(ctx context.Context, threadID, nodeID string) {
+	th, err := s.store.GetThread(ctx, threadID)
+	if err != nil {
+		return
+	}
+	if m := s.getMessenger(); m != nil {
+		_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 执行节点 `%s` 当前离线，任务将保持排队并在节点重连后自动继续（发送 `!stop` 可取消等待）。", nodeID))
+	}
+}
+
+// notifyOutcomeUnknownThreads reminds humans that threads frozen by this
+// node's disconnect still need manual verification now that it is back —
+// the original freeze notices were posted while nobody was watching, so
+// without this the pending !confirm/!retry decision is easily missed.
+func (s *Scheduler) notifyOutcomeUnknownThreads(ctx context.Context, nodeID string) {
+	threads, err := s.store.ListOutcomeUnknownThreadsForNode(ctx, node.NormalizeNodeID(nodeID))
+	if err != nil {
+		s.logger.Warn("list outcome_unknown threads for node failed",
+			"component", "scheduler", "node_id", nodeID, "err", logging.Redact(err.Error()))
+		return
+	}
+	if len(threads) == 0 {
+		return
+	}
+	m := s.getMessenger()
+	if m == nil {
+		return
+	}
+	for _, th := range threads {
+		_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("🔁 执行节点 `%s` 已恢复连接。该会话仍处于「执行结果未知（`outcome_unknown`）」状态：请核实远端是否已产生副作用后发送 `!confirm`（标记已生效并继续）或 `!retry`（重试本轮），也可在 WebUI 处理。", nodeID))
+	}
 }
 
 // ResumePendingChains fires chain continuations deferred while update
@@ -1595,39 +1638,97 @@ func (s *Scheduler) nodeSchedulingHeld(nodeID string) (string, bool) {
 	return "", false
 }
 
+// nodeOnlineForSlot reports whether NEW work may be dispatched to nid:
+// the local node and every connected worker qualify. A missing node
+// manager (single-process mode) treats every node as online because
+// runtimes execute in-process.
+func (s *Scheduler) nodeOnlineForSlot(nodeID string) bool {
+	nm := s.getNodeMgr()
+	if nm == nil {
+		return true
+	}
+	_, err := nm.Get(nodeID)
+	return err == nil
+}
+
+// acquireSlotEvalHook, when non-nil, runs inside acquireSlot on every
+// poll iteration after the hold checks and before the semaphore lock —
+// tests use it to land a reconnect or disconnect inside the exact window
+// where a missed semNotify broadcast would park the waiter forever.
+// Always nil outside tests.
+var acquireSlotEvalHook func()
+
 // acquireSlot blocks until an execution slot is free and returns how long the
 // caller waited (queue_ms metric). A zero duration means the slot was free.
-func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, agentID, nodeID string) (time.Duration, error) {
+//
+// waitForNodeOnline additionally parks the caller while the bound node is
+// unreachable — used by serial turns, where nothing has been delivered to
+// the node yet so waiting is side-effect free and unattended recovery can
+// resume the chain the moment the worker reconnects. DAG task turns pass
+// false: a claimed task whose node vanished mid-claim is frozen as
+// outcome_unknown by handleNodeOffline and must never proceed to execute.
+func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, agentID, nodeID string, waitForNodeOnline bool) (time.Duration, error) {
 	nid := node.NormalizeNodeID(nodeID)
-	// The node's advertised ceiling (hello capabilities.max_concurrent)
-	// further bounds the Hub-wide max_concurrent_runs setting; 0 means
-	// the node declared no cap of its own.
-	nodeCap := 0
-	if nm := s.getNodeMgr(); nm != nil {
-		if exec, err := nm.Get(nid); err == nil {
-			nodeCap = exec.Info().Capabilities.MaxConcurrent
-		}
-	}
 	waitStart := time.Now()
 	for {
 		maxConc := s.store.GetSettingInt(ctx, "max_concurrent_runs", 1)
-		if nodeCap > 0 && nodeCap < maxConc {
-			maxConc = nodeCap
+		// A single manager read supplies BOTH the online verdict and the
+		// advertised ceiling (hello capabilities.max_concurrent; 0 means
+		// the node declared no cap of its own). Reading them through two
+		// separate queries lets a reconnect slip between them — the
+		// online check sees the new connection while the cap read still
+		// saw the node offline, silently falling back to the Hub-wide
+		// limit. Re-read every pass: a node that was offline at entry
+		// advertises its cap only after reconnecting, and a re-hello may
+		// change it while we wait.
+		nodeOnline := true
+		if nm := s.getNodeMgr(); nm != nil {
+			if exec, err := nm.Get(nid); err == nil {
+				if nodeCap := exec.Info().Capabilities.MaxConcurrent; nodeCap > 0 && nodeCap < maxConc {
+					maxConc = nodeCap
+				}
+			} else {
+				nodeOnline = false
+			}
 		}
 		// Worker-reported upgrade state is read BEFORE semMu: ListNodes
 		// takes the node manager lock and must not nest inside it. The
 		// pausedNodes map itself stays the authoritative check inside.
 		updateHeld := s.nodeUpdateInProgress(nid)
+		nodeOffline := waitForNodeOnline && !nodeOnline
+		if acquireSlotEvalHook != nil {
+			acquireSlotEvalHook()
+		}
 		s.semMu.Lock()
-		if reason, paused := s.pausedNodes[nid]; paused || updateHeld {
-			if !paused {
-				reason = "worker update in progress"
+		if reason, paused := s.pausedNodes[nid]; paused || updateHeld || nodeOffline {
+			waitMsg := ""
+			switch {
+			case nodeOffline:
+				waitMsg = fmt.Sprintf("节点 %s 离线，等待重连", nid)
+			case paused:
+				waitMsg = fmt.Sprintf("节点 %s 正在升级（%s），等待恢复", nid, reason)
+			default:
+				waitMsg = fmt.Sprintf("节点 %s 正在升级（worker update in progress），等待恢复", nid)
 			}
 			ch := s.semNotify
 			s.semMu.Unlock()
+			// The hold checks ran before semNotify was grabbed: a release
+			// broadcast landing in between already rotated the channel,
+			// so blocking on the fresh one would sleep until an unrelated
+			// future event. Re-check once — every release path writes its
+			// state before broadcasting, so a hold that already cleared
+			// is visible here; a hold released after this point closes ch
+			// and wakes the select normally.
+			if !s.slotHoldActive(nid, waitForNodeOnline) {
+				continue
+			}
 			s.mu.Lock()
-			tc.waitReason = fmt.Sprintf("节点 %s 正在升级（%s），等待恢复", nid, reason)
+			notifyOffline := nodeOffline && !strings.Contains(tc.waitReason, "离线")
+			tc.waitReason = waitMsg
 			s.mu.Unlock()
+			if notifyOffline {
+				s.notifyThreadNodeOffline(ctx, threadID, nid)
+			}
 			select {
 			case <-ctx.Done():
 				s.mu.Lock()
@@ -1671,6 +1772,24 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 	}
 }
 
+// slotHoldActive re-evaluates the acquireSlot hold conditions after the
+// wait channel was grabbed. The hold checks and the semNotify grab are
+// not atomic: a release broadcast landing between them rotates
+// semNotify, and sleeping on the fresh channel would miss the wakeup
+// entirely. Every release path (unpause, worker update event, node
+// (re)connect, slot release) writes its state before broadcasting, so a
+// hold that already cleared is visible to this fresh read; a hold
+// released after it closes the grabbed channel and wakes the select.
+func (s *Scheduler) slotHoldActive(nid string, waitForNodeOnline bool) bool {
+	if _, paused := s.nodePausedReason(nid); paused {
+		return true
+	}
+	if s.nodeUpdateInProgress(nid) {
+		return true
+	}
+	return waitForNodeOnline && !s.nodeOnlineForSlot(nid)
+}
+
 func (s *Scheduler) releaseSlot(nodeID string) {
 	nid := node.NormalizeNodeID(nodeID)
 	s.semMu.Lock()
@@ -1680,6 +1799,84 @@ func (s *Scheduler) releaseSlot(nodeID string) {
 	close(s.semNotify)
 	s.semNotify = make(chan struct{})
 	s.semMu.Unlock()
+}
+
+// errNodeRebound marks a post-wait snapshot check whose thread moved to
+// a different execution node: the slot already taken belongs to the old
+// worker, so the caller releases it and retries the chain iteration.
+var errNodeRebound = errors.New("thread rebound to another node")
+
+// errTurnInvalidated marks a post-wait snapshot check whose pending turn
+// must be abandoned — the thread was frozen (outcome_unknown) or its
+// agent was disabled meanwhile.
+var errTurnInvalidated = errors.New("thread state changed during slot wait")
+
+// errSlotNodeOffline marks a post-wait snapshot check whose execution
+// node dropped after the slot was granted: nothing was delivered yet,
+// so the caller releases the slot and retries the chain iteration,
+// which parks in acquireSlot's offline wait until the worker returns.
+var errSlotNodeOffline = errors.New("execution node offline after slot grant")
+
+// revalidateTurnSnapshot refreshes the thread/channel/agent snapshots
+// after a slot wait that may have lasted hours (node offline). It
+// returns errNodeRebound when the thread's node binding changed — the
+// caller must release the slot taken on the old node and loop — and
+// errTurnInvalidated when the turn must be abandoned. On success the
+// snapshots are replaced with fresh rows so the turn never executes on
+// stale state.
+func (s *Scheduler) revalidateTurnSnapshot(ctx context.Context, threadID, agentID, slotNodeID string, th *store.Thread, ch *store.Channel, agent *store.Agent) error {
+	freshTh, err := s.store.GetThread(ctx, threadID)
+	if err != nil {
+		return err
+	}
+	// Mirror the chain-top guard exactly: only outcome_unknown forbids
+	// the turn. Terminal-ish statuses like "done" still allow queued
+	// continuations (!resume, pendingChain aggregation) to run.
+	if freshTh.Status == "outcome_unknown" {
+		return errTurnInvalidated
+	}
+	// A cleared binding normalizes differently from the slot's node and
+	// takes the same rebound path: the loop top then pauses the thread
+	// with its dedicated notice instead of dropping the turn silently.
+	if node.NormalizeNodeID(freshTh.NodeID) != node.NormalizeNodeID(slotNodeID) {
+		return errNodeRebound
+	}
+	// The node may have dropped between the slot grant and this
+	// revalidation: deliver nothing and let the chain re-park on the
+	// offline wait instead of failing the turn on a dead worker.
+	if !s.nodeOnlineForSlot(slotNodeID) {
+		return errSlotNodeOffline
+	}
+	freshAgent, err := s.store.GetAgent(ctx, agentID)
+	if err != nil {
+		return errTurnInvalidated
+	}
+	if !freshAgent.Enabled {
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, freshTh, fmt.Sprintf("目标 Agent (%s) 不可用，已暂停。", agentID))
+		}
+		return errTurnInvalidated
+	}
+	freshCh, err := s.store.GetChannel(ctx, freshTh.ChannelID)
+	if err != nil {
+		return errTurnInvalidated
+	}
+	*th, *ch, *agent = freshTh, freshCh, freshAgent
+	return nil
+}
+
+// turnBudgetExceeded reports whether the thread already spent its turn
+// budget, parking it in waiting_human with a notice when it has.
+func (s *Scheduler) turnBudgetExceeded(ctx context.Context, th store.Thread, ch store.Channel) bool {
+	budget := s.effectiveTurnBudget(ctx, th, ch)
+	if budget <= 0 || th.TurnsUsed < budget {
+		return false
+	}
+	_ = s.store.UpdateThreadStatus(ctx, th.ID, "waiting_human")
+	if m := s.getMessenger(); m != nil {
+		_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("本 Thread 已达到轮次预算上限（%d/%d），请人类介入或发消息重置预算。", th.TurnsUsed, budget))
+	}
+	return true
 }
 
 func (s *Scheduler) startPendingHumanFollowup(threadID string, seenID int64) {
@@ -1827,12 +2024,7 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 		}
 
 		// Budget check
-		budget := s.effectiveTurnBudget(ctx, th, ch)
-		if budget > 0 && th.TurnsUsed >= budget {
-			_ = s.store.UpdateThreadStatus(ctx, th.ID, "waiting_human")
-			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("本 Thread 已达到轮次预算上限（%d/%d），请人类介入或发消息重置预算。", th.TurnsUsed, budget))
-			}
+		if s.turnBudgetExceeded(ctx, th, ch) {
 			return
 		}
 
@@ -1841,8 +2033,31 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 		tc.activeAgent = agent.Name
 		s.mu.Unlock()
 
-		queueWait, err := s.acquireSlot(ctx, tc, threadID, agent.ID, th.NodeID)
+		queueWait, err := s.acquireSlot(ctx, tc, threadID, agent.ID, th.NodeID, true)
 		if err != nil {
+			return
+		}
+		// The offline wait can last hours; the thread/channel/agent
+		// snapshots fetched before it may be stale. Re-validate before
+		// delivering a turn — a remote side effect — on changed state,
+		// and always give the slot back on the way out.
+		rerr := s.revalidateTurnSnapshot(ctx, threadID, agent.ID, th.NodeID, &th, &ch, &agent)
+		if errors.Is(rerr, errNodeRebound) || errors.Is(rerr, errSlotNodeOffline) {
+			// Rebound during the wait, or the node dropped after the
+			// slot grant: this slot belongs to a node the chain must
+			// re-evaluate. Loop around so it re-reads state and either
+			// acquires on the new node or parks in the offline wait.
+			s.releaseSlot(th.NodeID)
+			continue
+		}
+		if rerr != nil {
+			s.releaseSlot(th.NodeID)
+			return
+		}
+		// The budget check above ran on pre-wait counters; re-check on
+		// the refreshed snapshots before delivering the turn.
+		if s.turnBudgetExceeded(ctx, th, ch) {
+			s.releaseSlot(th.NodeID)
 			return
 		}
 

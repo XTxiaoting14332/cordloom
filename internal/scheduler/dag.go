@@ -39,10 +39,6 @@ const (
 	// dagEnginePoll is the safety-net wake interval if a completion signal
 	// is ever missed; normal progress is event-driven.
 	dagEnginePoll = 30 * time.Second
-	// dagNodePauseRetry is how long a claimed task waits before returning
-	// to 'pending' when its node is paused for a coordinated upgrade —
-	// long enough to avoid claim churn, short enough to resume promptly.
-	dagNodePauseRetry = 15 * time.Second
 	// dagDepResultsRunes bounds the aggregate dependency-results block a
 	// single task prompt may carry, so 16 large predecessors cannot flood
 	// one task's input.
@@ -59,6 +55,12 @@ const (
 // abort + artifact commit + worktree release) before allowing new work
 // that could conflict with it. A var so tests can shrink it.
 var dagEngineDrainTimeout = 2 * time.Minute
+
+// dagNodePauseRetry is how long a claimed task waits before returning to
+// 'pending' when its node is paused for a coordinated upgrade or
+// unreachable — long enough to avoid claim churn, short enough to resume
+// promptly. A var so tests can shrink it.
+var dagNodePauseRetry = 15 * time.Second
 
 // dagRemoteOpTimeout bounds remote executor calls that must still run
 // while the engine drains (artifact commit, worktree release). It is
@@ -143,6 +145,11 @@ type dagEngine struct {
 	// verifySeq guarantees unique worktree/branch names for per-task
 	// background review verification runs within one engine lifetime.
 	verifySeq atomic.Uint64
+
+	// offlineNoticeOnce bounds the one-time "node offline, deferring"
+	// notice to a single post per engine — without it a graph parked on
+	// a dead node would cycle silently with no human-visible signal.
+	offlineNoticeOnce sync.Once
 
 	mu            sync.Mutex
 	active        map[string]bool
@@ -513,11 +520,16 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	_, assign, claimedTask, err := e.claimDagTaskAgentAndNode(sctx, th, t, e.taskHasWriteDeps(t))
 	if err != nil {
 		e.sched.assignMu.Unlock()
-		if errors.Is(err, errNodePaused) {
-			// Node paused for a coordinated upgrade: this is a defer,
-			// not a failure. Back off briefly (the task stays 'ready'
-			// meanwhile so no duplicate launches), then return it to
-			// 'pending' for the next engine pass.
+		if errors.Is(err, errNodePaused) || errors.Is(err, errNodeOffline) {
+			// Node paused for a coordinated upgrade or temporarily
+			// unreachable: this is a defer, not a failure. Back off
+			// briefly (the task stays 'ready' meanwhile so no duplicate
+			// launches), then return it to 'pending' for the next
+			// engine pass — unattended recovery resumes once the node
+			// is schedulable again.
+			if errors.Is(err, errNodeOffline) {
+				e.notifyOfflineDefer()
+			}
 			select {
 			case <-e.ctx.Done():
 			case <-time.After(dagNodePauseRetry):
@@ -605,7 +617,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			timing.wsLockWait = time.Since(lockStart)
 		}
 
-		queueWait, err := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, t.AgentID, taskNode)
+		queueWait, err := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, t.AgentID, taskNode, false)
 		timing.queueWait = queueWait
 		if err != nil {
 			if e.isPausing() {
@@ -980,7 +992,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 	// Execute the reviewer turn inside a scoped closure so its agent slot and
 	// review worktree are released before waiting for slower background checks.
 	revClean, revErr, revHandled := func() (string, error, bool) {
-		queueWait, serr := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, reviewer.ID, revNode)
+		queueWait, serr := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, reviewer.ID, revNode, false)
 		if serr != nil {
 			if e.isPausing() {
 				saveReviewPause(fresh, revNode)
@@ -2175,7 +2187,7 @@ func (e *dagEngine) claimDagTaskAgentAndNode(ctx context.Context, th store.Threa
 		}
 	}
 	nodeSlots := make(map[string]int)
-	if cands, err := e.sched.dagNodeCandidates(ctx); err == nil {
+	if cands, _, err := e.sched.dagNodeCandidates(ctx); err == nil {
 		for _, c := range cands {
 			nodeSlots[c.info.ID] = c.activeSlot
 		}
@@ -2188,6 +2200,7 @@ func (e *dagEngine) claimDagTaskAgentAndNode(ctx context.Context, th store.Threa
 	bestNodeSlot := 1 << 30
 	found := false
 	sawPaused := false
+	sawOffline := false
 	var lastErr error
 
 	for _, candID := range pool {
@@ -2208,6 +2221,9 @@ func (e *dagEngine) claimDagTaskAgentAndNode(ctx context.Context, th store.Threa
 			if errors.Is(aerr, errNodePaused) {
 				sawPaused = true
 			}
+			if errors.Is(aerr, errNodeOffline) {
+				sawOffline = true
+			}
 			lastErr = aerr
 			continue
 		}
@@ -2227,6 +2243,9 @@ func (e *dagEngine) claimDagTaskAgentAndNode(ctx context.Context, th store.Threa
 	if !found {
 		if sawPaused {
 			return store.Agent{}, dagAssignment{}, t, fmt.Errorf("%w: no unpaused pool agent", errNodePaused)
+		}
+		if sawOffline {
+			return store.Agent{}, dagAssignment{}, t, fmt.Errorf("%w: no pool agent reachable on an online node", errNodeOffline)
 		}
 		if lastErr != nil {
 			return store.Agent{}, dagAssignment{}, t, lastErr
@@ -2332,6 +2351,23 @@ func (e *dagEngine) cancelGraph(status, summary string) {
 		e.sched.logger.Warn("dag bulk cancel failed",
 			"component", "scheduler", "graph_id", e.graphID, "err", logging.Redact(err.Error()))
 	}
+}
+
+// notifyOfflineDefer posts a one-time notice the first time a task in
+// this graph defers because its required node is unreachable. The defer
+// itself is silent retry bookkeeping; without a visible signal a graph
+// parked on a dead node looks identical to slow progress.
+func (e *dagEngine) notifyOfflineDefer() {
+	e.offlineNoticeOnce.Do(func() {
+		ctx := context.Background()
+		th, err := e.sched.store.GetThread(ctx, e.threadID)
+		if err != nil {
+			return
+		}
+		if m := e.sched.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, "⚠️ 任务图存在等待执行节点恢复的任务：节点离线期间不会失败重试，节点重连后自动继续调度。若长时间未恢复，请检查对应机器上的 `agent-channel worker` 是否运行。")
+		}
+	})
 }
 
 // aggregate runs once when the graph reaches a terminal status: it posts
@@ -3320,7 +3356,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s agent %q is not available on node %s", t.ID, t.AgentName, bound))
 			}
 		case hint != dagAutoNodeHint:
-			if cands, cerr := s.dagNodeCandidates(ctx); cerr == nil {
+			if cands, _, cerr := s.dagNodeCandidates(ctx); cerr == nil {
 				var info *node.NodeInfo
 				for i := range cands {
 					if cands[i].info.ID == hint {

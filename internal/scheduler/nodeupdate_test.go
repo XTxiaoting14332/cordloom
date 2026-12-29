@@ -95,18 +95,35 @@ func (f *rollFixture) spawn(id, version string, upd node.WorkerUpdater) *rollWor
 // tests use it to simulate a worker still inside its post-upgrade
 // health window (shared hold engaged from birth).
 func (f *rollFixture) spawnShared(id, version string, upd node.WorkerUpdater, shared *node.WorkerSharedState) *rollWorker {
+	return f.spawnConfig(id, version, func(c *node.WorkerConfig) {
+		c.Updater = upd
+		c.Shared = shared
+	})
+}
+
+// spawnCapped is spawn with an explicit advertised execution-slot
+// ceiling (hello capabilities.max_concurrent).
+func (f *rollFixture) spawnCapped(id, version string, maxConc int) *rollWorker {
+	return f.spawnConfig(id, version, func(c *node.WorkerConfig) {
+		c.MaxConcurrent = maxConc
+	})
+}
+
+func (f *rollFixture) spawnConfig(id, version string, mutate func(*node.WorkerConfig)) *rollWorker {
 	f.t.Helper()
-	w, err := node.NewWorker(node.WorkerConfig{
+	cfg := node.WorkerConfig{
 		HubURL:          f.wsURL,
 		Token:           "tok",
 		NodeID:          id,
 		WorkspaceRoot:   filepath.Join(f.t.TempDir(), "ws-"+id),
 		Runtimes:        map[string]runtime.Runtime{"mock": runtime.NewMockRuntime(nil)},
 		Version:         version,
-		Updater:         upd,
-		Shared:          shared,
 		ApprovalTimeout: time.Minute,
-	})
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	w, err := node.NewWorker(cfg)
 	if err != nil {
 		f.t.Fatalf("spawn worker %s: %v", id, err)
 	}
@@ -337,7 +354,7 @@ func TestAcquireSlotWaitsWhileNodePaused(t *testing.T) {
 	tc := &threadCtrl{}
 	done := make(chan error, 1)
 	go func() {
-		_, err := sched.acquireSlot(ctx, tc, "th-1", "ag-1", "node-x")
+		_, err := sched.acquireSlot(ctx, tc, "th-1", "ag-1", "node-x", true)
 		done <- err
 	}()
 
@@ -571,7 +588,7 @@ func TestUpdateInProgressDefersAssignment(t *testing.T) {
 	tc := &threadCtrl{}
 	done := make(chan error, 1)
 	go func() {
-		_, err := f.sched.acquireSlot(ctx, tc, "th-1", "ag-1", "w1")
+		_, err := f.sched.acquireSlot(ctx, tc, "th-1", "ag-1", "w1", true)
 		done <- err
 	}()
 	select {
