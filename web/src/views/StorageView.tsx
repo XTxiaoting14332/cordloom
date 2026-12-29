@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {
   AlertTriangle,
@@ -108,6 +108,37 @@ function conflictTypeLabel(type: string): string {
 }
 
 export function StorageView({ channels = [], nodes: knownNodes = [], toast }: StorageViewProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const stickyHeaderRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const root = rootRef.current
+    const header = stickyHeaderRef.current
+    if (!root || !header) return
+    const syncHeaderHeight = () => {
+      const h = Math.ceil(header.getBoundingClientRect().height)
+      if (h > 0) {
+        root.style.setProperty('--storage-sticky-header-h', `${h}px`)
+      } else {
+        root.style.removeProperty('--storage-sticky-header-h')
+      }
+    }
+    syncHeaderHeight()
+    let observer: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(syncHeaderHeight)
+      observer.observe(header)
+    }
+    window.addEventListener('resize', syncHeaderHeight)
+    window.addEventListener('orientationchange', syncHeaderHeight)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', syncHeaderHeight)
+      window.removeEventListener('orientationchange', syncHeaderHeight)
+      root.style.removeProperty('--storage-sticky-header-h')
+    }
+  }, [])
+
   const [overview, setOverview] = useState<StorageOverviewResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [scanning, setScanning] = useState(false)
@@ -445,36 +476,45 @@ export function StorageView({ channels = [], nodes: knownNodes = [], toast }: St
   ]
 
   return (
-    <div className="flex-1 overflow-y-auto">
-      <div className="max-w-6xl mx-auto px-5 sm:px-8 py-8 space-y-6">
-        {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="text-xl font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6]">存储管理</h1>
-            <p className="mt-1 text-xs text-[#697386] dark:text-[#768191]">
-              查看节点磁盘容量、工作区分类占用与可释放依赖空间，并处理托管本地工作树手动回源。
-            </p>
+    <div
+      ref={rootRef}
+      data-testid="storage-view"
+      className="overflow-y-visible md:flex-1 md:min-h-0 md:overflow-y-auto [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:flex-none [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:overflow-y-visible"
+    >
+      {/* Sticky Header */}
+      <div
+        ref={stickyHeaderRef}
+        data-testid="storage-sticky-header"
+        className="app-sticky-bar border-b border-[#E3E8EE] dark:border-[#262B34]"
+      >
+        <div className="max-w-6xl mx-auto px-4 sm:px-8 py-2 sm:py-2.5 lg:py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-4">
+          <h1 className="order-1 text-base sm:text-xl font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6] truncate min-w-0">
+            存储管理
+          </h1>
+          <div className="order-3 sm:order-2 w-full sm:w-40 sm:ml-auto min-w-0">
+            <SelectField
+              value={nodeFilter}
+              onValueChange={(v) => setNodeFilter(v || 'all')}
+              options={nodeOptions}
+              placeholder="筛选节点"
+            />
           </div>
-          <div className="flex items-center gap-2 w-full sm:w-auto">
-            <div className="w-40">
-              <SelectField
-                value={nodeFilter}
-                onValueChange={(v) => setNodeFilter(v || 'all')}
-                options={nodeOptions}
-                placeholder="筛选节点"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleScan()}
-              disabled={scanning}
-              className="h-9 px-3.5 rounded-md bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50 transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
-              {scanning ? '扫描中...' : '扫描刷新'}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => void handleScan()}
+            disabled={scanning}
+            className="order-2 sm:order-3 h-8 sm:h-9 px-3 sm:px-3.5 rounded-md bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-50 transition-colors"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
+            {scanning ? '扫描中...' : '扫描刷新'}
+          </button>
         </div>
+      </div>
+
+      <div className="max-w-6xl mx-auto px-4 sm:px-8 py-5 sm:py-6 md:py-7 space-y-6">
+        <p className="text-xs text-[#697386] dark:text-[#768191]">
+          查看节点磁盘容量、工作区分类占用与可释放依赖空间，并处理托管本地工作树手动回源。
+        </p>
 
         {/* Global Error */}
         {loadError && (
@@ -805,7 +845,11 @@ export function StorageView({ channels = [], nodes: knownNodes = [], toast }: St
           </div>
 
           {selectedThreads.length > 0 && (
-            <div className="rounded-lg border border-[#5469D4]/25 dark:border-[#7A8CF0]/30 bg-[#5469D4]/[0.06] dark:bg-[#7A8CF0]/[0.12] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div
+              data-testid="storage-batch-bar"
+              style={{ top: 'calc(var(--app-sticky-top, 0px) + var(--storage-sticky-header-h, 0px))' }}
+              className="sticky z-[var(--app-z-in-page-sticky)] rounded-lg border border-[#5469D4]/30 dark:border-[#7A8CF0]/35 bg-[#EEF1FC] dark:bg-[#191E30] shadow-xs px-3.5 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+            >
               <div className="text-xs text-[#1A1F36] dark:text-[#F1F3F6] tabular-nums">
                 已选择 <span className="font-semibold font-mono">{selectedThreads.length}</span> 项，预计可释放{' '}
                 <span className="font-semibold font-mono text-amber-700 dark:text-amber-300">

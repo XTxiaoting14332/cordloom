@@ -342,4 +342,64 @@ describe('StorageView', () => {
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     expect(await screen.findByText('可清理托管任务')).toBeTruthy()
   })
+
+  it('keeps header compact and sticky, moves long description out, and stacks batch action bar cleanly', async () => {
+    const origResizeObserver = globalThis.ResizeObserver
+    const observerCallbacks: ResizeObserverCallback[] = []
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        observerCallbacks.push(cb)
+      }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
+
+    try {
+      const { unmount } = render(<StorageView toast={() => {}} />)
+      await screen.findByText('可清理托管任务')
+
+      const root = screen.getByTestId('storage-view')
+      expect(root.className).toContain('overflow-y-visible')
+      expect(root.className).toContain('md:overflow-y-auto')
+      expect(root.className).toContain('[@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:overflow-y-visible')
+      expect(root.className).not.toContain('overflow-hidden')
+      expect(root.className).not.toContain('overflow-x-hidden')
+
+      const header = screen.getByTestId('storage-sticky-header')
+      expect(header.className).toContain('app-sticky-bar')
+      expect(header.parentElement).toBe(root)
+      expect(within(header).getByRole('heading', { name: '存储管理' })).toBeTruthy()
+      expect(within(header).getByRole('combobox')).toBeTruthy()
+      expect(within(header).getByRole('button', { name: '扫描刷新' })).toBeTruthy()
+      expect(within(header).queryByText(/查看节点磁盘容量/)).toBeNull()
+
+      const rectSpy = vi.spyOn(header, 'getBoundingClientRect').mockReturnValue({
+        height: 52.3,
+        width: 375,
+        top: 0,
+        left: 0,
+        right: 375,
+        bottom: 52.3,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      })
+      observerCallbacks.forEach((cb) => cb([], {} as ResizeObserver))
+      expect(root.style.getPropertyValue('--storage-sticky-header-h')).toBe('53px')
+
+      fireEvent.click(screen.getByLabelText('选择会话 可清理托管任务'))
+      const batchBar = screen.getByTestId('storage-batch-bar')
+      expect(batchBar.className).toContain('sticky')
+      expect(batchBar.className).toContain('z-[var(--app-z-in-page-sticky)]')
+      expect(batchBar.style.top).toBe('calc(var(--app-sticky-top, 0px) + var(--storage-sticky-header-h, 0px))')
+
+      rectSpy.mockRestore()
+      unmount()
+      expect(root.style.getPropertyValue('--storage-sticky-header-h')).toBe('')
+    } finally {
+      globalThis.ResizeObserver = origResizeObserver
+    }
+  })
 })

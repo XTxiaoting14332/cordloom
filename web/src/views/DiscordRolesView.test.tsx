@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Agent, DiscordRolesOverview, RemoteRoleInfo } from '../types'
 import { DiscordRolesView } from './DiscordRolesView'
@@ -149,5 +149,27 @@ describe('DiscordRolesView', () => {
     await waitFor(() =>
       expect(mockApi.setAgentRoleBinding).toHaveBeenCalledWith('planner', { guild_id: 'g1', role_id: 'r-exec' }),
     )
+  })
+
+  it('uses unified sticky header outside overflow-y-auto on mobile and excludes secondary notices', async () => {
+    mockApi.discordRoles.mockResolvedValue(makeOverview({ enabled: false }))
+    render(<DiscordRolesView agents={agents} toast={vi.fn()} />)
+    await screen.findByText('Test Guild')
+
+    const root = screen.getByTestId('discord-roles-view')
+    expect(root.className).toContain('overflow-y-visible')
+    expect(root.className).toContain('md:overflow-y-auto')
+    expect(root.className).toContain('[@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:overflow-y-visible')
+    expect(root.className).not.toContain('overflow-hidden')
+    expect(root.className).not.toContain('overflow-x-hidden')
+
+    const header = screen.getByTestId('discord-roles-sticky-header')
+    expect(header.className).toContain('app-sticky-bar')
+    expect(header.parentElement).toBe(root)
+    expect(within(header).getByRole('heading', { name: 'Discord 身份组' })).toBeTruthy()
+    expect(within(header).getByRole('switch', { name: '切换身份组自动同步' })).toBeTruthy()
+    expect(within(header).getByRole('button', { name: '立即同步' })).toBeTruthy()
+    expect(within(header).queryByText(/自动同步已关闭/)).toBeNull()
+    expect(within(header).queryByText(/最近同步：/)).toBeNull()
   })
 })

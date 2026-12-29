@@ -189,6 +189,37 @@ function fmtVer(v: string): string {
 }
 
 export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes: propNodes, onRefresh, toast }: SettingsViewProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const stickyHeaderRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const root = rootRef.current
+    const header = stickyHeaderRef.current
+    if (!root || !header) return
+    const syncHeaderHeight = () => {
+      const h = Math.ceil(header.getBoundingClientRect().height)
+      if (h > 0) {
+        root.style.setProperty('--settings-sticky-header-h', `${h}px`)
+      } else {
+        root.style.removeProperty('--settings-sticky-header-h')
+      }
+    }
+    syncHeaderHeight()
+    let observer: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(syncHeaderHeight)
+      observer.observe(header)
+    }
+    window.addEventListener('resize', syncHeaderHeight)
+    window.addEventListener('orientationchange', syncHeaderHeight)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', syncHeaderHeight)
+      window.removeEventListener('orientationchange', syncHeaderHeight)
+      root.style.removeProperty('--settings-sticky-header-h')
+    }
+  }, [])
+
   const [values, setValues] = useState<SettingsMap>({})
   const [initial, setInitial] = useState<SettingsMap>({})
   const [loading, setLoading] = useState(true)
@@ -806,13 +837,63 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
     return { tone: 'neutral', label: '已安装', dotColor: 'bg-slate-400 dark:bg-slate-500' }
   }
 
-  return (
-    <div className="flex-1 overflow-y-auto">
-      <div className="max-w-5xl mx-auto px-5 sm:px-8 py-8 space-y-7">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6]">系统设置</h1>
-        </div>
+  const showNodesUpdateSection = nodes.length > 0 && nodes.some((n) => n.version || n.update)
+  const hasUnsavedChanges = isDirty || ctxDirty
+  const sectionScrollStyle = {
+    scrollMarginTop: 'calc(var(--app-sticky-top, 0px) + var(--settings-sticky-header-h, 0px) + 16px)',
+  }
+  const sectionLinks: Array<{ id: string; label: string; dirty?: boolean }> = [
+    ...(upd ? [{ id: 'settings-update', label: '更新' }] : []),
+    ...(showNodesUpdateSection ? [{ id: 'settings-nodes', label: '节点' }] : []),
+    { id: 'settings-scheduler', label: '调度', dirty: isDirty },
+    { id: 'settings-context', label: '上下文', dirty: ctxDirty },
+    { id: 'settings-git', label: '署名' },
+    { id: 'settings-runtimes', label: '运行时' },
+  ]
 
+  function jumpToSection(id: string) {
+    document.getElementById(id)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+  }
+
+  return (
+    <div
+      ref={rootRef}
+      data-testid="settings-view"
+      className="overflow-y-visible md:flex-1 md:min-h-0 md:overflow-y-auto [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:flex-none [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:overflow-y-visible"
+    >
+      {/* Sticky Header + Section Nav */}
+      <div
+        ref={stickyHeaderRef}
+        data-testid="settings-sticky-header"
+        className="app-sticky-bar border-b border-[#E3E8EE] dark:border-[#262B34]"
+      >
+        <div className="max-w-5xl mx-auto px-4 sm:px-8 py-2 sm:py-2.5 lg:py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 min-w-0">
+            <h1 className="text-base sm:text-xl font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6] truncate min-w-0">
+              系统设置
+            </h1>
+            {hasUnsavedChanges && <Badge tone="amber">未保存</Badge>}
+          </div>
+          <nav
+            aria-label="设置分区导航"
+            className="flex items-center gap-1 overflow-x-auto max-w-full min-w-0 w-full sm:w-auto sm:ml-auto"
+          >
+            {sectionLinks.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => jumpToSection(item.id)}
+                className="h-7 px-2.5 rounded-md border border-[#E3E8EE] dark:border-[#2C333F] bg-white dark:bg-[#14171C] text-[11px] font-medium text-[#4F5B76] dark:text-[#A3ADB9] hover:border-[#5469D4]/50 hover:text-[#1A1F36] dark:hover:text-[#F1F3F6] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap transition-colors"
+              >
+                <span>{item.label}</span>
+                {item.dirty && <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-amber-500" />}
+              </button>
+            ))}
+          </nav>
+        </div>
+      </div>
+
+      <div className="max-w-5xl mx-auto px-4 sm:px-8 py-5 sm:py-6 md:py-7 space-y-6 sm:space-y-7">
         {/* Auth health alerts if any */}
         {authErrors.length > 0 && (
           <div className="rounded-lg border border-rose-200 dark:border-rose-500/30 bg-rose-50/80 dark:bg-rose-500/10 p-4 space-y-2">
@@ -832,7 +913,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
 
         {/* Version & auto-update */}
         {upd && (
-          <section className="stripe-card overflow-hidden">
+          <section id="settings-update" style={sectionScrollStyle} className="stripe-card overflow-hidden">
             <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-4">
               <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">版本与更新</h2>
               <div className="flex items-center gap-2">
@@ -1021,8 +1102,8 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
         )}
 
         {/* Node update status — Hub + Workers through one list */}
-        {nodes.length > 0 && nodes.some((n) => n.version || n.update) && (
-          <section className="stripe-card overflow-hidden">
+        {showNodesUpdateSection && (
+          <section id="settings-nodes" style={sectionScrollStyle} className="stripe-card overflow-hidden">
             <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-4">
               <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">节点更新状态</h2>
               {hasLaggingNodes && (
@@ -1096,7 +1177,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
         )}
 
         {/* Scheduler settings form */}
-        <form onSubmit={handleSave} className="stripe-card overflow-hidden">
+        <form id="settings-scheduler" style={sectionScrollStyle} onSubmit={handleSave} className="stripe-card overflow-hidden">
           <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-4">
             <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">调度与资源预算</h2>
             {isDirty && <Badge tone="amber">未保存</Badge>}
@@ -1140,7 +1221,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
         </form>
 
         {/* Context management */}
-        <section className="stripe-card overflow-hidden">
+        <section id="settings-context" style={sectionScrollStyle} className="stripe-card overflow-hidden">
           <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex items-center justify-between gap-4">
             <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">上下文管理</h2>
             {ctxDirty && <Badge tone="amber">未保存</Badge>}
@@ -1413,7 +1494,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
         </section>
 
         {/* Git commit co-author attribution */}
-        <section className="stripe-card overflow-hidden">
+        <section id="settings-git" style={sectionScrollStyle} className="stripe-card overflow-hidden">
           <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34]">
             <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">Git 提交署名</h2>
           </div>
@@ -1462,7 +1543,7 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
         </section>
 
         {/* Runtimes inventory */}
-        <div className="stripe-card overflow-hidden">
+        <div id="settings-runtimes" style={sectionScrollStyle} className="stripe-card overflow-hidden">
           <div className="px-5 py-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">运行时可用性检测</h2>
             <div className="flex items-center gap-2">

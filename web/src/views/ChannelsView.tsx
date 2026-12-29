@@ -390,33 +390,41 @@ export function ChannelsView({ channels, agents, onRefresh, toast }: ChannelsVie
   }
 
   return (
-    <div className="flex-1 overflow-y-auto">
-      <div className="max-w-6xl mx-auto px-5 sm:px-8 py-8 space-y-6">
-        {/* Header + Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <h1 className="text-xl font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6]">频道绑定</h1>
-          <div className="flex items-center gap-2 w-full sm:w-auto">
-            <div className="relative flex-1 sm:w-64">
-              <Search className="w-3.5 h-3.5 text-[#697386] dark:text-[#768191] absolute left-3 top-2.5 pointer-events-none" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索频道名称或仓库..."
-                className="w-full h-9 pl-8.5 pr-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-xs text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 transition-colors"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={openNew}
-              className="h-9 px-3.5 rounded-md bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              绑定频道
-            </button>
+    <div
+      data-testid="channels-view"
+      className="overflow-y-visible md:flex-1 md:min-h-0 md:overflow-y-auto [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:flex-none [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:overflow-y-visible"
+    >
+      {/* Sticky Header + Toolbar */}
+      <div
+        data-testid="channels-sticky-header"
+        className="app-sticky-bar border-b border-[#E3E8EE] dark:border-[#262B34]"
+      >
+        <div className="max-w-6xl mx-auto px-4 sm:px-8 py-2 sm:py-2.5 lg:py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-4">
+          <h1 className="order-1 text-base sm:text-xl font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6] truncate min-w-0">
+            频道绑定
+          </h1>
+          <div className="order-3 sm:order-2 relative w-full sm:w-64 sm:ml-auto min-w-0">
+            <Search className="w-3.5 h-3.5 text-[#697386] dark:text-[#768191] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索频道名称或仓库..."
+              className="w-full h-8 sm:h-9 pl-8.5 pr-3 rounded-md border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#14171C] text-xs text-[#1A1F36] dark:text-[#F1F3F6] focus:outline-none focus:border-[#5469D4] dark:focus:border-[#7A8CF0] focus:ring-2 focus:ring-[#5469D4]/15 transition-colors"
+            />
           </div>
+          <button
+            type="button"
+            onClick={openNew}
+            className="order-2 sm:order-3 h-8 sm:h-9 px-3 sm:px-3.5 rounded-md bg-[#5469D4] hover:bg-[#4356B8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap transition-colors"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            绑定频道
+          </button>
         </div>
+      </div>
 
+      <div className="max-w-6xl mx-auto px-4 sm:px-8 py-5 sm:py-6 md:py-7 space-y-6">
         {/* Execution Nodes Bar */}
         <div className="stripe-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
