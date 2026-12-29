@@ -153,13 +153,21 @@ export function DiscordRolesView({ agents, toast }: DiscordRolesViewProps) {
   const lastSyncAt = overview?.last_sync_at || 0
 
   return (
-    <div className="flex-1 overflow-y-auto">
-      <div className="max-w-6xl mx-auto px-5 sm:px-8 py-8 space-y-6">
-        {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <h1 className="text-xl font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6]">Discord 身份组</h1>
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2">
+    <div
+      data-testid="discord-roles-view"
+      className="overflow-y-visible md:flex-1 md:min-h-0 md:overflow-y-auto [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:flex-none [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:overflow-y-visible"
+    >
+      {/* Sticky Header */}
+      <div
+        data-testid="discord-roles-sticky-header"
+        className="app-sticky-bar border-b border-[#E3E8EE] dark:border-[#262B34]"
+      >
+        <div className="max-w-6xl mx-auto px-4 sm:px-8 py-2 sm:py-2.5 lg:py-3.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+          <h1 className="text-base sm:text-xl font-semibold tracking-tight text-[#1A1F36] dark:text-[#F1F3F6] truncate min-w-0">
+            Discord 身份组
+          </h1>
+          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 whitespace-nowrap">
               <Switch checked={enabled} disabled={toggling} label="切换身份组自动同步" onCheckedChange={(v) => void handleToggleEnabled(v)} />
               <span className="text-xs text-[#4F5B76] dark:text-[#A3ADB9]">自动同步</span>
             </div>
@@ -167,14 +175,16 @@ export function DiscordRolesView({ agents, toast }: DiscordRolesViewProps) {
               type="button"
               onClick={() => void handleSyncNow()}
               disabled={syncing || !configured}
-              className="h-9 px-3.5 rounded-md bg-[#5469D4] hover:bg-[#4356B8] disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              className="h-8 sm:h-9 px-3 sm:px-3.5 rounded-md bg-[#5469D4] hover:bg-[#4356B8] disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap transition-colors"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
               {syncing ? '同步中...' : '立即同步'}
             </button>
           </div>
         </div>
+      </div>
 
+      <div className="max-w-6xl mx-auto px-4 sm:px-8 py-5 sm:py-6 md:py-7 space-y-6">
         {!configured && (
           <div className="stripe-card border-amber-200/80 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 p-3.5 flex items-center gap-2.5">
             <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />

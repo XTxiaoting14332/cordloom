@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Agent, ModelListResult, RuntimeInfo } from '../types'
 import { AgentsView } from './AgentsView'
@@ -232,5 +232,26 @@ describe('AgentsView kimi/pi runtimes', () => {
         expect.objectContaining({ runtime: 'pi', mode: 'auto' }),
       ),
     )
+  })
+})
+
+describe('AgentsView mobile sticky header', () => {
+  it('avoids overflow-y-auto on mobile/short-landscape root and keeps only title, search, and create button sticky', () => {
+    renderView([makeAgent('ag-kimi', 'KimiBot', 'kimi')])
+
+    const root = screen.getByTestId('agents-view')
+    expect(root.className).toContain('overflow-y-visible')
+    expect(root.className).toContain('md:overflow-y-auto')
+    expect(root.className).toContain('[@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:overflow-y-visible')
+    expect(root.className).not.toContain('overflow-hidden')
+    expect(root.className).not.toContain('overflow-x-hidden')
+
+    const header = screen.getByTestId('agents-sticky-header')
+    expect(header.className).toContain('app-sticky-bar')
+    expect(header.parentElement).toBe(root)
+    expect(within(header).getByRole('heading', { name: 'Agent 名册' })).toBeTruthy()
+    expect(within(header).getByPlaceholderText('搜索 Agent、模型或运行时...')).toBeTruthy()
+    expect(within(header).getByRole('button', { name: '新建 Agent' })).toBeTruthy()
+    expect(within(header).queryByText('KimiBot')).toBeNull()
   })
 })
