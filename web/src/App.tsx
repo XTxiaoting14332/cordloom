@@ -109,6 +109,7 @@ export default function App() {
   // trigger exactly one reload.
   const connRef = useRef<'ok' | 'down'>('ok')
   const lastVersionKeyRef = useRef('')
+  const mobileHeaderRef = useRef<HTMLElement | null>(null)
   useEffect(() => {
     return () => {
       aliveRef.current = false
@@ -418,6 +419,51 @@ export default function App() {
     })
   }, [tab, selectedThreadId, workbenchSubTab, threadFilter])
 
+  // Keep --app-mobile-header-height synced with the actual rendered height of
+  // the sticky mobile/tablet header (accounts for safe-area insets, dynamic
+  // badges, font scaling, and orientation changes). Desktop hides <header> via
+  // lg:hidden, where height is 0 and CSS already pins --app-sticky-top to 0px.
+  useEffect(() => {
+    const root = document.documentElement
+    const clearVar = () => {
+      root.style.removeProperty('--app-mobile-header-height')
+    }
+    if (authState !== 'authed') {
+      clearVar()
+      return
+    }
+    const el = mobileHeaderRef.current
+    if (!el) {
+      clearVar()
+      return
+    }
+    let lastPx = ''
+    const syncHeight = () => {
+      const h = el.getBoundingClientRect().height
+      if (h > 0) {
+        const next = `${Math.ceil(h)}px`
+        if (next !== lastPx) {
+          lastPx = next
+          root.style.setProperty('--app-mobile-header-height', next)
+        }
+      } else if (lastPx !== '' || root.style.getPropertyValue('--app-mobile-header-height')) {
+        lastPx = ''
+        clearVar()
+      }
+    }
+    syncHeight()
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncHeight) : null
+    observer?.observe(el)
+    window.addEventListener('resize', syncHeight)
+    window.addEventListener('orientationchange', syncHeight)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', syncHeight)
+      window.removeEventListener('orientationchange', syncHeight)
+      clearVar()
+    }
+  }, [authState])
+
   async function handleLoggedIn() {
     await refreshAll(true)
     syncHashRoute()
@@ -643,7 +689,11 @@ export default function App() {
       </aside>
 
       {/* Mobile / Tablet Compact Header */}
-      <header className="lg:hidden shrink-0 bg-white dark:bg-[#111419] border-b border-[#E3E8EE] dark:border-[#262B34] pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
+      <header
+        ref={mobileHeaderRef}
+        data-testid="app-mobile-header"
+        className="app-mobile-header lg:hidden shrink-0 bg-white dark:bg-[#111419] border-b border-[#E3E8EE] dark:border-[#262B34] pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
+      >
         <div className="h-12 px-4 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
             <img

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cordloom/internal/activity"
@@ -57,6 +59,33 @@ const (
 // abort + artifact commit + worktree release) before allowing new work
 // that could conflict with it. A var so tests can shrink it.
 var dagEngineDrainTimeout = 2 * time.Minute
+
+// dagRemoteOpTimeout bounds remote executor calls that must still run
+// while the engine drains (artifact commit, worktree release). It is
+// deliberately independent of the engine context: pause/cancel must not
+// strand committed work, but a wedged node must never pin engine exit —
+// an unbounded call here is what left graphs unable to drain.
+// A var so tests can shrink it.
+var dagRemoteOpTimeout = 10 * time.Minute
+
+// remoteOpCtx returns a bounded background context for remote executor
+// calls that preserve task artifacts during engine drain.
+func (e *dagEngine) remoteOpCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), dagRemoteOpTimeout)
+}
+
+// effectiveTurnTimeout resolves the per-turn wall-clock budget shared by
+// serial turns and DAG task/review turns: the test override wins, then
+// the turn_timeout_min setting (default 15m); <=0 disables the cap.
+func (s *Scheduler) effectiveTurnTimeout(ctx context.Context) time.Duration {
+	if s.turnTimeout > 0 {
+		return s.turnTimeout
+	}
+	if timeoutMin := s.store.GetSettingInt(ctx, "turn_timeout_min", 15); timeoutMin > 0 {
+		return time.Duration(timeoutMin) * time.Minute
+	}
+	return 0
+}
 
 var errTaskReportedFailure = errors.New("task reported failure")
 
@@ -110,6 +139,10 @@ type dagEngine struct {
 	// task has fully exited — including worktree commit/release — so a
 	// superseding graph or reset can never overlap live task work.
 	tasksWg sync.WaitGroup
+
+	// verifySeq guarantees unique worktree/branch names for per-task
+	// background review verification runs within one engine lifetime.
+	verifySeq atomic.Uint64
 
 	mu            sync.Mutex
 	active        map[string]bool
@@ -339,6 +372,12 @@ func (e *dagEngine) run() {
 		}
 		if g.Status != "active" {
 			e.stopProgress()
+			// The graph reached a terminal state outside this engine's own
+			// finalize (external cancel, supersede, store-side transition).
+			// Cancel the engine context so in-flight task turns abort
+			// promptly instead of lingering until the per-turn timeout;
+			// their guarded finishes are rejected as state conflicts.
+			e.cancel()
 			e.aggregate(g, tasks)
 			return
 		}
@@ -506,8 +545,8 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		_ = e.sched.store.ReleaseDagTaskAssigned(sctx, e.graphID, t.ID)
 		return
 	}
-	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
-	if err := e.sched.store.StartDagTask(e.ctx, e.graphID, t.ID, runID); err != nil {
+	runID := nextRunID()
+	if err := e.sched.store.StartDagTask(e.ctx, e.graphID, t.ID, ""); err != nil {
 		if e.isPausing() {
 			_ = e.sched.store.ReleaseDagTaskAssigned(sctx, e.graphID, t.ID)
 		}
@@ -531,7 +570,10 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			_ = e.sched.store.PauseDagTaskCheckpoint(sctx, e.graphID, t.ID, []string{"running"}, t.PauseCheckpoint, "", "", "")
 			return "", nil, true
 		}
+		var timing dagTurnTiming
+		wsPrepStart := time.Now()
 		tw, sharedWS, prepErr := e.prepareTaskWorktree(t, taskNode)
+		timing.wsPrepDur = time.Since(wsPrepStart)
 		switch {
 		case prepErr == nil:
 			// isolated
@@ -548,8 +590,10 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			return "", nil, true
 		}
 		isolated := tw != nil
+		timing.wsIsolated = isolated
 
 		if !isolated {
+			lockStart := time.Now()
 			if t.Access == "write" {
 				e.wsMu.Lock()
 				defer e.wsMu.Unlock()
@@ -557,15 +601,19 @@ func (e *dagEngine) runTask(t store.DagTask) {
 				e.wsMu.RLock()
 				defer e.wsMu.RUnlock()
 			}
+			timing.wsLockUsed = true
+			timing.wsLockWait = time.Since(lockStart)
 		}
 
 		queueWait, err := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, t.AgentID, taskNode)
-		_ = queueWait
+		timing.queueWait = queueWait
 		if err != nil {
 			if e.isPausing() {
 				if tw != nil {
 					if exec, eerr := e.sched.nodeExecutorFor(taskNode); eerr == nil {
-						_, _ = exec.ReleaseTaskWorktree(sctx, *tw)
+						rctx, rcancel := e.remoteOpCtx()
+						_, _ = exec.ReleaseTaskWorktree(rctx, *tw)
+						rcancel()
 					}
 				}
 				_ = e.sched.store.PauseDagTaskCheckpoint(sctx, e.graphID, t.ID, []string{"running"}, t.PauseCheckpoint, "", "", "")
@@ -579,8 +627,11 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			wsOverride = tw.Path
 			// Persist the graph base SHA (not rework parent commit SHA) so
 			// integrateGraph's base consistency check always accepts rework.
-			if err := e.sched.store.SetDagTaskWorkspace(context.Background(), e.graphID, t.ID,
-				e.ensureBaseSHA(), tw.Branch, tw.Path); err != nil {
+			wsRecStart := time.Now()
+			err := e.sched.store.SetDagTaskWorkspace(context.Background(), e.graphID, t.ID,
+				e.ensureBaseSHA(), tw.Branch, tw.Path)
+			timing.wsPrepDur += time.Since(wsRecStart)
+			if err != nil {
 				_ = e.finishTaskWorktree(t, tw, false, taskNode)
 				e.finishTask(t, "failed", "", "record task workspace: "+err.Error())
 				return "", nil, true
@@ -590,7 +641,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 				"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID)
 		}
 
-		result, runtimeSID, runErr := e.executeTask(t, runID, wsOverride, taskNode, prevCP)
+		result, runtimeSID, runErr := e.executeTask(t, runID, wsOverride, taskNode, prevCP, timing)
 
 		if runErr != nil && isOutcomeUnknown(runErr) && (e.ctx.Err() == nil || e.isPausing()) {
 			if tw != nil {
@@ -612,7 +663,9 @@ func (e *dagEngine) runTask(t store.DagTask) {
 						if e.sched.gitCoAuthorEnabled(sctx) {
 							commitMsg = workspace.EnsureCoAuthorTrailer(commitMsg)
 						}
-						commit, cerr := exec.CommitTaskWorktree(sctx, *tw, commitMsg)
+						ropCtx, ropCancel := e.remoteOpCtx()
+						commit, cerr := exec.CommitTaskWorktree(ropCtx, *tw, commitMsg)
+						ropCancel()
 						if cerr != nil {
 							if isOutcomeUnknown(cerr) {
 								_ = e.finishTaskWorktree(t, tw, false, taskNode)
@@ -621,23 +674,33 @@ func (e *dagEngine) runTask(t store.DagTask) {
 								return "", nil, true
 							}
 							intStatus = "preserved"
-							_, _ = exec.ReleaseTaskWorktree(sctx, *tw)
+							rctx, rcancel := e.remoteOpCtx()
+							_, _ = exec.ReleaseTaskWorktree(rctx, *tw)
+							rcancel()
 						} else {
 							resSHA = commit.SHA
 							chgSum = commit.Summary
 							intStatus = "paused"
-							_, _ = exec.ReleaseTaskWorktree(sctx, *tw)
+							rctx, rcancel := e.remoteOpCtx()
+							_, _ = exec.ReleaseTaskWorktree(rctx, *tw)
+							rcancel()
 						}
 					} else {
-						_, _ = exec.ReleaseTaskWorktree(sctx, *tw)
+						rctx, rcancel := e.remoteOpCtx()
+						_, _ = exec.ReleaseTaskWorktree(rctx, *tw)
+						rcancel()
 					}
 				} else {
 					intStatus = "preserved"
 				}
 			}
+			cpRunID := ""
+			if cur, cerr := e.sched.store.GetDagTask(sctx, e.graphID, t.ID); cerr == nil {
+				cpRunID = cur.RunID
+			}
 			cp := store.DagTaskCheckpoint{
 				Phase:         "running",
-				RunID:         runID,
+				RunID:         cpRunID,
 				SessionID:     runtimeSID,
 				AssignedNode:  taskNode,
 				WorkspacePath: wsPath,
@@ -770,63 +833,351 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 	}
 	revNode = assign.nodeID
 
-	if _, serr := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, reviewer.ID, revNode); serr != nil {
-		if e.isPausing() {
-			saveReviewPause(fresh, revNode)
-		}
-		return
-	}
-	defer e.sched.releaseSlot(revNode)
+	verifyTasks := enabledVerifyTasks(fresh.VerifyTasks)
+	hasVerify := len(verifyTasks) > 0
+	expectedSHA := strings.TrimSpace(fresh.ResultSHA)
+	expectedRetry := fresh.RetryCount
+	boundNode := node.NormalizeNodeID(th.NodeID)
 
-	revWS := ""
-	var revTW *workspace.TaskWorktree
-	exec, execErr := e.sched.nodeExecutorFor(revNode)
-	if execErr == nil && strings.TrimSpace(th.WorkspacePath) != "" && th.WorkspaceType == "worktree" {
-		revBase := strings.TrimSpace(fresh.ResultSHA)
-		var mergeBranches []string
-		var expectedHeads map[string]string
-		if revBase == "" {
-			revBase = e.ensureBaseSHA()
-			mergeBranches, expectedHeads, _ = e.dependencyMergeRefs(fresh)
+	var (
+		verifyExec     node.Executor
+		verifyTW       *workspace.TaskWorktree
+		verifyStartVer string
+		verifyCtx      context.Context
+		verifyCancel   context.CancelFunc
+		verifyDone     chan struct{}
+		verifyMu       sync.Mutex
+		verifyState    = "running"
+		verifyReport   string
+		verifyOK       = true
+		verifyNotice   *dagReviewVerifyNotice
+	)
+	if hasVerify {
+		if e.sched.workflow == nil {
+			e.finishTask(fresh, "failed", writeResult, "review verify infra: workflow manager unavailable")
+			return
 		}
-		if tw, twErr := exec.PrepareTaskWorktree(e.ctx, workspace.TaskWorktreeRequest{
-			ParentWS:      th.WorkspacePath,
-			GraphID:       e.graphID,
-			TaskID:        fmt.Sprintf("%s-rev-%d-p%d", fresh.ID, fresh.RetryCount, prevCP.PauseCount),
-			BaseSHA:       revBase,
-			MergeBranches: mergeBranches,
-			ExpectedHeads: expectedHeads,
-		}); twErr == nil {
-			revTW = &tw
-			revWS = tw.Path
-			defer func() {
-				_, _ = exec.ReleaseTaskWorktree(context.Background(), *revTW)
-			}()
+		if th.WorkspaceType != "worktree" || strings.TrimSpace(th.WorkspacePath) == "" {
+			e.finishTask(fresh, "failed", writeResult, "review verify infra: task review verification requires a worktree workspace")
+			return
 		}
+		if !isValidGitSHA(expectedSHA) {
+			e.finishTask(fresh, "failed", writeResult, "review verify infra: missing or invalid ResultSHA for isolated verification")
+			return
+		}
+		var vExecErr error
+		verifyExec, vExecErr = e.sched.nodeExecutorFor(boundNode)
+		if vExecErr != nil || verifyExec == nil {
+			detail := "executor unavailable"
+			if vExecErr != nil {
+				detail = vExecErr.Error()
+			}
+			e.finishTask(fresh, "failed", writeResult, "review verify infra: "+detail)
+			return
+		}
+		vseq := e.verifySeq.Add(1)
+		vtw, vtwErr := verifyExec.PrepareTaskWorktree(e.ctx, workspace.TaskWorktreeRequest{
+			ParentWS: th.WorkspacePath,
+			GraphID:  e.graphID,
+			TaskID:   fmt.Sprintf("%s-rv-%d-p%d-%d", fresh.ID, fresh.RetryCount, prevCP.PauseCount, vseq),
+			BaseSHA:  expectedSHA,
+		})
+		if vtwErr != nil {
+			if e.isPausing() {
+				saveReviewPause(fresh, revNode)
+				return
+			}
+			if e.ctx.Err() != nil {
+				e.finishTask(fresh, "cancelled", writeResult, "review verify worktree prepare cancelled: "+vtwErr.Error())
+				return
+			}
+			e.finishTask(fresh, "failed", writeResult, "review verify infra: prepare worktree: "+vtwErr.Error())
+			return
+		}
+		verifyTW = &vtw
+		if filepath.Clean(verifyTW.Path) == filepath.Clean(th.WorkspacePath) {
+			vctx, vcancel := e.remoteOpCtx()
+			_, _ = verifyExec.ReleaseTaskWorktree(vctx, *verifyTW)
+			vcancel()
+			e.finishTask(fresh, "failed", writeResult, "review verify infra: verification worktree matches parent workspace")
+			return
+		}
+
+		verifyCtx, verifyCancel = context.WithCancel(e.ctx)
+		verifyDone = make(chan struct{})
+		// Guarantee the verification goroutine exits before releasing its worktree.
+		defer func() {
+			verifyCancel()
+			<-verifyDone
+			vctx, vcancel := e.remoteOpCtx()
+			defer vcancel()
+			if _, rerr := verifyExec.ReleaseTaskWorktree(vctx, *verifyTW); rerr != nil {
+				e.sched.logger.Warn("dag review verify worktree release failed",
+					"component", "scheduler", "graph_id", e.graphID, "task_id", fresh.ID,
+					"err", logging.Redact(rerr.Error()))
+			}
+		}()
+
+		vver, vverErr := verifyExec.WorkspaceVersion(verifyCtx, verifyTW.Path)
+		vver = strings.TrimSpace(vver)
+		if vverErr != nil || vver == "" {
+			close(verifyDone)
+			if e.isPausing() {
+				saveReviewPause(fresh, revNode)
+				return
+			}
+			if e.ctx.Err() != nil {
+				e.finishTask(fresh, "cancelled", writeResult, "review verify version probe cancelled")
+				return
+			}
+			detail := "empty workspace version"
+			if vverErr != nil {
+				detail = vverErr.Error()
+			}
+			e.finishTask(fresh, "failed", writeResult, "review verify infra: workspace version: "+detail)
+			return
+		}
+		verifyStartVer = vver
+
+		ch, chErr := e.sched.store.GetChannel(sctx, th.ChannelID)
+		if chErr != nil {
+			close(verifyDone)
+			e.finishTask(fresh, "failed", writeResult, "review verify infra: load channel: "+chErr.Error())
+			return
+		}
+
+		verifyNotice = &dagReviewVerifyNotice{
+			Tasks:     verifyTasks,
+			ResultSHA: expectedSHA,
+			Version:   verifyStartVer,
+			Snapshot: func() (string, string) {
+				verifyMu.Lock()
+				defer verifyMu.Unlock()
+				return verifyState, verifyReport
+			},
+		}
+		verifyOK = false
+		go func() {
+			defer close(verifyDone)
+			report, ok := e.sched.workflow.VerifyDagReview(verifyCtx, th, ch, verifyTW.Path, verifyTasks)
+			state := "passed"
+			switch {
+			case verifyCtx.Err() != nil:
+				state = "cancelled"
+			case !ok:
+				state = "failed"
+			case strings.Contains(report, "可选验证未通过"):
+				state = "optional_failed"
+			}
+			verifyMu.Lock()
+			verifyReport = report
+			verifyOK = ok
+			verifyState = state
+			verifyMu.Unlock()
+		}()
 	}
-	if revWS == "" {
-		e.wsMu.RLock()
-		defer e.wsMu.RUnlock()
-		if revNode != e.nodeID && execErr == nil {
-			if ch, cerr := e.sched.store.GetChannel(sctx, th.ChannelID); cerr == nil {
-				revWS, _ = e.nodeWorkspace(sctx, revNode, ch)
+
+	// Execute the reviewer turn inside a scoped closure so its agent slot and
+	// review worktree are released before waiting for slower background checks.
+	revClean, revErr, revHandled := func() (string, error, bool) {
+		queueWait, serr := e.sched.acquireSlot(e.ctx, e.ctrl, e.threadID, reviewer.ID, revNode)
+		if serr != nil {
+			if e.isPausing() {
+				saveReviewPause(fresh, revNode)
+			}
+			return "", serr, true
+		}
+		defer e.sched.releaseSlot(revNode)
+
+		timing := dagTurnTiming{queueWait: queueWait}
+		revWS := ""
+		var revTW *workspace.TaskWorktree
+		exec, execErr := e.sched.nodeExecutorFor(revNode)
+		if execErr == nil && strings.TrimSpace(th.WorkspacePath) != "" && th.WorkspaceType == "worktree" {
+			revBase := strings.TrimSpace(fresh.ResultSHA)
+			var mergeBranches []string
+			var expectedHeads map[string]string
+			if revBase == "" {
+				revBase = e.ensureBaseSHA()
+				mergeBranches, expectedHeads, _ = e.dependencyMergeRefs(fresh)
+			}
+			wsPrepStart := time.Now()
+			tw, twErr := exec.PrepareTaskWorktree(e.ctx, workspace.TaskWorktreeRequest{
+				ParentWS:      th.WorkspacePath,
+				GraphID:       e.graphID,
+				TaskID:        fmt.Sprintf("%s-rev-%d-p%d", fresh.ID, fresh.RetryCount, prevCP.PauseCount),
+				BaseSHA:       revBase,
+				MergeBranches: mergeBranches,
+				ExpectedHeads: expectedHeads,
+			})
+			timing.wsPrepDur += time.Since(wsPrepStart)
+			if twErr == nil {
+				revTW = &tw
+				revWS = tw.Path
+				timing.wsIsolated = true
+				defer func() {
+					rctx, rcancel := e.remoteOpCtx()
+					defer rcancel()
+					_, _ = exec.ReleaseTaskWorktree(rctx, *revTW)
+				}()
+			} else if hasVerify {
+				if e.isPausing() {
+					saveReviewPause(fresh, revNode)
+					return "", twErr, true
+				}
+				if e.ctx.Err() != nil {
+					return "", e.ctx.Err(), false
+				}
+				return "", fmt.Errorf("prepare isolated review worktree: %w", twErr), false
 			}
 		}
+		if hasVerify && (revTW == nil ||
+			filepath.Clean(revTW.Path) == filepath.Clean(verifyTW.Path) ||
+			filepath.Clean(revTW.Path) == filepath.Clean(th.WorkspacePath)) {
+			return "", fmt.Errorf("isolated review worktree unavailable"), false
+		}
+		if revWS == "" {
+			lockStart := time.Now()
+			e.wsMu.RLock()
+			timing.wsLockUsed = true
+			timing.wsLockWait = time.Since(lockStart)
+			defer e.wsMu.RUnlock()
+			if revNode != e.nodeID && execErr == nil {
+				wsPathStart := time.Now()
+				if ch, cerr := e.sched.store.GetChannel(sctx, th.ChannelID); cerr == nil {
+					revWS, _ = e.nodeWorkspace(e.ctx, revNode, ch)
+				}
+				timing.wsPrepDur += time.Since(wsPathStart)
+			}
+		}
+
+		clean, err := e.executeReviewTurnWithVerify(fresh, reviewer, writeResult, revWS, revNode, timing, verifyNotice)
+		return clean, err, false
+	}()
+	if revHandled {
+		return
 	}
 
-	revClean, revErr := e.executeReviewTurn(fresh, reviewer, writeResult, revWS, revNode)
+	revRejected := errors.Is(revErr, errTaskReportedFailure)
+	if hasVerify {
+		// Abort background checks early on unrecoverable reviewer errors, pause,
+		// cancel, or outcome_unknown; otherwise let both complete before joining.
+		if (revErr != nil && !revRejected) || e.isPausing() || e.ctx.Err() != nil {
+			verifyCancel()
+		}
+		<-verifyDone
+		verifyMu.Lock()
+		vReport := verifyReport
+		vOK := verifyOK
+		verifyMu.Unlock()
+		verifyReport = vReport
+		verifyOK = vOK
+	}
+
 	switch {
-	case revErr == nil:
+	case isOutcomeUnknown(revErr) && (e.ctx.Err() == nil || e.isPausing()):
+		e.finishTask(fresh, "outcome_unknown", "", "outcome_unknown: "+revErr.Error())
+		e.handleDagOutcomeUnknown(revErr)
+		return
+	case e.isPausing():
+		saveReviewPause(fresh, revNode)
+		return
+	case e.ctx.Err() != nil:
+		errMsg := ""
+		if revErr != nil {
+			errMsg = revErr.Error()
+		} else if strings.TrimSpace(verifyReport) != "" {
+			errMsg = verifyReport
+		} else {
+			errMsg = e.ctx.Err().Error()
+		}
+		e.finishTask(fresh, "cancelled", revClean, errMsg)
+		return
+	case revErr != nil && !revRejected:
+		errMsg := fmt.Sprintf("review failed (attempt %d/%d): %v", fresh.RetryCount+1, fresh.MaxRetries+1, revErr)
+		if hasVerify && !verifyOK && strings.TrimSpace(verifyReport) != "" {
+			errMsg += "; " + boundRunes(strings.TrimSpace(verifyReport), 180)
+		}
+		e.finishTask(fresh, "failed", revClean, errMsg)
+		return
+	}
+
+	if hasVerify {
+		// Reject stale or drifted results before allowing either pass or rework.
+		endVer, vverErr := verifyExec.WorkspaceVersion(e.ctx, verifyTW.Path)
+		endVer = strings.TrimSpace(endVer)
+		if vverErr != nil || endVer == "" || endVer != verifyStartVer {
+			msg := "review verify stale: workspace version drifted or could not be re-verified"
+			if vverErr != nil {
+				msg += ": " + vverErr.Error()
+			}
+			e.finishTask(fresh, "failed", revClean, msg)
+			return
+		}
+		latest, lerr := e.sched.store.GetDagTask(sctx, e.graphID, fresh.ID)
+		if lerr != nil {
+			e.finishTask(fresh, "failed", revClean, "review join load task: "+lerr.Error())
+			return
+		}
+		if latest.Status != "in_review" {
+			return
+		}
+		if latest.RetryCount != expectedRetry || strings.TrimSpace(latest.ResultSHA) != expectedSHA {
+			e.finishTask(fresh, "failed", revClean, fmt.Sprintf(
+				"review result stale (expected sha=%s retry=%d, got sha=%s retry=%d)",
+				shortSHA(expectedSHA), expectedRetry, shortSHA(latest.ResultSHA), latest.RetryCount))
+			return
+		}
+		if !verifyOK && isVerifyInfraFailure(verifyReport) {
+			errMsg := "review verify infra: " + boundRunes(strings.TrimSpace(verifyReport), 400)
+			if revRejected && strings.TrimSpace(revClean) != "" {
+				errMsg += "; review: " + boundRunes(strings.TrimSpace(revClean), 150)
+			}
+			e.finishTask(fresh, "failed", revClean, errMsg)
+			return
+		}
+	}
+
+	if !revRejected && verifyOK {
 		combined := writeResult
 		if strings.TrimSpace(revClean) != "" {
-			combined = strings.TrimSpace(writeResult) + "\n\n[审查通过] " + strings.TrimSpace(revClean)
+			combined = strings.TrimSpace(combined) + "\n\n[审查通过] " + strings.TrimSpace(revClean)
+		}
+		if hasVerify && strings.TrimSpace(verifyReport) != "" {
+			label := "[后台验证通过]"
+			if strings.Contains(verifyReport, "可选验证未通过") {
+				label = "[后台验证（含可选失败，不阻断）]"
+			}
+			combined = strings.TrimSpace(combined) + "\n\n" + label + "\n" + boundRunes(strings.TrimSpace(verifyReport), dagReviewVerifyNoticeReportRunes)
 		}
 		e.finishTask(fresh, "succeeded", combined, "")
-	case errors.Is(revErr, errTaskReportedFailure) && e.ctx.Err() == nil && fresh.RetryCount < fresh.MaxRetries:
-		feedback := boundRunes(strings.TrimSpace(revClean), 1000)
+		return
+	}
+
+	var feedback string
+	if !hasVerify {
+		feedback = boundRunes(strings.TrimSpace(revClean), 1000)
 		if feedback == "" {
 			feedback = revErr.Error()
 		}
+	} else {
+		var parts []string
+		if revRejected {
+			revText := boundRunes(strings.TrimSpace(revClean), 600)
+			if revText == "" {
+				revText = revErr.Error()
+			}
+			parts = append(parts, "[审查未通过]\n"+revText)
+		}
+		if !verifyOK {
+			parts = append(parts, "[后台验证未通过]\n"+boundRunes(strings.TrimSpace(verifyReport), 600))
+		} else if strings.Contains(verifyReport, "可选验证未通过") {
+			parts = append(parts, "[后台验证（可选未通过，供参考）]\n"+boundRunes(strings.TrimSpace(verifyReport), 300))
+		}
+		feedback = boundRunes(strings.Join(parts, "\n\n"), 1000)
+	}
+
+	if fresh.RetryCount < fresh.MaxRetries {
 		if rerr := e.sched.store.RequeueDagTaskForRework(sctx, e.graphID, fresh.ID, feedback); rerr != nil {
 			if !isStoreConflict(rerr) {
 				e.finishTask(fresh, "failed", revClean, fmt.Sprintf("requeue rework: %v", rerr))
@@ -838,16 +1189,14 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 		case e.finished <- struct{}{}:
 		default:
 		}
-	case isOutcomeUnknown(revErr) && (e.ctx.Err() == nil || e.isPausing()):
-		e.finishTask(fresh, "outcome_unknown", "", "outcome_unknown: "+revErr.Error())
-		e.handleDagOutcomeUnknown(revErr)
-	case e.isPausing():
-		saveReviewPause(fresh, revNode)
-	case e.ctx.Err() != nil:
-		e.finishTask(fresh, "cancelled", revClean, revErr.Error())
-	default:
-		e.finishTask(fresh, "failed", revClean, fmt.Sprintf("review failed (attempt %d/%d): %v", fresh.RetryCount+1, fresh.MaxRetries+1, revErr))
+		return
 	}
+
+	if !hasVerify {
+		e.finishTask(fresh, "failed", revClean, fmt.Sprintf("review failed (attempt %d/%d): %v", fresh.RetryCount+1, fresh.MaxRetries+1, revErr))
+		return
+	}
+	e.finishTask(fresh, "failed", revClean, fmt.Sprintf("review/verify failed (attempt %d/%d): %s", fresh.RetryCount+1, fresh.MaxRetries+1, boundRunes(feedback, 400)))
 }
 
 func (e *dagEngine) resolveReviewerAgent(ctx context.Context, t store.DagTask) (store.Agent, error) {
@@ -1141,7 +1490,7 @@ func (e *dagEngine) resolveBaseSHA() (string, bool) {
 	if err != nil {
 		return "", false // transient: let a later task retry
 	}
-	res, err := exec.RunCommand(context.Background(), th.WorkspacePath, "git rev-parse HEAD", 30)
+	res, err := exec.RunCommand(e.ctx, th.WorkspacePath, "git rev-parse HEAD", 30)
 	if err != nil || res.TimedOut {
 		// Transport failure or command timeout: inconclusive, retry on
 		// the next task — a timeout is NOT a non-git verdict.
@@ -1232,7 +1581,8 @@ func (e *dagEngine) dependencyMergeRefs(t store.DagTask) ([]string, map[string]s
 // preservation step degrades to "kept for humans", never dropped work.
 func (e *dagEngine) finishTaskWorktree(t store.DagTask, tw *workspace.TaskWorktree, succeeded bool, taskNode string) error {
 	s := e.sched
-	ctx := context.Background()
+	ctx, cancel := e.remoteOpCtx()
+	defer cancel()
 	exec, err := s.nodeExecutorFor(taskNode)
 	if err != nil {
 		return fmt.Errorf("task worktree finish: %w", err)
@@ -1325,7 +1675,10 @@ func (e *dagEngine) finishTask(t store.DagTask, status, result, errMsg string) {
 // engine is cancelled (stop/reset/shutdown/outcome_unknown) in-flight
 // tasks must still record run/task terminal state, exactly like the
 // serial path's post-turn writes.
-func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode string, prevCP store.DagTaskCheckpoint) (string, string, error) {
+func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode string, prevCP store.DagTaskCheckpoint, timing dagTurnTiming) (string, string, error) {
+	sessPrepStart := time.Now()
+	mt := &turnMetrics{}
+	mt.setQueue(timing.queueWait)
 	s := e.sched
 	ctx := e.ctx
 	sctx := context.Background()
@@ -1402,15 +1755,27 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	var runtimeSID string
 	needEnsure := true
 	coAuthorEnabled := s.gitCoAuthorEnabled(sctx)
-	sessCtx := runtime.WithGitCoAuthorEnabled(sctx, coAuthorEnabled)
+	// Session ensure/resume runs on the engine context: pause, stop,
+	// supersede and shutdown must abort a wedged remote ensure instead of
+	// pinning the task goroutine (and therefore engine drain) forever. The
+	// same per-turn budget bounds it during normal running.
+	sessCtx := runtime.WithGitCoAuthorEnabled(ctx, coAuthorEnabled)
+	if ensureTimeout := s.effectiveTurnTimeout(sctx); ensureTimeout > 0 {
+		var cancelEnsure context.CancelFunc
+		sessCtx, cancelEnsure = context.WithTimeout(sessCtx, ensureTimeout)
+		defer cancelEnsure()
+	}
 	candidateSID := ""
 	if sessErr == nil && sess.RuntimeSessionID != "" {
 		candidateSID = sess.RuntimeSessionID
 	} else if strings.TrimSpace(prevCP.SessionID) != "" {
 		candidateSID = strings.TrimSpace(prevCP.SessionID)
 	}
+	canResume := false
+	sessEnsureStart := time.Now()
 	if candidateSID != "" {
 		if resumer, ok := rt.(runtime.SessionResumer); ok {
+			canResume = true
 			if resumed, rErr := resumer.ResumeSession(sessCtx, candidateSID, agent, rtThread, sysPrompt); rErr == nil && resumed != "" {
 				runtimeSID = resumed
 				needEnsure = false
@@ -1424,7 +1789,9 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		}
 		runtimeSID = sid
 	}
+	sessionEnsureDur := time.Since(sessEnsureStart)
 
+	promptBuildStart := time.Now()
 	depResults, err := e.dependencyResults(t)
 	if err != nil {
 		return "", runtimeSID, err
@@ -1433,16 +1800,42 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	if err != nil {
 		return "", runtimeSID, err
 	}
+	promptBuildDur := time.Since(promptBuildStart)
+
+	contextPath := "incremental"
+	rebuildReason := ""
+	if needEnsure {
+		contextPath = "rebuild"
+		switch {
+		case candidateSID == "":
+			rebuildReason = "new_session"
+		case !canResume:
+			rebuildReason = "resume_unsupported"
+		default:
+			rebuildReason = "resume_failed"
+		}
+	}
+	setDagContextMetrics(mt, sysPrompt, turnPrompt, contextPath, rebuildReason)
 
 	startedAt := time.Now()
+	sessionPrepDur := startedAt.Sub(sessPrepStart)
+	mt.setPrepare(timing.wsPrepDur + sessionPrepDur)
+	logw := newRunLogWriter(s.logDir, runID, th, agent, 0, false, startedAt, s.logger)
+	defer logw.close()
 	if err := s.store.CreateRun(sctx, store.Run{
 		ID:        runID,
 		ThreadID:  th.ID,
 		AgentID:   agent.ID,
 		Status:    "running",
 		StartedAt: startedAt.Unix(),
+		LogPath:   logw.path,
 	}); err != nil {
 		return "", runtimeSID, fmt.Errorf("record run: %w", err)
+	}
+	if err := s.store.SetDagTaskRunID(sctx, e.graphID, t.ID, runID); err != nil && !isStoreConflict(err) {
+		s.logger.Warn("dag task run_id link failed",
+			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID, "run_id", runID,
+			"err", logging.Redact(err.Error()))
 	}
 
 	// Per-turn timeout mirrors runRuntimeWithProgress; expiry cancels the
@@ -1454,6 +1847,7 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		RunID:              runID,
 		ThreadID:           th.ID,
 		GitCoAuthorEnabled: &coAuthorEnabled,
+		OnMCPPrepare:       mt.setMCP,
 		IsBypass: func() bool {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -1471,6 +1865,7 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 			return false, 0
 		},
 		OnApprovalWait: func(waiting bool) {
+			mt.onApprovalWait(waiting, time.Now())
 			e.setTaskApprovalWait(runID, waiting)
 			turnProg.setApproval(waiting)
 			if waiting {
@@ -1488,15 +1883,38 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		},
 	})
 	cancelTurn := context.CancelFunc(func() {})
-	if s.turnTimeout > 0 {
-		turnCtx, cancelTurn = context.WithTimeout(turnCtx, s.turnTimeout)
-	} else if timeoutMin := s.store.GetSettingInt(sctx, "turn_timeout_min", 15); timeoutMin > 0 {
-		turnCtx, cancelTurn = context.WithTimeout(turnCtx, time.Duration(timeoutMin)*time.Minute)
+	if turnTimeout := s.effectiveTurnTimeout(sctx); turnTimeout > 0 {
+		turnCtx, cancelTurn = context.WithTimeout(turnCtx, turnTimeout)
 	}
-	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, turnProg.onEvent)
+	var evStats dagTurnEvents
+	var runStart time.Time
+	onEvent := func(ev runtime.Event) {
+		logw.event(ev)
+		now := time.Now()
+		if ev.Kind == "text" {
+			mt.markFirstEvent(now, runStart)
+		}
+		evStats.record(ev, now, runStart)
+		turnProg.onEvent(ev)
+	}
+	runStart = time.Now()
+	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, onEvent)
 	cancelTurn()
-	endedAt := time.Now()
-	durationMs := endedAt.Sub(startedAt).Milliseconds()
+	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
+	runEnd := time.Now()
+	durationMs := runEnd.Sub(startedAt).Milliseconds()
+	mt.setRuntime(runEnd.Sub(startedAt))
+	mt.closeApprovalWait(runEnd)
+	finalizeRun := func(runStatus, errMsg string) {
+		logw.finish(runStatus, errMsg, durationMs)
+		logw.close()
+		_ = s.store.CompleteRun(sctx, runID, runStatus, "dag_task", errMsg, "", runEnd.Unix(), durationMs)
+		snap := mt.snapshot()
+		_ = s.store.SetRunMetrics(sctx, runID, snap)
+		s.logDagRunFinished("dag_task", th.ID, e.graphID, t.ID, runID, agent, taskNode,
+			runStatus, durationMs, ctx.Err() != nil, e.isPausing(), errMsg,
+			timing, sessionPrepDur, sessionEnsureDur, promptBuildDur, snap, evStats.snapshot())
+	}
 
 	if runErr != nil {
 		_ = rt.Cancel(runtimeSID)
@@ -1516,7 +1934,7 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 				})
 			}
 		}
-		_ = s.store.CompleteRun(sctx, runID, runStatus, "dag_task", runErr.Error(), "", endedAt.Unix(), durationMs)
+		finalizeRun(runStatus, runErr.Error())
 		return reply, runtimeSID, fmt.Errorf("runtime turn: %w", runErr)
 	}
 	// Action blocks are protocol for the serial chain; inside a task they
@@ -1526,10 +1944,10 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		clean = reply
 	}
 	if reason, failed := parseTaskFailureMarker(clean); failed {
-		_ = s.store.CompleteRun(sctx, runID, "failed", "dag_task", "TASK_FAILED: "+reason, "", endedAt.Unix(), durationMs)
+		finalizeRun("failed", "TASK_FAILED: "+reason)
 		return clean, runtimeSID, fmt.Errorf("%w: %s", errTaskReportedFailure, reason)
 	}
-	_ = s.store.CompleteRun(sctx, runID, "done", "dag_task", "", "", endedAt.Unix(), durationMs)
+	finalizeRun("done", "")
 
 	// Persist the task-scoped session for forensics; tasks are one-shot so
 	// LastSeenMsgID stays 0 — the task prompt is self-contained.
@@ -1544,7 +1962,14 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	return clean, runtimeSID, nil
 }
 
-func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, writeResult, wsOverride, taskNode string) (string, error) {
+func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, writeResult, wsOverride, taskNode string, timing dagTurnTiming) (string, error) {
+	return e.executeReviewTurnWithVerify(t, reviewer, writeResult, wsOverride, taskNode, timing, nil)
+}
+
+func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.Agent, writeResult, wsOverride, taskNode string, timing dagTurnTiming, verifyNotice *dagReviewVerifyNotice) (string, error) {
+	sessPrepStart := time.Now()
+	mt := &turnMetrics{}
+	mt.setQueue(timing.queueWait)
 	s := e.sched
 	ctx := e.ctx
 	sctx := context.Background()
@@ -1592,31 +2017,47 @@ func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, wri
 		rtThread.WorkspacePath = wsOverride
 	}
 	coAuthorEnabled := s.gitCoAuthorEnabled(sctx)
-	runtimeSID, err := rt.EnsureSession(runtime.WithGitCoAuthorEnabled(sctx, coAuthorEnabled), reviewer, rtThread, sysPrompt)
+	// Review session ensure runs on the engine context with the per-turn
+	// budget — same drain guarantee as the write turn.
+	revSessCtx := runtime.WithGitCoAuthorEnabled(ctx, coAuthorEnabled)
+	if ensureTimeout := s.effectiveTurnTimeout(sctx); ensureTimeout > 0 {
+		var cancelEnsure context.CancelFunc
+		revSessCtx, cancelEnsure = context.WithTimeout(revSessCtx, ensureTimeout)
+		defer cancelEnsure()
+	}
+	sessEnsureStart := time.Now()
+	runtimeSID, err := rt.EnsureSession(revSessCtx, reviewer, rtThread, sysPrompt)
 	if err != nil {
 		return "", fmt.Errorf("ensure review session: %w", err)
 	}
+	sessionEnsureDur := time.Since(sessEnsureStart)
 
-	var b strings.Builder
-	fmt.Fprintf(&b, "你正在对任务板卡片「%s」进行单卡审查（第 %d/%d 次提交）。\n\n原始任务目标：\n%s\n\n",
-		t.ID, t.RetryCount+1, t.MaxRetries+1, t.Goal)
-	fmt.Fprintf(&b, "执行者（%s）汇报：\n%s\n\n", t.AgentName, boundRunes(strings.TrimSpace(writeResult), dagTaskMemoryRunes))
-	if strings.TrimSpace(t.ChangeSummary) != "" {
-		fmt.Fprintf(&b, "工作区变更摘要：\n%s\n\n", boundRunes(strings.TrimSpace(t.ChangeSummary), dagTaskMemoryRunes))
-	}
-	fmt.Fprintf(&b, "[系统: 本线程已用 %d/%d 步]\n", reservedTurns, budget)
-	b.WriteString("请核对实现是否正确且无明显遗漏。若通过审查，直接输出简短审查结论；若需要返工修改，请在回复首行写 TASK_FAILED: <具体返工意见>。")
+	promptBuildStart := time.Now()
+	reviewPrompt := e.buildTaskReviewPromptWithVerify(ctx, th, t, writeResult, wsOverride, taskNode, reservedTurns, budget, verifyNotice)
+	promptBuildDur := time.Since(promptBuildStart)
 
-	runID := fmt.Sprintf("run-%d", time.Now().UnixNano())
+	setDagContextMetrics(mt, sysPrompt, reviewPrompt, "rebuild", "new_session")
+
+	runID := nextRunID()
 	startedAt := time.Now()
+	sessionPrepDur := startedAt.Sub(sessPrepStart)
+	mt.setPrepare(timing.wsPrepDur + sessionPrepDur)
+	logw := newRunLogWriter(s.logDir, runID, th, reviewer, 0, false, startedAt, s.logger)
+	defer logw.close()
 	if err := s.store.CreateRun(sctx, store.Run{
 		ID:        runID,
 		ThreadID:  th.ID,
 		AgentID:   reviewer.ID,
 		Status:    "running",
 		StartedAt: startedAt.Unix(),
+		LogPath:   logw.path,
 	}); err != nil {
 		return "", fmt.Errorf("record review run: %w", err)
+	}
+	if err := s.store.SetDagTaskRunID(sctx, e.graphID, t.ID, runID); err != nil && !isStoreConflict(err) {
+		s.logger.Warn("dag review run_id link failed",
+			"component", "scheduler", "graph_id", e.graphID, "task_id", t.ID, "run_id", runID,
+			"err", logging.Redact(err.Error()))
 	}
 
 	turnProg := e.progress.beginTurn(t.ID, reviewer.Name, true)
@@ -1626,7 +2067,9 @@ func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, wri
 		RunID:              runID,
 		ThreadID:           th.ID,
 		GitCoAuthorEnabled: &coAuthorEnabled,
+		OnMCPPrepare:       mt.setMCP,
 		OnApprovalWait: func(waiting bool) {
+			mt.onApprovalWait(waiting, time.Now())
 			e.setTaskApprovalWait(runID, waiting)
 			turnProg.setApproval(waiting)
 			if waiting {
@@ -1644,15 +2087,38 @@ func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, wri
 		},
 	})
 	cancelTurn := context.CancelFunc(func() {})
-	if s.turnTimeout > 0 {
-		turnCtx, cancelTurn = context.WithTimeout(turnCtx, s.turnTimeout)
-	} else if timeoutMin := s.store.GetSettingInt(sctx, "turn_timeout_min", 15); timeoutMin > 0 {
-		turnCtx, cancelTurn = context.WithTimeout(turnCtx, time.Duration(timeoutMin)*time.Minute)
+	if turnTimeout := s.effectiveTurnTimeout(sctx); turnTimeout > 0 {
+		turnCtx, cancelTurn = context.WithTimeout(turnCtx, turnTimeout)
 	}
-	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, b.String(), turnProg.onEvent)
+	var evStats dagTurnEvents
+	var runStart time.Time
+	onEvent := func(ev runtime.Event) {
+		logw.event(ev)
+		now := time.Now()
+		if ev.Kind == "text" {
+			mt.markFirstEvent(now, runStart)
+		}
+		evStats.record(ev, now, runStart)
+		turnProg.onEvent(ev)
+	}
+	runStart = time.Now()
+	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, reviewPrompt, onEvent)
 	cancelTurn()
-	endedAt := time.Now()
-	durationMs := endedAt.Sub(startedAt).Milliseconds()
+	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
+	runEnd := time.Now()
+	durationMs := runEnd.Sub(startedAt).Milliseconds()
+	mt.setRuntime(runEnd.Sub(startedAt))
+	mt.closeApprovalWait(runEnd)
+	finalizeRun := func(runStatus, errMsg string) {
+		logw.finish(runStatus, errMsg, durationMs)
+		logw.close()
+		_ = s.store.CompleteRun(sctx, runID, runStatus, "dag_review", errMsg, "", runEnd.Unix(), durationMs)
+		snap := mt.snapshot()
+		_ = s.store.SetRunMetrics(sctx, runID, snap)
+		s.logDagRunFinished("dag_review", th.ID, e.graphID, t.ID, runID, reviewer, taskNode,
+			runStatus, durationMs, ctx.Err() != nil, e.isPausing(), errMsg,
+			timing, sessionPrepDur, sessionEnsureDur, promptBuildDur, snap, evStats.snapshot())
+	}
 
 	if runErr != nil {
 		_ = rt.Cancel(runtimeSID)
@@ -1662,7 +2128,7 @@ func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, wri
 		} else if e.isPausing() {
 			runStatus = "interrupted"
 		}
-		_ = s.store.CompleteRun(sctx, runID, runStatus, "dag_review", runErr.Error(), "", endedAt.Unix(), durationMs)
+		finalizeRun(runStatus, runErr.Error())
 		return "", fmt.Errorf("review turn: %w", runErr)
 	}
 	clean, _, _, _ := prompt.ParseAction(reply)
@@ -1670,10 +2136,10 @@ func (e *dagEngine) executeReviewTurn(t store.DagTask, reviewer store.Agent, wri
 		clean = reply
 	}
 	if reason, failed := parseTaskFailureMarker(clean); failed {
-		_ = s.store.CompleteRun(sctx, runID, "failed", "dag_review", "TASK_FAILED: "+reason, "", endedAt.Unix(), durationMs)
+		finalizeRun("failed", "TASK_FAILED: "+reason)
 		return clean, fmt.Errorf("%w: %s", errTaskReportedFailure, reason)
 	}
-	_ = s.store.CompleteRun(sctx, runID, "done", "dag_review", "", "", endedAt.Unix(), durationMs)
+	finalizeRun("done", "")
 	return clean, nil
 }
 
@@ -1980,18 +2446,7 @@ func (e *dagEngine) tryAutoReport(ctx context.Context, g store.TaskGraph, tasks 
 			break
 		}
 	}
-	e.sched.mu.Lock()
-	canPush := !e.sched.shuttingDown
-	if canPush {
-		e.sched.wg.Add(1)
-	}
-	e.sched.mu.Unlock()
-	if canPush {
-		go func() {
-			defer e.sched.wg.Done()
-			e.sched.handleGitReportPush(context.Background(), th, ch, pushRunID, summary)
-		}()
-	}
+	e.sched.startBackgroundGitReportPush(th, ch, pushRunID, summary)
 	return true
 }
 
@@ -2022,6 +2477,8 @@ func (s *Scheduler) triggerChainForMessage(threadID, agentID string, msgID int64
 	tc.doneCh = make(chan struct{})
 	tc.consecutiveAgentID = ""
 	tc.consecutiveCount = 0
+	tc.dispatchRetryAgent = ""
+	tc.dispatchRetryCount = 0
 	tc.lastPromptMsgID = msgID
 	s.mu.Unlock()
 
@@ -2076,6 +2533,9 @@ func boundRunes(s string, n int) string {
 // manager (tests/local-only setups) it wraps the hub workspace manager
 // as a LocalNode.
 func (s *Scheduler) nodeExecutorFor(nodeID string) (node.Executor, error) {
+	if s.nodeExecOverride != nil {
+		return s.nodeExecOverride(nodeID)
+	}
 	if nm := s.getNodeMgr(); nm != nil {
 		return nm.Get(nodeID)
 	}
@@ -2277,7 +2737,9 @@ func (e *dagEngine) integrateGraph(tasks []store.DagTask) (string, bool, bool) {
 			res.Reason, boundRunes(strings.Join(res.Conflicts, ", "), 500)), false, false
 	case "no_changes":
 		e.setIntegrationStatus(writeTasks, "integrated")
-		_ = exec.ReleaseIntegrationWorktree(context.Background(), res)
+		rctx, rcancel := e.remoteOpCtx()
+		_ = exec.ReleaseIntegrationWorktree(rctx, res)
+		rcancel()
 		return "\n\n集成：无变更（任务分支均为祖先提交）。", true, false
 	}
 
@@ -2316,7 +2778,9 @@ func (e *dagEngine) integrateGraph(tasks []store.DagTask) (string, bool, bool) {
 		return fmt.Sprintf("\n\n集成：父工作区未更新 —— %v。集成工作区与成果已保留。", err), false, false
 	}
 	e.setIntegrationStatus(writeTasks, "integrated")
-	_ = exec.ReleaseIntegrationWorktree(context.Background(), res)
+	rctx, rcancel := e.remoteOpCtx()
+	_ = exec.ReleaseIntegrationWorktree(rctx, res)
+	rcancel()
 	report := fmt.Sprintf("\n\n集成：完成 —— %d 个任务分支已合并，父工作区快进至 %s。",
 		len(writeTasks), res.HEAD[:min(12, len(res.HEAD))])
 	if strings.TrimSpace(vreport) != "" {
@@ -2466,15 +2930,16 @@ func buildDagSummary(tasks []store.DagTask) string {
 // BoardTaskInput is one task card submitted either by an AI dispatch action or
 // by a human via the WebUI task board API.
 type BoardTaskInput struct {
-	ID         string   `json:"id"`
-	Agent      string   `json:"agent,omitempty"`
-	Pool       []string `json:"pool,omitempty"`
-	Goal       string   `json:"goal"`
-	Deps       []string `json:"deps,omitempty"`
-	Node       string   `json:"node,omitempty"`
-	Review     bool     `json:"review,omitempty"`
-	Reviewer   string   `json:"reviewer,omitempty"`
-	MaxRetries int      `json:"max_retries,omitempty"`
+	ID         string                    `json:"id"`
+	Agent      string                    `json:"agent,omitempty"`
+	Pool       []string                  `json:"pool,omitempty"`
+	Goal       string                    `json:"goal"`
+	Deps       []string                  `json:"deps,omitempty"`
+	Node       string                    `json:"node,omitempty"`
+	Review     bool                      `json:"review,omitempty"`
+	Reviewer   string                    `json:"reviewer,omitempty"`
+	MaxRetries int                       `json:"max_retries,omitempty"`
+	Verify     []prompt.ActionVerifyTask `json:"verify,omitempty"`
 }
 
 // SubmitBoardRequest creates a new task graph or incrementally appends cards
@@ -2499,7 +2964,7 @@ type SubmitBoardResult struct {
 // launches/appends to the thread's engine.
 func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatcher store.Agent, _ []store.Agent, act *prompt.ActionBlock) (graphID string, taskCount int, err error) {
 	if act == nil || act.Dispatch == nil {
-		return "", 0, fmt.Errorf("dispatch action carries no task graph")
+		return "", 0, dag.WrapInvalidSpec(fmt.Errorf("dispatch action carries no task graph"))
 	}
 	tasks := make([]BoardTaskInput, 0, len(act.Dispatch.Tasks))
 	for _, dt := range act.Dispatch.Tasks {
@@ -2513,11 +2978,12 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 			Review:     dt.Review,
 			Reviewer:   dt.Reviewer,
 			MaxRetries: dt.MaxRetries,
+			Verify:     dt.Verify,
 		})
 	}
 	verifyTasks, verr := prompt.ActionVerifyToStore(act.Dispatch.Verify)
 	if verr != nil {
-		return "", 0, fmt.Errorf("invalid verify config: %w", verr)
+		return "", 0, dag.WrapInvalidSpec(fmt.Errorf("invalid verify config: %w", verr))
 	}
 	res, err := s.SubmitBoardTasks(ctx, th.ID, SubmitBoardRequest{
 		Tasks:              tasks,
@@ -2534,7 +3000,7 @@ func (s *Scheduler) dispatchGraph(ctx context.Context, th store.Thread, dispatch
 // threadID, either creating a new active task graph or appending to the live one.
 func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req SubmitBoardRequest) (SubmitBoardResult, error) {
 	if len(req.Tasks) == 0 {
-		return SubmitBoardResult{}, fmt.Errorf("dispatch action carries no task graph")
+		return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("dispatch action carries no task graph"))
 	}
 	s.mu.Lock()
 	shuttingDown := s.shuttingDown
@@ -2675,13 +3141,14 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 	}
 
 	if liveEngine != nil && len(existingTasks)+len(normalized) > store.MaxTotalBoardTasks {
-		return SubmitBoardResult{}, fmt.Errorf("task board would exceed %d cards", store.MaxTotalBoardTasks)
+		return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task board would exceed %d cards", store.MaxTotalBoardTasks))
 	}
 
 	poolsByIndex := make(map[int][]store.Agent)
 	poolsByTaskID := make(map[string][]store.Agent)
 	reviewerByTaskID := make(map[string]string)
 	retriesByTaskID := make(map[string]int)
+	verifyByTaskID := make(map[string][]store.VerifyTask)
 	nodeHints := make(map[string]string, len(normalized))
 
 	for i, dt := range normalized {
@@ -2692,7 +3159,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 			for _, ref := range dt.Pool {
 				a, aerr := resolveOne(ref)
 				if aerr != nil {
-					return SubmitBoardResult{}, fmt.Errorf("task %q pool: %w", dt.ID, aerr)
+					return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %q pool: %w", dt.ID, aerr))
 				}
 				if !seenMember[a.ID] {
 					seenMember[a.ID] = true
@@ -2712,7 +3179,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 				members = append(members, unionSet...)
 			}
 			if len(members) == 0 {
-				return SubmitBoardResult{}, fmt.Errorf("task %q auto pool has no enabled agents on online nodes", dt.ID)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %q auto pool has no enabled agents on online nodes", dt.ID))
 			}
 			poolsByIndex[-1] = members
 			poolsByTaskID[dt.ID] = members
@@ -2720,13 +3187,23 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 		if dt.Reviewer != "" && !strings.EqualFold(dt.Reviewer, "auto") {
 			ra, rerr := resolveOne(dt.Reviewer)
 			if rerr != nil {
-				return SubmitBoardResult{}, fmt.Errorf("task %q reviewer: %w", dt.ID, rerr)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %q reviewer: %w", dt.ID, rerr))
 			}
 			reviewerByTaskID[dt.ID] = ra.ID
 			retriesByTaskID[dt.ID] = dt.MaxRetries
 		} else if dt.Review || strings.EqualFold(dt.Reviewer, "auto") {
 			reviewerByTaskID[dt.ID] = "auto"
 			retriesByTaskID[dt.ID] = dt.MaxRetries
+		}
+		if len(dt.Verify) > 0 {
+			stVerify, verr := prompt.ActionVerifyToStore(dt.Verify)
+			if verr != nil {
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %q verify: %w", dt.ID, verr))
+			}
+			if reviewerByTaskID[dt.ID] == "" {
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %q verify requires single-card review (review=true or reviewer)", dt.ID))
+			}
+			verifyByTaskID[dt.ID] = stVerify
 		}
 	}
 
@@ -2818,9 +3295,12 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 			continue
 		}
 		validatedNew = append(validatedNew, t)
+		if len(verifyByTaskID[t.ID]) > 0 && t.Access != "write" {
+			return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s verify is only allowed for write tasks (got %s)", t.ID, t.Access))
+		}
 		hint := nodeHints[t.ID]
 		if hint != "" && hint != dagAutoNodeHint && hint != bound && g.HasTransitiveWriteDep(t.ID) {
-			return SubmitBoardResult{}, fmt.Errorf("task %s depends on write tasks whose result branches only exist on workspace node %s; pin it there or use \"auto\"", t.ID, bound)
+			return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s depends on write tasks whose result branches only exist on workspace node %s; pin it there or use \"auto\"", t.ID, bound))
 		}
 		poolMembers := poolsByTaskID[t.ID]
 		switch {
@@ -2834,10 +3314,10 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 					}
 				}
 				if !okAny {
-					return SubmitBoardResult{}, fmt.Errorf("task %s pool has no agent available on node %s", t.ID, bound)
+					return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s pool has no agent available on node %s", t.ID, bound))
 				}
 			} else if findAgentByID(t.AgentID, routableAgents).ID == "" {
-				return SubmitBoardResult{}, fmt.Errorf("task %s agent %q is not available on node %s", t.ID, t.AgentName, bound)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s agent %q is not available on node %s", t.ID, t.AgentName, bound))
 			}
 		case hint != dagAutoNodeHint:
 			if cands, cerr := s.dagNodeCandidates(ctx); cerr == nil {
@@ -2850,7 +3330,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 					}
 				}
 				if info == nil {
-					return SubmitBoardResult{}, fmt.Errorf("task %s pins unknown or offline node %q", t.ID, hint)
+					return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s pins unknown or offline node %q", t.ID, hint))
 				}
 				if len(poolMembers) > 0 {
 					var lastCapErr error
@@ -2865,7 +3345,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 						}
 					}
 					if !okAny {
-						return SubmitBoardResult{}, fmt.Errorf("task %s pool: %w", t.ID, lastCapErr)
+						return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s pool: %w", t.ID, lastCapErr))
 					}
 				} else {
 					agent, aerr := s.store.GetAgent(ctx, t.AgentID)
@@ -2874,7 +3354,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 					}
 					tt := store.DagTask{ID: t.ID, Access: t.Access}
 					if cerr := checkDagNodeCapability(*info, tt, agent, bound); cerr != nil {
-						return SubmitBoardResult{}, fmt.Errorf("task %s: %w", t.ID, cerr)
+						return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("task %s: %w", t.ID, cerr))
 					}
 				}
 			}
@@ -2902,6 +3382,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 				MaxRetries:      retriesByTaskID[t.ID],
 				NodeHint:        nodeHints[t.ID],
 				Status:          "pending",
+				VerifyTasks:     verifyByTaskID[t.ID],
 			})
 		}
 		return out
@@ -2909,7 +3390,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 
 	if len(req.Verify) > 0 {
 		if len(req.Verify) > prompt.MaxDynamicVerifyTasks {
-			return SubmitBoardResult{}, fmt.Errorf("at most %d dynamic verify tasks allowed, got %d", prompt.MaxDynamicVerifyTasks, len(req.Verify))
+			return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("at most %d dynamic verify tasks allowed, got %d", prompt.MaxDynamicVerifyTasks, len(req.Verify)))
 		}
 		seenNames := make(map[string]bool, len(req.Verify))
 		for i := range req.Verify {
@@ -2917,14 +3398,14 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 			v.Name = strings.TrimSpace(v.Name)
 			v.Command = strings.TrimSpace(v.Command)
 			if v.Name == "" || len(v.Name) > 64 {
-				return SubmitBoardResult{}, fmt.Errorf("verify[%d]: invalid name %q", i, v.Name)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("verify[%d]: invalid name %q", i, v.Name))
 			}
 			if seenNames[v.Name] {
-				return SubmitBoardResult{}, fmt.Errorf("verify: duplicate name %q", v.Name)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("verify: duplicate name %q", v.Name))
 			}
 			seenNames[v.Name] = true
 			if v.Command == "" || len(v.Command) > 4096 {
-				return SubmitBoardResult{}, fmt.Errorf("verify[%d] (%s): invalid command", i, v.Name)
+				return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("verify[%d] (%s): invalid command", i, v.Name))
 			}
 			v.Enabled = true
 			if v.Trigger == "" {
@@ -2946,7 +3427,7 @@ func (s *Scheduler) SubmitBoardTasks(ctx context.Context, threadID string, req S
 					continue
 				}
 				if len(merged) >= prompt.MaxDynamicVerifyTasks {
-					return SubmitBoardResult{}, fmt.Errorf("at most %d dynamic verify tasks allowed on one graph", prompt.MaxDynamicVerifyTasks)
+					return SubmitBoardResult{}, dag.WrapInvalidSpec(fmt.Errorf("at most %d dynamic verify tasks allowed on one graph", prompt.MaxDynamicVerifyTasks))
 				}
 				merged = append(merged, t)
 				seenName[t.Name] = true

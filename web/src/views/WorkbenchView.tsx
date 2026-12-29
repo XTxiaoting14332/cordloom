@@ -272,6 +272,8 @@ function useKeyboardInset(enabled: boolean): number {
   return inset
 }
 
+const BOTTOM_FOLLOW_THRESHOLD = 64
+
 function getDocumentScroller(): HTMLElement | null {
   if (typeof document === 'undefined') return null
   return (document.scrollingElement || document.documentElement) as HTMLElement | null
@@ -287,6 +289,16 @@ function getDocumentScrollTop(): number {
 function setDocumentScrollTop(top: number): void {
   const docEl = getDocumentScroller()
   if (docEl) docEl.scrollTop = Math.max(0, top)
+}
+
+function isElementNearBottom(el: HTMLElement): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_FOLLOW_THRESHOLD
+}
+
+function isDocumentNearBottom(docEl: HTMLElement): boolean {
+  const viewportHeight =
+    docEl.clientHeight > 0 ? docEl.clientHeight : typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 0
+  return docEl.scrollHeight - getDocumentScrollTop() - viewportHeight <= BOTTOM_FOLLOW_THRESHOLD
 }
 
 function fmtTokenUsage(raw: string): { label: string; title: string } {
@@ -350,6 +362,7 @@ export function WorkbenchView({
 
   const [messages, setMessages] = useState<ThreadMessage[]>([])
   const [messagesLoading, setMessagesLoading] = useState(false)
+  const [loadedMessagesThreadId, setLoadedMessagesThreadId] = useState('')
   const [msgsPage, setMsgsPage] = useState<PageState<ThreadMessage>>(emptyPage())
   const [composerText, setComposerText] = useState('')
   const [sendingMsg, setSendingMsg] = useState(false)
@@ -360,6 +373,20 @@ export function WorkbenchView({
   const composerFormRef = useRef<HTMLFormElement | null>(null)
   const msgEndRef = useRef<HTMLDivElement | null>(null)
   const msgScrollRef = useRef<HTMLDivElement | null>(null)
+  const [msgScrollEl, setMsgScrollEl] = useState<HTMLDivElement | null>(null)
+  const bindMsgScrollRef = useCallback((node: HTMLDivElement | null) => {
+    msgScrollRef.current = node
+    setMsgScrollEl(node)
+  }, [])
+  const pendingBottomScrollRef = useRef<{ threadId: string; emptyToTop: boolean } | null>(null)
+  const stickToBottomRef = useRef(true)
+  const prevMsgContextRef = useRef<{ threadId: string; visible: boolean } | null>(null)
+  const latestMessagesMetaRef = useRef<{ threadId: string; count: number; lastId: number; lastContent: string }>({
+    threadId: '',
+    count: 0,
+    lastId: 0,
+    lastContent: '',
+  })
 
   const [runsPage, setRunsPage] = useState<PageState<Run>>(emptyPage())
   const [runsLoading, setRunsLoading] = useState(false)
@@ -505,13 +532,21 @@ export function WorkbenchView({
     if (!pending) return
     pendingPaneScrollRef.current = null
     if (pending.target === 'top') {
-      setDocumentScrollTop(0)
+      const willJumpToBottom =
+        activeSubTab === 'messages' &&
+        Boolean(selectedThread) &&
+        loadedMessagesThreadId === selectedThread?.id &&
+        messages.length > 0
+      if (!willJumpToBottom) {
+        setDocumentScrollTop(0)
+      }
     } else {
       setDocumentScrollTop(pending.top)
     }
-  }, [mobilePane, isMobile])
+  }, [mobilePane, isMobile, activeSubTab, selectedThread?.id, loadedMessagesThreadId, messages.length])
 
   const showMobileDetail = isMobile && mobilePane === 'detail' && Boolean(selectedThread)
+  const isConversationVisible = activeSubTab === 'messages' && Boolean(selectedThread) && (!isMobile || showMobileDetail)
 
   const handleOpenThread = useCallback(
     (id: string) => {
@@ -571,12 +606,16 @@ export function WorkbenchView({
             ? mergeNextPage(prev, page, (m) => m.id, byMsgOrder)
             : mergeFirstPage(prev, page, (m) => m.id, byMsgOrder),
         )
+        if (beforeId === 0) setLoadedMessagesThreadId(tid)
       } catch (err) {
         if (req.signal.aborted || !req.isCurrent()) return
         if (beforeId > 0 && pendingScrollRestore.current?.threadId === tid) {
           pendingScrollRestore.current = null
         }
-        if (!silent && beforeId === 0) setMessages([])
+        if (!silent && beforeId === 0) {
+          setMessages([])
+          setLoadedMessagesThreadId(tid)
+        }
         if (beforeId > 0) toast(err instanceof Error ? err.message : '加载更早消息失败', 'err')
       } finally {
         if (req.isCurrent()) {
@@ -589,24 +628,111 @@ export function WorkbenchView({
   )
 
   const pendingScrollRestore = useRef<{ mode: 'el' | 'doc'; height: number; top: number; threadId: string } | null>(null)
-  useLayoutEffect(() => {
-    const p = pendingScrollRestore.current
-    if (!p) return
-    if (activeSubTab !== 'messages' || p.threadId !== activeThreadRef.current) return
-    pendingScrollRestore.current = null
-    if (p.mode === 'el') {
-      const el = msgScrollRef.current
-      if (el) el.scrollTop = el.scrollHeight - p.height + p.top
-    } else {
+  const curThreadId = selectedThread?.id || ''
+
+  const handleDesktopMsgScroll = useCallback(() => {
+    if (isMobile) return
+    const el = msgScrollRef.current
+    if (!el) return
+    stickToBottomRef.current = isElementNearBottom(el)
+  }, [isMobile])
+
+  useEffect(() => {
+    if (!isMobile || !isConversationVisible) return
+    const handleWindowScroll = () => {
       const docEl = getDocumentScroller()
-      if (docEl) docEl.scrollTop = Math.max(0, docEl.scrollHeight - p.height + p.top)
+      if (!docEl) return
+      stickToBottomRef.current = isDocumentNearBottom(docEl)
     }
-  }, [messages, activeSubTab])
+    window.addEventListener('scroll', handleWindowScroll, { passive: true })
+    return () => window.removeEventListener('scroll', handleWindowScroll)
+  }, [isMobile, isConversationVisible])
+
+  useLayoutEffect(() => {
+    const prevCtx = prevMsgContextRef.current
+    const threadChanged = !prevCtx || prevCtx.threadId !== curThreadId
+    const becameVisible = !prevCtx ? isConversationVisible : !prevCtx.visible && isConversationVisible
+    prevMsgContextRef.current = { threadId: curThreadId, visible: isConversationVisible }
+
+    if (!isConversationVisible || !curThreadId) {
+      pendingBottomScrollRef.current = null
+      pendingScrollRestore.current = null
+      return
+    }
+
+    if (threadChanged || becameVisible) {
+      pendingBottomScrollRef.current = { threadId: curThreadId, emptyToTop: isMobile }
+      stickToBottomRef.current = true
+    }
+
+    const lastMsg = messages[messages.length - 1]
+    const curMeta = {
+      threadId: curThreadId,
+      count: messages.length,
+      lastId: lastMsg?.id ?? 0,
+      lastContent: lastMsg?.content ?? '',
+    }
+
+    const p = pendingScrollRestore.current
+    if (p && p.threadId === curThreadId) {
+      pendingScrollRestore.current = null
+      if (p.mode === 'el') {
+        const el = msgScrollRef.current
+        if (el) el.scrollTop = el.scrollHeight - p.height + p.top
+      } else {
+        const docEl = getDocumentScroller()
+        if (docEl) docEl.scrollTop = Math.max(0, docEl.scrollHeight - p.height + p.top)
+      }
+      latestMessagesMetaRef.current = curMeta
+      return
+    }
+
+    const scrollToBottom = () => {
+      if (isMobile) {
+        const docEl = getDocumentScroller()
+        if (docEl) docEl.scrollTop = docEl.scrollHeight
+      } else {
+        const el = msgScrollRef.current
+        if (el) el.scrollTop = el.scrollHeight
+      }
+    }
+
+    const pendingBottom = pendingBottomScrollRef.current
+    if (pendingBottom) {
+      if (pendingBottom.threadId !== curThreadId) {
+        pendingBottomScrollRef.current = null
+        return
+      }
+      if (loadedMessagesThreadId !== curThreadId) return
+      if (!isMobile && !msgScrollRef.current) return
+      pendingBottomScrollRef.current = null
+      if (messages.length > 0 || !isMobile) {
+        scrollToBottom()
+      } else if (pendingBottom.emptyToTop) {
+        setDocumentScrollTop(0)
+      }
+      stickToBottomRef.current = true
+      latestMessagesMetaRef.current = curMeta
+      return
+    }
+
+    if (loadedMessagesThreadId !== curThreadId) return
+    const prevMeta = latestMessagesMetaRef.current
+    const hasNewTail =
+      prevMeta.threadId === curThreadId &&
+      (curMeta.lastId > prevMeta.lastId || curMeta.lastContent !== prevMeta.lastContent || curMeta.count > prevMeta.count)
+    latestMessagesMetaRef.current = curMeta
+    if (hasNewTail && stickToBottomRef.current) {
+      scrollToBottom()
+    }
+  }, [messages, loadedMessagesThreadId, curThreadId, isConversationVisible, isMobile, msgScrollEl])
 
   const loadEarlierMessages = useCallback(async () => {
     const tid = activeThreadRef.current
     const beforeId = Number(msgsPage.nextCursor)
     if (!tid || !beforeId || msgsPage.loadingMore) return
+    stickToBottomRef.current = false
+    pendingBottomScrollRef.current = null
     if (isMobile) {
       const docEl = getDocumentScroller()
       if (docEl) {
@@ -830,7 +956,9 @@ export function WorkbenchView({
     setDiffData(null)
     setDiffError('')
     setMessages([])
+    setLoadedMessagesThreadId('')
     setMsgsPage(emptyPage())
+    latestMessagesMetaRef.current = { threadId: '', count: 0, lastId: 0, lastContent: '' }
     setRunsPage(emptyPage())
     setRunsLoading(false)
     setBatches([])
@@ -958,17 +1086,22 @@ export function WorkbenchView({
         }
       }
       toast('指令已发送', 'ok')
+      if (activeThreadRef.current === sentThreadId) {
+        stickToBottomRef.current = true
+      }
       await Promise.all([
         loadThreadMessages(sentThreadId, { silent: true }),
         loadThreadRuns(sentThreadId, { silent: true }),
         onRefresh(),
       ])
       if (activeThreadRef.current === sentThreadId) {
+        stickToBottomRef.current = true
         if (isMobile) {
           const docEl = getDocumentScroller()
           if (docEl) docEl.scrollTop = docEl.scrollHeight
+        } else {
+          msgEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
         }
-        msgEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
       }
     } catch (err) {
       toast(err instanceof Error ? err.message : '发送失败', 'err')
@@ -1682,7 +1815,12 @@ export function WorkbenchView({
 
             {/* Messages tab */}
             <Tabs.Content value="messages" className="min-w-0 flex flex-col md:flex-1 md:min-h-0 focus:outline-none">
-              <div ref={msgScrollRef} className="wb-msg-scroll px-3.5 py-4 md:p-6 md:flex-1 md:overflow-y-auto min-w-0">
+              <div
+                ref={bindMsgScrollRef}
+                data-testid="workbench-msg-scroll"
+                onScroll={handleDesktopMsgScroll}
+                className="wb-msg-scroll px-3.5 py-4 md:p-6 md:flex-1 md:overflow-y-auto min-w-0"
+              >
                 <div className="max-w-5xl mx-auto w-full min-w-0 space-y-3 md:space-y-3.5">
                   {msgsPage.hasMore && (
                     <div className="flex justify-center pb-1">

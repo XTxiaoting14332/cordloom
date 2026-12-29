@@ -57,22 +57,22 @@ const DefaultVerifyMaxConcurrent = 4
 const DefaultVerifyTimeoutSec = 300
 
 type Channel struct {
-	ID                  string       `json:"id"`
-	DiscordChannelID    string       `json:"discord_channel_id"`
-	Name                string       `json:"name"`
-	DefaultAgentID      string       `json:"default_agent_id"`
-	NodeID              string       `json:"node_id"`
-	WebhookURL          string       `json:"webhook_url"`
-	RepoURL             string       `json:"repo_url"`
+	ID                   string       `json:"id"`
+	DiscordChannelID     string       `json:"discord_channel_id"`
+	Name                 string       `json:"name"`
+	DefaultAgentID       string       `json:"default_agent_id"`
+	NodeID               string       `json:"node_id"`
+	WebhookURL           string       `json:"webhook_url"`
+	RepoURL              string       `json:"repo_url"`
 	RepoPath             string       `json:"repo_path"`
 	LocalWorktreeEnabled bool         `json:"local_worktree_enabled"`
 	CopyFiles            string       `json:"copy_files"`
-	SetupCmd            string       `json:"setup_cmd"`
-	AutoPushBranch      bool         `json:"auto_push_branch"`
-	ChannelPrompt       string       `json:"channel_prompt"`
-	TurnBudget          int          `json:"turn_budget"`
-	VerifyTasks         []VerifyTask `json:"verify_tasks"`
-	VerifyMaxConcurrent int          `json:"verify_max_concurrent"` // 0 = DefaultVerifyMaxConcurrent
+	SetupCmd             string       `json:"setup_cmd"`
+	AutoPushBranch       bool         `json:"auto_push_branch"`
+	ChannelPrompt        string       `json:"channel_prompt"`
+	TurnBudget           int          `json:"turn_budget"`
+	VerifyTasks          []VerifyTask `json:"verify_tasks"`
+	VerifyMaxConcurrent  int          `json:"verify_max_concurrent"` // 0 = DefaultVerifyMaxConcurrent
 }
 
 // EnabledVerifyTasks returns the channel's enabled verification tasks.
@@ -128,6 +128,20 @@ type Thread struct {
 	UpdatedAt       int64  `json:"updated_at"`
 }
 
+// ThreadPushRetry tracks the single outstanding "retry push" button posted
+// to a thread's Discord channel after a push approval or push execution
+// timed out. One row per thread (thread_id is the PK); the token embedded in
+// the button's custom_id is the only handle RetryTimedOutPush accepts, and
+// ConsumeByToken makes the retry single-use.
+type ThreadPushRetry struct {
+	ThreadID     string `json:"thread_id"`
+	Token        string `json:"token"`
+	DiscordMsgID string `json:"discord_msg_id"`
+	HeadSHA      string `json:"head_sha"`
+	RunID        string `json:"run_id"`
+	CreatedAt    int64  `json:"created_at"`
+}
+
 type Message struct {
 	ID           int64  `json:"id"`
 	ThreadID     string `json:"thread_id"`
@@ -156,9 +170,26 @@ type Session struct {
 	BatchProg   string `json:"batch_prog"`
 	// Turns counts consecutive turns executed on this runtime session since
 	// creation/rebuild; UpdatedAt stores the unix timestamp of the last
-	// completed turn for cold-wake cache-window detection.
-	Turns     int   `json:"turns"`
-	UpdatedAt int64 `json:"updated_at"`
+	// completed turn for cold-wake cache-window detection. ContextChars is
+	// the cumulative rune estimate of prompt context delivered to this
+	// runtime session; it resets whenever the session is rebuilt.
+	Turns        int   `json:"turns"`
+	UpdatedAt    int64 `json:"updated_at"`
+	ContextChars int64 `json:"context_chars"`
+}
+
+// SessionSummary is the persisted AI condensation of a (agent, thread)
+// session's read-but-window-evicted history. CoveredUpto is the highest
+// message id folded into the summary; Epoch records the thread reset_seq at
+// write time so summaries produced before a !reset are never mistaken for
+// current-epoch state.
+type SessionSummary struct {
+	AgentID     string `json:"agent_id"`
+	ThreadID    string `json:"thread_id"`
+	Text        string `json:"text"`
+	CoveredUpto int64  `json:"covered_upto"`
+	Epoch       int64  `json:"epoch"`
+	UpdatedAt   int64  `json:"updated_at"`
 }
 
 // RunMetrics holds per-stage wall-clock timings for a run, in milliseconds.
@@ -219,7 +250,8 @@ type RunMetrics struct {
 	// session receives for the first time. ContextPath is "rebuild" or
 	// "incremental"; RebuildReason is empty for incremental turns and
 	// otherwise explains why the session was rebuilt (new_session,
-	// prompt_changed, resume_failed, resume_unsupported).
+	// prompt_changed, resume_failed, resume_unsupported, cold_wake,
+	// turn_cap, context_budget, context_limit).
 	ContextChars  int64  `json:"context_chars,omitempty"`
 	SystemChars   int64  `json:"system_chars,omitempty"`
 	ContextPath   string `json:"context_path,omitempty"`
@@ -367,6 +399,9 @@ type DagTask struct {
 	// PauseCheckpoint holds serialized DagTaskCheckpoint JSON saved when
 	// a task is hard-paused mid-flight so resume picks up with context.
 	PauseCheckpoint string `json:"pause_checkpoint"`
+	// VerifyTasks holds task-level verification commands independent from
+	// TaskGraph.VerifyTasks.
+	VerifyTasks []VerifyTask `json:"verify_tasks,omitempty"`
 	// Worktree/artifact fields populated by P2-2 isolated writes.
 	BaseSHA           string `json:"base_sha"`
 	TaskBranch        string `json:"task_branch"`

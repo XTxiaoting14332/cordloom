@@ -97,6 +97,15 @@ CREATE TABLE IF NOT EXISTS thread_git_pushes (
     PRIMARY KEY(thread_id, head_sha)
 );
 
+CREATE TABLE IF NOT EXISTS thread_push_retries (
+    thread_id      TEXT PRIMARY KEY,
+    token          TEXT NOT NULL UNIQUE,
+    discord_msg_id TEXT NOT NULL DEFAULT '',
+    head_sha       TEXT NOT NULL DEFAULT '',
+    run_id         TEXT NOT NULL DEFAULT '',
+    created_at     INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS thread_batches (
     id             TEXT PRIMARY KEY,
     thread_id      TEXT NOT NULL,
@@ -146,6 +155,7 @@ CREATE TABLE IF NOT EXISTS dag_tasks (
     retry_count       INTEGER NOT NULL DEFAULT 0,
     review_feedback   TEXT NOT NULL DEFAULT '',
     pause_checkpoint  TEXT NOT NULL DEFAULT '',
+    verify_tasks      TEXT NOT NULL DEFAULT '[]',
     base_sha        TEXT NOT NULL DEFAULT '',
     task_branch     TEXT NOT NULL DEFAULT '',
     workspace_path  TEXT NOT NULL DEFAULT '',
@@ -191,6 +201,17 @@ CREATE TABLE IF NOT EXISTS sessions (
     batch_prog         TEXT NOT NULL DEFAULT '',
     turns              INTEGER NOT NULL DEFAULT 0,
     updated_at         INTEGER NOT NULL DEFAULT 0,
+    context_chars      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (agent_id, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS session_summaries (
+    agent_id     TEXT NOT NULL,
+    thread_id    TEXT NOT NULL,
+    summary_text TEXT NOT NULL DEFAULT '',
+    covered_upto INTEGER NOT NULL DEFAULT 0,
+    epoch        INTEGER NOT NULL DEFAULT 0,
+    updated_at   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (agent_id, thread_id)
 );
 
@@ -460,21 +481,21 @@ func (s *Store) SeedIfEmpty(ctx context.Context, cfg *config.Config, defaultRunt
 				defAgent = "planner"
 			}
 			ch := Channel{
-				ID:                  fmt.Sprintf("ch-%d", i+1),
-				DiscordChannelID:    sc.DiscordChannelID,
-				Name:                sc.Name,
-				DefaultAgentID:      defAgent,
-				NodeID:              normalizeNodeID(sc.NodeID),
-				RepoURL:             sc.RepoURL,
+				ID:                   fmt.Sprintf("ch-%d", i+1),
+				DiscordChannelID:     sc.DiscordChannelID,
+				Name:                 sc.Name,
+				DefaultAgentID:       defAgent,
+				NodeID:               normalizeNodeID(sc.NodeID),
+				RepoURL:              sc.RepoURL,
 				RepoPath:             sc.RepoPath,
 				LocalWorktreeEnabled: sc.LocalWorktreeEnabled,
 				CopyFiles:            sc.CopyFiles,
-				SetupCmd:            sc.SetupCmd,
-				AutoPushBranch:      sc.AutoPushBranch,
-				ChannelPrompt:       sc.ChannelPrompt,
-				TurnBudget:          sc.TurnBudget,
-				VerifyTasks:         verifyTasksFromConfig(sc.VerifyTasks),
-				VerifyMaxConcurrent: sc.VerifyMaxConcurrent,
+				SetupCmd:             sc.SetupCmd,
+				AutoPushBranch:       sc.AutoPushBranch,
+				ChannelPrompt:        sc.ChannelPrompt,
+				TurnBudget:           sc.TurnBudget,
+				VerifyTasks:          verifyTasksFromConfig(sc.VerifyTasks),
+				VerifyMaxConcurrent:  sc.VerifyMaxConcurrent,
 			}
 			if err := s.CreateChannel(ctx, ch); err != nil {
 				return err
@@ -1283,12 +1304,24 @@ func marshalVerifyTasks(tasks []VerifyTask) (string, error) {
 	return string(b), nil
 }
 
-func decodeVerifyTasks(raw string) []VerifyTask {
-	if strings.TrimSpace(raw) == "" {
-		return nil
+func unmarshalVerifyTasks(raw string) ([]VerifyTask, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if trimmed == "null" {
+		return nil, errors.New("verify_tasks must be a JSON array, got null")
 	}
 	var tasks []VerifyTask
-	if err := json.Unmarshal([]byte(raw), &tasks); err != nil {
+	if err := json.Unmarshal([]byte(trimmed), &tasks); err != nil {
+		return nil, err
+	}
+	return tasks, nil
+}
+
+func decodeVerifyTasks(raw string) []VerifyTask {
+	tasks, err := unmarshalVerifyTasks(raw)
+	if err != nil {
 		return nil
 	}
 	return tasks
@@ -1745,7 +1778,13 @@ func (s *Store) ResetThreadSeq(ctx context.Context, threadID string) (int64, err
 	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE thread_id = ?", threadID); err != nil {
 		return 0, err
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM session_summaries WHERE thread_id = ?", threadID); err != nil {
+		return 0, err
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM thread_git_reports WHERE thread_id = ?", threadID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM thread_push_retries WHERE thread_id = ?", threadID); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1781,9 +1820,11 @@ func (s *Store) DeleteThread(ctx context.Context, threadID string) error {
 		"DELETE FROM approvals WHERE thread_id = ?",
 		"DELETE FROM runs WHERE thread_id = ?",
 		"DELETE FROM sessions WHERE thread_id = ?",
+		"DELETE FROM session_summaries WHERE thread_id = ?",
 		"DELETE FROM messages WHERE thread_id = ?",
 		"DELETE FROM thread_git_reports WHERE thread_id = ?",
 		"DELETE FROM thread_git_pushes WHERE thread_id = ?",
+		"DELETE FROM thread_push_retries WHERE thread_id = ?",
 		"DELETE FROM thread_batches WHERE thread_id = ?",
 		"DELETE FROM dag_tasks WHERE thread_id = ?",
 		"DELETE FROM task_graphs WHERE thread_id = ?",
@@ -1831,6 +1872,117 @@ func (s *Store) MarkThreadGitPushHead(ctx context.Context, threadID, head string
 	_, err := s.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO thread_git_pushes(thread_id, head_sha, pushed_at) VALUES(?, ?, ?)
 	`, threadID, head, time.Now().Unix())
+	return err
+}
+
+// LatestThreadGitPushHead returns the head SHA of the most recently recorded
+// push for the thread, or "" when the thread has never recorded a push.
+// pushed_at has second granularity, so rowid breaks ties toward the newest row.
+func (s *Store) LatestThreadGitPushHead(ctx context.Context, threadID string) (string, error) {
+	var head string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT head_sha FROM thread_git_pushes
+		WHERE thread_id = ?
+		ORDER BY pushed_at DESC, rowid DESC
+		LIMIT 1
+	`, threadID).Scan(&head)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.ToLower(strings.TrimSpace(head)), nil
+}
+
+// --- Thread push retries ---
+
+const threadPushRetryCols = "thread_id, token, discord_msg_id, head_sha, run_id, created_at"
+
+func scanThreadPushRetry(row rowScanner) (ThreadPushRetry, error) {
+	var r ThreadPushRetry
+	err := row.Scan(&r.ThreadID, &r.Token, &r.DiscordMsgID, &r.HeadSHA, &r.RunID, &r.CreatedAt)
+	return r, err
+}
+
+// UpsertThreadPushRetry records (or replaces) the thread's single outstanding
+// push-retry button token. discord_msg_id starts empty and is filled by
+// UpdateThreadPushRetryMsgID once the Discord message is actually sent.
+func (s *Store) UpsertThreadPushRetry(ctx context.Context, threadID, token, headSHA, runID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO thread_push_retries(thread_id, token, discord_msg_id, head_sha, run_id, created_at)
+		VALUES(?, ?, '', ?, ?, ?)
+		ON CONFLICT(thread_id) DO UPDATE SET
+			token = excluded.token,
+			discord_msg_id = '',
+			head_sha = excluded.head_sha,
+			run_id = excluded.run_id,
+			created_at = excluded.created_at
+	`, threadID, token, headSHA, runID, time.Now().Unix())
+	return err
+}
+
+// UpdateThreadPushRetryMsgID stores the Discord message ID carrying the
+// retry button so later clears can remove it. The update is conditional on
+// (thread_id, token) so a send that finishes after its record was consumed
+// or replaced cannot stamp the message ID onto a newer retry attempt.
+// Returns updated=false when no matching row exists.
+func (s *Store) UpdateThreadPushRetryMsgID(ctx context.Context, threadID, token, msgID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE thread_push_retries SET discord_msg_id = ? WHERE thread_id = ? AND token = ?
+	`, msgID, threadID, token)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (s *Store) GetThreadPushRetry(ctx context.Context, threadID string) (ThreadPushRetry, error) {
+	r, err := scanThreadPushRetry(s.db.QueryRowContext(ctx,
+		`SELECT `+threadPushRetryCols+` FROM thread_push_retries WHERE thread_id = ?`, threadID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	return r, err
+}
+
+func (s *Store) GetThreadPushRetryByToken(ctx context.Context, token string) (ThreadPushRetry, error) {
+	r, err := scanThreadPushRetry(s.db.QueryRowContext(ctx,
+		`SELECT `+threadPushRetryCols+` FROM thread_push_retries WHERE token = ?`, token))
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	return r, err
+}
+
+// ConsumeThreadPushRetryByToken atomically deletes and returns the retry
+// record for a button token, making each token single-use. Returns
+// ErrNotFound when the token is unknown or already consumed.
+func (s *Store) ConsumeThreadPushRetryByToken(ctx context.Context, token string) (ThreadPushRetry, error) {
+	r, err := scanThreadPushRetry(s.db.QueryRowContext(ctx, `
+		DELETE FROM thread_push_retries WHERE token = ?
+		RETURNING thread_id, token, discord_msg_id, head_sha, run_id, created_at
+	`, token))
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	return r, err
+}
+
+// DeleteThreadPushRetry removes the thread's retry record without consuming
+// a token; used when a newer push supersedes or a reset clears the button.
+func (s *Store) DeleteThreadPushRetry(ctx context.Context, threadID string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM thread_push_retries WHERE thread_id = ?", threadID)
+	return err
+}
+
+// DeleteThreadPushRetryByToken removes the retry record only when both the
+// thread and token still match, so a failed send cannot delete a newer
+// retry attempt that replaced the record while the send was in flight.
+func (s *Store) DeleteThreadPushRetryByToken(ctx context.Context, threadID, token string) error {
+	_, err := s.db.ExecContext(ctx,
+		"DELETE FROM thread_push_retries WHERE thread_id = ? AND token = ?", threadID, token)
 	return err
 }
 
@@ -2155,6 +2307,34 @@ func (s *Store) ListThreadMessagesBefore(ctx context.Context, threadID string, b
 	return out, hasMore, nil
 }
 
+// ListSpeechMessagesRange returns up to limit speech messages with
+// afterID < id <= maxID in ascending id order — a bounded oldest-first
+// window used by incremental history summarization.
+func (s *Store) ListSpeechMessagesRange(ctx context.Context, threadID string, afterID, maxID int64, limit int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, thread_id, author_type, author_id, kind, content, COALESCE(discord_msg_id, ''), created_at
+		FROM messages
+		WHERE thread_id = ? AND id > ? AND id <= ? AND kind = 'speech'
+		ORDER BY id ASC LIMIT ?
+	`, threadID, afterID, maxID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.ID, &m.ThreadID, &m.AuthorType, &m.AuthorID, &m.Kind, &m.Content, &m.DiscordMsgID, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListRecentSpeechSince(ctx context.Context, threadID string, resetSeq int64, limit int) ([]Message, error) {
 	if limit <= 0 {
 		limit = 20
@@ -2191,10 +2371,10 @@ func (s *Store) GetSession(ctx context.Context, agentID, threadID string) (Sessi
 	err := s.db.QueryRowContext(ctx, `
 		SELECT agent_id, thread_id, runtime_session_id, prompt_hash, last_seen_msg_id,
 		       COALESCE(mem_hash, ''), COALESCE(batch_stable, ''), COALESCE(batch_prog, ''),
-		       COALESCE(turns, 0), COALESCE(updated_at, 0)
+		       COALESCE(turns, 0), COALESCE(updated_at, 0), COALESCE(context_chars, 0)
 		FROM sessions WHERE agent_id = ? AND thread_id = ?
 	`, agentID, threadID).Scan(&sess.AgentID, &sess.ThreadID, &sess.RuntimeSessionID, &sess.PromptHash, &sess.LastSeenMsgID,
-		&sess.MemHash, &sess.BatchStable, &sess.BatchProg, &sess.Turns, &sess.UpdatedAt)
+		&sess.MemHash, &sess.BatchStable, &sess.BatchProg, &sess.Turns, &sess.UpdatedAt, &sess.ContextChars)
 	if errors.Is(err, sql.ErrNoRows) {
 		return sess, ErrNotFound
 	}
@@ -2207,8 +2387,8 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO sessions(agent_id, thread_id, runtime_session_id, prompt_hash, last_seen_msg_id,
-		                     mem_hash, batch_stable, batch_prog, turns, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		                     mem_hash, batch_stable, batch_prog, turns, updated_at, context_chars)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(agent_id, thread_id) DO UPDATE SET
 			runtime_session_id = excluded.runtime_session_id,
 			prompt_hash = excluded.prompt_hash,
@@ -2217,9 +2397,61 @@ func (s *Store) UpsertSession(ctx context.Context, sess Session) error {
 			batch_stable = excluded.batch_stable,
 			batch_prog = excluded.batch_prog,
 			turns = excluded.turns,
-			updated_at = excluded.updated_at
+			updated_at = excluded.updated_at,
+			context_chars = excluded.context_chars
 	`, sess.AgentID, sess.ThreadID, sess.RuntimeSessionID, sess.PromptHash, sess.LastSeenMsgID,
-		sess.MemHash, sess.BatchStable, sess.BatchProg, sess.Turns, sess.UpdatedAt)
+		sess.MemHash, sess.BatchStable, sess.BatchProg, sess.Turns, sess.UpdatedAt, sess.ContextChars)
+	return err
+}
+
+// InvalidateSessionRuntime marks the persisted runtime session unusable while
+// preserving LastSeenMsgID (and the dynamic-layer hashes). Used when the
+// runtime reports an explicit context-limit failure: the next turn must
+// rebuild from the durable message window instead of resuming a session whose
+// context can no longer accept prompts.
+func (s *Store) InvalidateSessionRuntime(ctx context.Context, agentID, threadID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE sessions
+		SET runtime_session_id = '', prompt_hash = '', context_chars = 0,
+		    turns = 0, updated_at = ?
+		WHERE agent_id = ? AND thread_id = ?
+	`, time.Now().Unix(), agentID, threadID)
+	return err
+}
+
+// --- Session summaries ---
+
+func (s *Store) GetSessionSummary(ctx context.Context, agentID, threadID string) (SessionSummary, error) {
+	var sum SessionSummary
+	err := s.db.QueryRowContext(ctx, `
+		SELECT agent_id, thread_id, summary_text, covered_upto, epoch, updated_at
+		FROM session_summaries WHERE agent_id = ? AND thread_id = ?
+	`, agentID, threadID).Scan(&sum.AgentID, &sum.ThreadID, &sum.Text, &sum.CoveredUpto, &sum.Epoch, &sum.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sum, ErrNotFound
+	}
+	return sum, err
+}
+
+// PutSessionSummary upserts the (agent, thread) summary. The upsert guard
+// keeps coverage monotonic within an epoch and refuses older-epoch writes,
+// so a summarize call that resolves after a !reset cannot regress or
+// resurrect stale state.
+func (s *Store) PutSessionSummary(ctx context.Context, sum SessionSummary) error {
+	if sum.UpdatedAt == 0 {
+		sum.UpdatedAt = time.Now().Unix()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO session_summaries(agent_id, thread_id, summary_text, covered_upto, epoch, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?)
+		ON CONFLICT(agent_id, thread_id) DO UPDATE SET
+			summary_text = excluded.summary_text,
+			covered_upto = excluded.covered_upto,
+			epoch = excluded.epoch,
+			updated_at = excluded.updated_at
+		WHERE excluded.epoch > session_summaries.epoch
+		   OR (excluded.epoch = session_summaries.epoch AND excluded.covered_upto >= session_summaries.covered_upto)
+	`, sum.AgentID, sum.ThreadID, sum.Text, sum.CoveredUpto, sum.Epoch, sum.UpdatedAt)
 	return err
 }
 
@@ -2679,6 +2911,7 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"sessions", "batch_prog", "ALTER TABLE sessions ADD COLUMN batch_prog TEXT NOT NULL DEFAULT ''"},
 		{"sessions", "turns", "ALTER TABLE sessions ADD COLUMN turns INTEGER NOT NULL DEFAULT 0"},
 		{"sessions", "updated_at", "ALTER TABLE sessions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"},
+		{"sessions", "context_chars", "ALTER TABLE sessions ADD COLUMN context_chars INTEGER NOT NULL DEFAULT 0"},
 		{"dag_tasks", "base_sha", "ALTER TABLE dag_tasks ADD COLUMN base_sha TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "task_branch", "ALTER TABLE dag_tasks ADD COLUMN task_branch TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "workspace_path", "ALTER TABLE dag_tasks ADD COLUMN workspace_path TEXT NOT NULL DEFAULT ''"},
@@ -2703,6 +2936,7 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"dag_tasks", "retry_count", "ALTER TABLE dag_tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"},
 		{"dag_tasks", "review_feedback", "ALTER TABLE dag_tasks ADD COLUMN review_feedback TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "pause_checkpoint", "ALTER TABLE dag_tasks ADD COLUMN pause_checkpoint TEXT NOT NULL DEFAULT ''"},
+		{"dag_tasks", "verify_tasks", "ALTER TABLE dag_tasks ADD COLUMN verify_tasks TEXT NOT NULL DEFAULT '[]'"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))

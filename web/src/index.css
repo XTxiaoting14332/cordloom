@@ -13,6 +13,36 @@
   --accent: #5469d4;
   --accent-hover: #4356b8;
   --accent-soft: rgba(84, 105, 212, 0.08);
+
+  /* ==========================================================================
+   * Public mobile sticky shell contract (shared by App.tsx and page views)
+   *
+   * Variables:
+   * - --app-mobile-header-height: Actual rendered outer height (border-box,
+   *   including safe-area-inset-top) of the global mobile/tablet <header>.
+   *   Synced at runtime by App.tsx via ResizeObserver + resize/orientationchange.
+   * - --app-sticky-top: Effective top offset for page-level sticky bars:
+   *     * <768px (document scroll)                      -> --app-mobile-header-height
+   *     * 768px..1023px, h <= 500px (short landscape)   -> --app-mobile-header-height
+   *     * 768px..1023px, h > 500px (tablet inner scroll)-> 0px
+   *     * >=1024px (desktop sidebar, inner scroll)      -> 0px
+   * - --app-z-in-page-sticky (10): internal sticky rows / wb-list-pane / composer
+   * - --app-z-sticky-bar (20): page-level sticky headers/toolbars
+   * - --app-z-mobile-header (30): global mobile/tablet sticky <header>
+   *   (Drawers z-50, Dialogs z-60, Popovers/Selects z-70, Toasts z-80 sit above.)
+   *
+   * Reusable classes (defined in @layer components so Tailwind utilities override):
+   * - .app-mobile-header: global sticky mobile/tablet nav header
+   * - .app-sticky-bar:    sticky page header/toolbar at var(--app-sticky-top)
+   *                       with z-index var(--app-z-sticky-bar) & opaque canvas bg
+   * - .app-sticky-offset: top-only offset (var(--app-sticky-top)) for custom bars
+   * - .app-sticky-surface: opaque var(--bg-canvas) background to prevent bleed-through
+   * ========================================================================== */
+  --app-mobile-header-height: calc(5.5625rem + env(safe-area-inset-top, 0px));
+  --app-sticky-top: var(--app-mobile-header-height);
+  --app-z-in-page-sticky: 10;
+  --app-z-sticky-bar: 20;
+  --app-z-mobile-header: 30;
 }
 
 .dark {
@@ -30,6 +60,10 @@
 }
 
 @layer base {
+  html {
+    scroll-padding-top: var(--app-sticky-top, 0px);
+  }
+
   html,
   body,
   #root {
@@ -55,6 +89,29 @@
   * {
     scrollbar-width: thin;
     scrollbar-color: rgba(105, 115, 134, 0.3) transparent;
+  }
+}
+
+@layer components {
+  .app-mobile-header {
+    position: sticky;
+    top: 0;
+    z-index: var(--app-z-mobile-header);
+  }
+
+  .app-sticky-bar {
+    position: sticky;
+    top: var(--app-sticky-top, 0px);
+    z-index: var(--app-z-sticky-bar);
+    background-color: var(--bg-canvas);
+  }
+
+  .app-sticky-offset {
+    top: var(--app-sticky-top, 0px);
+  }
+
+  .app-sticky-surface {
+    background-color: var(--bg-canvas);
   }
 }
 
@@ -98,6 +155,10 @@
 }
 
 @media (min-width: 768px) {
+  :root {
+    --app-sticky-top: 0px;
+  }
+
   .app-shell-viewport {
     height: 100vh;
     height: 100dvh;
@@ -106,9 +167,14 @@
 
 /* Short phone landscape viewports (e.g. 844x390, 915x412) cross the md width
    breakpoint while remaining vertically constrained. Unlock document scrolling,
-   default UpdateBanner to its compact summary, and give workbench message body
-   adequate vertical reading space without changing JS pane ownership. */
+   default UpdateBanner to its compact summary, keep page sticky offsets below
+   the global mobile header, and give workbench message body adequate vertical
+   reading space without changing JS pane ownership. */
 @media (min-width: 768px) and (max-width: 1023px) and (max-height: 500px) {
+  :root {
+    --app-sticky-top: var(--app-mobile-header-height);
+  }
+
   html,
   body,
   #root {
@@ -154,18 +220,19 @@
 
   .wb-list-pane {
     position: sticky;
-    top: 0;
+    top: var(--app-sticky-top, 0px);
     align-self: flex-start;
-    max-height: 100dvh;
+    max-height: calc(100dvh - var(--app-sticky-top, 0px));
+    z-index: var(--app-z-in-page-sticky);
   }
 
   .wb-detail-pane {
-    min-height: 100dvh;
+    min-height: calc(100dvh - var(--app-sticky-top, 0px));
   }
 
   .wb-msg-scroll {
     min-height: 220px;
-    max-height: calc(100dvh - 120px);
+    max-height: calc(100dvh - var(--app-sticky-top, 0px) - 120px);
   }
 }
 

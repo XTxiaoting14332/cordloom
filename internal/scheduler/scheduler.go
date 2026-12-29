@@ -15,6 +15,7 @@ import (
 
 	"cordloom/internal/activity"
 	"cordloom/internal/approval"
+	"cordloom/internal/dag"
 	"cordloom/internal/logging"
 	"cordloom/internal/node"
 	"cordloom/internal/prompt"
@@ -48,25 +49,37 @@ type QueueSnapshot struct {
 	Threads       []ThreadQueueInfo `json:"threads"`
 }
 
+// maxDispatchSpecRetries bounds how many times a dispatch rejected for
+// dag.ErrInvalidSpec is automatically returned to the same dispatcher for
+// correction (total attempts = 1 initial + maxDispatchSpecRetries).
+const maxDispatchSpecRetries = 2
+
 type threadCtrl struct {
-	running            bool
-	waitingApproval    bool
-	bypassApproval     bool
-	bypassSeq          uint64 // bumped on every !bypass toggle; orders remote sync frames
-	activeAgent        string
-	activeRunID        string
-	activeSessionID    string
-	activeRuntime      runtime.Runtime
-	waitReason         string
-	cancel             context.CancelFunc
-	doneCh             chan struct{}
-	consecutiveAgentID string
-	consecutiveCount   int
-	lastPromptMsgID    int64
-	humanPending       bool
-	pendingChain       *pendingChainTrigger
-	resetting          bool
-	cleaning           bool
+	running             bool
+	waitingApproval     bool
+	bypassApproval      bool
+	bypassSeq           uint64 // bumped on every !bypass toggle; orders remote sync frames
+	activeAgent         string
+	activeRunID         string
+	activeSessionID     string
+	activeRuntime       runtime.Runtime
+	waitReason          string
+	cancel              context.CancelFunc
+	doneCh              chan struct{}
+	activePushes        map[uint64]*activePush
+	pushApprovalWaits   int
+	consecutiveAgentID  string
+	consecutiveCount    int
+	dispatchRetryAgent  string
+	dispatchRetryCount  int
+	lastPromptMsgID     int64
+	humanPending        bool
+	pendingChain        *pendingChainTrigger
+	contextRetryPending bool
+	contextRetryReason  string
+	contextRetryAgent   string
+	resetting           bool
+	cleaning            bool
 }
 
 // ThreadProtection describes whether a thread's workspace is currently
@@ -109,6 +122,9 @@ func (s *Scheduler) threadProtectionMemoryLocked(threadID string, ignoreSelfClea
 		}
 		if tc.waitingApproval {
 			return ThreadProtection{Protected: true, Code: "waiting_approval", Reason: "会话正在等待审批，受保护不可清理"}
+		}
+		if len(tc.activePushes) > 0 {
+			return ThreadProtection{Protected: true, Code: "push_in_progress", Reason: "会话正在执行远端推送，受保护不可清理"}
 		}
 		if tc.resetting {
 			return ThreadProtection{Protected: true, Code: "thread_resetting", Reason: "会话正在重置中，受保护不可清理"}
@@ -262,6 +278,21 @@ type Scheduler struct {
 	// engine exists only while its graph is active; presence means the
 	// thread's workspace may be shared by parallel task turns.
 	dagEngines map[string]*dagEngine
+
+	// nodeExecOverride is a test-only seam allowing scheduler tests to wrap
+	// or inject a node.Executor for both DAG and workflow operations.
+	nodeExecOverride func(nodeID string) (node.Executor, error)
+
+	// summarySem is the independent summary-call pool: bounded
+	// concurrency for session summarization that never occupies or waits
+	// on the main agent execution slots. Acquisition is non-blocking — a
+	// saturated pool skips the rebuild's summary instead of stalling it.
+	summarySem chan struct{}
+
+	// pushSeq issues monotonic IDs for active git push registrations; pushOpts
+	// overrides push timeout/reconcile/notify policy in tests.
+	pushSeq  uint64
+	pushOpts *pushPolicy
 }
 
 func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordinator, msg Messenger, logDir string) *Scheduler {
@@ -279,6 +310,7 @@ func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordi
 		pausedNodes:         make(map[string]string),
 		expectedRestartConn: make(map[string]string),
 		dagEngines:          make(map[string]*dagEngine),
+		summarySem:          make(chan struct{}, sessionSummaryCallConcurrency),
 	}
 	s.workflow = workflow.New(st, s.workflowNodeExec, nil)
 	s.workflow.SetBatchDoneHandler(s.onWorkflowBatchDone)
@@ -289,6 +321,9 @@ func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordi
 // bound node via the node manager, or a local executor when no manager is
 // configured (tests / single-process setups).
 func (s *Scheduler) workflowNodeExec(nodeID string) (workflow.Executor, error) {
+	if s.nodeExecOverride != nil {
+		return s.nodeExecOverride(nodeID)
+	}
 	if nm := s.getNodeMgr(); nm != nil {
 		return nm.Get(nodeID)
 	}
@@ -478,13 +513,18 @@ func (s *Scheduler) InFlightCounts() map[string]int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	counts := make(map[string]int)
-	var running, approvalWait, humanPending, pendingChain, resetting int
+	var running, approvalWait, humanPending, pendingChain, resetting, activePushes int
 	for _, tc := range s.threads {
 		if tc.running {
 			running++
 			if tc.waitingApproval {
 				approvalWait++
 			}
+		} else if tc.waitingApproval {
+			approvalWait++
+		}
+		if len(tc.activePushes) > 0 {
+			activePushes += len(tc.activePushes)
 		}
 		if tc.humanPending {
 			humanPending++
@@ -501,6 +541,9 @@ func (s *Scheduler) InFlightCounts() map[string]int {
 	}
 	if approvalWait > 0 {
 		counts["waiting_approvals"] = approvalWait
+	}
+	if activePushes > 0 {
+		counts["active_pushes"] = activePushes
 	}
 	if humanPending > 0 {
 		counts["human_pending"] = humanPending
@@ -726,7 +769,12 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 	tc.doneCh = make(chan struct{})
 	tc.consecutiveAgentID = ""
 	tc.consecutiveCount = 0
+	tc.dispatchRetryAgent = ""
+	tc.dispatchRetryCount = 0
 	tc.lastPromptMsgID = msg.ID
+	tc.contextRetryPending = false
+	tc.contextRetryReason = ""
+	tc.contextRetryAgent = ""
 	s.mu.Unlock()
 
 	s.wg.Add(1)
@@ -778,6 +826,10 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 					res.GraphID, res.Succeeded, res.Pending, res.Checkpointed))
 			}
 		}
+		if err == nil {
+			s.noteSystemEvent(ctx, threadID, fmt.Sprintf("（系统提示）人类执行了 !pause：任务图 `%s` 已暂停（已完成 %d，待继续 %d，含断点 %d）。请勿继续推进该任务图；恢复需等待 `!resume` 或新的人工指令。",
+				res.GraphID, res.Succeeded, res.Pending, res.Checkpointed))
+		}
 	case "!resume":
 		res, err := s.ResumeTaskGraph(ctx, threadID)
 		if m := s.getMessenger(); m != nil {
@@ -797,6 +849,10 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("▶️ 任务图 `%s` 已恢复调度（保留已完成 %d，待执行 %d，含断点 %d）。",
 					res.GraphID, res.Succeeded, res.Pending, res.Checkpointed))
 			}
+		}
+		if err == nil {
+			s.noteSystemEvent(ctx, threadID, fmt.Sprintf("（系统提示）人类执行了 !resume：任务图 `%s` 已恢复调度（保留已完成 %d，待执行 %d）。请基于最新人工指令继续推进。",
+				res.GraphID, res.Succeeded, res.Pending))
 		}
 	case "!status":
 		ch, _ := s.store.GetChannel(ctx, th.ChannelID)
@@ -851,6 +907,9 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 			default:
 				_ = m.SendSystemMessage(ctx, th, "已确认重新执行上一次中断回合。")
 			}
+		}
+		if err == nil {
+			s.noteSystemEvent(ctx, threadID, "（系统提示）人类执行了 !retry：已确认重试上一次「执行结果未知」的中断回合。请基于本次重跑的结果继续；若远端实际已生效请勿重复执行其副作用。")
 		}
 	case "!confirm":
 		err := s.ResolveUnknownThread(ctx, threadID)
@@ -910,6 +969,11 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 				_ = m.SendSystemMessage(ctx, th, "🛡️ 已关闭当前子区 **Bypass 免审批模式**，高风险操作将恢复人类审批。")
 			}
 		}
+		state := "关闭"
+		if enabled {
+			state = "开启"
+		}
+		s.noteSystemEvent(ctx, threadID, fmt.Sprintf("（系统提示）人类执行了 !bypass：免审批模式已%s。请按最新审批策略行事。", state))
 	case "!reset":
 		if err := s.ResetThread(ctx, threadID); err != nil {
 			return err
@@ -1060,6 +1124,8 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 	tc.doneCh = make(chan struct{})
 	tc.consecutiveAgentID = ""
 	tc.consecutiveCount = 0
+	tc.dispatchRetryAgent = ""
+	tc.dispatchRetryCount = 0
 	tc.lastPromptMsgID = 0
 	tc.pendingChain = nil
 	s.mu.Unlock()
@@ -1128,14 +1194,23 @@ func (s *Scheduler) ResolveUnknownThread(ctx context.Context, threadID string) e
 	// Leave an explicit note in the thread history so the next turn (including
 	// session-rebuild paths that replay recent speech) knows the interrupted
 	// turn was confirmed handled and must not be executed again.
+	s.noteSystemEvent(ctx, threadID, "（系统提示）上一回合因执行节点断线结果未知，已由人类确认为「已生效/已处理」。请勿重复执行该回合的原始指令；如需继续请基于后续新消息推进。")
+	return nil
+}
+
+// noteSystemEvent persists a compact system-authored speech note so the
+// next turn — incremental window or session rebuild — can perceive a
+// control command's effect. author_type 'system' keeps it invisible to
+// the human-only scans (unconsumed-human resume, preemption, consumption
+// boundary), so it can never trigger or steer work by itself.
+func (s *Scheduler) noteSystemEvent(ctx context.Context, threadID, content string) {
 	_, _, _ = s.store.InsertMessage(ctx, store.Message{
 		ThreadID:   threadID,
 		AuthorType: "system",
 		AuthorID:   "system",
 		Kind:       "speech",
-		Content:    "（系统提示）上一回合因执行节点断线结果未知，已由人类确认为「已生效/已处理」。请勿重复执行该回合的原始指令；如需继续请基于后续新消息推进。",
+		Content:    content,
 	})
-	return nil
 }
 
 // StopThread cancels any active/queued/waiting turn for the given thread,
@@ -1149,12 +1224,23 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 	var cancel context.CancelFunc
 	var rt runtime.Runtime
 	var sid string
+	var pushCancels []context.CancelFunc
 	if running {
 		cancel = tc.cancel
 		rt = tc.activeRuntime
 		sid = tc.activeSessionID
 	}
+	if ok && len(tc.activePushes) > 0 {
+		pushCancels = make([]context.CancelFunc, 0, len(tc.activePushes))
+		for _, ap := range tc.activePushes {
+			if ap.cancel != nil {
+				pushCancels = append(pushCancels, ap.cancel)
+			}
+		}
+	}
 	s.mu.Unlock()
+
+	pushActive := len(pushCancels) > 0
 
 	// Verification runs are independent of the agent turn loop: always
 	// attempt cancellation so background checks stop even when no turn is
@@ -1175,9 +1261,26 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 		}
 	}
 
-	if !running && !verifyActive && !dagActive {
+	// A leftover 'active' batch is stoppable work even with no live turn:
+	// without this, !stop on an otherwise idle thread would report "nothing
+	// to stop" and keep injecting stale batch constraints into later turns.
+	batchActive := false
+	if _, berr := s.store.ActiveThreadBatch(context.Background(), threadID); berr == nil {
+		batchActive = true
+	}
+
+	if !running && !verifyActive && !dagActive && !pushActive && !batchActive {
 		return false
 	}
+	// Cancel active batches so the next turn hits the one-time batch
+	// invalidation notice instead of re-injecting stale goal/scope/
+	// acceptance constraints. Also drop a system note into history BEFORE
+	// the stop boundary: it sits at/below cancel_seq so human-only scans
+	// (unconsumed-human resume, preemption) never see it, while the session
+	// cursor still delivers it in the next turn's incremental/rebuild
+	// window. ResetThread's reset_seq then masks it like any older note.
+	_ = s.store.CancelActiveThreadBatches(context.Background(), threadID)
+	s.noteSystemEvent(context.Background(), threadID, "（系统提示）人类执行了 !stop/停止操作：运行中的回合、后台验证任务、任务图及当前活动批次均已终止或取消。请勿假设此前任务仍在运行；如需继续请等待新的人工指令或批次下发。")
 	// Persist the cancellation boundary before releasing the turn: every
 	// message already stored when the stop lands is cancelled work and
 	// must never be resurrected by restart recovery, worker-online resume
@@ -1185,6 +1288,9 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 	// above cancel_seq and remain resumable. Setting it before cancel()
 	// keeps the boundary ahead of any message racing the stop.
 	_ = s.store.MarkThreadStopBoundary(context.Background(), threadID)
+	for _, pc := range pushCancels {
+		pc()
+	}
 	if running {
 		if cancel != nil {
 			cancel()
@@ -1247,6 +1353,28 @@ func (s *Scheduler) ResetThread(ctx context.Context, threadID string) error {
 		}
 	}
 
+	// Wait bounded by ctx for any cancelled background git push cleanup.
+	s.mu.Lock()
+	var pushDones []chan struct{}
+	if tc := s.threads[threadID]; tc != nil && len(tc.activePushes) > 0 {
+		pushDones = make([]chan struct{}, 0, len(tc.activePushes))
+		for _, ap := range tc.activePushes {
+			pushDones = append(pushDones, ap.done)
+		}
+	}
+	s.mu.Unlock()
+	for _, pd := range pushDones {
+		select {
+		case <-pd:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	// A reset supersedes any outstanding push-retry button: drop the record
+	// and remove the button before the store cleanup below wipes the row.
+	s.clearPushRetry(threadID)
+
 	resetSeq, err := s.store.ResetThreadSeq(ctx, threadID)
 	if err != nil {
 		return err
@@ -1258,6 +1386,8 @@ func (s *Scheduler) ResetThread(ctx context.Context, threadID string) error {
 	if tc := s.threads[threadID]; tc != nil {
 		tc.consecutiveAgentID = ""
 		tc.consecutiveCount = 0
+		tc.dispatchRetryAgent = ""
+		tc.dispatchRetryCount = 0
 		tc.humanPending = false
 		tc.pendingChain = nil
 		tc.lastPromptMsgID = resetSeq
@@ -1273,13 +1403,22 @@ func (s *Scheduler) Shutdown(ctx context.Context) {
 	s.mu.Lock()
 	s.shuttingDown = true
 	var active []*threadCtrl
+	var pushCancels []context.CancelFunc
 	for _, tc := range s.threads {
 		if tc.running {
 			active = append(active, tc)
 		}
+		for _, ap := range tc.activePushes {
+			if ap.cancel != nil {
+				pushCancels = append(pushCancels, ap.cancel)
+			}
+		}
 	}
 	s.mu.Unlock()
 
+	for _, pc := range pushCancels {
+		pc()
+	}
 	for _, tc := range active {
 		if tc.cancel != nil {
 			tc.cancel()
@@ -1593,6 +1732,8 @@ func (s *Scheduler) startPendingHumanFollowup(threadID string, seenID int64) {
 	tc.doneCh = make(chan struct{})
 	tc.consecutiveAgentID = ""
 	tc.consecutiveCount = 0
+	tc.dispatchRetryAgent = ""
+	tc.dispatchRetryCount = 0
 	tc.lastPromptMsgID = nextTrig
 	tc.humanPending = false
 	s.mu.Unlock()
@@ -1620,7 +1761,9 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			tc.humanPending = false
 			tc.pendingChain = nil
 			tc.running = false
-			tc.waitingApproval = false
+			if tc.pushApprovalWaits == 0 {
+				tc.waitingApproval = false
+			}
 			tc.activeAgent = ""
 			tc.activeRunID = ""
 			tc.activeSessionID = ""
@@ -1717,6 +1860,8 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 					s.mu.Lock()
 					tc.consecutiveAgentID = ""
 					tc.consecutiveCount = 0
+					tc.dispatchRetryAgent = ""
+					tc.dispatchRetryCount = 0
 					s.mu.Unlock()
 					nextAgentID = preemptAgent.ID
 					curTriggerID = nextTrig
@@ -1725,6 +1870,12 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 				}
 			}
 			return
+		}
+		if outcome.nextAgentID != agent.ID {
+			s.mu.Lock()
+			tc.dispatchRetryAgent = ""
+			tc.dispatchRetryCount = 0
+			s.mu.Unlock()
 		}
 		nextAgentID = outcome.nextAgentID
 		curHandoffNote = outcome.handoffNote
@@ -1739,6 +1890,29 @@ type turnOutcome struct {
 	nextAgentID   string
 	nextTriggerID int64
 	handoffNote   string
+}
+
+// holdHumanBacklogBoundary advances the in-memory human-preemption cursor to
+// the newest unread human instruction without touching the persisted session
+// cursor. A turn that aborts before runtime (for example an oversized human
+// instruction that cannot fit the history budget) must not be immediately
+// re-detected by runChain's stop path or the deferred humanPending followup:
+// that would loop the same explicit notice forever. Persisted LastSeenMsgID
+// still stops before the instruction, so restart/update recovery and any
+// later human message remain able to retry it.
+func holdHumanBacklogBoundary(tc *threadCtrl, msgs []store.Message) {
+	if tc == nil {
+		return
+	}
+	var maxID int64
+	for _, m := range msgs {
+		if m.AuthorType == "human" && m.ID > maxID {
+			maxID = m.ID
+		}
+	}
+	if maxID > tc.lastPromptMsgID {
+		tc.lastPromptMsgID = maxID
+	}
 }
 
 // abortTurnOnHistoryError handles a real failure reading prompt history.
@@ -1775,6 +1949,25 @@ func (s *Scheduler) executeSingleTurn(
 	repairMT := &turnMetrics{}
 	var lastRuntimeEnd time.Time
 	var runID string
+	contextRetryReason := ""
+	s.mu.Lock()
+	if tc.contextRetryPending {
+		contextRetryReason = tc.contextRetryReason
+		if contextRetryReason == "" {
+			contextRetryReason = "context_limit"
+		}
+		tc.contextRetryPending = false
+		tc.contextRetryReason = ""
+		tc.contextRetryAgent = agent.ID
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if tc.contextRetryAgent == agent.ID {
+			tc.contextRetryAgent = ""
+		}
+		s.mu.Unlock()
+	}()
 	// Persist stage metrics for the main run once the turn fully settles;
 	// handoff_ms covers everything after the last RunTurn returned.
 	defer func() {
@@ -1908,6 +2101,31 @@ func (s *Scheduler) executeSingleTurn(
 		needRebuild = true
 		rebuildReason = "turn_cap"
 	}
+	if contextRetryReason != "" {
+		needRebuild = true
+		rebuildReason = contextRetryReason
+	}
+
+	// Proactive context budget: estimate the next incremental payload before
+	// resuming. ContextChars is a rune estimate (see effectiveSessionContext-
+	// Budget); the reserve covers identity/dynamic layers assembled later.
+	if !needRebuild {
+		if budgetChars := s.effectiveSessionContextBudget(ctx); budgetChars > 0 {
+			estAfterID := sess.LastSeenMsgID
+			if th.ResetSeq > estAfterID {
+				estAfterID = th.ResetSeq
+			}
+			if unseen, uErr := s.store.ListMessagesSince(ctx, th.ID, estAfterID, ""); uErr == nil {
+				turnBudget := s.effectiveTurnBudget(ctx, th, ch)
+				incRes := prompt.BuildIncrementalPromptWindow(unseen, agentNames, agent.ID, estAfterID, th.TurnsUsed+1, turnBudget, prompt.DefaultIncrementalBudgetRunes)
+				estimated := sess.ContextChars + int64(len([]rune(incRes.Text))) + contextBudgetEstimateReserveRunes
+				if estimated > int64(budgetChars) {
+					needRebuild = true
+					rebuildReason = "context_budget"
+				}
+			}
+		}
+	}
 
 	var runtimeSID string
 	var turnPrompt string
@@ -1915,6 +2133,14 @@ func (s *Scheduler) executeSingleTurn(
 
 	coAuthorEnabled := s.gitCoAuthorEnabled(ctx)
 	sessCtx := runtime.WithGitCoAuthorEnabled(ctx, coAuthorEnabled)
+	// Session ensure/resume shares the per-turn wall-clock budget: a
+	// wedged remote ensure must fail the turn instead of pinning the
+	// thread's serial slot forever.
+	if ensureTimeout := s.effectiveTurnTimeout(ctx); ensureTimeout > 0 {
+		var cancelEnsure context.CancelFunc
+		sessCtx, cancelEnsure = context.WithTimeout(sessCtx, ensureTimeout)
+		defer cancelEnsure()
+	}
 
 	if !needRebuild {
 		if resumer, ok := rt.(runtime.SessionResumer); ok {
@@ -2023,42 +2249,61 @@ func (s *Scheduler) executeSingleTurn(
 	}
 
 	if needRebuild {
-		recent, rErr := s.store.ListRecentSpeechSince(ctx, th.ID, th.ResetSeq, 20)
+		histMaxRunes := s.effectiveRebuildHistoryChars(ctx)
+		histMaxMsgs := s.effectiveRebuildHistoryMsgs(ctx)
+		scanLimit := s.effectiveRebuildHistoryScan(ctx, histMaxMsgs)
+		recent, rErr := s.store.ListRecentSpeechSince(ctx, th.ID, th.ResetSeq, scanLimit)
 		if rErr != nil {
 			s.abortTurnOnHistoryError(ctx, th, "recent history", rErr)
 			return turnOutcome{stop: true}
 		}
-		histMsgs := recent
-		// Human instructions are the authority channel: supplement any that
-		// fall outside the recent-N window so last_seen_msg_id never advances
-		// past an undelivered human message. The window holds the top-N ids,
-		// so supplemented humans are strictly older and prepend cleanly. A
-		// read failure here must abort the turn — proceeding would mark
-		// those instructions as read without delivering them.
-		humans, hErr := s.store.ListMessagesSince(ctx, th.ID, th.ResetSeq, "human")
+		// Only humans beyond this agent's cursor are undelivered authority
+		// messages; humans at/below it are read history and may roll out of
+		// the rebuild window like any other context.
+		humanFloor := sess.LastSeenMsgID
+		if th.ResetSeq > humanFloor {
+			humanFloor = th.ResetSeq
+		}
+		humans, hErr := s.store.ListMessagesSince(ctx, th.ID, humanFloor, "human")
 		if hErr != nil {
-			s.abortTurnOnHistoryError(ctx, th, "human message supplement", hErr)
+			s.abortTurnOnHistoryError(ctx, th, "undelivered human history", hErr)
 			return turnOutcome{stop: true}
 		}
-		if len(humans) > 0 {
-			inWindow := make(map[int64]struct{}, len(recent))
-			for _, m := range recent {
-				inWindow[m.ID] = struct{}{}
-			}
-			var extra []store.Message
-			for _, m := range humans {
-				if _, ok := inWindow[m.ID]; !ok {
-					extra = append(extra, m)
-				}
-			}
-			if len(extra) > 0 {
-				histMsgs = append(extra, recent...)
+		inWindow := make(map[int64]struct{}, len(recent)+len(humans))
+		for _, m := range recent {
+			inWindow[m.ID] = struct{}{}
+		}
+		histMsgs := append([]store.Message(nil), recent...)
+		for _, m := range humans {
+			if _, ok := inWindow[m.ID]; !ok {
+				histMsgs = append(histMsgs, m)
 			}
 		}
-		histText, maxID := prompt.BuildRebuildHistory(histMsgs, agentNames, 20, 8000)
-		maxSeenID = maxID
+		histRes := prompt.BuildRebuildHistoryWindow(histMsgs, agentNames, sess.LastSeenMsgID, th.ResetSeq, prompt.RebuildHistoryOptions{
+			MaxMsgs:  histMaxMsgs,
+			MaxRunes: histMaxRunes,
+		})
+		if histRes.Blocking {
+			holdHumanBacklogBoundary(tc, humans)
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("未读人类指令超过重建历史预算（约 %d 字，预算 %d 字），已中止本回合以避免截断指令。该超长消息仍是未读指令，会继续阻塞其后所有消息，仅拆分重发无法绕过。恢复方式：发送 `!reset` 重置上下文（清空会话、取消活动批次、忽略重置前的消息，历史记录仍保留），然后将指令拆分后重新发送；若希望保留上下文，也可先调大 session_rebuild_history_chars 使该指令可完整投递。",
+					histRes.DeferredHumanRunes, histMaxRunes))
+			}
+			return turnOutcome{stop: true}
+		}
+		histText := histRes.Text
+		maxSeenID = histRes.SafeCursor
 		if maxSeenID < th.ResetSeq {
 			maxSeenID = th.ResetSeq
+		}
+
+		// Incremental history summary: fold read messages that exited the
+		// raw rebuild window into the persisted per-(agent, thread)
+		// summary, then inject it as bounded non-authoritative context.
+		sumCfg := s.sessionSummaryConfig(ctx)
+		summaryText := ""
+		if sumCfg.enabled {
+			summaryText = s.refreshSessionSummary(ctx, th, sess, agentNames, histRes.KeptIDs, sumCfg)
 		}
 
 		sid, eErr := rt.EnsureSession(sessCtx, agent, th, sysPrompt)
@@ -2076,6 +2321,9 @@ func (s *Scheduler) executeSingleTurn(
 		budget := s.effectiveTurnBudget(ctx, th, ch)
 		wsSnap := s.collectRebuildWorkspaceContext(ctx, th)
 		var rebuildParts []string
+		if summaryText != "" {
+			rebuildParts = append(rebuildParts, prompt.BuildSummaryContext(summaryText, sumCfg.maxChars))
+		}
 		if wsSnap != "" {
 			rebuildParts = append(rebuildParts, "以下是当前工作区快照：\n\n"+wsSnap)
 		}
@@ -2088,6 +2336,10 @@ func (s *Scheduler) executeSingleTurn(
 			rebuildNote = "[系统: 会话闲置已过缓存窗口，已自动重建精简会话以避免冷启动重算冗长历史。]\n"
 		case "turn_cap":
 			rebuildNote = "[系统: 会话已达轮次归档上限，已自动重建精简会话以保持上下文清爽。]\n"
+		case "context_budget":
+			rebuildNote = "[系统: 会话累计上下文已达保守预算，已自动重建滚动窗口会话。]\n"
+		case "context_limit":
+			rebuildNote = "[系统: 上一回合触发运行时上下文超限，已重建精简会话后重试。]\n"
 		}
 		if len(rebuildParts) > 0 {
 			turnPrompt = strings.Join(rebuildParts, "\n\n") + fmt.Sprintf("\n\n%s[系统: 本轮已用 %d/%d 步]\n请基于以上最新进展继续你的工作。", rebuildNote, th.TurnsUsed+1, budget)
@@ -2105,26 +2357,21 @@ func (s *Scheduler) executeSingleTurn(
 			s.abortTurnOnHistoryError(ctx, th, "incremental history", uErr)
 			return turnOutcome{stop: true}
 		}
-		maxSeenID = afterID
-		var promptMessages []store.Message
-		var maxID int64
-		for _, msg := range unseen {
-			if msg.ID > maxID {
-				maxID = msg.ID
+		incRes := prompt.BuildIncrementalPromptWindow(unseen, agentNames, agent.ID, afterID, th.TurnsUsed+1, budget, prompt.DefaultIncrementalBudgetRunes)
+		if incRes.Blocking {
+			holdHumanBacklogBoundary(tc, unseen)
+			if m := s.getMessenger(); m != nil {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("未读人类指令超过增量历史预算（约 %d 字，预算 %d 字），已中止本回合以避免截断指令，已读游标未推进。该超长消息仍是未读指令，会继续阻塞其后所有消息，仅拆分重发无法绕过。恢复方式：发送 `!reset` 重置上下文（清空会话、取消活动批次、忽略重置前的消息，历史记录仍保留），然后将指令拆分后重新发送。",
+					incRes.DeferredHumanRunes, prompt.DefaultIncrementalBudgetRunes))
 			}
-			if msg.AuthorType == "agent" && msg.AuthorID == agent.ID {
-				continue
-			}
-			promptMessages = append(promptMessages, msg)
+			return turnOutcome{stop: true}
 		}
-		if maxID > maxSeenID {
-			maxSeenID = maxID
+		maxSeenID = incRes.SafeCursor
+		if incRes.Text == "" {
+			turnPrompt = fmt.Sprintf("[系统: 本轮已用 %d/%d 步]\n请继续。", th.TurnsUsed+1, budget)
+		} else {
+			turnPrompt = incRes.Text
 		}
-		incText, _ := prompt.BuildIncrementalPrompt(promptMessages, agentNames, th.TurnsUsed+1, budget, prompt.DefaultIncrementalBudgetRunes)
-		if incText == "" {
-			incText = fmt.Sprintf("[系统: 本轮已用 %d/%d 步]\n请继续。", th.TurnsUsed+1, budget)
-		}
-		turnPrompt = incText
 	}
 	agent = agentForDisplay(rt, runtimeSID, agent)
 	identityPrefix := prompt.BuildTurnIdentity(agent) + "\n" + prompt.BuildAvailableActionsBlock(agent, routableAgents)
@@ -2163,6 +2410,25 @@ func (s *Scheduler) executeSingleTurn(
 	rawReply, resolvedSID, usageJSON, runID, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false, batchID, mainMT)
 	lastRuntimeEnd = time.Now()
 	if err != nil {
+		s.mu.Lock()
+		alreadyContextRetried := tc.contextRetryAgent == agent.ID
+		s.mu.Unlock()
+		if ctx.Err() == nil && contextLimitRetrySafe(err) && !alreadyContextRetried {
+			invErr := s.store.InvalidateSessionRuntime(ctx, agent.ID, th.ID)
+			if invErr == nil {
+				s.mu.Lock()
+				tc.contextRetryPending = true
+				tc.contextRetryReason = "context_limit"
+				s.mu.Unlock()
+				return turnOutcome{nextAgentID: agent.ID, nextTriggerID: triggerMsgID, handoffNote: handoffNote}
+			}
+			s.logger.Warn("failed to invalidate context-limited session",
+				"component", "scheduler",
+				"thread_id", th.ID,
+				"agent_id", agent.ID,
+				"err", logging.Redact(invErr.Error()),
+			)
+		}
 		return s.handleTurnError(ctx, th, agent, triggerMsgID, false, err)
 	}
 	if resolvedSID != "" {
@@ -2192,6 +2458,10 @@ func (s *Scheduler) executeSingleTurn(
 	if needRebuild {
 		nextTurns = 1
 	}
+	nextContextChars := sess.ContextChars + contextChars
+	if needRebuild {
+		nextContextChars = contextChars
+	}
 	_ = s.store.UpsertSession(ctx, store.Session{
 		AgentID:          agent.ID,
 		ThreadID:         th.ID,
@@ -2203,6 +2473,7 @@ func (s *Scheduler) executeSingleTurn(
 		BatchProg:        pendingBatchProg,
 		Turns:            nextTurns,
 		UpdatedAt:        s.nowTime().Unix(),
+		ContextChars:     nextContextChars,
 	})
 
 	// Check human preemption BEFORE parsing/repair so interruptions always win.
@@ -2216,6 +2487,8 @@ func (s *Scheduler) executeSingleTurn(
 		s.mu.Lock()
 		tc.consecutiveAgentID = ""
 		tc.consecutiveCount = 0
+		tc.dispatchRetryAgent = ""
+		tc.dispatchRetryCount = 0
 		s.mu.Unlock()
 		return turnOutcome{nextAgentID: preemptAgent.ID, nextTriggerID: nextTrig}
 	}
@@ -2253,6 +2526,12 @@ func (s *Scheduler) executeSingleTurn(
 			}
 			_ = s.store.CompleteRun(ctx, runID, "done", "preempted", "", usageJSON, time.Now().Unix(), mainMT.runtimeDuration())
 			_ = s.store.ResetThreadTurns(ctx, th.ID)
+			s.mu.Lock()
+			tc.consecutiveAgentID = ""
+			tc.consecutiveCount = 0
+			tc.dispatchRetryAgent = ""
+			tc.dispatchRetryCount = 0
+			s.mu.Unlock()
 			return turnOutcome{nextAgentID: preemptAgent.ID, nextTriggerID: nextTrig}
 		}
 		if rErr == nil {
@@ -2301,6 +2580,8 @@ func (s *Scheduler) executeSingleTurn(
 		s.mu.Lock()
 		tc.consecutiveAgentID = ""
 		tc.consecutiveCount = 0
+		tc.dispatchRetryAgent = ""
+		tc.dispatchRetryCount = 0
 		s.mu.Unlock()
 		return turnOutcome{nextAgentID: preemptAgent.ID, nextTriggerID: nextTrig}
 	}
@@ -2386,9 +2667,42 @@ func (s *Scheduler) executeSingleTurn(
 			s.logger.Warn("dispatch rejected",
 				"component", "scheduler", "thread_id", th.ID, "agent_id", agent.ID,
 				"err", logging.Redact(derr.Error()))
+			if errors.Is(derr, dag.ErrInvalidSpec) {
+				s.mu.Lock()
+				if tc.dispatchRetryAgent == agent.ID {
+					tc.dispatchRetryCount++
+				} else {
+					tc.dispatchRetryAgent = agent.ID
+					tc.dispatchRetryCount = 1
+				}
+				attempt := tc.dispatchRetryCount
+				s.mu.Unlock()
+				if attempt <= maxDispatchSpecRetries {
+					s.postDAGNotice(ctx, th, fmt.Sprintf("任务图派发被拒绝：%v。已自动退回「%s」修正重派（第 %d/%d 次自动重试）。", derr, agent.Name, attempt, maxDispatchSpecRetries))
+					return turnOutcome{
+						nextAgentID: agent.ID,
+						handoffNote: fmt.Sprintf("[系统: 任务图派发被拒绝]\n原因：%v\n\n请修正任务定义（例如检查 goal 长度上限 %d 字、任务 ID、依赖关系、Agent 名称、node/pool/reviewer/verify 配置等）后重新输出 dispatch 动作块，或改用 handoff 串行协作。当前为第 %d/%d 次自动重试。", derr, dag.MaxGoalRunes, attempt, maxDispatchSpecRetries),
+					}
+				}
+				s.mu.Lock()
+				tc.dispatchRetryAgent = ""
+				tc.dispatchRetryCount = 0
+				s.mu.Unlock()
+				_ = s.store.UpdateThreadStatus(ctx, th.ID, "waiting_human")
+				s.postDAGNotice(ctx, th, fmt.Sprintf("任务图派发被拒绝：%v。已自动重试 %d 次仍未通过，已暂停并等待人类介入。", derr, maxDispatchSpecRetries))
+				return turnOutcome{stop: true}
+			}
+			s.mu.Lock()
+			tc.dispatchRetryAgent = ""
+			tc.dispatchRetryCount = 0
+			s.mu.Unlock()
 			s.postDAGNotice(ctx, th, fmt.Sprintf("任务图派发被拒绝：%v。请修正任务定义后重试，或改用 handoff 串行协作。", derr))
 			return turnOutcome{stop: true}
 		}
+		s.mu.Lock()
+		tc.dispatchRetryAgent = ""
+		tc.dispatchRetryCount = 0
+		s.mu.Unlock()
 		s.postDAGNotice(ctx, th, fmt.Sprintf("任务图 `%s` 已启动：%d 个任务将按依赖关系调度（只读任务并行、写任务互斥），全部结束后汇总给「%s」。", graphID, nTasks, agent.Name))
 		return turnOutcome{stop: true}
 
@@ -2579,6 +2893,13 @@ func (s *Scheduler) applyActionBatch(ctx context.Context, th store.Thread, ch st
 }
 
 func (s *Scheduler) collectDiff(ctx context.Context, nodeID, wsPath, baseRef string, maxBytes int) (workspace.DiffSummary, error) {
+	if s.nodeExecOverride != nil {
+		exec, err := s.nodeExecOverride(nodeID)
+		if err != nil {
+			return workspace.DiffSummary{}, err
+		}
+		return exec.CollectDiff(ctx, wsPath, baseRef, maxBytes)
+	}
 	if nm := s.getNodeMgr(); nm != nil {
 		exec, err := nm.Get(nodeID)
 		if err != nil {
@@ -2609,17 +2930,6 @@ func (s *Scheduler) gitCoAuthorEnabled(ctx context.Context) bool {
 	}
 	val, ok := s.store.GetSetting(ctx, workspace.GitCoAuthorSettingKey)
 	return workspace.IsGitCoAuthorEnabledSetting(val, ok)
-}
-
-func (s *Scheduler) pushBranch(ctx context.Context, nodeID, wsPath, branchName string) error {
-	if nm := s.getNodeMgr(); nm != nil {
-		exec, err := nm.Get(nodeID)
-		if err != nil {
-			return err
-		}
-		return exec.PushBranch(ctx, wsPath, branchName)
-	}
-	return workspace.PushBranch(ctx, wsPath, branchName)
 }
 
 // buildTimeoutContext returns a continuation hint when the thread's latest run
@@ -2753,125 +3063,6 @@ func agentTextCoversCommits(reportText, commits string) bool {
 		covered = true
 	}
 	return covered
-}
-
-func (s *Scheduler) handleGitReportPush(ctx context.Context, th store.Thread, ch store.Channel, runID, reportText string) {
-	if th.WorkspaceType != "worktree" || th.BranchName == "" || strings.TrimSpace(th.NodeID) == "" {
-		return
-	}
-	diff, diffErr := s.collectDiff(ctx, th.NodeID, th.WorkspacePath, th.BaseRef, 256*1024)
-	if diffErr != nil && s.logger != nil {
-		s.logger.Warn("collect diff failed in git report",
-			"component", "scheduler",
-			"thread_id", th.ID,
-			"node_id", th.NodeID,
-			"err", logging.Redact(diffErr.Error()))
-	}
-	headSHA := strings.TrimSpace(diff.HeadSHA)
-	alreadyReported := false
-	if headSHA != "" {
-		if reported, err := s.store.HasThreadGitReportHead(ctx, th.ID, headSHA); err == nil {
-			alreadyReported = reported
-		}
-	}
-
-	var summaryParts []string
-	if !alreadyReported {
-		if diffErr == nil {
-			if diff.Commits != "" && !agentTextCoversCommits(reportText, diff.Commits) {
-				summaryParts = append(summaryParts, "**提交记录**：\n```\n"+diff.Commits+"\n```")
-			}
-			if diff.Stat != "" {
-				summaryParts = append(summaryParts, "**变更统计**：\n```\n"+diff.Stat+"\n```")
-			}
-			// Inline diff block only for small, clean changes (<= 35 lines & <= 1400 bytes)
-			if !diff.Truncated && diff.LineCount > 0 && diff.LineCount <= 35 && len(diff.Patch) <= 1400 {
-				summaryParts = append(summaryParts, "```diff\n"+strings.TrimSpace(diff.Patch)+"\n```")
-			}
-		}
-		hasDiffContent := diffErr == nil && (strings.TrimSpace(diff.Commits) != "" || strings.TrimSpace(diff.Stat) != "" || diff.Dirty)
-		if baseURL := s.getWebUIURL(); baseURL != "" && (hasDiffContent || diffErr != nil) {
-			summaryParts = append(summaryParts, fmt.Sprintf("🔎 WebUI Diff 审阅：%s/#diff/%s", baseURL, th.ID))
-		}
-	}
-	summaryHandled := len(summaryParts) == 0
-	if len(summaryParts) > 0 {
-		if m := s.getMessenger(); m != nil {
-			summaryHandled = m.SendSystemMessage(ctx, th, strings.Join(summaryParts, "\n")) == nil
-		}
-	}
-	if headSHA != "" && !alreadyReported && summaryHandled {
-		_ = s.store.MarkThreadGitReportHead(ctx, th.ID, headSHA)
-	}
-
-	if diffErr != nil {
-		return
-	}
-	if diff.LocalSnapshot {
-		return
-	}
-	if diff.Dirty {
-		if m := s.getMessenger(); m != nil {
-			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("提醒：工作区仍有未提交改动，已跳过推送：\n```\n%s\n```", diff.DirtyStatus))
-		}
-		return
-	}
-	if strings.TrimSpace(ch.RepoURL) == "" {
-		return
-	}
-	if strings.TrimSpace(diff.Commits) == "" {
-		return
-	}
-	if headSHA != "" && strings.TrimSpace(diff.UpstreamSHA) == headSHA {
-		return
-	}
-	if headSHA != "" {
-		if pushed, err := s.store.HasThreadGitPushHead(ctx, th.ID, headSHA); err == nil && pushed {
-			return
-		}
-	}
-
-	// Required automated verification must pass on the current workspace
-	// version before any push — auto or approved — goes through.
-	if s.workflow != nil {
-		if passed, detail := s.workflow.RequiredGate(ctx, th, ch); !passed {
-			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("已跳过分支 `%s` 推送：%s。验证完成后可由人类决定是否推送。", th.BranchName, detail))
-			}
-			return
-		}
-	}
-
-	shouldPush := ch.AutoPushBranch
-	if !shouldPush && s.coord != nil {
-		timeout := time.Duration(s.store.GetSettingInt(ctx, "approval_timeout_min", 5)) * time.Minute
-		ok, status, _ := s.coord.Request(ctx, runID, th.ID, fmt.Sprintf("推送分支 `%s` 至远端仓库", th.BranchName), timeout)
-		if !ok {
-			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("分支 `%s` 未推送（审批状态：%s）。", th.BranchName, status))
-			}
-			return
-		}
-		shouldPush = true
-	}
-	if shouldPush {
-		if err := s.pushBranch(ctx, th.NodeID, th.WorkspacePath, th.BranchName); err != nil {
-			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("推送分支 `%s` 失败：%v", th.BranchName, err))
-			}
-		} else {
-			if headSHA != "" {
-				_ = s.store.MarkThreadGitPushHead(ctx, th.ID, headSHA)
-			}
-			if m := s.getMessenger(); m != nil {
-				msg := fmt.Sprintf("分支 `%s` 已推送至远端。", th.BranchName)
-				if cmp := workspace.GitHubCompareURL(ch.RepoURL, th.BaseRef, th.BranchName); cmp != "" {
-					msg += fmt.Sprintf("\n🔗 GitHub Compare：%s", cmp)
-				}
-				_ = m.SendSystemMessage(ctx, th, msg)
-			}
-		}
-	}
 }
 
 func (s *Scheduler) runRuntimeWithProgress(
@@ -3035,6 +3226,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 
 	pg := newTurnProgress(s, tc, th, agent, runID)
 	var runStart time.Time
+	sawToolEvent := false
 	onEvent := func(ev runtime.Event) {
 		logw.event(ev)
 		if ev.Kind == "text" {
@@ -3049,6 +3241,9 @@ func (s *Scheduler) runRuntimeWithProgress(
 		case "usage":
 			usageJSON = ev.Text
 		case "tool", "plan", "text", "notice":
+			if ev.Kind == "tool" {
+				sawToolEvent = true
+			}
 			if isRepair {
 				return
 			}
@@ -3109,6 +3304,9 @@ func (s *Scheduler) runRuntimeWithProgress(
 			"timed_out", isTimedOut,
 			"error", logging.Redact(errMsg),
 		)
+		if sawToolEvent && retErr != nil {
+			retErr = &sideEffectTurnError{err: retErr}
+		}
 		return "", resolvedSID, usageJSON, runID, retErr
 	}
 
