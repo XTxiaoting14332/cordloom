@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"cordloom/internal/logging"
@@ -26,6 +27,12 @@ type runLogWriter struct {
 	fields      []any
 	failed      bool
 	atLineStart bool
+}
+
+var runIDSeq atomic.Uint64
+
+func nextRunID() string {
+	return fmt.Sprintf("run-%d-%d", time.Now().UnixNano(), runIDSeq.Add(1))
 }
 
 func newRunLogWriter(logDir, runID string, th store.Thread, agent store.Agent, triggerMsgID int64, isRepair bool, startedAt time.Time, logger *slog.Logger) *runLogWriter {
@@ -52,7 +59,7 @@ func newRunLogWriter(logDir, runID string, th store.Thread, agent store.Agent, t
 		return w
 	}
 	path := filepath.Join(logDir, runID+".log")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640)
 	if err != nil {
 		logger.Warn("run log file open failed", append(append([]any{}, w.fields...), "path", path, "err", err)...)
 		return w

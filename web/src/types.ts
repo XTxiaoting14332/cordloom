@@ -93,6 +93,10 @@ export interface NodeInfo {
   os: string
   arch: string
   runtimes?: string[]
+  // summary_runtimes maps a runtime ID to the maximum rune count of
+  // summarize input that runtime accepts on this node; only positive
+  // budgets mean the node can serve session-summary compression.
+  summary_runtimes?: Record<string, number>
   online: boolean
   is_local: boolean
   connected_at?: number

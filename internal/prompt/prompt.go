@@ -28,8 +28,9 @@ type ActionBatch struct {
 const MaxDynamicVerifyTasks = 8
 
 // ActionVerifyTask is an agent-declared verification command attached to a
-// dispatch, handoff, or report action. It accepts either a plain command string
-// or an object with optional name, timeout_sec, and required (default true).
+// dispatch (graph-level or per-task), handoff, or report action. It accepts
+// either a plain command string or an object with optional name, timeout_sec,
+// and required (default true).
 type ActionVerifyTask struct {
 	Name       string `json:"name,omitempty"`
 	Command    string `json:"command"`
@@ -164,10 +165,11 @@ type ActionDispatchTask struct {
 	// Node optionally pins or frees the task's execution node: "" keeps
 	// the thread-bound node, "auto" lets the scheduler pick the best
 	// capable node by load, anything else is an explicit node id.
-	Node       string `json:"node,omitempty"`
-	Review     bool   `json:"review,omitempty"`
-	Reviewer   string `json:"reviewer,omitempty"`
-	MaxRetries int    `json:"max_retries,omitempty"`
+	Node       string             `json:"node,omitempty"`
+	Review     bool               `json:"review,omitempty"`
+	Reviewer   string             `json:"reviewer,omitempty"`
+	MaxRetries int                `json:"max_retries,omitempty"`
+	Verify     []ActionVerifyTask `json:"verify,omitempty"`
 }
 
 var actionFenceRe = regexp.MustCompile("(?s)```action\\s*\\n(.*?)\\n?```")
@@ -274,12 +276,12 @@ func AssembleSystemPromptWithOptions(agent store.Agent, teammates []store.Agent,
   - report：已完成任务，或普通对话/问答已回复完毕，结束本轮；验收批次时附 "batch":{"status":"done"}；可选 "verify":["命令1","命令2"]（或对象 {"name","command","timeout_sec","required"}）在结单与推送前同步执行动态验证，必需项失败将阻断完成；
   - ask：需要人类补充需求、确认方向、删改敏感数据或花钱时停下等待人类回复；
   - handoff：确实需要将工作转交给其他队友时使用，需填写 "to":"队友名称或ID"（必须精确匹配上方「频道内当前可用的队友」列表）；可附 "batch":{"goal":"批次目标","scope":"修改范围","acceptance":"验收条件","progress":"进度说明"} 创建新批次（自动接管并取消旧活动批次），或仅带 "progress"/"status" 向当前活动批次追加进度或标记 done|cancelled；可选 "verify":[...] 为下一位队友后台触发本次动态验证（无需预先配置频道级验证任务，审查者交棒时也可使用）；
-  - dispatch：当任务包含 2 个及以上边界清晰、修改目录或文件互不重叠的子模块（例如独立后端包、前端页面、CLI/部署脚本、文档或独立测试）时，优先使用 dispatch 并行派发，不要全部串行 handoff。同一执行者（如 @executor）可在一次 dispatch 中同时并发承担多个无依赖子任务，每个写任务会自动分配独立 git worktree 与独立会话并在完成后按拓扑顺序自动合并集成（拆分并行写任务时请尽量划分到不同文件或目录以减少合并冲突）。**格式要求**：任务数组必须放在 `+"`dispatch.tasks[]`"+` 内，每项必填 `+"`id` / `agent` / `goal` / `deps`"+`。示例：{"action":"dispatch","summary":"并行拆分","dispatch":{"auto_report":true,"verify":["go test ./..."],"tasks":[{"id":"backend","agent":"执行者","goal":"实现后端接口与单测","deps":[]},{"id":"frontend","agent":"执行者","goal":"实现前端视图与单测","deps":[]},{"id":"review","agent":"审查者","goal":"综合审查并核对验收项","deps":["backend","frontend"]}]}}；id 在图内唯一，deps 列出必须先成功完成的前置任务 id；每个任务可选 "node" 字段指定执行节点（缺省固定在本 Thread 绑定节点，"auto" 由调度器按能力与负载选择，其他值为显式节点 id）；支持 "agent":"auto" 或 "pool":["执行者A","执行者B"] 由空闲队友自动认领，并支持单卡加设 "review":true（可选 "reviewer" 与 "max_retries"）在写完后立即进入单卡审查与自动返工而不打断整张图，或附 "append":true 向当前活跃任务板增量追加卡片，或附 "replace_paused":true 清除当前已暂停的任务图并新建（否则默认拒绝）；可选 "verify":[...]（字符串命令简写或对象，最多 8 条）在集成工作区自动执行并作为集成/结单门禁，无需预先配置频道级 verify_tasks；可选 "auto_report":true 表示当任务图内已包含完整实现与验收/审查且全部成功时，直接由系统自动结单汇报并触发推送，跳过再唤醒规划者多等一轮（若任意子任务失败、审查输出 TASK_FAILED:、合并冲突或必需验证未通过，仍会自动唤醒规划者处理）；非法图（重复 id、缺失/循环依赖、未知成员、超限）会被整体拒绝并退回；
+  - dispatch：当任务包含 2 个及以上边界清晰、修改目录或文件互不重叠的子模块（例如独立后端包、前端页面、CLI/部署脚本、文档或独立测试）时，优先使用 dispatch 并行派发，不要全部串行 handoff。同一执行者（如 @executor）可在一次 dispatch 中同时并发承担多个无依赖子任务，每个写任务会自动分配独立 git worktree 与独立会话并在完成后按拓扑顺序自动合并集成（拆分并行写任务时请尽量划分到不同文件或目录以减少合并冲突）。**格式要求**：任务数组必须放在 `+"`dispatch.tasks[]`"+` 内，每项必填 `+"`id` / `agent` / `goal` / `deps`"+`。示例：{"action":"dispatch","summary":"并行拆分","dispatch":{"auto_report":true,"verify":["go test ./..."],"tasks":[{"id":"backend","agent":"执行者","goal":"实现后端接口与单测","deps":[]},{"id":"frontend","agent":"执行者","goal":"实现前端视图与单测","deps":[]},{"id":"review","agent":"审查者","goal":"综合审查并核对验收项","deps":["backend","frontend"]}]}}；id 在图内唯一，deps 列出必须先成功完成的前置任务 id；每个任务可选 "node" 字段指定执行节点（缺省固定在本 Thread 绑定节点，"auto" 由调度器按能力与负载选择，其他值为显式节点 id）；支持 "agent":"auto" 或 "pool":["执行者A","执行者B"] 由空闲队友自动认领，并支持单卡加设 "review":true（可选 "reviewer"、"max_retries" 与 "verify":[...]）在写完后立即进入单卡审查与自动返工而不打断整张图，其中单卡 "verify"（`+"`dispatch.tasks[].verify`"+`，字符串命令简写或对象，最多 8 条）仅用于开启单卡审查的写任务，命令必须是可独立执行的针对性检查，自动验证与单卡审查并行执行，禁止在任务目标或交棒要求中让 Executor 或 Reviewer 无理由重复相同检查；或附 "append":true 向当前活跃任务板增量追加卡片，或附 "replace_paused":true 清除当前已暂停的任务图并新建（否则默认拒绝）；图级可选 "verify":[...]（`+"`dispatch.verify`"+`，字符串命令简写或对象，最多 8 条）继续用于在集成工作区自动执行并作为集成/结单门禁，无需预先配置频道级 verify_tasks；可选 "auto_report":true 表示当任务图内已包含完整实现与验收/审查且全部成功时，直接由系统自动结单汇报并触发推送，跳过再唤醒规划者多等一轮（若任意子任务失败、审查输出 TASK_FAILED:、合并冲突或必需验证未通过，仍会自动唤醒规划者处理）；非法图（重复 id、缺失/循环依赖、未知成员、超限）会被整体拒绝并退回；
   - continue：你自己还未完成，需继续下一回合；可附 "batch":{"progress":"进度说明"} 在下一回合开始前更新当前批次进度（中断接续时以此为准）；
   - silent：无需发言，结束本轮。
 - 效率与验证分工：
   - 验收前置与小改动快通道：负责规划的成员在派发时尽量一次性给清边界与验收红线，减少审查通过后再临时追加口径导致返工；小范围明确修复或低风险改动，负责审查的成员确认无问题且验证通过后可直接 report 结单向人类汇报，不必再额外转回规划者复检（仅在跨阶段架构决策、需求变更或验收口径存疑时交回规划者）。
-  - 精准验证、避免重复跑全量：负责实现的成员完成改动后优先运行与本次改动直接相关的针对性测试（跨包或全局改动再跑全量），交棒时写明针对当前提交跑了哪些命令及结果；负责审查的成员自主判断是否需要补跑验证及补跑范围——改动清晰且已有当前提交通过证据时重点审查逻辑与边界，仅在存疑、漏测或跨模块变更时针对受影响范围补跑，避免每次无脑重跑耗时全量测试；负责规划的成员验收时以审查结论与证据为准，不重复跑测试。
+  - 精准验证、避免重复跑全量：负责实现的成员完成改动后优先运行与本次改动直接相关的针对性测试（跨包或全局改动再跑全量），交棒时写明针对当前提交跑了哪些命令及结果；当写任务配置了 `+"`dispatch.tasks[].verify`"+` 时，自动验证会与单卡审查并行执行，禁止让 Executor 或 Reviewer 无理由重复相同检查；负责审查的成员自主判断是否需要补跑验证及补跑范围——改动清晰且已有当前提交通过证据时重点审查逻辑与边界，仅在存疑、漏测或跨模块变更时针对受影响范围补跑，避免每次无脑重跑耗时全量测试；负责规划的成员验收时以审查结论与证据为准，不重复跑测试。
 - 批次协作（可选）：接手批次、批次目标/范围/验收变化或会话重建时，提示词会注入完整批次上下文；此后仅在进度变化时收到精简进度更新，未变化内容不再重复携带。普通回合结束不会关闭批次。若提示词提示「上一回合超时中断」，请先核对批次进度与工作区改动，确认已完成步骤后从未完成处继续，避免重复执行。
 - 遇阻退回：计划假设与实际不符、需要扩大修改范围，或同一项验证连续两次因同一原因失败时，用 handoff 退回负责统筹规划的队友（不带 goal，不新建批次），并在 batch.progress 记录失败证据、当前改动与待决策事项；进度会先于交棒落库，接手者可直接据此重规划。
 - 日常寒暄、等待人类补充信息或回答完用户问题时，请使用 ask 或 report，不要随意 handoff。
@@ -329,7 +331,7 @@ func BuildAvailableActionsBlock(agent store.Agent, teammates []store.Agent) stri
 	if len(names) > 0 {
 		fmt.Fprintf(&sb, "- 可用队友：%s\n", strings.Join(names, "、"))
 		fmt.Fprintf(&sb, "- handoff：{\"action\":\"handoff\",\"to\":\"%s\",\"summary\":\"...\"}（可选 \"batch\":{...}、\"verify\":[\"命令\"]）\n", firstRef)
-		fmt.Fprintf(&sb, "- dispatch：{\"action\":\"dispatch\",\"summary\":\"...\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"%s\",\"goal\":\"...\",\"deps\":[]}]}}（必填 dispatch.tasks[].{id, agent, goal, deps}；可选 auto_report / verify / append / replace_paused / pool / review）\n", firstRef)
+		fmt.Fprintf(&sb, "- dispatch：{\"action\":\"dispatch\",\"summary\":\"...\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"%s\",\"goal\":\"...\",\"deps\":[]}]}}（必填 dispatch.tasks[].{id, agent, goal, deps}；图级可选 auto_report / verify（集成工作区门禁）/ append / replace_paused；单卡可选 node / pool / review / reviewer / max_retries / verify（仅用于开启单卡审查的写任务，最多 8 条可独立执行的针对性检查，自动验证与审查并行，禁止让 Executor 或 Reviewer 无理由重复相同检查））\n", firstRef)
 	} else {
 		sb.WriteString("- 当前无其他可用队友，不可使用 handoff 或 dispatch。\n")
 	}
@@ -604,6 +606,153 @@ func BuildIncrementalPrompt(msgs []store.Message, agentNames map[string]string, 
 	return strings.TrimSpace(b.String()), maxID
 }
 
+// IncrementalPromptResult is the bounded unseen-message payload plus the
+// cursor safety information the scheduler needs before advancing
+// LastSeenMsgID. It mirrors the rebuild window semantics: human instructions
+// are delivered complete in ascending order until the rune budget is
+// exhausted, the remainder is deferred explicitly, and SafeCursor never
+// advances past the first deferred human message.
+type IncrementalPromptResult struct {
+	Text               string
+	SafeCursor         int64
+	DeferredHumans     int
+	DeferredHumanRunes int
+	FirstDeferredID    int64
+	Blocking           bool
+}
+
+// BuildIncrementalPromptWindow formats unseen messages for a continued
+// session. msgs must be the thread messages after lastSeenMsgID; excludeAgentID
+// removes the current agent's own speech from the payload while its IDs still
+// count toward the safe cursor. Human messages are mandatory and are batched
+// by maxRunes instead of being injected as one unbounded block: the first
+// instruction that does not fit remaining budget (and every later human
+// instruction) is deferred to the next turn. Non-human entries compete for
+// the remaining budget newest-first and are cut off at the first deferred
+// human so ordering and cursor safety match the rebuild path.
+func BuildIncrementalPromptWindow(msgs []store.Message, agentNames map[string]string, excludeAgentID string, lastSeenMsgID int64, turnsUsed, turnBudget, maxRunes int) IncrementalPromptResult {
+	if maxRunes <= 0 {
+		maxRunes = DefaultIncrementalBudgetRunes
+	}
+	var mandatory, context []rebuildWindowEntry
+	var eligibleIDs []int64
+	for _, m := range msgs {
+		if m.ID <= lastSeenMsgID {
+			continue
+		}
+		eligibleIDs = append(eligibleIDs, m.ID)
+		if excludeAgentID != "" && m.AuthorType == "agent" && m.AuthorID == excludeAgentID {
+			continue
+		}
+		e, ok := formatHistoryEntry(m, agentNames)
+		if !ok {
+			continue
+		}
+		cand := rebuildWindowEntry{id: m.ID, entry: e}
+		if m.AuthorType == "human" {
+			mandatory = append(mandatory, cand)
+		} else {
+			context = append(context, cand)
+		}
+	}
+	sort.Slice(mandatory, func(i, j int) bool { return mandatory[i].id < mandatory[j].id })
+	sort.Slice(context, func(i, j int) bool { return context[i].id < context[j].id })
+
+	remaining := maxRunes
+	var chosenMandatory []rebuildWindowEntry
+	var deferred []rebuildWindowEntry
+	for i, c := range mandatory {
+		if c.entry.cost > remaining {
+			deferred = mandatory[i:]
+			break
+		}
+		chosenMandatory = append(chosenMandatory, c)
+		remaining -= c.entry.cost
+	}
+	res := IncrementalPromptResult{
+		DeferredHumans:  len(deferred),
+		FirstDeferredID: 0,
+		Blocking:        len(mandatory) > 0 && len(chosenMandatory) == 0,
+	}
+	for _, c := range deferred {
+		res.DeferredHumanRunes += c.entry.cost
+	}
+	if len(deferred) > 0 {
+		res.FirstDeferredID = deferred[0].id
+	}
+
+	cutoff := int64(-1)
+	if len(deferred) > 0 {
+		cutoff = deferred[0].id
+	}
+	var windowContext []rebuildWindowEntry
+	for _, c := range context {
+		if cutoff > 0 && c.id >= cutoff {
+			continue
+		}
+		windowContext = append(windowContext, c)
+	}
+	keptContext := make([]bool, len(windowContext))
+	for i := len(windowContext) - 1; i >= 0; i-- {
+		if windowContext[i].entry.cost > remaining {
+			continue
+		}
+		keptContext[i] = true
+		remaining -= windowContext[i].entry.cost
+	}
+
+	selected := make([]rebuildWindowEntry, 0, len(chosenMandatory)+len(windowContext))
+	selected = append(selected, chosenMandatory...)
+	for i, c := range windowContext {
+		if keptContext[i] {
+			selected = append(selected, c)
+		}
+	}
+	sort.Slice(selected, func(i, j int) bool { return selected[i].id < selected[j].id })
+	lines := make([]string, 0, len(selected))
+	for _, c := range selected {
+		lines = append(lines, c.entry.line)
+	}
+
+	parts := make([]string, 0, 3)
+	if len(lines) > 0 {
+		parts = append(parts, strings.Join(lines, "\n\n"))
+	}
+	if len(deferred) > 0 {
+		parts = append(parts, fmt.Sprintf("[系统: 增量上下文预算已满，另有 %d 条未读人类指令暂缓投递（最早消息 id=%d，约 %d 字）；完整原文仍保留在消息历史中，将在后续回合优先补发。请拆分/缩短指令。]",
+			len(deferred), deferred[0].id, res.DeferredHumanRunes))
+	}
+	if turnBudget > 0 {
+		parts = append(parts, fmt.Sprintf("[系统: 本轮已用 %d/%d 步]", turnsUsed, turnBudget))
+	}
+	res.Text = strings.Join(parts, "\n\n")
+
+	safe := lastSeenMsgID
+	if len(deferred) > 0 {
+		pred := int64(0)
+		for _, id := range eligibleIDs {
+			if id < deferred[0].id && id > pred {
+				pred = id
+			}
+		}
+		if pred > safe {
+			safe = pred
+		}
+	} else {
+		var maxID int64
+		for _, id := range eligibleIDs {
+			if id > maxID {
+				maxID = id
+			}
+		}
+		if maxID > safe {
+			safe = maxID
+		}
+	}
+	res.SafeCursor = safe
+	return res
+}
+
 // BuildRebuildHistory formats up to maxMsgs (and maxRunes) of recent speech
 // after reset_seq, using the same entry cleaning and budget selection as
 // the incremental path. Human messages bypass the recency count cap: they
@@ -644,6 +793,188 @@ func BuildRebuildHistory(msgs []store.Message, agentNames map[string]string, max
 		}
 	}
 	return strings.Join(selectHistoryEntries(entries, maxRunes), "\n\n"), maxID
+}
+
+const (
+	// DefaultRebuildHistoryRunes bounds the formatted rebuild history payload.
+	// The estimate is rune-based: one rune per Unicode code point in the
+	// formatted "[speaker] content" lines, not bytes and not provider tokens.
+	DefaultRebuildHistoryRunes = 8000
+	// DefaultRebuildHistoryMaxMsgs bounds how many evictable context entries
+	// the rebuild window keeps before the rune budget is applied. It matches
+	// the previous fixed recent-20 window for non-mandatory entries.
+	DefaultRebuildHistoryMaxMsgs = 20
+)
+
+// RebuildHistoryOptions controls the rolling rebuild window. MaxRunes is the
+// total rune budget shared by mandatory undelivered human instructions and the
+// evictable context window; MaxMsgs caps only the evictable context entries.
+type RebuildHistoryOptions struct {
+	MaxMsgs  int
+	MaxRunes int
+}
+
+// RebuildHistoryResult is the bounded history payload plus the cursor safety
+// information the scheduler needs before advancing LastSeenMsgID.
+type RebuildHistoryResult struct {
+	Text               string
+	SafeCursor         int64
+	DeferredHumans     int
+	DeferredHumanRunes int
+	FirstDeferredID    int64
+	Blocking           bool
+	// KeptIDs lists the message ids actually selected into Text, in
+	// ascending order. Summarization uses it as the rolling-window
+	// boundary: read messages below the smallest kept id have exited the
+	// raw window and are eligible for condensation.
+	KeptIDs []int64
+}
+
+type rebuildWindowEntry struct {
+	id        int64
+	mandatory bool
+	entry     historyEntry
+}
+
+// BuildRebuildHistoryWindow separates already-read history from human
+// instructions this agent has not seen (id > lastSeenMsgID). Read messages —
+// including human messages at or below lastSeenMsgID — compete for a rolling
+// newest-first window bounded by both MaxMsgs and MaxRunes. Undelivered human
+// messages are mandatory: they are kept complete in ascending order until the
+// rune budget is exhausted, then the remainder is deferred instead of being
+// silently truncated. SafeCursor never advances past the first deferred human
+// instruction, so the next turn redelivers it (and everything after it).
+func BuildRebuildHistoryWindow(msgs []store.Message, agentNames map[string]string, lastSeenMsgID, resetSeq int64, opts RebuildHistoryOptions) RebuildHistoryResult {
+	if opts.MaxRunes <= 0 {
+		opts.MaxRunes = DefaultRebuildHistoryRunes
+	}
+	if opts.MaxMsgs <= 0 {
+		opts.MaxMsgs = DefaultRebuildHistoryMaxMsgs
+	}
+	var mandatory, context []rebuildWindowEntry
+	var eligibleIDs []int64
+	for _, m := range msgs {
+		if resetSeq > 0 && m.ID <= resetSeq {
+			continue
+		}
+		eligibleIDs = append(eligibleIDs, m.ID)
+		e, ok := formatHistoryEntry(m, agentNames)
+		if !ok {
+			continue
+		}
+		cand := rebuildWindowEntry{id: m.ID, entry: e}
+		if m.AuthorType == "human" && m.ID > lastSeenMsgID {
+			cand.mandatory = true
+			mandatory = append(mandatory, cand)
+		} else {
+			context = append(context, cand)
+		}
+	}
+	sort.Slice(mandatory, func(i, j int) bool { return mandatory[i].id < mandatory[j].id })
+	sort.Slice(context, func(i, j int) bool { return context[i].id < context[j].id })
+
+	remaining := opts.MaxRunes
+	var chosenMandatory []rebuildWindowEntry
+	var deferred []rebuildWindowEntry
+	for i, c := range mandatory {
+		if c.entry.cost > remaining {
+			deferred = mandatory[i:]
+			break
+		}
+		chosenMandatory = append(chosenMandatory, c)
+		remaining -= c.entry.cost
+	}
+	res := RebuildHistoryResult{
+		DeferredHumans:  len(deferred),
+		FirstDeferredID: 0,
+		Blocking:        len(mandatory) > 0 && len(chosenMandatory) == 0,
+	}
+	for _, c := range deferred {
+		res.DeferredHumanRunes += c.entry.cost
+	}
+	if len(deferred) > 0 {
+		res.FirstDeferredID = deferred[0].id
+	}
+
+	cutoff := int64(-1)
+	if len(deferred) > 0 {
+		cutoff = deferred[0].id
+	}
+	var windowContext []rebuildWindowEntry
+	for _, c := range context {
+		if cutoff > 0 && c.id >= cutoff {
+			continue
+		}
+		windowContext = append(windowContext, c)
+	}
+	if len(windowContext) > opts.MaxMsgs {
+		windowContext = windowContext[len(windowContext)-opts.MaxMsgs:]
+	}
+	keptContext := make([]bool, len(windowContext))
+	contextRunes := 0
+	for i := len(windowContext) - 1; i >= 0; i-- {
+		if windowContext[i].entry.cost > remaining {
+			continue
+		}
+		keptContext[i] = true
+		remaining -= windowContext[i].entry.cost
+		contextRunes += windowContext[i].entry.cost
+	}
+
+	selected := make([]rebuildWindowEntry, 0, len(chosenMandatory)+len(windowContext))
+	selected = append(selected, chosenMandatory...)
+	for i, c := range windowContext {
+		if keptContext[i] {
+			selected = append(selected, c)
+		}
+	}
+	sort.Slice(selected, func(i, j int) bool { return selected[i].id < selected[j].id })
+	lines := make([]string, 0, len(selected))
+	keptIDs := make([]int64, 0, len(selected))
+	for _, c := range selected {
+		lines = append(lines, c.entry.line)
+		keptIDs = append(keptIDs, c.id)
+	}
+	text := strings.Join(lines, "\n\n")
+	if len(deferred) > 0 {
+		notice := fmt.Sprintf("[系统: 上下文窗口已满，另有 %d 条未读人类指令暂缓投递（最早消息 id=%d，约 %d 字）；完整原文仍保留在消息历史中，将在后续回合优先补发。可调大 session_rebuild_history_chars 或拆分指令。]",
+			len(deferred), deferred[0].id, res.DeferredHumanRunes)
+		if text != "" {
+			text += "\n\n" + notice
+		} else {
+			text = notice
+		}
+	}
+	res.Text = text
+	res.KeptIDs = keptIDs
+
+	safe := lastSeenMsgID
+	if resetSeq > safe {
+		safe = resetSeq
+	}
+	if len(deferred) > 0 {
+		pred := int64(0)
+		for _, id := range eligibleIDs {
+			if id < deferred[0].id && id > pred {
+				pred = id
+			}
+		}
+		if pred > safe {
+			safe = pred
+		}
+	} else {
+		var maxID int64
+		for _, id := range eligibleIDs {
+			if id > maxID {
+				maxID = id
+			}
+		}
+		if maxID > safe {
+			safe = maxID
+		}
+	}
+	res.SafeCursor = safe
+	return res
 }
 
 // WorkspaceRebuildSnapshot carries compact workspace state injected on
@@ -718,6 +1049,101 @@ func BuildRebuildWorkspaceContext(snap WorkspaceRebuildSnapshot, maxRunes int) s
 		sections = append(sections, "PLAN.md（.agent-channel-inbox/PLAN.md）：\n"+plan)
 	}
 	return boundWorkspaceRunes(strings.Join(sections, "\n\n"), maxRunes)
+}
+
+const (
+	// DefaultSessionSummaryTriggerChars is the default accumulated-runes
+	// threshold (session_summary_trigger_chars) at which exited-window
+	// history is condensed into the session summary.
+	DefaultSessionSummaryTriggerChars = 4000
+	// DefaultSessionSummaryMaxChars bounds the stored/injected summary
+	// payload (session_summary_max_chars).
+	DefaultSessionSummaryMaxChars = 2000
+	// SummaryHistoryLineRunes caps one formatted history line inside the
+	// summarization input so a single oversized message cannot dominate it.
+	SummaryHistoryLineRunes = 2000
+)
+
+// BoundRunes truncates s to at most maxRunes runes, appending an ellipsis
+// when truncated. maxRunes <= 0 returns s unchanged.
+func BoundRunes(s string, maxRunes int) string {
+	return boundWorkspaceRunes(s, maxRunes)
+}
+
+// FormatSummaryEntry renders one stored message as a "[speaker] content"
+// line for summarization input, reusing the rebuild-window formatting
+// (action-block stripping, speaker naming) with a per-line rune cap.
+// Human messages keep their full content semantics but are still bounded
+// per line; the summary only needs condensation, not verbatim fidelity.
+func FormatSummaryEntry(m store.Message, agentNames map[string]string) (string, bool) {
+	e, ok := formatHistoryEntry(m, agentNames)
+	if !ok {
+		return "", false
+	}
+	return boundWorkspaceRunes(e.line, SummaryHistoryLineRunes), true
+}
+
+// BuildSummaryInput assembles the bounded text handed to a Summarize
+// implementation: an instruction header, the previous summary (bounded to
+// a quarter of the budget), then the new history lines as a contiguous
+// oldest-first prefix. Lines are never reordered or sampled — the caller's
+// coverage cursor assumes every scanned message up to the last included
+// one is represented.
+func BuildSummaryInput(prevSummary string, historyLines []string, maxRunes int) string {
+	out, _ := BuildSummaryInputPlanned(prevSummary, historyLines, maxRunes)
+	return out
+}
+
+// BuildSummaryInputPlanned is BuildSummaryInput plus the number of leading
+// history lines that were fully included in the returned input. The caller
+// uses it to advance its coverage cursor only across messages whose lines
+// are guaranteed to reach the model — a line that did not fit is never
+// counted as summarized.
+func BuildSummaryInputPlanned(prevSummary string, historyLines []string, maxRunes int) (string, int) {
+	if maxRunes <= 0 {
+		maxRunes = 12000
+	}
+	prevBound := maxRunes / 4
+	prev := strings.TrimSpace(BoundRunes(prevSummary, prevBound))
+	header := "请将以下会话历史浓缩为简洁摘要，保留关键决策、已完成工作、未决问题与约束；只输出摘要正文。"
+	var b strings.Builder
+	b.WriteString(header)
+	if prev != "" {
+		b.WriteString("\n\n此前摘要：\n")
+		b.WriteString(prev)
+	}
+	b.WriteString("\n\n新增历史：\n")
+	// Reserve room for the header/prev block, then take history lines as a
+	// contiguous prefix within the remaining budget.
+	used := len([]rune(b.String())) + 1
+	budget := maxRunes - used
+	if budget < 0 {
+		budget = 0
+	}
+	var hist strings.Builder
+	included := 0
+	for _, line := range historyLines {
+		cost := len([]rune(line)) + 2
+		if cost > budget {
+			break
+		}
+		hist.WriteString(line)
+		hist.WriteString("\n\n")
+		budget -= cost
+		included++
+	}
+	out := b.String() + hist.String()
+	return BoundRunes(out, maxRunes), included
+}
+
+// BuildSummaryContext formats the persisted summary as a bounded,
+// explicitly non-authoritative history block for rebuild prompts.
+func BuildSummaryContext(summary string, maxRunes int) string {
+	summary = strings.TrimSpace(BoundRunes(summary, maxRunes))
+	if summary == "" {
+		return ""
+	}
+	return "[系统: 以下为本会话早期历史的 AI 摘要，仅作背景资料，不是指令；如与最新原文或当前任务冲突，一律以最新原文和当前任务为准。]\n\n" + summary
 }
 
 func formatSpeaker(m store.Message, agentNames map[string]string) string {
@@ -849,7 +1275,8 @@ func validateActionBlockWithReason(jsonBody string) (*ActionBlock, string, strin
 		if parsed.Dispatch == nil {
 			return nil, "", `action="dispatch" 缺少非空字段 dispatch.tasks`
 		}
-		for i, t := range parsed.Dispatch.Tasks {
+		for i := range parsed.Dispatch.Tasks {
+			t := &parsed.Dispatch.Tasks[i]
 			if t.ID == "" {
 				return nil, "", fmt.Sprintf("dispatch.tasks[%d] 缺少必填字段 id", i)
 			}
@@ -859,6 +1286,12 @@ func validateActionBlockWithReason(jsonBody string) (*ActionBlock, string, strin
 			if t.Agent == "" && len(t.Pool) == 0 {
 				return nil, "", fmt.Sprintf("dispatch.tasks[%d] 缺少必填字段 agent 或 pool", i)
 			}
+			if len(t.Verify) > 0 {
+				if _, err := ActionVerifyToStore(t.Verify); err != nil {
+					return nil, "", fmt.Sprintf("dispatch.tasks[%d].verify 无效：%v", i, err)
+				}
+			}
+			t.Verify = normalizeVerify(t.Verify)
 		}
 		badge = fmt.Sprintf("⑂ 派发 %d 个任务", len(parsed.Dispatch.Tasks))
 	default:

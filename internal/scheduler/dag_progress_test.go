@@ -250,7 +250,9 @@ func TestDagProgressParallelEventsSingleMessageEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	seedDagGraph(t, st, "th-1", "g-prog-par", "planner",
+	// Empty coordinator avoids the post-aggregation serial turn whose agent
+	// speech would race the speeches==0 assertion below.
+	seedDagGraph(t, st, "th-1", "g-prog-par", "",
 		dagTask("t1", "planner", "规划者", "read", "并行A"),
 		dagTask("t2", "reviewer", "审查者", "read", "并行B"),
 		dagTask("t3", "executor", "执行者", "read", "汇总C", "t1", "t2"),
@@ -576,7 +578,8 @@ func TestDagProgressFailureCancelAndReplaceCleanup(t *testing.T) {
 	t.Run("replace isolates graphs without cross-talk", func(t *testing.T) {
 		releaseG2 := make(chan struct{})
 		rt := newRecRuntime(func(ctx context.Context, _ store.Agent, _ store.Thread, _, prompt string, onEvent func(runtime.Event)) (string, error) {
-			if strings.Contains(prompt, "新图任务") {
+			switch {
+			case strings.Contains(prompt, "新图任务"):
 				onEvent(runtime.Event{Kind: "tool", Text: "new_tool (running)"})
 				select {
 				case <-releaseG2:
@@ -584,10 +587,16 @@ func TestDagProgressFailureCancelAndReplaceCleanup(t *testing.T) {
 					return "", ctx.Err()
 				}
 				return "done", nil
+			case strings.Contains(prompt, "旧图任务"):
+				// Only the superseded graph's in-flight task blocks until
+				// replace cancels it. The post-aggregation coordinator turn
+				// must complete normally — blocking it deadlocks the test.
+				onEvent(runtime.Event{Kind: "tool", Text: "old_tool (running)"})
+				<-ctx.Done()
+				return "", ctx.Err()
+			default:
+				return "完成\n```action\n{\"action\":\"report\"}\n```", nil
 			}
-			onEvent(runtime.Event{Kind: "tool", Text: "old_tool (running)"})
-			<-ctx.Done()
-			return "", ctx.Err()
 		})
 		st, sched, _ := setupContextLayerTest(t, rt)
 		msg := &recordingProgressMessenger{}

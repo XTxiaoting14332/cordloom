@@ -1,6 +1,8 @@
 package dag
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -100,6 +102,9 @@ func TestValidateRejects(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.match) {
 				t.Fatalf("error %q missing %q", err, tc.match)
 			}
+			if !errors.Is(err, ErrInvalidSpec) {
+				t.Fatalf("expected ErrInvalidSpec for %q, got %v", tc.name, err)
+			}
 		})
 	}
 }
@@ -113,19 +118,60 @@ func TestValidateTaskLimit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Fatalf("expected limit error, got %v", err)
 	}
+	if !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("expected ErrInvalidSpec, got %v", err)
+	}
 	// Custom limit respected.
 	_, err = Validate(spec(ts("a", "executor", "g"), ts("b", "reviewer", "g")),
 		fakeResolver(testRoster), Options{MaxTasks: 1})
 	if err == nil {
 		t.Fatalf("expected limit error for MaxTasks=1")
 	}
+	if !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("expected ErrInvalidSpec, got %v", err)
+	}
 }
 
 func TestValidateGoalLimit(t *testing.T) {
+	if MaxGoalRunes != 16000 {
+		t.Fatalf("MaxGoalRunes = %d, want 16000", MaxGoalRunes)
+	}
+	exact := strings.Repeat("任", MaxGoalRunes)
+	if _, err := Validate(spec(ts("a", "executor", exact)), fakeResolver(testRoster), Options{}); err != nil {
+		t.Fatalf("expected goal at limit (%d runes) to pass, got %v", MaxGoalRunes, err)
+	}
 	long := strings.Repeat("任", MaxGoalRunes+1)
 	_, err := Validate(spec(ts("a", "executor", long)), fakeResolver(testRoster), Options{})
 	if err == nil || !strings.Contains(err.Error(), "goal") {
 		t.Fatalf("expected goal limit error, got %v", err)
+	}
+	if !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("expected ErrInvalidSpec, got %v", err)
+	}
+	wantLimit := fmt.Sprintf("%d", MaxGoalRunes)
+	wantActual := fmt.Sprintf("%d", MaxGoalRunes+1)
+	if !strings.Contains(err.Error(), wantLimit) || !strings.Contains(err.Error(), wantActual) {
+		t.Fatalf("error %q should include limit %s and actual %s", err.Error(), wantLimit, wantActual)
+	}
+}
+
+func TestWrapInvalidSpecPreservesMessageAndChain(t *testing.T) {
+	if WrapInvalidSpec(nil) != nil {
+		t.Fatal("expected nil for nil error")
+	}
+	sentinel := errors.New("boom inner")
+	wrapped := WrapInvalidSpec(sentinel)
+	if !errors.Is(wrapped, ErrInvalidSpec) {
+		t.Fatalf("expected ErrInvalidSpec match, got %v", wrapped)
+	}
+	if !errors.Is(wrapped, sentinel) {
+		t.Fatalf("expected inner error match, got %v", wrapped)
+	}
+	if wrapped.Error() != sentinel.Error() {
+		t.Fatalf("message changed: got %q want %q", wrapped.Error(), sentinel.Error())
+	}
+	if WrapInvalidSpec(wrapped) != wrapped {
+		t.Fatal("expected WrapInvalidSpec to be idempotent")
 	}
 }
 

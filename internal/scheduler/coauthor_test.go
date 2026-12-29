@@ -18,6 +18,24 @@ import (
 	"cordloom/internal/workspace"
 )
 
+// isolateAmbientGitHooks points core.hooksPath at an empty directory so
+// commits made by test helpers and the workspace manager are not affected
+// by co-author hook shims a supervising cordloom worker may inject into
+// the test process environment (GIT_CONFIG_*/CORDLOOM_GIT_COAUTHOR_*).
+func isolateAmbientGitHooks(t *testing.T) {
+	t.Helper()
+	emptyHooks := filepath.Join(t.TempDir(), "empty-hooks")
+	if err := os.MkdirAll(emptyHooks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
+	t.Setenv("GIT_CONFIG_VALUE_0", emptyHooks)
+	t.Setenv("CORDLOOM_GIT_COAUTHOR_HOOKS_DIR", "")
+	t.Setenv("CORDLOOM_GIT_COAUTHOR_STATE", "")
+	t.Setenv("CORDLOOM_GIT_COAUTHOR_CFG_IDX", "")
+}
+
 type coAuthorCaptureRuntime struct {
 	mu      sync.Mutex
 	seen    []bool
@@ -113,6 +131,7 @@ func (r *coAuthorCaptureRuntime) close() {
 }
 
 func TestSchedulerGitCoAuthorEndToEndAndAutoPush(t *testing.T) {
+	isolateAmbientGitHooks(t)
 	ctx := context.Background()
 	tmp := t.TempDir()
 	bare := filepath.Join(tmp, "origin.git")
@@ -229,6 +248,7 @@ func TestSchedulerGitCoAuthorEndToEndAndAutoPush(t *testing.T) {
 }
 
 func TestFinishTaskWorktreeCoAuthorToggle(t *testing.T) {
+	isolateAmbientGitHooks(t)
 	ctx := context.Background()
 	tmp := t.TempDir()
 	repo := filepath.Join(tmp, "repo")

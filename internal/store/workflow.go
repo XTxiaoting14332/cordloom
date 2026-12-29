@@ -82,6 +82,46 @@ func (s *Store) UpdateWorkflowRunStatus(ctx context.Context, id, status string, 
 	return nil
 }
 
+// WorkflowRunOutcome holds the terminal fields written for one workflow run.
+type WorkflowRunOutcome struct {
+	ID         string
+	Status     string
+	ExitCode   int
+	DurationMs int64
+	OutputTail string
+}
+
+// FinalizeWorkflowRuns atomically moves every given run that is still
+// queued/running to its terminal outcome inside a single transaction. If any
+// run is no longer queued/running (for example, cancelled concurrently), the
+// transaction rolls back and returns ErrNotFound so a batch either commits
+// together or yields to cancellation.
+func (s *Store) FinalizeWorkflowRuns(ctx context.Context, outcomes []WorkflowRunOutcome) error {
+	if len(outcomes) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().Unix()
+	for _, o := range outcomes {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE workflow_runs
+			SET status=?, exit_code=?, duration_ms=?, output_tail=?, finished_at=?
+			WHERE id=? AND status IN ('queued','running')
+		`, o.Status, o.ExitCode, o.DurationMs, o.OutputTail, now, o.ID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+	}
+	return tx.Commit()
+}
+
 // MarkWorkflowRunRunning flips a queued run to running.
 func (s *Store) MarkWorkflowRunRunning(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `

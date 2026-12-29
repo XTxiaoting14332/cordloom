@@ -155,6 +155,7 @@ type DiffSummary struct {
 	Commits       string `json:"commits"`
 	HeadSHA       string `json:"head_sha"`
 	UpstreamSHA   string `json:"upstream_sha,omitempty"`
+	BaseSHA       string `json:"base_sha,omitempty"`
 	Patch         string `json:"patch"`
 	LineCount     int    `json:"line_count"`
 	Truncated     bool   `json:"truncated"`
@@ -685,6 +686,15 @@ func collectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int,
 	}
 	if upstream, err := runGit(ctx, wsPath, "rev-parse", "--verify", "@{u}"); err == nil {
 		out.UpstreamSHA = strings.TrimSpace(upstream)
+	} else if branch, err := runGit(ctx, wsPath, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil {
+		// No upstream configured (e.g. tracking was never set): fall back to
+		// the remote-tracking ref so already-pushed commits stay excluded.
+		// symbolic-ref fails on detached HEAD, which is skipped here.
+		if branch = strings.TrimSpace(branch); branch != "" {
+			if upstream, err := runGit(ctx, wsPath, "rev-parse", "--verify", "refs/remotes/origin/"+branch); err == nil {
+				out.UpstreamSHA = strings.TrimSpace(upstream)
+			}
+		}
 	}
 
 	ref := strings.TrimSpace(baseRef)
@@ -694,6 +704,10 @@ func collectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int,
 			ref = "HEAD"
 		}
 	}
+	resolvedRef, refErr := runGit(ctx, wsPath, "rev-parse", "--verify", ref)
+	if refErr == nil {
+		out.BaseSHA = strings.TrimSpace(resolvedRef)
+	}
 
 	if commits, err := runGit(ctx, wsPath, "log", "--oneline", ref+"..HEAD"); err == nil {
 		out.Commits = strings.TrimSpace(commits)
@@ -702,7 +716,7 @@ func collectDiff(ctx context.Context, wsPath, baseRef string, maxPatchBytes int,
 	diffBase := ref
 	if mergeBase, err := runGit(ctx, wsPath, "merge-base", ref, "HEAD"); err == nil && strings.TrimSpace(mergeBase) != "" {
 		diffBase = strings.TrimSpace(mergeBase)
-	} else if _, err := runGit(ctx, wsPath, "rev-parse", "--verify", ref); err != nil {
+	} else if refErr != nil {
 		diffBase = "HEAD"
 	}
 	if stat, err := runGit(ctx, wsPath, "diff", "--stat", diffBase, "--"); err == nil {
@@ -1025,14 +1039,7 @@ func CheckTrackedDirty(ctx context.Context, wsPath string) (bool, string, error)
 // PushBranch pushes an agent-thread-* branch to origin. Refuses non-thread branches
 // and managed local snapshot workspaces.
 func PushBranch(ctx context.Context, wsPath, branchName string) error {
-	if _, _, ok := detectLocalSnapshotRepo(ctx, wsPath); ok {
-		return ErrLocalSnapshotPushDisabled
-	}
-	if !strings.HasPrefix(branchName, "agent-thread-") {
-		return fmt.Errorf("refusing to push non-thread branch %q", branchName)
-	}
-	_, err := runGit(ctx, wsPath, "push", "-u", "origin", branchName)
-	return err
+	return pushBranchBounded(ctx, wsPath, branchName)
 }
 
 // Cleanup removes a workspace cleanly using git worktree remove + prune when applicable.

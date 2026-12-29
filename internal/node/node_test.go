@@ -810,3 +810,41 @@ func TestManagerInFlightWork(t *testing.T) {
 		t.Fatalf("InFlightWork=%d want 0 after drain", n)
 	}
 }
+
+func TestFindNodesWithRuntimeSorted(t *testing.T) {
+	mgr := NewManager(NewLocalNode(nil, nil), nil, "", nil)
+	defer func() {
+		mgr.mu.Lock()
+		mgr.remote = make(map[string]*RemoteNode)
+		mgr.mu.Unlock()
+		mgr.Shutdown()
+	}()
+
+	addRemote := func(id string, runtimes ...string) {
+		mgr.mu.Lock()
+		mgr.remote[id] = &RemoteNode{info: NodeInfo{ID: id, Runtimes: runtimes}}
+		mgr.mu.Unlock()
+	}
+	addRemote("worker-b", "acp")
+	addRemote("worker-a", "mock", "acp")
+	addRemote("worker-c", "mock")
+
+	nodes := mgr.FindNodesWithRuntime("acp")
+	if len(nodes) != 2 {
+		t.Fatalf("FindNodesWithRuntime returned %d nodes, want 2", len(nodes))
+	}
+	if got := nodes[0].Info().ID; got != "worker-a" {
+		t.Fatalf("first runtime node = %q, want worker-a", got)
+	}
+	if got := nodes[1].Info().ID; got != "worker-b" {
+		t.Fatalf("second runtime node = %q, want worker-b", got)
+	}
+
+	execNode, nodeID := mgr.FindNodeWithRuntime("acp")
+	if execNode == nil || nodeID != "worker-a" {
+		t.Fatalf("FindNodeWithRuntime = (%v, %q), want worker-a", execNode, nodeID)
+	}
+	if nodes := mgr.FindNodesWithRuntime(""); nodes != nil {
+		t.Fatalf("FindNodesWithRuntime(\"\") = %v, want nil", nodes)
+	}
+}

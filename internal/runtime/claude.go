@@ -61,6 +61,8 @@ type ClaudeRuntime struct {
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
 
+	summaryProbe cliCapabilityProbe
+
 	coAuthor coAuthorHookManager
 }
 
@@ -106,8 +108,11 @@ type claudeProc struct {
 	sink     chan claudeOutbound
 	sinkDone chan struct{} // closed when the turn unregisters its sink
 	lastSID  string
-	stderrMu sync.Mutex
-	stderr   []byte
+	// stderr is the rolling cmd.Stderr tail; waitErr is the cmd.Wait
+	// result written before done closes, so readers that observed done
+	// always see it.
+	stderr  *tailBuffer
+	waitErr error
 }
 
 // claudeOutbound is one parsed stdout record delivered to the active turn.
@@ -455,8 +460,7 @@ func (c *ClaudeRuntime) runTurn(ctx context.Context, sessionID, prompt string, o
 			if gotResult {
 				goto turnDone
 			}
-			return "", fmt.Errorf("%w: claude stdout closed before result: %s",
-				ErrOutcomeUnknown, proc.stderrTail())
+			return "", claudeProcExitError(proc, "claude stdout closed before result", turnErrMsg, authErrMsg)
 		case <-proc.done:
 			// Real process exit races the reader's final flush. Keep
 			// consuming the sink until the reader finishes so no trailing
@@ -498,8 +502,7 @@ func (c *ClaudeRuntime) runTurn(ctx context.Context, sessionID, prompt string, o
 			if gotResult {
 				goto turnDone
 			}
-			return "", fmt.Errorf("%w: claude process exited before result: %s",
-				ErrOutcomeUnknown, proc.stderrTail())
+			return "", claudeProcExitError(proc, "claude process exited before result", turnErrMsg, authErrMsg)
 		case <-ctx.Done():
 			// Match previous semantics: cancellation kills the process. The
 			// conversation survives via --resume on the next turn.
@@ -520,6 +523,136 @@ turnDone:
 		return "", fmt.Errorf("claude error: %s", turnErrMsg)
 	}
 	return strings.TrimSpace(finalText), nil
+}
+
+// claudeSummaryRequiredFlags are the `claude --help` capabilities the
+// summarization path relies on. `--tools ""` removes the entire built-in
+// tool surface (documented in --help), `--safe-mode` disables hooks,
+// plugins, MCP servers, skills and CLAUDE.md while keeping normal auth,
+// `--strict-mcp-config` ignores every MCP configuration source, and
+// `--no-session-persistence` keeps the call from writing session files.
+// A version missing any of these cannot prove tool-free summarization and
+// must report SummaryAvailable() == false.
+var claudeSummaryRequiredFlags = []string{
+	"-p",
+	"--print",
+	"--output-format",
+	"--tools",
+	"--system-prompt",
+	"--safe-mode",
+	"--strict-mcp-config",
+	"--no-session-persistence",
+}
+
+// claudeSummaryArgs builds the fully isolated one-shot `claude -p`
+// invocation used for stateless summarization. It never reuses resident
+// agent sessions or the workspace: a fresh temp dir is the cwd (no
+// project settings, CLAUDE.md, or .claude state), the history payload
+// travels on stdin, all built-in tools are disabled, MCP/plugins/hooks/
+// skills/CLAUDE.md are off via --safe-mode + --strict-mcp-config, and no
+// session is persisted. --system-prompt replaces the agent persona with
+// the shared summarizeSystemPrompt.
+func (c *ClaudeRuntime) claudeSummaryArgs(model string) []string {
+	args := []string{
+		"-p",
+		"--output-format", "json",
+		"--tools", "",
+		"--safe-mode",
+		"--strict-mcp-config",
+		"--no-session-persistence",
+		"--system-prompt", summarizeSystemPrompt,
+	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	return args
+}
+
+// SummaryAvailable reports whether the installed claude CLI supports every
+// isolation flag claudeSummaryArgs needs. The probe is a single cached
+// `claude --help` invocation — no model call, no side effects.
+func (c *ClaudeRuntime) SummaryAvailable() bool {
+	return c.summaryProbe.check(c.opts.Command, []string{"--help"}, claudeSummaryRequiredFlags)
+}
+
+// SummarizeInputBudget reports the rune budget for one Summarize input.
+func (c *ClaudeRuntime) SummarizeInputBudget() int {
+	return SummarizeMaxInputRunes
+}
+
+// Summarize performs one stateless summarization through `claude -p` in a
+// throwaway temp directory, reusing only the node's CLI login state. It
+// is only reachable when SummaryAvailable confirms the CLI can disable
+// its tool surface; otherwise it fails fast rather than silently
+// degrading to a toold agent.
+func (c *ClaudeRuntime) Summarize(ctx context.Context, model, input string, maxRunes int) (string, error) {
+	if maxRunes <= 0 {
+		maxRunes = summarizeDefaultMaxRunes
+	}
+	input, err := checkCLISummaryInput(input)
+	if err != nil {
+		return "", err
+	}
+	if !c.SummaryAvailable() {
+		return "", fmt.Errorf("claude CLI %s cannot guarantee tool-free summarization", c.opts.Command)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, summarizeTimeout)
+	defer cancel()
+
+	dir, err := os.MkdirTemp("", "claude-summary-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+
+	cmd := exec.Command(c.opts.Command, c.claudeSummaryArgs(model)...)
+	cmd.Dir = dir
+	cmd.Env = os.Environ()
+
+	stdout, stderr, err := runCLISummaryCmd(ctx, cmd, input, summarizeCLIMaxStdout)
+	if err != nil {
+		// Non-zero exit: recover the failure from the captured stdout JSON
+		// result record (is_error/result text) and the non-JSON stdout tail
+		// when stderr is empty, keeping auth classification intact.
+		_, _, _, _, errText, isAuth := parseClaudeStreamLineAll(strings.TrimSpace(string(stdout)))
+		detail := joinErrorDetails(stderr, errText)
+		if errText == "" {
+			detail = joinErrorDetails(detail, nonJSONLinesTail(stdout))
+		}
+		authMsg := ""
+		if isAuth {
+			authMsg = errText
+		}
+		if isAuth || isAuthErrorText(detail) {
+			return "", procExitAuthError(detail, authMsg)
+		}
+		return "", fmt.Errorf("summarize: %w%s", err, detailSuffix(detail))
+	}
+
+	// --output-format json emits exactly one result record; reuse the
+	// stream parser so auth-error detection stays identical to RunTurn.
+	_, typ, events, _, errText, isAuth := parseClaudeStreamLineAll(strings.TrimSpace(string(stdout)))
+	if typ != "result" {
+		return "", fmt.Errorf("summarize: unexpected claude output (type %q): %.200s", typ, stderr)
+	}
+	if isAuth {
+		return "", fmt.Errorf("%w: %s", ErrAuthRequired, errText)
+	}
+	if errText != "" {
+		return "", fmt.Errorf("claude error: %s", errText)
+	}
+	var finalText string
+	for _, ev := range events {
+		if ev.Kind == "text" && ev.Text != "" {
+			finalText = ev.Text
+		}
+	}
+	summary := strings.TrimSpace(finalText)
+	if summary == "" {
+		return "", errors.New("summarize: empty model response")
+	}
+	return boundSummaryRunes(summary, maxRunes), nil
 }
 
 // claudeStdinRetryable reports whether a failed stdin write provably
@@ -569,7 +702,8 @@ func (c *ClaudeRuntime) spawnProc(ctx context.Context, sess *claudeSess, args []
 		return nil, err
 	}
 	cmd.Stdout = stdoutW
-	cmd.Stderr = &lockedBuffer{max: 64 * 1024}
+	stderrTail := newTailBuffer(procStderrTailBytes)
+	cmd.Stderr = stderrTail
 
 	if err := cmd.Start(); err != nil {
 		_ = stdoutR.Close()
@@ -592,13 +726,15 @@ func (c *ClaudeRuntime) spawnProc(ctx context.Context, sess *claudeSess, args []
 		readerDone: make(chan struct{}),
 		procKey:    procKey,
 		initPrompt: initPrompt,
+		stderr:     stderrTail,
 	}
 	go func() {
 		c.readLoop(proc, stdoutR)
 		_ = stdoutR.Close()
 	}()
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
+		proc.waitErr = waitErr
 		proc.finish()
 	}()
 	return proc, nil
@@ -672,10 +808,38 @@ func (p *claudeProc) stdoutClosed() bool {
 }
 
 func (p *claudeProc) stderrTail() string {
-	if lb, ok := p.cmd.Stderr.(*lockedBuffer); ok {
-		return strings.TrimSpace(lb.String())
+	if p.stderr == nil {
+		return ""
 	}
-	return ""
+	return strings.TrimSpace(p.stderr.String())
+}
+
+// exitWaitErr returns the recorded cmd.Wait result, waiting briefly for
+// process exit when done has not closed yet (stdout can end slightly before
+// Wait returns). Reading waitErr is only safe after observing done.
+func (p *claudeProc) exitWaitErr() error {
+	select {
+	case <-p.done:
+		return p.waitErr
+	case <-time.After(500 * time.Millisecond):
+		return nil
+	}
+}
+
+// claudeProcExitError builds the turn error for a proc that died or whose
+// stdout ended before the result record: Wait exit status (when known),
+// the last turn/auth error text, and the stderr tail are combined, with
+// auth classification preserved.
+func claudeProcExitError(proc *claudeProc, prefix string, turnErrMsg, authErrMsg string) error {
+	var waitTxt string
+	if werr := proc.exitWaitErr(); werr != nil {
+		waitTxt = werr.Error()
+	}
+	detail := joinErrorDetails(waitTxt, turnErrMsg, proc.stderrTail())
+	if authErrMsg != "" || isAuthErrorText(detail) {
+		return procExitAuthError(detail, authErrMsg)
+	}
+	return fmt.Errorf("%w: %s%s", ErrOutcomeUnknown, prefix, detailSuffix(detail))
 }
 
 func (c *ClaudeRuntime) closeProc(p *claudeProc) {

@@ -133,3 +133,32 @@ func TestRunLogWriterWriteFailureWarnsOnce(t *testing.T) {
 		t.Fatalf("unexpected close-failure warning: %s", buf.String())
 	}
 }
+
+func TestRunLogWriterDoesNotOverwriteExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "run-existing.log")
+	const original = "original run log content\n"
+	if err := os.WriteFile(path, []byte(original), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	w := newRunLogWriter(dir, "run-existing", store.Thread{ID: "th-1"}, store.Agent{ID: "executor"}, 1, false, time.Now(), testLogger(&buf))
+	defer w.close()
+	if w.f != nil || w.path != "" {
+		t.Fatalf("expected writer disabled on existing file, got f=%v path=%q", w.f, w.path)
+	}
+	w.event(runtime.Event{Kind: "text", Text: "should not overwrite"})
+	w.finish("done", "", 10)
+	w.close()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != original {
+		t.Fatalf("existing log file was modified: got %q want %q", string(data), original)
+	}
+	if n := countLogMsgs(&buf, "run log file open failed"); n != 1 {
+		t.Fatalf("expected exactly one open-failure warning, got %d: %s", n, buf.String())
+	}
+}
