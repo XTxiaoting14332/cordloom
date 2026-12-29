@@ -1778,3 +1778,419 @@ describe('WorkbenchView conversation initial scroll positioning', () => {
     expect(docMock.scroller.scrollTop).toBe(1900)
   })
 })
+
+describe('WorkbenchView short-landscape sticky actions & decoupled scroll mode', () => {
+  type ViewportMode = 'mobile' | 'short-landscape' | 'tablet' | 'desktop'
+  type MediaListener = () => void
+
+  function installViewportMedia(initial: ViewportMode) {
+    let mode: ViewportMode = initial
+    const listenersByQuery = new Map<string, Set<MediaListener>>()
+    const matchesQuery = (query: string) => {
+      if (query.includes('max-width: 767px')) return mode === 'mobile'
+      if (query.includes('min-width: 768px') && query.includes('max-width: 1023px') && query.includes('max-height: 500px')) {
+        return mode === 'short-landscape'
+      }
+      return false
+    }
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn((query: string) => {
+        let listeners = listenersByQuery.get(query)
+        if (!listeners) {
+          listeners = new Set()
+          listenersByQuery.set(query, listeners)
+        }
+        return {
+          get matches() { return matchesQuery(query) },
+          media: query,
+          onchange: null,
+          addEventListener: (_: string, cb: MediaListener) => listeners!.add(cb),
+          removeEventListener: (_: string, cb: MediaListener) => listeners!.delete(cb),
+          addListener: (cb: MediaListener) => listeners!.add(cb),
+          removeListener: (cb: MediaListener) => listeners!.delete(cb),
+          dispatchEvent: () => true,
+        }
+      }),
+    )
+    return {
+      setMode(next: ViewportMode) {
+        mode = next
+        listenersByQuery.forEach((set) => set.forEach((cb) => cb()))
+      },
+    }
+  }
+
+  function installDocScroller(initialHeight = 1400, initialTop = 0, clientHeight = 390) {
+    let scrollHeight = initialHeight
+    let scrollTop = initialTop
+    let ch = clientHeight
+    const scroller = {
+      get scrollHeight() { return scrollHeight },
+      set scrollHeight(v: number) { scrollHeight = v },
+      get scrollTop() { return scrollTop },
+      set scrollTop(v: number) { scrollTop = v },
+      get clientHeight() { return ch },
+      set clientHeight(v: number) { ch = v },
+    }
+    const origScrollingElement = Object.getOwnPropertyDescriptor(document, 'scrollingElement')
+    Object.defineProperty(document, 'scrollingElement', { configurable: true, get: () => scroller })
+    return {
+      scroller,
+      restore() {
+        if (origScrollingElement) Object.defineProperty(document, 'scrollingElement', origScrollingElement)
+        else Reflect.deleteProperty(document, 'scrollingElement')
+      },
+    }
+  }
+
+  function mockElScroll(el: HTMLElement, initialHeight: number, clientHeight = 500, initialTop = 0) {
+    let scrollHeight = initialHeight
+    let ch = clientHeight
+    let scrollTop = initialTop
+    Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => scrollHeight, set: (v: number) => { scrollHeight = v } })
+    Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => ch, set: (v: number) => { ch = v } })
+    Object.defineProperty(el, 'scrollTop', { configurable: true, get: () => scrollTop, set: (v: number) => { scrollTop = v } })
+    return {
+      get scrollHeight() { return scrollHeight },
+      set scrollHeight(v: number) { scrollHeight = v },
+      get scrollTop() { return scrollTop },
+      set scrollTop(v: number) { scrollTop = v },
+      get clientHeight() { return ch },
+      set clientHeight(v: number) { ch = v },
+    }
+  }
+
+  let docMock: ReturnType<typeof installDocScroller> | null = null
+  let origScrollIntoView: typeof Element.prototype.scrollIntoView
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    sessionStorage.clear()
+    origScrollIntoView = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = vi.fn()
+    mockApi.threadMessages.mockResolvedValue(emptyPage<ThreadMessage>())
+    mockApi.sendThreadMessage.mockResolvedValue({ ok: true })
+    mockApi.runs.mockResolvedValue(emptyPage<Run>())
+    mockApi.threadBatches.mockResolvedValue([])
+    mockApi.threadTaskGraphs.mockResolvedValue([])
+    mockApi.threadWorkflowRuns.mockResolvedValue([])
+    mockApi.approvals.mockResolvedValue(emptyPage<Approval>())
+    mockApi.threadDiff.mockResolvedValue({
+      thread: threads[0],
+      diff: { stat: '', commits: '', patch: '', line_count: 0, truncated: false, dirty: false, dirty_status: '' },
+      compare_url: 'https://example.com/compare',
+    })
+    mockApi.nodes.mockResolvedValue([])
+    mockApi.cleanups.mockResolvedValue([])
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    Element.prototype.scrollIntoView = origScrollIntoView
+    docMock?.restore()
+    docMock = null
+    vi.unstubAllGlobals()
+  })
+
+  it('keeps dual-pane layout while rendering sticky action bar without duplicate controls and syncing --wb-action-bar-h', async () => {
+    const vp = installViewportMedia('short-landscape')
+    const origResizeObserver = globalThis.ResizeObserver
+    const observerCallbacks: ResizeObserverCallback[] = []
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        observerCallbacks.push(cb)
+      }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
+
+    try {
+      render(renderView({ threads, selectedThreadId: '', activeSubTab: 'messages' }))
+      await act(async () => {})
+
+      // Dual-pane stays visible via md:flex and auto-selects first thread.
+      expect(screen.getByTestId('workbench-list-pane').className).not.toContain('hidden')
+      expect(screen.getByTestId('workbench-detail-pane').className).toContain('md:flex')
+      expect(screen.getByRole('heading', { name: '任务A' })).toBeTruthy()
+
+      const detailPane = screen.getByTestId('workbench-detail-pane')
+      const actionBar = screen.getByTestId('workbench-detail-action-bar')
+      expect(actionBar.className).toContain('app-sticky-bar')
+      expect(actionBar.className).toContain('wb-detail-action-bar')
+      expect(actionBar.className).not.toContain('md:hidden')
+      expect(within(actionBar).queryByRole('button', { name: '返回' })).toBeNull()
+      expect(within(actionBar).queryByRole('button', { name: '详情' })).toBeNull()
+
+      // Exactly one set of core action buttons exists (no duplicate desktop actions).
+      expect(screen.getAllByRole('button', { name: '停止' })).toHaveLength(1)
+      expect(screen.getAllByRole('button', { name: '重置' })).toHaveLength(1)
+      expect(screen.getAllByRole('button', { name: '删除' })).toHaveLength(1)
+
+      const rectSpy = vi.spyOn(actionBar, 'getBoundingClientRect').mockReturnValue({
+        height: 36.2,
+        width: 540,
+        top: 73,
+        left: 304,
+        right: 844,
+        bottom: 109.2,
+        x: 304,
+        y: 73,
+        toJSON: () => ({}),
+      })
+      observerCallbacks.forEach((cb) => cb([], {} as ResizeObserver))
+      expect(detailPane.style.getPropertyValue('--wb-action-bar-h')).toBe('37px')
+      expect(screen.getByTestId('workbench-subtabs-bar').style.top).toBe(
+        'calc(var(--app-sticky-top, 0px) + var(--wb-action-bar-h, 0px))',
+      )
+
+      // Transition to desktop removes sticky action bar and clears offset var.
+      await act(async () => {
+        vp.setMode('desktop')
+      })
+      expect(screen.queryByTestId('workbench-detail-action-bar')).toBeNull()
+      expect(detailPane.style.getPropertyValue('--wb-action-bar-h')).toBe('')
+      expect(screen.getAllByRole('button', { name: '停止' })).toHaveLength(1)
+
+      rectSpy.mockRestore()
+    } finally {
+      globalThis.ResizeObserver = origResizeObserver
+    }
+  })
+
+  it('uses document scroll in short landscape for initial jump, silent follow, scrolled-up retention, history restore, and send', async () => {
+    vi.useFakeTimers()
+    installViewportMedia('short-landscape')
+    docMock = installDocScroller(1500, 0, 390)
+
+    const earlier = deferred<Page<ThreadMessage>>()
+    let call = 0
+    mockApi.threadMessages.mockImplementation((_id: string, opts?: MsgOpts) => {
+      if (opts?.beforeId) return earlier.promise
+      call += 1
+      if (call === 1) {
+        return Promise.resolve({
+          items: [makeMessage(8, 'th-a', 'M8'), makeMessage(9, 'th-a', 'M9')],
+          hasMore: true,
+          nextCursor: '8',
+        })
+      }
+      if (call === 2) {
+        return Promise.resolve({
+          items: [makeMessage(8, 'th-a', 'M8'), makeMessage(9, 'th-a', 'M9'), makeMessage(10, 'th-a', 'M10')],
+          hasMore: true,
+          nextCursor: '8',
+        })
+      }
+      return Promise.resolve({
+        items: [
+          makeMessage(6, 'th-a', 'M6'),
+          makeMessage(7, 'th-a', 'M7'),
+          makeMessage(8, 'th-a', 'M8'),
+          makeMessage(9, 'th-a', 'M9'),
+          makeMessage(10, 'th-a', 'M10'),
+          makeMessage(11, 'th-a', 'M11'),
+        ],
+        hasMore: false,
+        nextCursor: '',
+      })
+    })
+
+    const runningOverview: OverviewResponse = {
+      queue: {
+        active_slots: 1,
+        max_concurrent: 2,
+        threads: [{ thread_id: 'th-a', running: true, waiting_approval: false, wait_reason: '', active_agent: 'executor', active_run_id: 'run-1' }],
+      },
+      auth_health: {},
+    }
+
+    render(
+      <WorkbenchView
+        threads={threads}
+        channels={channels}
+        agents={agents}
+        overview={runningOverview}
+        pendingApprovals={pendingApprovals}
+        selectedThreadId="th-a"
+        activeSubTab="messages"
+        threadFilter="all"
+        threadsHasMore={false}
+        threadsLoadingMore={false}
+        onChangeFilter={noop}
+        onSelectThread={noop}
+        onChangeSubTab={noop}
+        onRefresh={noopAsync}
+        onLoadMoreThreads={noop}
+        onThreadRemoved={noop}
+        toast={noop}
+      />,
+    )
+    const msgEl = screen.getByTestId('workbench-msg-scroll')
+    const elMetrics = mockElScroll(msgEl, 1500, 390, 0)
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(screen.getByText('M9')).toBeTruthy()
+    // Initial jump uses document scroller, NOT inner msg element.
+    expect(docMock.scroller.scrollTop).toBe(1500)
+    expect(elMetrics.scrollTop).toBe(0)
+
+    // Scroll up in document -> silent poll must keep reading position.
+    docMock.scroller.scrollTop = 180
+    fireEvent.scroll(window)
+    docMock.scroller.scrollHeight = 1750
+    await act(async () => {
+      vi.advanceTimersByTime(3000)
+      await Promise.resolve()
+    })
+    expect(screen.getByText('M10')).toBeTruthy()
+    expect(docMock.scroller.scrollTop).toBe(180)
+    expect(elMetrics.scrollTop).toBe(0)
+
+    // Load earlier messages restores document scrollTop offset.
+    fireEvent.click(screen.getByRole('button', { name: /加载更早的消息/ }))
+    docMock.scroller.scrollHeight = 2200
+    await act(async () => {
+      earlier.resolve({
+        items: [makeMessage(6, 'th-a', 'M6'), makeMessage(7, 'th-a', 'M7')],
+        hasMore: false,
+        nextCursor: '',
+      })
+      await Promise.resolve()
+    })
+    expect(screen.getByText('M6')).toBeTruthy()
+    expect(docMock.scroller.scrollTop).toBe(2200 - 1750 + 180)
+
+    // Sending a message scrolls document to bottom without calling scrollIntoView.
+    const input = screen.getByPlaceholderText(/发送消息追问/)
+    fireEvent.change(input, { target: { value: 'hello landscape' } })
+    docMock.scroller.scrollHeight = 2600
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '发送' }))
+      await Promise.resolve()
+    })
+    expect(mockApi.sendThreadMessage).toHaveBeenCalledWith('th-a', 'hello landscape')
+    expect(docMock.scroller.scrollTop).toBe(2600)
+    expect(Element.prototype.scrollIntoView).not.toHaveBeenCalled()
+  })
+
+  it('tracks visualViewport keyboard inset in short landscape and places Compare link in sticky bar on diff tab', async () => {
+    installViewportMedia('short-landscape')
+    const vvListeners = new Set<() => void>()
+    const vv = {
+      height: 390,
+      offsetTop: 0,
+      addEventListener: (_: string, cb: () => void) => vvListeners.add(cb),
+      removeEventListener: (_: string, cb: () => void) => vvListeners.delete(cb),
+    }
+    const origInnerHeight = window.innerHeight
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 390 })
+    vi.stubGlobal('visualViewport', vv)
+
+    try {
+      const { rerender } = render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+      const form = await screen.findByTestId('workbench-composer')
+      vv.height = 210
+      await act(async () => {
+        vvListeners.forEach((cb) => cb())
+      })
+      expect(form.style.bottom).toBe('180px')
+
+      rerender(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'diff' }))
+      await act(async () => {
+        await Promise.resolve()
+      })
+      const actionBar = screen.getByTestId('workbench-detail-action-bar')
+      expect(within(actionBar).getByRole('link', { name: 'Compare' })).toBeTruthy()
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight })
+    }
+  })
+
+  it('preserves scrolled-up position across orientation switches and discards stale history restore snapshots', async () => {
+    const vp = installViewportMedia('short-landscape')
+    docMock = installDocScroller(1600, 0, 390)
+    const earlier = deferred<Page<ThreadMessage>>()
+    mockApi.threadMessages.mockImplementation((_id: string, opts?: MsgOpts) => {
+      if (opts?.beforeId) return earlier.promise
+      return Promise.resolve({
+        items: [makeMessage(8, 'th-a', 'M8'), makeMessage(9, 'th-a', 'M9')],
+        hasMore: true,
+        nextCursor: '8',
+      })
+    })
+
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    const msgEl = screen.getByTestId('workbench-msg-scroll')
+    const elMetrics = mockElScroll(msgEl, 1600, 500, 0)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(docMock.scroller.scrollTop).toBe(1600)
+
+    // Scroll up in short landscape (doc mode).
+    docMock.scroller.scrollTop = 120
+    fireEvent.scroll(window)
+
+    // Rotate to portrait mobile (still doc mode) -> must NOT force-scroll to bottom.
+    await act(async () => {
+      vp.setMode('mobile')
+    })
+    expect(docMock.scroller.scrollTop).toBe(120)
+
+    // Rotate back to short landscape, start loading earlier messages (doc snapshot).
+    await act(async () => {
+      vp.setMode('short-landscape')
+    })
+    expect(docMock.scroller.scrollTop).toBe(120)
+    fireEvent.click(screen.getByRole('button', { name: /加载更早的消息/ }))
+
+    // Switch to desktop (el mode) BEFORE earlier messages resolve -> must NOT force-scroll
+    // desktop element to bottom or apply the stale doc snapshot to el.scrollTop.
+    elMetrics.scrollTop = 45
+    await act(async () => {
+      vp.setMode('desktop')
+    })
+    expect(elMetrics.scrollTop).toBe(45)
+
+    elMetrics.scrollHeight = 2000
+    await act(async () => {
+      earlier.resolve({
+        items: [makeMessage(6, 'th-a', 'M6'), makeMessage(7, 'th-a', 'M7')],
+        hasMore: false,
+        nextCursor: '',
+      })
+      await Promise.resolve()
+    })
+    expect(screen.getByText('M6')).toBeTruthy()
+    expect(elMetrics.scrollTop).toBe(45)
+  })
+
+  it('re-anchors the newly active scroll container when switching mode while following the bottom', async () => {
+    const vp = installViewportMedia('desktop')
+    docMock = installDocScroller(1800, 0, 390)
+    mockApi.threadMessages.mockResolvedValue({
+      items: [makeMessage(1, 'th-a', 'M1'), makeMessage(2, 'th-a', 'M2')],
+      hasMore: false,
+      nextCursor: '',
+    })
+
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+    const msgEl = screen.getByTestId('workbench-msg-scroll')
+    const elMetrics = mockElScroll(msgEl, 1800, 500, 0)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(elMetrics.scrollTop).toBe(1800)
+
+    // Switch from desktop (el, following bottom) to short landscape (doc) -> anchors doc to bottom.
+    await act(async () => {
+      vp.setMode('short-landscape')
+    })
+    expect(docMock.scroller.scrollTop).toBe(1800)
+  })
+})
