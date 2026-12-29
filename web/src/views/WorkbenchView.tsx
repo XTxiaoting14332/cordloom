@@ -371,6 +371,8 @@ export function WorkbenchView({
   const draftThreadRef = useRef('')
   const composerTextRef = useRef('')
   const composerFormRef = useRef<HTMLFormElement | null>(null)
+  const detailPaneRef = useRef<HTMLElement | null>(null)
+  const [mobileActionBarEl, setMobileActionBarEl] = useState<HTMLDivElement | null>(null)
   const msgEndRef = useRef<HTMLDivElement | null>(null)
   const msgScrollRef = useRef<HTMLDivElement | null>(null)
   const [msgScrollEl, setMsgScrollEl] = useState<HTMLDivElement | null>(null)
@@ -564,6 +566,41 @@ export function WorkbenchView({
     pendingPaneScrollRef.current = { target: 'restoreList', top: listScrollTopRef.current }
     setMobilePane('list')
   }, [])
+
+  // Sync --wb-action-bar-h so the sticky sub-tabs bar sits flush beneath the
+  // mobile detail action bar (handles wrapping, safe-area, font scaling, and
+  // orientation changes). Cleared on desktop / short landscape / no thread.
+  useEffect(() => {
+    const pane = detailPaneRef.current
+    if (!pane) return
+    const clearVar = () => pane.style.removeProperty('--wb-action-bar-h')
+    if (!isMobile || !mobileActionBarEl) {
+      clearVar()
+      return
+    }
+    const syncHeight = () => {
+      const h = Math.ceil(mobileActionBarEl.getBoundingClientRect().height)
+      if (h > 0) {
+        pane.style.setProperty('--wb-action-bar-h', `${h}px`)
+      } else {
+        clearVar()
+      }
+    }
+    syncHeight()
+    let observer: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(syncHeight)
+      observer.observe(mobileActionBarEl)
+    }
+    window.addEventListener('resize', syncHeight)
+    window.addEventListener('orientationchange', syncHeight)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', syncHeight)
+      window.removeEventListener('orientationchange', syncHeight)
+      clearVar()
+    }
+  }, [isMobile, mobileActionBarEl])
 
   const selectedQueueInfo = selectedThread ? queueMap.get(selectedThread.id) : undefined
   const selectedPendingApproval = useMemo(
@@ -1289,7 +1326,10 @@ export function WorkbenchView({
         data-testid="workbench-list-pane"
         className={`wb-list-pane ${showMobileDetail ? 'hidden md:flex' : 'flex'} w-full md:w-76 lg:w-80 shrink-0 md:border-r border-[#E3E8EE] dark:border-[#262B34] flex-col md:min-h-0 bg-white/80 dark:bg-[#14171C]/80`}
       >
-        <div className="p-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] space-y-2.5">
+        <div
+          data-testid="workbench-list-header"
+          className="wb-list-header app-sticky-bar md:static md:shrink-0 md:z-auto p-2.5 sm:p-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] space-y-2 sm:space-y-2.5"
+        >
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[#697386] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -1325,7 +1365,7 @@ export function WorkbenchView({
           </div>
         </div>
 
-        <div className={`p-2 ${cleanups.length === 0 ? 'pb-[calc(1rem+env(safe-area-inset-bottom,0px))]' : ''} md:pb-2 space-y-1 md:flex-1 md:overflow-y-auto`}>
+        <div className={`p-2 ${cleanups.length === 0 ? 'pb-[calc(1rem+env(safe-area-inset-bottom,0px))]' : ''} md:pb-2 space-y-1 md:flex-1 md:min-h-0 md:overflow-y-auto`}>
           {filteredThreads.length === 0 ? (
             <div className="p-8 text-center text-xs text-[#697386] dark:text-[#A3ADB9] space-y-2">
               <div>{threads.length === 0 ? '暂无 Thread，在 Discord 频道发消息后将自动创建' : '当前筛选条件下无匹配任务'}</div>
@@ -1416,7 +1456,7 @@ export function WorkbenchView({
         </div>
 
         {cleanups.length > 0 && (
-          <div className="border-t border-[#E3E8EE] dark:border-[#262B34] p-2 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] md:pb-2 space-y-1.5 md:max-h-56 md:overflow-y-auto">
+          <div className="wb-cleanups shrink-0 border-t border-[#E3E8EE] dark:border-[#262B34] p-2 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] md:pb-2 space-y-1.5 md:max-h-56 md:overflow-y-auto">
             <div className="px-2 pt-1.5 pb-1 flex items-center justify-between">
               <span className="text-[11px] font-medium text-[#697386] dark:text-[#768191] inline-flex items-center gap-1">
                 <HardDriveDownload className="w-3 h-3" />
@@ -1496,6 +1536,7 @@ export function WorkbenchView({
 
       {/* Right pane: Selected thread detail */}
       <section
+        ref={detailPaneRef}
         data-testid="workbench-detail-pane"
         className={`wb-detail-pane ${showMobileDetail ? 'flex' : 'hidden md:flex'} min-w-0 flex-col md:flex-1 md:min-h-0 bg-[#F7F8FA] dark:bg-[#0D0F12]`}
       >
@@ -1509,63 +1550,75 @@ export function WorkbenchView({
             onValueChange={(v) => onChangeSubTab(v as WorkbenchSubTab)}
             className="min-w-0 flex flex-col md:flex-1 md:min-h-0"
           >
-            {/* Thread Header */}
-            <div className="px-3.5 py-3 md:px-6 md:py-4 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C]">
-              <div className="max-w-5xl mx-auto w-full min-w-0 space-y-2 md:space-y-0">
-                {/* Mobile top bar: back + compact actions */}
-                {isMobile && (
-                  <div className="flex items-center justify-between gap-2 md:hidden">
+            {/* Mobile sticky action bar (compact, excludes wrapping title & metadata) */}
+            {isMobile && (
+              <div
+                ref={setMobileActionBarEl}
+                data-testid="workbench-detail-action-bar"
+                className="app-sticky-bar md:hidden px-3.5 py-2 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={handleBackToList}
+                    className="h-8 px-2.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    返回
+                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      onClick={handleBackToList}
-                      className="h-8 px-2.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                      aria-expanded={metaExpanded}
+                      onClick={() => {
+                        const next = !metaExpanded
+                        setMetaExpanded(next)
+                        if (next && getDocumentScrollTop() > 0) {
+                          setDocumentScrollTop(0)
+                        }
+                      }}
+                      className="h-8 px-2.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center gap-1 cursor-pointer transition-colors"
                     >
-                      <ArrowLeft className="w-3.5 h-3.5" />
-                      返回
+                      详情
+                      <ChevronDown className={`w-3.5 h-3.5 transition-transform ${metaExpanded ? 'rotate-180' : ''}`} />
                     </button>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        aria-expanded={metaExpanded}
-                        onClick={() => setMetaExpanded((v) => !v)}
-                        className="h-8 px-2.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center gap-1 cursor-pointer transition-colors"
-                      >
-                        详情
-                        <ChevronDown className={`w-3.5 h-3.5 transition-transform ${metaExpanded ? 'rotate-180' : ''}`} />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyAction}
-                        onClick={handleStopThread}
-                        className="h-8 px-2.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
-                      >
-                        <Square className="w-3 h-3" />
-                        停止
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyAction}
-                        onClick={() => setResetConfirmOpen(true)}
-                        aria-label="重置"
-                        title="重置会话"
-                        className="h-8 w-8 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyAction}
-                        onClick={() => setDeleteConfirmOpen(true)}
-                        aria-label="删除"
-                        title="归档删除并清理 Worktree"
-                        className="h-8 w-8 rounded-lg border border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={handleStopThread}
+                      className="h-8 px-2.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
+                    >
+                      <Square className="w-3 h-3" />
+                      停止
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => setResetConfirmOpen(true)}
+                      aria-label="重置"
+                      title="重置会话"
+                      className="h-8 w-8 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => setDeleteConfirmOpen(true)}
+                      aria-label="删除"
+                      title="归档删除并清理 Worktree"
+                      className="h-8 w-8 rounded-lg border border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-                )}
+                </div>
+              </div>
+            )}
 
+            {/* Thread Header (scrolls with document on mobile & short landscape) */}
+            <div className="px-3.5 py-3 md:px-6 md:py-4 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C]">
+              <div className="max-w-5xl mx-auto w-full min-w-0">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap md:flex-nowrap items-center gap-2 md:gap-2.5 min-w-0">
@@ -1767,7 +1820,11 @@ export function WorkbenchView({
             )}
 
             {/* Sub-navigation tabs */}
-            <div className="px-3 py-2 md:px-6 md:py-2.5 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white/80 dark:bg-[#14171C]/80">
+            <div
+              data-testid="workbench-subtabs-bar"
+              style={{ top: 'calc(var(--app-sticky-top, 0px) + var(--wb-action-bar-h, 0px))' }}
+              className="sticky z-[var(--app-z-sticky-bar)] md:static md:z-auto [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:sticky [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:z-[var(--app-z-sticky-bar)] px-3 py-2 md:px-6 md:py-2.5 [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:py-1.5 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C]"
+            >
               <div className="max-w-5xl mx-auto w-full min-w-0 flex items-center justify-between gap-3">
                 <Tabs.List className="flex w-full md:w-auto md:inline-flex items-center gap-0.5 md:gap-1 p-1 rounded-xl bg-[#F7F8FA] dark:bg-[#0D0F12] border border-[#E3E8EE] dark:border-[#262B34] overflow-x-auto max-w-full">
                   <Tabs.Trigger
@@ -1888,7 +1945,7 @@ export function WorkbenchView({
                 data-testid="workbench-composer"
                 onSubmit={handleSendMessage}
                 style={keyboardInset > 0 ? { bottom: `${keyboardInset}px` } : undefined}
-                className={`sticky bottom-0 z-10 md:static shrink-0 border-t border-[#E3E8EE] dark:border-[#262B34] bg-white/95 dark:bg-[#14171C]/95 backdrop-blur md:bg-white md:dark:bg-[#14171C] px-3.5 pt-2.5 md:px-6 md:py-3.5 md:pb-3.5 ${
+                className={`wb-composer sticky bottom-0 z-[var(--app-z-in-page-sticky)] md:static shrink-0 border-t border-[#E3E8EE] dark:border-[#262B34] bg-white/95 dark:bg-[#14171C]/95 backdrop-blur md:bg-white md:dark:bg-[#14171C] px-3.5 pt-2.5 md:px-6 md:py-3.5 md:pb-3.5 ${
                   keyboardInset > 0 ? 'pb-2.5' : 'pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))]'
                 }`}
               >
@@ -1919,7 +1976,7 @@ export function WorkbenchView({
             </Tabs.Content>
 
             {/* Runs tab */}
-            <Tabs.Content value="runs" className="min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
+            <Tabs.Content value="runs" className="wb-tab-scroll min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
               <div className="max-w-5xl mx-auto w-full min-w-0 space-y-3.5">
                 <ExecutionViz
                   runs={threadRuns}
@@ -2081,7 +2138,7 @@ export function WorkbenchView({
             </Tabs.Content>
 
             {/* Diff tab */}
-            <Tabs.Content value="diff" className="min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
+            <Tabs.Content value="diff" className="wb-tab-scroll min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
               <div className="max-w-5xl mx-auto w-full min-w-0 space-y-3.5 md:space-y-4">
                 {isMobile && (
                   <div className="flex md:hidden items-center justify-end gap-2">
@@ -2155,7 +2212,7 @@ export function WorkbenchView({
             </Tabs.Content>
 
             {/* Approvals tab */}
-            <Tabs.Content value="approvals" className="min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
+            <Tabs.Content value="approvals" className="wb-tab-scroll min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
               <div className="max-w-5xl mx-auto w-full min-w-0 space-y-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs text-[#697386] dark:text-[#A3ADB9]">

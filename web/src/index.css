@@ -226,13 +226,33 @@
     z-index: var(--app-z-in-page-sticky);
   }
 
+  .wb-list-header {
+    padding: 0.5rem 0.625rem;
+  }
+
+  .wb-cleanups {
+    max-height: 5.5rem;
+    overflow-y: auto;
+  }
+
   .wb-detail-pane {
     min-height: calc(100dvh - var(--app-sticky-top, 0px));
   }
 
-  .wb-msg-scroll {
-    min-height: 220px;
-    max-height: calc(100dvh - var(--app-sticky-top, 0px) - 120px);
+  .wb-msg-scroll,
+  .wb-tab-scroll {
+    flex: none;
+    min-height: 0;
+    max-height: none;
+    overflow-y: visible;
+  }
+
+  .wb-composer {
+    position: sticky;
+    bottom: 0;
+    z-index: var(--app-z-in-page-sticky);
+    padding-top: 0.5rem;
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
   }
 }
 

@@ -852,7 +852,35 @@ export function SettingsView({ runtimes, overview, updateStatus: propUpd, nodes:
   ]
 
   function jumpToSection(id: string) {
-    document.getElementById(id)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+    const el = document.getElementById(id)
+    if (!el) return
+    const header = stickyHeaderRef.current
+    const root = rootRef.current
+    const gap = 16
+    const headerH = header ? Math.ceil(header.getBoundingClientRect().height) : 0
+    const isInner =
+      Boolean(root) &&
+      getComputedStyle(root!).overflowY === 'auto' &&
+      root!.scrollHeight > root!.clientHeight + 1
+
+    if (isInner && root && typeof root.scrollTo === 'function') {
+      const targetTop =
+        root.scrollTop +
+        (el.getBoundingClientRect().top - root.getBoundingClientRect().top) -
+        headerH -
+        gap
+      root.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' })
+      return
+    }
+
+    if (typeof window.scrollTo === 'function') {
+      const stickyTop = header ? parseFloat(getComputedStyle(header).top) || 0 : 0
+      const targetTop = window.scrollY + el.getBoundingClientRect().top - stickyTop - headerH - gap
+      window.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' })
+      return
+    }
+
+    el.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
   }
 
   return (

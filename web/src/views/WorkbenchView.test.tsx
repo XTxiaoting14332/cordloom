@@ -1228,6 +1228,62 @@ describe('WorkbenchView mobile single-page layout', () => {
     expect(screen.getByTestId('workbench-detail-pane').className).toContain('min-w-0')
     expect(screen.getByText('a'.repeat(120)).className).toContain('overflow-x-auto')
   })
+
+  it('uses unified sticky list header, detail action bar, and sub-tabs offset sync on mobile', async () => {
+    installMatchMedia(true)
+    const origResizeObserver = globalThis.ResizeObserver
+    const observerCallbacks: ResizeObserverCallback[] = []
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        observerCallbacks.push(cb)
+      }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
+
+    try {
+      const { unmount } = render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'messages' }))
+      const listHeader = screen.getByTestId('workbench-list-header')
+      expect(listHeader.className).toContain('app-sticky-bar')
+      expect(listHeader.className).toContain('md:static')
+
+      const detailPane = screen.getByTestId('workbench-detail-pane')
+      const actionBar = screen.getByTestId('workbench-detail-action-bar')
+      expect(actionBar.className).toContain('app-sticky-bar')
+      expect(actionBar.className).toContain('md:hidden')
+
+      const rectSpy = vi.spyOn(actionBar, 'getBoundingClientRect').mockReturnValue({
+        height: 48.3,
+        width: 360,
+        top: 89,
+        left: 0,
+        right: 360,
+        bottom: 137.3,
+        x: 0,
+        y: 89,
+        toJSON: () => ({}),
+      })
+      observerCallbacks.forEach((cb) => cb([], {} as ResizeObserver))
+      expect(detailPane.style.getPropertyValue('--wb-action-bar-h')).toBe('49px')
+
+      const subtabsBar = screen.getByTestId('workbench-subtabs-bar')
+      expect(subtabsBar.style.top).toBe('calc(var(--app-sticky-top, 0px) + var(--wb-action-bar-h, 0px))')
+      expect(subtabsBar.className).toContain('sticky')
+      expect(subtabsBar.className).toContain('md:static')
+
+      const composer = screen.getByTestId('workbench-composer')
+      expect(composer.className).toContain('wb-composer')
+      expect(composer.className).toContain('z-[var(--app-z-in-page-sticky)]')
+
+      rectSpy.mockRestore()
+      unmount()
+      expect(detailPane.style.getPropertyValue('--wb-action-bar-h')).toBe('')
+    } finally {
+      globalThis.ResizeObserver = origResizeObserver
+    }
+  })
 })
 
 describe('WorkbenchView conversation initial scroll positioning', () => {

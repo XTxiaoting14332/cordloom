@@ -740,10 +740,33 @@ describe('SettingsView mobile sticky header and section navigation', () => {
       expect(runtimeSection?.style.scrollMarginTop).toBe(
         'calc(var(--app-sticky-top, 0px) + var(--settings-sticky-header-h, 0px) + 16px)',
       )
-      const scrollSpy = vi.fn()
-      if (runtimeSection) runtimeSection.scrollIntoView = scrollSpy
-      fireEvent.click(within(nav).getByRole('button', { name: '运行时' }))
-      expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' })
+      const scrollToSpy = vi.fn()
+      const origScrollTo = window.scrollTo
+      window.scrollTo = scrollToSpy
+      const origScrollY = window.scrollY
+      Object.defineProperty(window, 'scrollY', { configurable: true, value: 120 })
+      const runtimeRectSpy = runtimeSection
+        ? vi.spyOn(runtimeSection, 'getBoundingClientRect').mockReturnValue({
+            top: 400,
+            bottom: 600,
+            left: 0,
+            right: 375,
+            width: 375,
+            height: 200,
+            x: 0,
+            y: 400,
+            toJSON: () => ({}),
+          })
+        : null
+      try {
+        fireEvent.click(within(nav).getByRole('button', { name: '运行时' }))
+        // 120 (scrollY) + 400 (el.top) - 0 (stickyTop in jsdom) - 74 (headerH) - 16 (gap) = 430
+        expect(scrollToSpy).toHaveBeenCalledWith({ top: 430, behavior: 'smooth' })
+      } finally {
+        runtimeRectSpy?.mockRestore()
+        Object.defineProperty(window, 'scrollY', { configurable: true, value: origScrollY })
+        window.scrollTo = origScrollTo
+      }
 
       expect(within(header).queryByText('未保存')).toBeNull()
       fireEvent.click(screen.getByRole('switch', { name: '启用 AI 摘要压缩' }))
