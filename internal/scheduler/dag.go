@@ -103,6 +103,20 @@ var errTaskReportedFailure = errors.New("task reported failure")
 // outcome_unknown freeze instead of being requeued.
 var errDagTurnUnsent = errors.New("dag turn provably never reached the node")
 
+// dagNotSentConnCaused reports whether a node.ErrTurnNotSent verdict was
+// caused by the worker connection dropping before the send — as opposed
+// to the turn's own deadline or a cancel killing the send. The transport
+// preserves the pre-send abort cause in the wrap chain: a send killed by
+// context wraps context.DeadlineExceeded or context.Canceled, while a
+// connection closed before the write reports ErrNodeOffline with no
+// context cause. The verdict must be read from runErr itself — never
+// from turnCtx.Err() sampled after RunTurn returns — because the turn
+// deadline can land in the return window and would otherwise
+// reclassify a disconnect the node already reported as a timeout.
+func dagNotSentConnCaused(err error) bool {
+	return !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)
+}
+
 // dagSessionScope returns the synthetic thread scope that isolates a DAG
 // task's runtime session and message cursor from the parent thread's
 // (agent, thread) session row. Two tasks for the same agent therefore get
@@ -2210,10 +2224,6 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		preRunTurnEvalHook()
 	}
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, onEvent)
-	// The turn sub-context's own verdict must be read before cancelTurn
-	// runs: cancelTurn marks the context Canceled unconditionally, which
-	// would make every ErrTurnNotSent look sub-context-caused.
-	turnCtxErr := turnCtx.Err()
 	e.endTurnDelivery(t.ID)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
@@ -2253,25 +2263,25 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		finalizeRun(runStatus, runErr.Error())
 		// node.ErrTurnNotSent proves the run_turn request never reached
 		// the wire, so the turn produced no remote side effects: the
-		// reservation is refunded exactly once and — only while BOTH the
-		// engine context and the turn sub-context are still live — the
-		// claim can safely requeue, the same contract the serial path
-		// applies. ErrTurnNotSent also fires when the turn's own
-		// deadline (or an unlikely sub-context cancel) killed the send
-		// pre-write: that is a turn timeout, not a recoverable
-		// connection failure, and requeueing it would loop
-		// claim→timeout→requeue forever — those attempts keep the
-		// normal "runtime turn" failure path with the deadline cause
-		// preserved in the wrap chain. turnCtxErr was captured before
-		// cancelTurn() ran, so it still reflects the verdict RunTurn
-		// actually observed. The refund is decoupled from ctx liveness:
-		// a hard pause or cancel that killed the engine context
-		// mid-flight must not leak the reservation either. Every
-		// possibly-delivered outcome keeps its existing
-		// freeze/failure handling below.
+		// reservation is refunded exactly once and — only while the
+		// engine context is still live AND the not-sent verdict was
+		// caused by connection loss rather than the turn's own
+		// deadline/cancel — the claim can safely requeue, the same
+		// contract the serial path applies. The cause is read from
+		// runErr's wrap chain (dagNotSentConnCaused), never from
+		// turnCtx.Err() sampled after RunTurn returns: a deadline
+		// landing in the return window must not reclassify a
+		// disconnect the node already reported, while a send genuinely
+		// killed by the turn deadline keeps the normal "runtime turn"
+		// failure path with the deadline cause preserved in the wrap
+		// chain — requeueing that would loop claim→timeout→requeue
+		// forever. The refund is decoupled from ctx liveness: a hard
+		// pause or cancel that killed the engine context mid-flight
+		// must not leak the reservation either. Every possibly-delivered
+		// outcome keeps its existing freeze/failure handling below.
 		if errors.Is(runErr, node.ErrTurnNotSent) {
 			_ = s.store.RefundThreadTurn(sctx, th.ID)
-			if ctx.Err() == nil && turnCtxErr == nil {
+			if ctx.Err() == nil && dagNotSentConnCaused(runErr) {
 				return reply, runtimeSID, fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
 			}
 		}
@@ -2471,9 +2481,6 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		preRunTurnEvalHook()
 	}
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, reviewPrompt, onEvent)
-	// Same pre-cancelTurn snapshot as the write turn: the sub-context's
-	// own verdict must be read before cancelTurn marks it Canceled.
-	turnCtxErr := turnCtx.Err()
 	e.endTurnDelivery(t.ID)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
@@ -2505,16 +2512,19 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		// node.ErrTurnNotSent requeues on a live engine and always
 		// refunds the reservation — the refund is decoupled from ctx
 		// liveness so a pause/cancel mid-flight cannot leak it. The
-		// requeue additionally requires the turn sub-context to still
-		// be live (read before cancelTurn's cleanup): a turn whose own
-		// deadline killed the pre-send write is a timeout, not a
-		// recoverable connection failure, and must fail through the
-		// normal path instead of requeueing forever. Every
-		// possibly-delivered outcome keeps the outcome_unknown freeze
-		// below.
+		// requeue additionally requires the not-sent verdict to have
+		// been caused by connection loss (read from runErr's wrap
+		// chain, never from turnCtx.Err() after RunTurn returns): a
+		// turn whose own deadline killed the pre-send write is a
+		// timeout, not a recoverable connection failure, and must
+		// fail through the normal path instead of requeueing forever —
+		// while a disconnect already reported by the node stays
+		// requeueable even when the turn deadline lands in the return
+		// window. Every possibly-delivered outcome keeps the
+		// outcome_unknown freeze below.
 		if errors.Is(runErr, node.ErrTurnNotSent) {
 			_ = s.store.RefundThreadTurn(sctx, th.ID)
-			if ctx.Err() == nil && turnCtxErr == nil {
+			if ctx.Err() == nil && dagNotSentConnCaused(runErr) {
 				return "", fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
 			}
 		}
