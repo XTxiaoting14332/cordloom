@@ -729,7 +729,8 @@ func TestDagWriteRealDisconnectCallbackFirstRecovers(t *testing.T) {
 	seedDagGraph(t, f.st, "th-1", "g-real-disc-write", "planner", task)
 
 	// Inside the write turn's session preparation — task is 'running'
-	// but turnDispatched is still false — kill the worker for real:
+	// but the turn has not crossed the node send boundary — kill the
+	// worker for real:
 	// the hub fires the offline callback while the claim is provably
 	// pre-delivery. The manual handleNodeOffline makes the callback's
 	// freeze scan deterministic (the real one races asynchronously and
@@ -791,7 +792,7 @@ func TestDagWriteRealDisconnectCallbackFirstRecovers(t *testing.T) {
 
 // Same real-disconnect ordering one stage later: the REVIEW turn's
 // session preparation dies on the killed connection while the task sits
-// 'in_review' with turnDispatched still false. The offline callback must
+// 'in_review' with the turn still pre-dispatch. The offline callback must
 // not freeze the claim; the sentinel requeue preserves the in_review
 // checkpoint, and the respawned worker runs the review exactly once —
 // the committed write phase is never replayed.

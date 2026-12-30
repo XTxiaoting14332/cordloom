@@ -399,6 +399,16 @@ func (s *Scheduler) applyNodeOfflineToTask(ctx context.Context, nodeID, connID s
 				return false
 			}
 		}
+		// The guarded updates above missed because the row advanced on
+		// the SAME claim — typically 'assigned' → 'running' after the
+		// scan. A live engine whose turn has not provably crossed the
+		// send boundary owns that advance exactly like the running case
+		// above: freezing here would park provably-undelivered work as
+		// outcome_unknown before the engine's own dispatch attempt can
+		// prove unsent and requeue.
+		if eng := s.dagEngineFor(t.ThreadID); eng != nil && eng.graphID == t.GraphID && eng.turnPreDispatch(t.ID) {
+			return false
+		}
 		return s.freezeClaimedDagTask(ctx, t, claim, reason)
 	}
 	return false
