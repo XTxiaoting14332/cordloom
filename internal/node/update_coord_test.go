@@ -250,14 +250,17 @@ func TestWorkerSharedBusyCountsAllConnections(t *testing.T) {
 	mkConn := func(w *Worker, turns int) *workerConn {
 		wc := &workerConn{
 			w:        w,
-			turns:    map[string]context.CancelFunc{},
-			sessTurn: map[string]context.CancelFunc{},
+			turns:    map[string]*workerTurn{},
+			active:   map[*workerTurn]struct{}{},
+			sessTurn: map[string]map[*workerTurn]struct{}{},
 			execs:    map[string]context.CancelFunc{},
 			execDead: map[string]struct{}{},
 			appWait:  map[string]chan approvalRespPayload{},
 		}
 		for i := 0; i < turns; i++ {
-			wc.turns[string(rune('a'+i))] = func() {}
+			st := &workerTurn{runID: string(rune('a' + i)), cancel: func() {}, done: make(chan struct{})}
+			wc.turns[st.runID] = st
+			wc.active[st] = struct{}{}
 		}
 		wc.execs["e1"] = func() {}
 		wc.appWait["ap1"] = make(chan approvalRespPayload, 1)
