@@ -31,15 +31,17 @@ var ErrTurnOutcomeUnknown = errors.New("turn execution outcome unknown after dis
 
 // ErrTurnNotSent is returned when a remote runtime.run_turn request provably never began
 // writing to the worker connection — the node was already closed before the send was
-// attempted, so the turn produced no remote side effects and is safe to requeue. It wraps
-// ErrNodeOffline so existing offline handling keeps matching; callers that requeue unsent
-// turns must check errors.Is(err, ErrTurnNotSent) before the generic offline and
-// outcome-unknown classifications.
+// attempted, or the connection closed / the caller context died while the request queued
+// on the write lock — so the turn produced no remote side effects and is safe to requeue.
+// It wraps ErrNodeOffline so existing offline handling keeps matching; callers that
+// requeue unsent turns must check errors.Is(err, ErrTurnNotSent) before the generic
+// offline and outcome-unknown classifications.
 var ErrTurnNotSent = fmt.Errorf("%w: turn request was not sent", ErrNodeOffline)
 
-// errNotSent marks a RemoteNode.call rejected before any bytes were written because the
-// connection was already closed. remoteRuntime.RunTurn maps it to ErrTurnNotSent; every
-// other RPC keeps reporting plain ErrNodeOffline.
+// errNotSent marks a RemoteNode.call rejected before any bytes were written: the caller
+// context was already dead, or the connection was already closed / closed while the
+// request queued on the write lock. remoteRuntime.RunTurn maps it to ErrTurnNotSent;
+// every other RPC keeps reporting plain ErrNodeOffline via the wrapped cause.
 var errNotSent = errors.New("request was not sent")
 
 // ErrLocalWorktreeUnsupported is returned when a channel enables managed local
