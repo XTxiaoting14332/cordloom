@@ -55,7 +55,9 @@ func (g *gateTurnRuntime) RunTurn(ctx context.Context, _ string, _ string, _ fun
 	case <-g.release:
 		return "gate-done", nil
 	case <-ctx.Done():
-		return "", ctx.Err()
+		// The turn verifiably exited on its own cancelled context — a
+		// real stop, so it carries the explicit cancellation proof.
+		return "", runtime.ErrTurnStoppedByCancel
 	}
 }
 
@@ -103,8 +105,16 @@ type scriptedTurnConfig struct {
 	// ignoreCancel makes RunTurn wait for release even after ctx.Done —
 	// the runtime observes cancellation but refuses to stop.
 	ignoreCancel bool
+	// cancelProof marks the cooperative ctx-exit as a PROVEN stop: the
+	// returned error wraps runtime.ErrTurnStoppedByCancel, so the worker
+	// may confirm the cancel (真实停止). Left false, the same exit
+	// reports only the bare context error — the ambiguous "turn surfaced
+	// ctx.Err() without proving it stopped on the signal" shape that must
+	// stay unconfirmed.
+	cancelProof bool
 	// cancelErr replaces the context error when the turn stops after a
 	// cancel — an unrelated failure cannot prove the cancel caused it.
+	// Set it to runtime.ErrOutcomeUnknown for the cannot-confirm shape.
 	cancelErr error
 	reply     string
 	err       error
@@ -185,6 +195,9 @@ func (s *scriptedTurnRuntime) RunTurn(ctx context.Context, sessionID, _ string, 
 		}
 		if cfg.cancelErr != nil {
 			return "", cfg.cancelErr
+		}
+		if cfg.cancelProof {
+			return "", runtime.ErrTurnStoppedByCancel
 		}
 		return "", ctx.Err()
 	}
@@ -630,6 +643,7 @@ func TestWorkerCancelWaitsForDelayedCancelledExit(t *testing.T) {
 	rt := newScriptedTurnRuntime()
 	rt.configure("run-slow-stop", scriptedTurnConfig{
 		cancelDelay: 50 * time.Millisecond,
+		cancelProof: true,
 	})
 	f := newWorkerConnFixture(t, rt)
 
@@ -646,7 +660,7 @@ func TestWorkerCancelWaitsForDelayedCancelledExit(t *testing.T) {
 		t.Fatalf("cancel RPC failed: %s", resp.Error)
 	}
 	if !decodeCancelResp(t, resp).Cancelled {
-		t.Fatal("a turn that exited with context.Canceled must be confirmed")
+		t.Fatal("a turn that returned the stop proof must be confirmed")
 	}
 	rresp := f.awaitResp(t, "r1")
 	if rresp.Error == "" {
@@ -778,6 +792,7 @@ func TestWorkerCancelAfterRuntimeDoneBeforeReplyIsUnconfirmed(t *testing.T) {
 // keeps running and keeps its registration.
 func TestWorkerCancelRunIDLeavesSameSessionSiblingRunning(t *testing.T) {
 	rt := newScriptedTurnRuntime()
+	rt.configure("run-B", scriptedTurnConfig{cancelProof: true})
 	f := newWorkerConnFixture(t, rt)
 
 	f.sendReqAsync("rA", methodRuntimeRunTurn, turnReqEnv("run-A", "sess-1"))
@@ -795,7 +810,7 @@ func TestWorkerCancelRunIDLeavesSameSessionSiblingRunning(t *testing.T) {
 		t.Fatalf("cancel RPC failed: %s", cresp.Error)
 	}
 	if !decodeCancelResp(t, cresp).Cancelled {
-		t.Fatal("run-B exited with context.Canceled and must be confirmed")
+		t.Fatal("run-B returned the stop proof and must be confirmed")
 	}
 	if err := rt.ctxErr("run-A"); err != nil {
 		t.Fatalf("sibling turn-A context was cancelled: %v", err)
@@ -816,6 +831,7 @@ func TestWorkerCancelRunIDLeavesSameSessionSiblingRunning(t *testing.T) {
 // session-scoped cancel still finds and stops it.
 func TestWorkerSessionCancelFindsSurvivingSameSessionTurn(t *testing.T) {
 	rt := newScriptedTurnRuntime()
+	rt.configure("run-B", scriptedTurnConfig{cancelProof: true})
 	f := newWorkerConnFixture(t, rt)
 
 	f.sendReqAsync("rA", methodRuntimeRunTurn, turnReqEnv("run-A", "sess-1"))
@@ -1031,5 +1047,167 @@ func TestWorkerCancelPendingRunTurnRejectedBeforeRegistrationIsUnconfirmed(t *te
 	}
 	if turnTombstoned(f, "run-bad") {
 		t.Fatal("undecodable run_turn must not leave a pending mark for a later cancel to confirm")
+	}
+}
+
+// A cooperative ctx-exit that reports only the bare context error is the
+// ambiguous "the turn surfaced ctx.Err() without proving it stopped on the
+// signal" shape: errors.Is(err, context.Canceled) alone is NOT the
+// cancellation proof, so the worker must keep the cancel unconfirmed.
+func TestWorkerCancelBareContextExitIsUnconfirmed(t *testing.T) {
+	rt := newScriptedTurnRuntime()
+	// Zero config: the ctx.Done exit returns bare ctx.Err(), no proof.
+	rt.configure("run-bare", scriptedTurnConfig{})
+	f := newWorkerConnFixture(t, rt)
+
+	f.sendReqAsync("r1", methodRuntimeRunTurn, turnReqEnv("run-bare", "sess-1"))
+	rt.waitCall(t, "run-bare")
+
+	f.sendReq("c1", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+		RunID:     "run-bare",
+	})
+	resp := f.awaitResp(t, "c1")
+	if resp.Error != "" {
+		t.Fatalf("cancel RPC failed: %s", resp.Error)
+	}
+	if decodeCancelResp(t, resp).Cancelled {
+		t.Fatal("bare context.Canceled is not the stop proof: cancel must stay unconfirmed")
+	}
+	rresp := f.awaitResp(t, "r1")
+	if rresp.Error == "" || !strings.Contains(rresp.Error, "context canceled") {
+		t.Fatalf("run_turn should surface the bare ctx error, got %q", rresp.Error)
+	}
+}
+
+// The turn survives the cancel, completes its work, and only THEN reports
+// a plain context.Canceled — the cancel provably did not stop it, so the
+// worker must stay unconfirmed even though the runtime exited on a
+// context-flavoured error.
+func TestWorkerCancelCompletedTurnReportingBareCancelIsUnconfirmed(t *testing.T) {
+	rt := newScriptedTurnRuntime()
+	rt.configure("run-done-cancel", scriptedTurnConfig{ignoreCancel: true})
+	f := newWorkerConnFixture(t, rt)
+
+	f.sendReqAsync("r1", methodRuntimeRunTurn, turnReqEnv("run-done-cancel", "sess-1"))
+	rt.waitCall(t, "run-done-cancel")
+
+	f.sendReqAsync("c1", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+		RunID:     "run-done-cancel",
+	})
+
+	// While the runtime keeps running there must be no cancel response.
+	select {
+	case env := <-f.resp:
+		if env.Type == msgTypeResp && env.ID == "c1" {
+			t.Fatalf("cancel was confirmed while the runtime was still running: %+v", env)
+		}
+		if env.Type == msgTypeResp && env.ID != "" {
+			f.pending[env.ID] = env
+		}
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// The turn completes and reports only a bare context.Canceled.
+	rt.finish("run-done-cancel", "", context.Canceled)
+	cresp := f.awaitResp(t, "c1")
+	if cresp.Error != "" {
+		t.Fatalf("cancel RPC failed: %s", cresp.Error)
+	}
+	if decodeCancelResp(t, cresp).Cancelled {
+		t.Fatal("a completed turn reporting bare context.Canceled must stay unconfirmed")
+	}
+}
+
+// A turn that cannot confirm its own outcome reports
+// runtime.ErrOutcomeUnknown: the cancel stays unconfirmed AND the
+// run_turn response keeps the outcome_unknown error code, so the hub
+// preserves the unknown-outcome handling instead of degrading to a plain
+// cancel/timeout verdict.
+func TestWorkerCancelOutcomeUnknownTurnIsUnconfirmed(t *testing.T) {
+	rt := newScriptedTurnRuntime()
+	rt.configure("run-unknown", scriptedTurnConfig{cancelErr: runtime.ErrOutcomeUnknown})
+	f := newWorkerConnFixture(t, rt)
+
+	f.sendReqAsync("r1", methodRuntimeRunTurn, turnReqEnv("run-unknown", "sess-1"))
+	rt.waitCall(t, "run-unknown")
+
+	f.sendReq("c1", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+		RunID:     "run-unknown",
+	})
+	resp := f.awaitResp(t, "c1")
+	if resp.Error != "" {
+		t.Fatalf("cancel RPC failed: %s", resp.Error)
+	}
+	if decodeCancelResp(t, resp).Cancelled {
+		t.Fatal("an outcome-unknown turn must stay unconfirmed")
+	}
+	rresp := f.awaitResp(t, "r1")
+	if rresp.ErrorCode != errCodeOutcomeUnknown {
+		t.Fatalf("run_turn error code = %q, want %q", rresp.ErrorCode, errCodeOutcomeUnknown)
+	}
+}
+
+// End-to-end through a real Worker and Hub Manager: a delivered turn
+// whose caller context dies while the worker's runtime can only return a
+// bare context error stays outcome_unknown — the unconfirmed cancel must
+// never degrade into a plain ctx error that invites an unsafe requeue.
+func TestHubWorkerUnconfirmedCancelIsOutcomeUnknown(t *testing.T) {
+	ctx := context.Background()
+	mgr, wsURL, cleanup := startTestHub(t, "tok", nil)
+	defer cleanup()
+
+	rt := newScriptedTurnRuntime()
+	// No cancelProof: the ctx.Done exit reports bare ctx.Err() — the turn
+	// stopped on the signal but cannot prove it, so the cancel stays
+	// unconfirmed.
+	rt.configure("run-e2e-ambig", scriptedTurnConfig{})
+	stop := startBlockingCancelWorker(t, mgr, wsURL, rt)
+	defer stop()
+
+	waitNodeOnline(t, mgr, "node-y", nil)
+	exec, err := mgr.Get("node-y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, ok := exec.Runtime("mock")
+	if !ok {
+		t.Fatal("mock runtime not advertised")
+	}
+	sid, err := remote.EnsureSession(ctx, store.Agent{ID: "a"}, store.Thread{ID: "th"}, "sys")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	turnCtx, cancel := context.WithCancel(runtime.WithTurnMeta(ctx, runtime.TurnMeta{
+		RunID: "run-e2e-ambig",
+	}))
+	done := make(chan error, 1)
+	go func() {
+		_, err := remote.RunTurn(turnCtx, sid, "go", nil)
+		done <- err
+	}()
+
+	// Wait until the turn is genuinely executing on the worker, then
+	// kill the caller context: the hub relays runtime.cancel, the worker
+	// applies it, but the bare ctx exit cannot confirm the stop.
+	rt.waitCall(t, "run-e2e-ambig")
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrTurnOutcomeUnknown) {
+			t.Fatalf("delivered turn + unconfirmed cancel must be outcome_unknown, got %v", err)
+		}
+		if errors.Is(err, ErrTurnNotSent) {
+			t.Fatalf("a delivered turn must never be not-sent, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunTurn did not return after unconfirmed cancel")
 	}
 }

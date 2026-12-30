@@ -1036,9 +1036,10 @@ func (wc *workerConn) registerTurn(req runTurnReq, cancel context.CancelFunc) (*
 
 // finishTurn records the terminal state before the run_turn response is
 // written. A turn only counts as stopped-by-cancel when a cancel was actually
-// requested AND the runtime returned the context-cancellation error: a
-// successful reply, an unrelated runtime error, or a runtime that finishes
-// before the cancel takes effect all stay unconfirmed.
+// requested AND the runtime returned the explicit cancellation proof
+// (runtime.ErrTurnStoppedByCancel): a successful reply, an unrelated runtime
+// error, a bare context error whose stop cannot be proven, or a runtime that
+// finishes before the cancel takes effect all stay unconfirmed.
 func (wc *workerConn) finishTurn(st *workerTurn, turnCtx context.Context, runErr error) {
 	wc.turnMu.Lock()
 	defer wc.turnMu.Unlock()
@@ -1046,7 +1047,8 @@ func (wc *workerConn) finishTurn(st *workerTurn, turnCtx context.Context, runErr
 		return
 	}
 	st.finished = true
-	st.stoppedByCancel = st.cancelRequested && turnCtx.Err() != nil && runErr != nil && errors.Is(runErr, context.Canceled)
+	st.stoppedByCancel = st.cancelRequested && turnCtx.Err() != nil && runErr != nil &&
+		errors.Is(runErr, runtime.ErrTurnStoppedByCancel)
 	delete(wc.active, st)
 	if st.sessionID != "" {
 		if set := wc.sessTurn[st.sessionID]; set != nil {
@@ -1818,9 +1820,11 @@ func (wc *workerConn) handleReq(env Envelope) {
 		// run's cancel func may fire — the session slot can hold a
 		// DIFFERENT turn of the same session and cancelling it would kill
 		// work the hub never asked to stop. A live match is confirmed only
-		// after the run_turn handler records that the runtime actually
-		// stopped on the cancelled context; merely invoking cancel is not
-		// proof. A run id the read loop already saw but whose handler has
+		// after the run_turn handler records that the runtime returned the
+		// explicit stop proof (runtime.ErrTurnStoppedByCancel) for the
+		// cancelled turn; merely invoking cancel — or a bare context
+		// error whose outcome stays ambiguous — is not proof. A run id
+		// the read loop already saw but whose handler has
 		// not registered is tombstoned so the turn aborts before any
 		// runtime work — non-execution is guaranteed, so that confirms.
 		// Anything else — an already-finished run (even one whose done

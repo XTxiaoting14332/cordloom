@@ -400,7 +400,9 @@ func (b *bypassProbeRuntime) RunTurn(ctx context.Context, sessionID, prompt stri
 	select {
 	case <-gate:
 	case <-ctx.Done():
-		return "", ctx.Err()
+		// The turn verifiably exited on its own cancelled context — a
+		// real stop, so it carries the explicit cancellation proof.
+		return "", runtime.ErrTurnStoppedByCancel
 	}
 	b.sample(ctx)
 	return "probe-reply:" + sessionID, nil
