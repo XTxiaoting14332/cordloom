@@ -594,8 +594,33 @@ func (rn *RemoteNode) writeEnvelope(env Envelope) error {
 	env.ConnID = rn.connID
 	rn.writeMu.Lock()
 	defer rn.writeMu.Unlock()
+	return rn.writeFrame(env)
+}
+
+// writeFrame performs the deadline-armed frame write; callers must hold
+// writeMu so frames never interleave on the wire.
+func (rn *RemoteNode) writeFrame(env Envelope) error {
 	_ = rn.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	return rn.conn.WriteJSON(env)
+}
+
+// writeRequest commits one request envelope under writeMu and reports
+// whether WriteJSON was actually attempted. A caller context already
+// cancelled at the write boundary — including one that died while this
+// request queued on writeMu — aborts before any bytes are written and
+// returns the ctx error with attempted=false. The delivery marker is
+// set only after that final check, inside the same critical section as
+// the write itself, so "sent" means the frame was genuinely attempted —
+// never merely queued for the wire.
+func (rn *RemoteNode) writeRequest(ctx context.Context, env Envelope, delivery *runtime.TurnDelivery) (attempted bool, err error) {
+	env.ConnID = rn.connID
+	rn.writeMu.Lock()
+	defer rn.writeMu.Unlock()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, ctxErr
+	}
+	delivery.MarkSent()
+	return true, rn.writeFrame(env)
 }
 
 func (rn *RemoteNode) close() {
@@ -775,38 +800,54 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 }
 
 // callWithDelivery is call plus an optional per-turn delivery marker.
-// When non-nil, the marker is set inside the SAME critical section
-// that passes the closed check — the moment the request is committed
-// to the wire — so a concurrent observer can distinguish "provably
-// never sent" from "delivery attempted" without racing the
-// connection-close decision and without the transport calling back
-// into the scheduler (which could deadlock on lock ordering).
+// A caller context already cancelled — either before the pending entry
+// is registered or while the request queues on the write lock — aborts
+// before WriteJSON runs and reports errNotSent with the cancel cause
+// preserved, even while the connection stays live: the frame provably
+// never reached the peer. Once the write is attempted the outcome stays
+// conservative (a failed or interrupted write may have partially
+// reached the worker). The delivery marker is set inside the write
+// critical section, immediately before WriteJSON, so a concurrent
+// observer can distinguish "provably never sent" from "delivery
+// attempted" without racing the connection-close decision and without
+// the transport calling back into the scheduler (which could deadlock
+// on lock ordering).
 func (rn *RemoteNode) callWithDelivery(ctx context.Context, method string, payload any, out any, delivery *runtime.TurnDelivery) error {
 	id := fmt.Sprintf("%s-req-%d", rn.connID, rn.mgr.reqSeq.Add(1))
 	ch := make(chan Envelope, 1)
 
 	rn.mu.Lock()
+	nodeID := rn.info.ID
 	if rn.closed {
-		nodeID := rn.info.ID
 		rn.mu.Unlock()
 		return fmt.Errorf("%w: %w: %s", ErrNodeOffline, errNotSent, nodeID)
 	}
-	if delivery != nil {
-		delivery.MarkSent()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// Cancelled before the send boundary on a still-live
+		// connection: nothing is registered and nothing is written.
+		rn.mu.Unlock()
+		return fmt.Errorf("%w: %s to node %s: %w", errNotSent, method, nodeID, ctxErr)
 	}
 	rn.pending[id] = ch
 	rn.mu.Unlock()
 
-	if err := rn.writeEnvelope(Envelope{
+	attempted, werr := rn.writeRequest(ctx, Envelope{
 		Type:    msgTypeReq,
 		ID:      id,
 		Method:  method,
 		Payload: mustMarshal(payload),
-	}); err != nil {
+	}, delivery)
+	if werr != nil {
 		rn.mu.Lock()
 		delete(rn.pending, id)
 		rn.mu.Unlock()
-		return fmt.Errorf("%w: send %s to node %s: %v", ErrNodeOffline, method, rn.info.ID, err)
+		if !attempted {
+			// The ctx died while queued on the write lock, before
+			// WriteJSON ran — the same provably-unsent verdict as the
+			// closed-before-send path, cancel cause preserved.
+			return fmt.Errorf("%w: %s to node %s: %w", errNotSent, method, nodeID, werr)
+		}
+		return fmt.Errorf("%w: send %s to node %s: %v", ErrNodeOffline, method, rn.info.ID, werr)
 	}
 
 	decodeResp := func(resp Envelope) error {
