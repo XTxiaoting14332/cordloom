@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,6 +83,32 @@ func ensureACPSession(t *testing.T, acp *ACPRuntime, ws string) string {
 		t.Fatal(err)
 	}
 	return sid
+}
+
+func acpSessionProc(t *testing.T, acp *ACPRuntime, sid string) *acpProc {
+	t.Helper()
+	acp.mu.Lock()
+	defer acp.mu.Unlock()
+	sess, ok := acp.sessions[sid]
+	if !ok || sess.proc == nil {
+		t.Fatalf("session %s has no live proc", sid)
+	}
+	return sess.proc
+}
+
+// blockingEventForwarder returns an onEvent callback that reports its
+// first invocation on entered and then blocks every call until release
+// is invoked. ACP's readLoop calls onEvent while holding turnMu, so a
+// blocked callback stalls the whole stdout drain — and RunTurn's
+// deferred turnMu cleanup — until the test releases it.
+func blockingEventForwarder() (onEvent func(Event), entered <-chan struct{}, release func()) {
+	enteredCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var once, relOnce sync.Once
+	return func(Event) {
+		once.Do(func() { close(enteredCh) })
+		<-releaseCh
+	}, enteredCh, func() { relOnce.Do(func() { close(releaseCh) }) }
 }
 
 // A turn whose session/prompt response was already written before the
@@ -275,5 +302,216 @@ func TestACPRuntimeProcessDeathIsOutcomeUnknownNotProof(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("RunTurn did not return after process death")
+	}
+}
+
+// Event forwarding is synchronous inside the stdout read loop: while the
+// turn's onEvent callback is blocked, a session/prompt response the
+// agent already wrote stays unread in the pipe and the post-exit drain
+// times out. Issuing the stop proof there would misreport a completed
+// turn as cancelled — the verdict must stay outcome_unknown.
+func TestACPRuntimeBlockedForwardingHidesWrittenResponse(t *testing.T) {
+	ws := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "answered.marker")
+	script := writeFakeACPScript(t, fakeACPCancelScript(fmt.Sprintf(`
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stuck-event"}}}}) + "\n")
+        sys.stdout.flush()
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+        open(%q, "w").write("x")
+        while True:
+            time.sleep(60)
+`, marker)))
+
+	acp := newFakeACPRuntime(t, script)
+	sid := ensureACPSession(t, acp, ws)
+
+	onEvent, entered, release := blockingEventForwarder()
+	defer release()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan acpTurnResult, 1)
+	go func() {
+		reply, err := acp.RunTurn(ctx, sid, "hi", onEvent)
+		done <- acpTurnResult{reply: reply, err: err}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("event forwarding never engaged")
+	}
+	// The response is flushed to the pipe but can never be scanned
+	// while the read loop is stuck inside onEvent.
+	waitForFile(t, marker, 10*time.Second)
+	cancel()
+
+	// Keep the barrier held past the kill plus the whole drain window
+	// so the drain verdict is final before the reader is released.
+	time.Sleep(2 * time.Second)
+	release()
+
+	select {
+	case res := <-done:
+		if res.err == nil {
+			t.Fatal("expected error for undelivered response, got result")
+		}
+		if errors.Is(res.err, ErrTurnStoppedByCancel) {
+			t.Fatalf("blocked drain must not prove cancel stop: %v", res.err)
+		}
+		if !errors.Is(res.err, ErrOutcomeUnknown) {
+			t.Fatalf("expected outcome_unknown, got %v", res.err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("RunTurn did not return after cancel")
+	}
+}
+
+// A stdout read that dies on a scanner error truncates the stream: bytes
+// past the failure are never dispatched, so even a signal exit with a
+// fully closed readDone cannot prove the prompt went unanswered.
+func TestACPRuntimeScannerErrorStaysUnknownNotProof(t *testing.T) {
+	ws := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "prompt.seen")
+	script := writeFakeACPScript(t, fakeACPCancelScript(fmt.Sprintf(`
+        open(%q, "w").write("x")
+        sys.stdout.flush()
+        sys.stdout.write("x" * (9 * 1024 * 1024))
+        sys.stdout.flush()
+        while True:
+            time.sleep(60)
+`, marker)))
+
+	acp := newFakeACPRuntime(t, script)
+	sid := ensureACPSession(t, acp, ws)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := runACPTurn(ctx, acp, sid, "hi")
+	waitForFile(t, marker, 10*time.Second)
+
+	// Wait until the read loop has actually died on the oversized line.
+	proc := acpSessionProc(t, acp, sid)
+	select {
+	case <-proc.readDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("read loop did not stop on scanner error")
+	}
+	if proc.readErr == nil {
+		t.Fatal("expected scanner error recorded on read loop exit")
+	}
+	cancel()
+
+	select {
+	case res := <-done:
+		if res.err == nil {
+			t.Fatal("expected error for truncated stream, got result")
+		}
+		if errors.Is(res.err, ErrTurnStoppedByCancel) {
+			t.Fatalf("scanner error must not prove cancel stop: %v", res.err)
+		}
+		if !errors.Is(res.err, ErrOutcomeUnknown) {
+			t.Fatalf("expected outcome_unknown, got %v", res.err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("RunTurn did not return after cancel")
+	}
+}
+
+// When the read loop is still draining at the process-exit deadline,
+// failAllPending's synthetic notice preempts the prompt's answer slot:
+// a response written afterwards can never be delivered. Even once the
+// reader finishes to a clean EOF inside the (widened) drain window, the
+// missing answer proves nothing — the verdict stays outcome_unknown.
+func TestACPRuntimeEarlyExitNoticeKeepsUnknownNotProof(t *testing.T) {
+	oldDrain := acpPromptDrainTimeout
+	acpPromptDrainTimeout = 3 * time.Second
+	defer func() { acpPromptDrainTimeout = oldDrain }()
+
+	ws := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "prompt.seen")
+	script := writeFakeACPScript(t, fakeACPCancelScript(fmt.Sprintf(`
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"held-event"}}}}) + "\n")
+        sys.stdout.flush()
+        open(%q, "w").write("x")
+        while True:
+            time.sleep(60)
+`, marker)))
+
+	acp := newFakeACPRuntime(t, script)
+	sid := ensureACPSession(t, acp, ws)
+
+	onEvent, entered, release := blockingEventForwarder()
+	defer release()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan acpTurnResult, 1)
+	go func() {
+		reply, err := acp.RunTurn(ctx, sid, "hi", onEvent)
+		done <- acpTurnResult{reply: reply, err: err}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("event forwarding never engaged")
+	}
+	waitForFile(t, marker, 10*time.Second)
+	cancel()
+
+	// Hold the barrier past the process-exit flush deadline so
+	// failAllPending fires its early synthetic notice, then release:
+	// the read loop drains to a clean EOF well inside the widened
+	// prompt drain window.
+	time.Sleep(1500 * time.Millisecond)
+	release()
+
+	select {
+	case res := <-done:
+		if res.err == nil {
+			t.Fatal("expected error for preempted prompt, got result")
+		}
+		if errors.Is(res.err, ErrTurnStoppedByCancel) {
+			t.Fatalf("preempted drain must not prove cancel stop: %v", res.err)
+		}
+		if !errors.Is(res.err, ErrOutcomeUnknown) {
+			t.Fatalf("expected outcome_unknown, got %v", res.err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("RunTurn did not return after cancel")
+	}
+}
+
+// The ordinary cancel path is unchanged: the agent never answers, the
+// process dies on the cancel signal, and the read loop drains to a
+// clean EOF with no preemption — the explicit stop proof still applies.
+func TestACPRuntimeCleanDrainCancelKeepsStopProof(t *testing.T) {
+	ws := t.TempDir()
+	seen := filepath.Join(t.TempDir(), "prompt.seen")
+	script := writeFakeACPScript(t, fakeACPCancelScript(fmt.Sprintf(`
+        open(%q, "a").write("x")
+        sys.stdout.flush()
+        while True:
+            time.sleep(60)
+`, seen)))
+
+	acp := newFakeACPRuntime(t, script)
+	sid := ensureACPSession(t, acp, ws)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := runACPTurn(ctx, acp, sid, "hi")
+	waitForFile(t, seen, 10*time.Second)
+	cancel()
+
+	select {
+	case res := <-done:
+		if !errors.Is(res.err, ErrTurnStoppedByCancel) {
+			t.Fatalf("expected ErrTurnStoppedByCancel proof, got %v", res.err)
+		}
+		if errors.Is(res.err, ErrOutcomeUnknown) {
+			t.Fatalf("proof must not satisfy outcome_unknown: %v", res.err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("RunTurn did not return after cancel")
 	}
 }
