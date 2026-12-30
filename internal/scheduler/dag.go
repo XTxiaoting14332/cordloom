@@ -2210,6 +2210,10 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		preRunTurnEvalHook()
 	}
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, onEvent)
+	// The turn sub-context's own verdict must be read before cancelTurn
+	// runs: cancelTurn marks the context Canceled unconditionally, which
+	// would make every ErrTurnNotSent look sub-context-caused.
+	turnCtxErr := turnCtx.Err()
 	e.endTurnDelivery(t.ID)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
@@ -2248,17 +2252,26 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		}
 		finalizeRun(runStatus, runErr.Error())
 		// node.ErrTurnNotSent proves the run_turn request never reached
-		// the wire, so the turn produced no remote side effects and the
-		// claim can safely requeue — the same contract the serial path
-		// applies. The reservation is refunded for the same reason and
-		// the refund is decoupled from ctx liveness: a hard pause or
-		// cancel that killed the engine context mid-flight must not
-		// leak the reservation either. Only a live engine may requeue.
-		// Every possibly-delivered outcome keeps its existing
+		// the wire, so the turn produced no remote side effects: the
+		// reservation is refunded exactly once and — only while BOTH the
+		// engine context and the turn sub-context are still live — the
+		// claim can safely requeue, the same contract the serial path
+		// applies. ErrTurnNotSent also fires when the turn's own
+		// deadline (or an unlikely sub-context cancel) killed the send
+		// pre-write: that is a turn timeout, not a recoverable
+		// connection failure, and requeueing it would loop
+		// claim→timeout→requeue forever — those attempts keep the
+		// normal "runtime turn" failure path with the deadline cause
+		// preserved in the wrap chain. turnCtxErr was captured before
+		// cancelTurn() ran, so it still reflects the verdict RunTurn
+		// actually observed. The refund is decoupled from ctx liveness:
+		// a hard pause or cancel that killed the engine context
+		// mid-flight must not leak the reservation either. Every
+		// possibly-delivered outcome keeps its existing
 		// freeze/failure handling below.
 		if errors.Is(runErr, node.ErrTurnNotSent) {
 			_ = s.store.RefundThreadTurn(sctx, th.ID)
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && turnCtxErr == nil {
 				return reply, runtimeSID, fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
 			}
 		}
@@ -2458,6 +2471,9 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		preRunTurnEvalHook()
 	}
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, reviewPrompt, onEvent)
+	// Same pre-cancelTurn snapshot as the write turn: the sub-context's
+	// own verdict must be read before cancelTurn marks it Canceled.
+	turnCtxErr := turnCtx.Err()
 	e.endTurnDelivery(t.ID)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
@@ -2488,12 +2504,17 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		// Same provably-undelivered contract as the write turn:
 		// node.ErrTurnNotSent requeues on a live engine and always
 		// refunds the reservation — the refund is decoupled from ctx
-		// liveness so a pause/cancel mid-flight cannot leak it. Every
+		// liveness so a pause/cancel mid-flight cannot leak it. The
+		// requeue additionally requires the turn sub-context to still
+		// be live (read before cancelTurn's cleanup): a turn whose own
+		// deadline killed the pre-send write is a timeout, not a
+		// recoverable connection failure, and must fail through the
+		// normal path instead of requeueing forever. Every
 		// possibly-delivered outcome keeps the outcome_unknown freeze
 		// below.
 		if errors.Is(runErr, node.ErrTurnNotSent) {
 			_ = s.store.RefundThreadTurn(sctx, th.ID)
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && turnCtxErr == nil {
 				return "", fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
 			}
 		}
