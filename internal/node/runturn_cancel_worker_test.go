@@ -94,6 +94,158 @@ func (g *gateTurnRuntime) waitEntered(t *testing.T) {
 	}
 }
 
+// scriptedTurnConfig controls how one RunID behaves after a cancel request.
+type scriptedTurnConfig struct {
+	// cancelDelay keeps the turn alive briefly after ctx.Done before
+	// returning the context error — a cooperative but slow stop.
+	cancelDelay time.Duration
+	// ignoreCancel makes RunTurn wait for release even after ctx.Done —
+	// the runtime observes cancellation but refuses to stop.
+	ignoreCancel bool
+	// cancelErr replaces the context error when the turn stops after a
+	// cancel — an unrelated failure cannot prove the cancel caused it.
+	cancelErr error
+	reply     string
+	err       error
+}
+
+type scriptedTurnCall struct {
+	runID   string
+	session string
+	ctx     context.Context
+	entered chan struct{}
+	release chan struct{}
+	reply   string
+	err     error
+	once    sync.Once
+}
+
+// scriptedTurnRuntime runs every turn until released or its context dies,
+// keyed by the TurnMeta run id so tests can drive several same-session turns
+// independently.
+type scriptedTurnRuntime struct {
+	mu         sync.Mutex
+	configs    map[string]scriptedTurnConfig
+	calls      map[string]*scriptedTurnCall
+	cancelErr  error
+	cancelHits int
+}
+
+func newScriptedTurnRuntime() *scriptedTurnRuntime {
+	return &scriptedTurnRuntime{
+		configs: make(map[string]scriptedTurnConfig),
+		calls:   make(map[string]*scriptedTurnCall),
+	}
+}
+
+func (s *scriptedTurnRuntime) configure(runID string, cfg scriptedTurnConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.configs[runID] = cfg
+}
+
+func (s *scriptedTurnRuntime) EnsureSession(_ context.Context, _ store.Agent, _ store.Thread, _ string) (string, error) {
+	return "sess-scripted", nil
+}
+
+func (s *scriptedTurnRuntime) RunTurn(ctx context.Context, sessionID, _ string, _ func(runtime.Event)) (string, error) {
+	runID := runtime.TurnMetaFromContext(ctx).RunID
+	s.mu.Lock()
+	cfg := s.configs[runID]
+	call := &scriptedTurnCall{
+		runID:   runID,
+		session: sessionID,
+		ctx:     ctx,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		reply:   cfg.reply,
+		err:     cfg.err,
+	}
+	s.calls[runID] = call
+	s.mu.Unlock()
+	close(call.entered)
+
+	select {
+	case <-call.release:
+		return call.reply, call.err
+	case <-ctx.Done():
+		if cfg.ignoreCancel {
+			<-call.release
+			return call.reply, call.err
+		}
+		if cfg.cancelDelay > 0 {
+			timer := time.NewTimer(cfg.cancelDelay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-call.release:
+				return call.reply, call.err
+			}
+		}
+		if cfg.cancelErr != nil {
+			return "", cfg.cancelErr
+		}
+		return "", ctx.Err()
+	}
+}
+
+func (s *scriptedTurnRuntime) Cancel(string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancelHits++
+	return s.cancelErr
+}
+
+func (s *scriptedTurnRuntime) waitCall(t *testing.T, runID string) *scriptedTurnCall {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s.mu.Lock()
+		call := s.calls[runID]
+		s.mu.Unlock()
+		if call != nil {
+			select {
+			case <-call.entered:
+				return call
+			case <-time.After(time.Until(deadline)):
+				t.Fatalf("run %s entered channel never closed", runID)
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("runtime RunTurn never started for run %s", runID)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (s *scriptedTurnRuntime) finish(runID, reply string, err error) {
+	s.mu.Lock()
+	call := s.calls[runID]
+	s.mu.Unlock()
+	if call == nil {
+		panic("scripted turn not started: " + runID)
+	}
+	call.reply = reply
+	call.err = err
+	call.once.Do(func() { close(call.release) })
+}
+
+func (s *scriptedTurnRuntime) cancels() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cancelHits
+}
+
+func (s *scriptedTurnRuntime) ctxErr(runID string) error {
+	s.mu.Lock()
+	call := s.calls[runID]
+	s.mu.Unlock()
+	if call == nil || call.ctx == nil {
+		return nil
+	}
+	return call.ctx.Err()
+}
+
 // workerConnFixture wires a real workerConn to one end of a websocket
 // pair. Requests are driven through handleReq directly — the same entry
 // point the read loop's per-request goroutines use — while responses are
@@ -102,9 +254,10 @@ func (g *gateTurnRuntime) waitEntered(t *testing.T) {
 // goroutine dispatch cannot guarantee (a cancel may legitimately overtake
 // run_turn's registration).
 type workerConnFixture struct {
-	wc   *workerConn
-	peer *websocket.Conn
-	resp chan Envelope
+	wc      *workerConn
+	peer    *websocket.Conn
+	resp    chan Envelope
+	pending map[string]Envelope
 }
 
 func newWorkerConnFixture(t *testing.T, rt runtime.Runtime) *workerConnFixture {
@@ -134,7 +287,7 @@ func newWorkerConnFixture(t *testing.T, rt runtime.Runtime) *workerConnFixture {
 	}
 	wc := newWorkerConn(w, workerSide, context.Background(), func() {})
 	wc.connID = "conn-fixture"
-	f := &workerConnFixture{wc: wc, peer: peer, resp: make(chan Envelope, 16)}
+	f := &workerConnFixture{wc: wc, peer: peer, resp: make(chan Envelope, 16), pending: map[string]Envelope{}}
 	go func() {
 		for {
 			var env Envelope
@@ -167,12 +320,19 @@ func (f *workerConnFixture) sendReqAsync(id, method string, payload any) {
 
 func (f *workerConnFixture) awaitResp(t *testing.T, id string) Envelope {
 	t.Helper()
+	if env, ok := f.pending[id]; ok {
+		delete(f.pending, id)
+		return env
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		select {
 		case env := <-f.resp:
 			if env.Type == msgTypeResp && env.ID == id {
 				return env
+			}
+			if env.Type == msgTypeResp && env.ID != "" {
+				f.pending[env.ID] = env
 			}
 		case <-time.After(time.Until(deadline)):
 			t.Fatalf("no response for request %q", id)
@@ -195,6 +355,25 @@ func turnReqEnv(runID, sessionID string) runTurnReq {
 		SessionID: sessionID,
 		Prompt:    "hello",
 		RunID:     runID,
+	}
+}
+
+// waitTurnDone blocks until the run_turn handler has recorded the terminal
+// state — which now happens before the response is written.
+func waitTurnDone(t *testing.T, f *workerConnFixture, runID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.wc.turnMu.Lock()
+		_, done := f.wc.turnDone[runID]
+		f.wc.turnMu.Unlock()
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run %s was never marked done", runID)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -297,8 +476,11 @@ func TestWorkerCancelRunIDMissDoesNotCancelSiblingTurn(t *testing.T) {
 		t.Fatal("sibling turn A was cancelled by run-B's aborted registration")
 	}
 
-	// A precise cancel for run-A hits the live turn: confirmed, the turn
-	// context dies, and rt.Cancel runs for session cleanup.
+	// A precise cancel for run-A hits only that turn's context: the turn
+	// stops on its own cancelled context, and the session-scoped
+	// rt.Cancel must NOT run — it could kill sibling turn B sharing
+	// sess-1. The response is sent only after run-A's handler records the
+	// cancellation-driven exit.
 	f.sendReq("cA", methodRuntimeCancel, cancelReq{
 		Runtime:   "mock",
 		SessionID: "sess-1",
@@ -309,7 +491,7 @@ func TestWorkerCancelRunIDMissDoesNotCancelSiblingTurn(t *testing.T) {
 		t.Fatalf("cancel RPC failed: %s", resp.Error)
 	}
 	if cr := decodeCancelResp(t, resp); !cr.Cancelled {
-		t.Fatal("live turn cancel must confirm")
+		t.Fatal("live turn cancel must confirm after the turn records its cancelled exit")
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for rt.turnCtx() == nil || rt.turnCtx().Err() == nil {
@@ -318,8 +500,8 @@ func TestWorkerCancelRunIDMissDoesNotCancelSiblingTurn(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if rt.cancels() != 1 {
-		t.Fatalf("rt.Cancel calls = %d, want 1 (live match only)", rt.cancels())
+	if rt.cancels() != 0 {
+		t.Fatalf("rt.Cancel calls = %d, want 0 (RunID cancel must not touch the shared session)", rt.cancels())
 	}
 }
 
@@ -340,8 +522,9 @@ func TestWorkerCancelFinishedTurnIsUnconfirmed(t *testing.T) {
 		t.Fatalf("run_turn failed: %s", resp.Error)
 	}
 
-	// Wait until the handler's defer has unregistered and marked the run
-	// done — the response is written before the defer runs.
+	// finishTurn records the terminal state before the response is
+	// written, so by the time the reply lands the run is already marked
+	// done — the poll below just confirms the bookkeeping.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		f.wc.turnMu.Lock()
@@ -392,9 +575,10 @@ func TestWorkerCancelFinishedTurnIsUnconfirmed(t *testing.T) {
 	}
 }
 
-// A runtime-level Cancel failure must surface as an RPC error — never a
-// bare success the hub could mistake for a confirmed stop. The turn's own
-// context was still cancelled first, so the turn itself is stopping.
+// A runtime-level Cancel failure on the legacy session-scoped path must
+// surface as an RPC error — never a bare success the hub could mistake for
+// a confirmed stop. The turn's own context was still cancelled first, so
+// the turn itself is stopping even though the session cleanup failed.
 func TestWorkerCancelRuntimeFailureIsError(t *testing.T) {
 	rt := newGateTurnRuntime()
 	rt.cancelErr = errors.New("runtime cancel boom")
@@ -404,10 +588,11 @@ func TestWorkerCancelRuntimeFailureIsError(t *testing.T) {
 	f.sendReqAsync("r1", methodRuntimeRunTurn, turnReqEnv("run-err", "sess-1"))
 	rt.waitEntered(t)
 
+	// No RunID: this is the legacy session-scoped cancel that still owns
+	// rt.Cancel(sessionID) cleanup.
 	f.sendReq("c1", methodRuntimeCancel, cancelReq{
 		Runtime:   "mock",
 		SessionID: "sess-1",
-		RunID:     "run-err",
 	})
 	resp := f.awaitResp(t, "c1")
 	if resp.Error == "" {
@@ -419,6 +604,235 @@ func TestWorkerCancelRuntimeFailureIsError(t *testing.T) {
 			t.Fatal("turn context was not cancelled before rt.Cancel ran")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A runtime that stops cooperatively but slowly still proves the cancel —
+// the worker waits for the turn to actually exit before confirming.
+func TestWorkerCancelWaitsForDelayedCancelledExit(t *testing.T) {
+	rt := newScriptedTurnRuntime()
+	rt.configure("run-slow-stop", scriptedTurnConfig{
+		cancelDelay: 50 * time.Millisecond,
+	})
+	f := newWorkerConnFixture(t, rt)
+
+	f.sendReqAsync("r1", methodRuntimeRunTurn, turnReqEnv("run-slow-stop", "sess-1"))
+	rt.waitCall(t, "run-slow-stop")
+
+	f.sendReq("c1", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+		RunID:     "run-slow-stop",
+	})
+	resp := f.awaitResp(t, "c1")
+	if resp.Error != "" {
+		t.Fatalf("cancel RPC failed: %s", resp.Error)
+	}
+	if !decodeCancelResp(t, resp).Cancelled {
+		t.Fatal("a turn that exited with context.Canceled must be confirmed")
+	}
+	rresp := f.awaitResp(t, "r1")
+	if rresp.Error == "" {
+		t.Fatal("run_turn should report the cancelled exit")
+	}
+}
+
+// A runtime that ignores cancellation and finishes normally must stay
+// unconfirmed — the cancel request alone is not proof of a stop.
+func TestWorkerCancelIgnoredByRuntimeStaysUnconfirmed(t *testing.T) {
+	rt := newScriptedTurnRuntime()
+	rt.configure("run-ignore", scriptedTurnConfig{
+		ignoreCancel: true,
+		reply:        "late-reply",
+	})
+	f := newWorkerConnFixture(t, rt)
+
+	f.sendReqAsync("r1", methodRuntimeRunTurn, turnReqEnv("run-ignore", "sess-1"))
+	rt.waitCall(t, "run-ignore")
+
+	f.sendReqAsync("c1", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+		RunID:     "run-ignore",
+	})
+
+	// While the runtime is still running there must be no cancel response.
+	select {
+	case env := <-f.resp:
+		if env.Type == msgTypeResp && env.ID == "c1" {
+			t.Fatalf("cancel was confirmed while the runtime was still running: %+v", env)
+		}
+		if env.Type == msgTypeResp && env.ID != "" {
+			f.pending[env.ID] = env
+		}
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	rt.finish("run-ignore", "late-reply", nil)
+	cresp := f.awaitResp(t, "c1")
+	if cresp.Error != "" {
+		t.Fatalf("cancel RPC failed: %s", cresp.Error)
+	}
+	if decodeCancelResp(t, cresp).Cancelled {
+		t.Fatal("a normally completed turn must not be confirmed as cancelled")
+	}
+	rresp := f.awaitResp(t, "r1")
+	if rresp.Error != "" {
+		t.Fatalf("run_turn failed after ignored cancel: %s", rresp.Error)
+	}
+	var out runTurnResp
+	if err := json.Unmarshal(rresp.Payload, &out); err != nil {
+		t.Fatalf("decode run_turn payload: %v", err)
+	}
+	if out.Reply != "late-reply" {
+		t.Fatalf("run_turn reply = %q, want late-reply", out.Reply)
+	}
+}
+
+// A turn that exits with an unrelated error after the cancel request cannot
+// prove the stop was caused by the cancel — stay unconfirmed.
+func TestWorkerCancelRuntimeErrorAfterCancelStaysUnconfirmed(t *testing.T) {
+	rt := newScriptedTurnRuntime()
+	rt.configure("run-bad-exit", scriptedTurnConfig{
+		cancelErr: errors.New("runtime exploded"),
+	})
+	f := newWorkerConnFixture(t, rt)
+
+	f.sendReqAsync("r1", methodRuntimeRunTurn, turnReqEnv("run-bad-exit", "sess-1"))
+	rt.waitCall(t, "run-bad-exit")
+
+	f.sendReq("c1", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+		RunID:     "run-bad-exit",
+	})
+	resp := f.awaitResp(t, "c1")
+	if resp.Error != "" {
+		t.Fatalf("cancel RPC failed: %s", resp.Error)
+	}
+	if decodeCancelResp(t, resp).Cancelled {
+		t.Fatal("an unrelated runtime error must not confirm the cancel")
+	}
+	rresp := f.awaitResp(t, "r1")
+	if rresp.Error == "" || !strings.Contains(rresp.Error, "runtime exploded") {
+		t.Fatalf("run_turn should surface the runtime error, got %q", rresp.Error)
+	}
+}
+
+// finishTurn is recorded before the run_turn response is written, so a
+// cancel arriving in the reply-blocked window must see the turn as done —
+// never as still running.
+func TestWorkerCancelAfterRuntimeDoneBeforeReplyIsUnconfirmed(t *testing.T) {
+	rt := newScriptedTurnRuntime()
+	rt.configure("run-finished", scriptedTurnConfig{reply: "finished"})
+	f := newWorkerConnFixture(t, rt)
+
+	// Hold the write lock so the run_turn handler finishes the runtime work
+	// and records the terminal state, then blocks writing its response.
+	f.wc.writeMu.Lock()
+	f.sendReqAsync("r1", methodRuntimeRunTurn, turnReqEnv("run-finished", "sess-1"))
+	rt.waitCall(t, "run-finished")
+	rt.finish("run-finished", "finished", nil)
+	waitTurnDone(t, f, "run-finished")
+
+	f.sendReqAsync("c1", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+		RunID:     "run-finished",
+	})
+	// Give the cancel handler time to reach its own blocked reply write.
+	time.Sleep(100 * time.Millisecond)
+	f.wc.writeMu.Unlock()
+
+	cresp := f.awaitResp(t, "c1")
+	if cresp.Error != "" {
+		t.Fatalf("cancel RPC failed: %s", cresp.Error)
+	}
+	if decodeCancelResp(t, cresp).Cancelled {
+		t.Fatal("a completed turn must not be confirmed as cancelled")
+	}
+	rresp := f.awaitResp(t, "r1")
+	if rresp.Error != "" {
+		t.Fatalf("run_turn failed: %s", rresp.Error)
+	}
+}
+
+// A RunID-scoped cancel must stop only that turn: the same-session sibling
+// keeps running and keeps its registration.
+func TestWorkerCancelRunIDLeavesSameSessionSiblingRunning(t *testing.T) {
+	rt := newScriptedTurnRuntime()
+	f := newWorkerConnFixture(t, rt)
+
+	f.sendReqAsync("rA", methodRuntimeRunTurn, turnReqEnv("run-A", "sess-1"))
+	rt.waitCall(t, "run-A")
+	f.sendReqAsync("rB", methodRuntimeRunTurn, turnReqEnv("run-B", "sess-1"))
+	rt.waitCall(t, "run-B")
+
+	f.sendReq("cB", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+		RunID:     "run-B",
+	})
+	cresp := f.awaitResp(t, "cB")
+	if cresp.Error != "" {
+		t.Fatalf("cancel RPC failed: %s", cresp.Error)
+	}
+	if !decodeCancelResp(t, cresp).Cancelled {
+		t.Fatal("run-B exited with context.Canceled and must be confirmed")
+	}
+	if err := rt.ctxErr("run-A"); err != nil {
+		t.Fatalf("sibling turn-A context was cancelled: %v", err)
+	}
+	if rt.cancels() != 0 {
+		t.Fatalf("RunID-scoped cancel must not call rt.Cancel, got %d", rt.cancels())
+	}
+
+	rt.finish("run-A", "A-done", nil)
+	rresp := f.awaitResp(t, "rA")
+	if rresp.Error != "" {
+		t.Fatalf("sibling run-A failed: %s", rresp.Error)
+	}
+}
+
+// When one same-session turn finishes normally, its session registration
+// must be removed without disturbing the surviving turn — a later
+// session-scoped cancel still finds and stops it.
+func TestWorkerSessionCancelFindsSurvivingSameSessionTurn(t *testing.T) {
+	rt := newScriptedTurnRuntime()
+	f := newWorkerConnFixture(t, rt)
+
+	f.sendReqAsync("rA", methodRuntimeRunTurn, turnReqEnv("run-A", "sess-1"))
+	rt.waitCall(t, "run-A")
+	f.sendReqAsync("rB", methodRuntimeRunTurn, turnReqEnv("run-B", "sess-1"))
+	rt.waitCall(t, "run-B")
+
+	rt.finish("run-A", "A-done", nil)
+	if rresp := f.awaitResp(t, "rA"); rresp.Error != "" {
+		t.Fatalf("run-A failed: %s", rresp.Error)
+	}
+
+	// Legacy session-scoped cancel: no RunID. Only run-B remains active in
+	// the session, so its verified stop can be confirmed.
+	f.sendReq("cS", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+	})
+	cresp := f.awaitResp(t, "cS")
+	if cresp.Error != "" {
+		t.Fatalf("cancel RPC failed: %s", cresp.Error)
+	}
+	if !decodeCancelResp(t, cresp).Cancelled {
+		t.Fatal("the surviving same-session turn was cancelled and must be confirmed")
+	}
+	if err := rt.ctxErr("run-B"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("run-B context err = %v, want context.Canceled", err)
+	}
+	if rt.cancels() != 1 {
+		t.Fatalf("session cancel must call rt.Cancel once, got %d", rt.cancels())
+	}
+	rresp := f.awaitResp(t, "rB")
+	if rresp.Error == "" {
+		t.Fatal("run-B should report the cancelled exit")
 	}
 }
 
