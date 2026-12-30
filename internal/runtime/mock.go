@@ -78,6 +78,11 @@ func (m *MockRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onE
 	if !ok {
 		return "", fmt.Errorf("unknown mock session %s", sessionID)
 	}
+	if ctx.Err() != nil {
+		// Pre-cancelled before dispatch: the handler never ran, so the
+		// prompt provably never reached the agent.
+		return "", turnCancelProofErr(ctx)
+	}
 
 	turnCtx, cancel := context.WithCancel(ctx)
 	m.mu.Lock()
@@ -85,6 +90,12 @@ func (m *MockRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onE
 	m.mu.Unlock()
 	defer cancel()
 
+	// The handler owns the turn's lifecycle evidence and its result is
+	// returned unchanged: a custom handler's plain context error is NOT
+	// upgraded to the cancel proof — only a handler that wraps
+	// ErrTurnStoppedByCancel itself (or the built-in default handler,
+	// whose whole execution is observable here) may report a confirmed
+	// stop.
 	return handler(turnCtx, sess.agent, sess.thread, sess.initPrompt, prompt, onEvent)
 }
 
@@ -104,8 +115,24 @@ func defaultMockHandler(ctx context.Context, agent store.Agent, _ store.Thread, 
 	}
 	select {
 	case <-ctx.Done():
-		return "", ctx.Err()
+		// The default handler's entire execution is the wait above:
+		// returning here means the turn observably terminated on the
+		// cancel signal with nothing left running, so it may carry the
+		// explicit stop proof.
+		return "", turnCancelProofErr(ctx)
 	case <-time.After(10 * time.Millisecond):
 	}
 	return fmt.Sprintf("[%s] 已收到任务，Mock 回复完成。\n\n```action\n{\"action\":\"report\",\"summary\":\"Mock 完成\"}\n```", agent.Name), nil
+}
+
+// turnCancelProofErr builds the RunTurn cancellation proof for a turn
+// whose stop was actually confirmed: it satisfies
+// errors.Is(err, ErrTurnStoppedByCancel) while preserving ctx's concrete
+// cause (context.Canceled vs context.DeadlineExceeded) in the wrap
+// chain for callers that still classify by it.
+func turnCancelProofErr(ctx context.Context) error {
+	if ctx.Err() == nil {
+		return ErrTurnStoppedByCancel
+	}
+	return fmt.Errorf("%w: %w", ErrTurnStoppedByCancel, ctx.Err())
 }
