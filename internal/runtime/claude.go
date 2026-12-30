@@ -27,6 +27,12 @@ var errClaudeShutdown = errors.New("claude runtime is shut down")
 // pipe write end and keeps EOF from arriving.
 const claudeStdoutDrainTimeout = 2 * time.Second
 
+// claudeCancelDoneTimeout bounds the post-kill wait for cmd.Wait to
+// report process exit before a cancelled turn may claim the explicit
+// stop proof. closeProc already spends its own grace period trying to
+// reap the process, so this only covers the SIGKILL-in-flight window.
+const claudeCancelDoneTimeout = time.Second
+
 // ClaudeOptions configures the resident Claude Code runtime.
 type ClaudeOptions struct {
 	Command string // defaults to "claude"
@@ -365,6 +371,14 @@ func (c *ClaudeRuntime) runTurn(ctx context.Context, sessionID, prompt string, o
 		}
 		c.mu.Unlock()
 		if ctx.Err() != nil {
+			// A zero-byte write means no part of the prompt ever
+			// reached the process — across every retry attempt, since
+			// only zero-byte failures are retried — so the turn
+			// deterministically never started and may carry the
+			// explicit stop proof. A partial write stays ambiguous.
+			if n == 0 {
+				return "", turnCancelProofErr(ctx)
+			}
 			return "", ctx.Err()
 		}
 		c.mu.Lock()
@@ -506,8 +520,47 @@ func (c *ClaudeRuntime) runTurn(ctx context.Context, sessionID, prompt string, o
 		case <-ctx.Done():
 			// Match previous semantics: cancellation kills the process. The
 			// conversation survives via --resume on the next turn.
+			alive := !proc.isDead()
 			c.closeProc(proc)
 			dropProc()
+			// Confirm the stop before claiming it: the process must have
+			// been running when the cancel landed (a proc that already
+			// exited on its own leaves the outcome ambiguous) and must
+			// really be gone now. While waiting, keep draining the sink
+			// so a result record flushed just before death is still
+			// harvested — a completed turn keeps its normal reply rather
+			// than being misreported as cancelled.
+			flushTimer := time.NewTimer(claudeStdoutDrainTimeout)
+			gotResult := false
+		flushLoop:
+			for {
+				select {
+				case out := <-sink:
+					if handle(out) {
+						gotResult = true
+						break flushLoop
+					}
+				case <-proc.readerDone:
+					break flushLoop
+				case <-flushTimer.C:
+					_ = proc.stdout.SetReadDeadline(time.Now())
+					select {
+					case <-proc.readerDone:
+					case <-time.After(500 * time.Millisecond):
+					}
+					break flushLoop
+				}
+			}
+			flushTimer.Stop()
+			if !gotResult {
+				gotResult = drainSink()
+			}
+			if gotResult {
+				goto turnDone
+			}
+			if alive && proc.awaitDone(claudeCancelDoneTimeout) {
+				return "", turnCancelProofErr(ctx)
+			}
 			return "", ctx.Err()
 		}
 	}
@@ -791,6 +844,18 @@ func (p *claudeProc) isDead() bool {
 	case <-p.done:
 		return true
 	default:
+		return false
+	}
+}
+
+// awaitDone reports whether real process exit (cmd.Wait returned) was
+// observed within d — the bounded confirmation a cancel path needs
+// before it may claim the turn really stopped.
+func (p *claudeProc) awaitDone(d time.Duration) bool {
+	select {
+	case <-p.done:
+		return true
+	case <-time.After(d):
 		return false
 	}
 }

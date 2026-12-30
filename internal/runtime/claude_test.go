@@ -416,6 +416,148 @@ func TestClaudeRuntimeExitWithoutResultAndCancel(t *testing.T) {
 	}
 }
 
+func TestClaudeRuntimeCancelReturnsStopProof(t *testing.T) {
+	dir := t.TempDir()
+	script := writeFakeClaude(t)
+
+	cr := NewClaudeRuntime(ClaudeOptions{
+		Command:      script,
+		MaxIdleProcs: func() int { return 4 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+	t.Cleanup(cr.Shutdown)
+
+	ag := store.Agent{ID: "cl", Name: "Claude", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: dir}
+	sid, err := cr.EnsureSession(context.Background(), ag, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The fake never answers a HANG prompt, so the turn is genuinely in
+	// flight when the context is cancelled. Killing the resident proc is
+	// the runtime's stop signal; observing its exit earns the explicit
+	// proof — a bare context error would not.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := cr.RunTurn(ctx, sid, "HANG forever", nil)
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		cr.mu.Lock()
+		proc := cr.sessions[sid].proc
+		cr.mu.Unlock()
+		if proc != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("resident proc never appeared")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	cancel()
+	err = <-done
+	if !errors.Is(err, ErrTurnStoppedByCancel) {
+		t.Fatalf("expected cancel proof, got %v", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("proof must stay in the canceled class, got %v", err)
+	}
+	if errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("proof gained foreign verdicts: %v", err)
+	}
+}
+
+func TestClaudeRuntimeDeadlineReturnsStopProof(t *testing.T) {
+	dir := t.TempDir()
+	script := writeFakeClaude(t)
+
+	cr := NewClaudeRuntime(ClaudeOptions{
+		Command:      script,
+		MaxIdleProcs: func() int { return 4 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+	t.Cleanup(cr.Shutdown)
+
+	ag := store.Agent{ID: "cl", Name: "Claude", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: dir}
+	sid, err := cr.EnsureSession(context.Background(), ag, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A deadline-stopped turn takes the same kill path; the proof must
+	// preserve the DeadlineExceeded verdict alongside the strict one.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err = cr.RunTurn(ctx, sid, "HANG forever", nil)
+	if !errors.Is(err, ErrTurnStoppedByCancel) {
+		t.Fatalf("expected cancel proof, got %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline cause lost in proof: %v", err)
+	}
+	if errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("proof must not satisfy outcome_unknown: %v", err)
+	}
+}
+
+func TestClaudeRuntimeCancelZeroByteWriteProof(t *testing.T) {
+	dir := t.TempDir()
+	script := writeFakeClaude(t)
+
+	cr := NewClaudeRuntime(ClaudeOptions{
+		Command:      script,
+		MaxIdleProcs: func() int { return 4 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+	t.Cleanup(cr.Shutdown)
+
+	ag := store.Agent{ID: "cl", Name: "Claude", Mode: "auto"}
+	th := store.Thread{ID: "th-1", WorkspacePath: dir}
+	sid, err := cr.EnsureSession(context.Background(), ag, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm up the resident proc, then break its stdin so the next
+	// prompt write fails with zero bytes delivered — the only failure
+	// mode where resending (or claiming a stop) is provably safe.
+	if out, err := cr.RunTurn(context.Background(), sid, "warmup", nil); err != nil || out != "echo:warmup" {
+		t.Fatalf("warmup: out=%q err=%v", out, err)
+	}
+	cr.mu.Lock()
+	proc := cr.sessions[sid].proc
+	cr.mu.Unlock()
+	if proc == nil {
+		t.Fatal("expected resident proc after warmup")
+	}
+	if err := proc.stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if proc.isDead() {
+		t.Fatal("proc died before the cancelled write; test cannot pin the zero-byte path")
+	}
+
+	// A context already cancelled before the turn means the failed
+	// zero-byte write is also a never-started proof.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = cr.RunTurn(ctx, sid, "never delivered", nil)
+	if !errors.Is(err, ErrTurnStoppedByCancel) {
+		t.Fatalf("expected never-started proof, got %v", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("proof must stay in the canceled class: %v", err)
+	}
+	if errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("zero-byte write must not be outcome_unknown: %v", err)
+	}
+}
+
 func TestClaudeRuntimeFloodThenExitKeepsResult(t *testing.T) {
 	dir := t.TempDir()
 	script := writeFakeClaude(t)

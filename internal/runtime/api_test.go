@@ -359,6 +359,148 @@ func TestAPIRuntimeRunCommandBypass(t *testing.T) {
 	}
 }
 
+func TestAPIRuntimePreCancelReturnsStopProof(t *testing.T) {
+	rt := NewAPIRuntime(APIRuntimeOptions{
+		Provider: "openai",
+		ConfigFn: func(context.Context, string) ProviderConfig {
+			return ProviderConfig{APIKey: "sk-test", BaseURL: "http://127.0.0.1:1"}
+		},
+	})
+	th := store.Thread{ID: "th-pre", WorkspacePath: t.TempDir()}
+	sid, err := rt.EnsureSession(context.Background(), store.Agent{ID: "a1"}, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A context already done before any model call means the prompt
+	// provably never reached the agent — the never-started proof.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = rt.RunTurn(ctx, sid, "hi", nil)
+	if !errors.Is(err, ErrTurnStoppedByCancel) {
+		t.Fatalf("expected never-started proof, got %v", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("proof must stay in the canceled class, got %v", err)
+	}
+	if errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("never-started turn must not be outcome_unknown: %v", err)
+	}
+}
+
+func TestAPIRuntimeInFlightCancelIsNotProof(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	rt := NewAPIRuntime(APIRuntimeOptions{
+		Provider: "openai",
+		ConfigFn: func(context.Context, string) ProviderConfig {
+			return ProviderConfig{APIKey: "sk-test", BaseURL: srv.URL}
+		},
+	})
+	th := store.Thread{ID: "th-inflight", WorkspacePath: t.TempDir()}
+	sid, err := rt.EnsureSession(context.Background(), store.Agent{ID: "a1"}, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The model request is genuinely in flight when the context dies:
+	// the provider may have received the prompt, so the outcome is
+	// ambiguous and the plain context error must NOT become proof.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := rt.RunTurn(ctx, sid, "hi", nil)
+		done <- err
+	}()
+	<-entered
+	cancel()
+	err = <-done
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if errors.Is(err, ErrTurnStoppedByCancel) {
+		t.Fatalf("in-flight cancel must not produce proof: %v", err)
+	}
+	if errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("unexpected outcome_unknown: %v", err)
+	}
+}
+
+func TestAPIRuntimeCancelAfterToolRoundIsNotProof(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "note.txt"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if calls.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":   "tc_1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "read_file",
+								"arguments": `{"path":"note.txt"}`,
+							},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "done"}}},
+		})
+	}))
+	defer srv.Close()
+
+	rt := NewAPIRuntime(APIRuntimeOptions{
+		Provider: "openai",
+		ConfigFn: func(context.Context, string) ProviderConfig {
+			return ProviderConfig{APIKey: "sk-test", BaseURL: srv.URL}
+		},
+	})
+	th := store.Thread{ID: "th-round", WorkspacePath: ws}
+	sid, err := rt.EnsureSession(context.Background(), store.Agent{ID: "a1", Mode: "plan"}, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancelling from the tool event lands the turn context dead before
+	// the next model round — but tools already ran, so the outcome is
+	// ambiguous and stays a plain context error.
+	_, err = rt.RunTurn(context.Background(), sid, "read note", func(ev Event) {
+		if ev.Kind == "tool" {
+			_ = rt.Cancel(sid)
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if errors.Is(err, ErrTurnStoppedByCancel) {
+		t.Fatalf("cancel after a tool round must not produce proof: %v", err)
+	}
+}
+
 func TestAPIRuntimeConfirmedModel(t *testing.T) {
 	rt := NewAPIRuntime(APIRuntimeOptions{Provider: "openai"})
 	th := store.Thread{ID: "th-model", WorkspacePath: t.TempDir()}

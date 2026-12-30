@@ -21,6 +21,13 @@ import (
 	"cordloom/internal/workspace"
 )
 
+// acpCancelDoneTimeout bounds the post-cancel wait for cmd.Wait to
+// report process exit before a cancelled turn may claim the explicit
+// stop proof. The session cancel's process-group kill already spends
+// its own grace period, so this only covers the SIGKILL-in-flight
+// window.
+const acpCancelDoneTimeout = time.Second
+
 type ACPOptions struct {
 	Command string // defaults to "agy"
 	Args    []string
@@ -457,6 +464,12 @@ func (a *ACPRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 	if proc == nil || proc.isDead() {
 		// Reattach via session/resume transparently if idle reaper closed it.
 		if _, err := a.ResumeSession(ctx, sessionID, agent, sess.thread, sess.initPrompt); err != nil {
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				// The context died during session reattach, before
+				// session/prompt was ever sent: the turn provably
+				// never started.
+				return "", turnCancelProofErr(ctx)
+			}
 			return "", err
 		}
 		a.mu.Lock()
@@ -513,6 +526,15 @@ func (a *ACPRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 	if err != nil {
 		if ctx.Err() != nil {
 			_ = a.Cancel(sessionID)
+			// The prompt request was already written to the agent
+			// before the context died, so the turn was in flight: the
+			// session cancel above is the stop signal. Only a context
+			// error from the call itself plus a confirmed process exit
+			// earns the explicit stop proof — an unrelated RPC/exit
+			// error keeps its own verdict.
+			if errors.Is(err, ctx.Err()) && proc.awaitDone(acpCancelDoneTimeout) {
+				return "", turnCancelProofErr(ctx)
+			}
 		}
 		return "", err
 	}
@@ -1557,6 +1579,18 @@ func (p *acpProc) isDead() bool {
 	case <-p.done:
 		return true
 	default:
+		return false
+	}
+}
+
+// awaitDone reports whether real process exit (cmd.Wait returned) was
+// observed within d — the bounded confirmation a cancel path needs
+// before it may claim the turn really stopped.
+func (p *acpProc) awaitDone(d time.Duration) bool {
+	select {
+	case <-p.done:
+		return true
+	case <-time.After(d):
 		return false
 	}
 }

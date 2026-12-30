@@ -385,6 +385,13 @@ func (r *APIRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 		r.mu.Unlock()
 	}()
 
+	if turnCtx.Err() != nil {
+		// Cancelled before any model call: the prompt provably never
+		// reached the agent, so the turn deterministically never
+		// started and may carry the explicit stop proof.
+		return "", turnCancelProofErr(turnCtx)
+	}
+
 	cfg := r.resolveConfigForAgent(turnCtx, agent)
 	if cfg.APIKey == "" {
 		return "", fmt.Errorf("%w: %s API Key 未配置，请在对应 Agent 配置中填写 API Key", ErrAuthRequired, r.opts.Provider)
@@ -408,6 +415,15 @@ func (r *APIRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 	var lastUsage string
 	for round := 0; round < maxAPIToolRounds; round++ {
 		if turnCtx.Err() != nil {
+			if round == 0 {
+				// The context died during setup, before the first
+				// model call: nothing reached the agent, so the
+				// turn provably never started.
+				return "", turnCancelProofErr(turnCtx)
+			}
+			// Later rounds may already have run tools with real side
+			// effects — the outcome is ambiguous, keep the plain
+			// context error.
 			return "", turnCtx.Err()
 		}
 

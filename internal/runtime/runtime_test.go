@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -162,4 +163,279 @@ for raw in sys.stdin:
 	if _, err := acp.RunTurn(ctx, sid3, "hi", nil); !errors.Is(err, ErrAuthRequired) {
 		t.Fatalf("expected ErrAuthRequired, got %v", err)
 	}
+}
+
+// fakeACPHangScript answers initialize/session/* setup like a minimal ACP
+// server but never responds to session/prompt, so a turn stays in flight
+// until the context is cancelled. FAKE_ACP_PROMPT_SEEN (if set) is appended
+// to when the prompt arrives; FAKE_ACP_PROMPT_ERROR (if set) makes the
+// server answer session/prompt with an RPC error instead of hanging.
+const fakeACPHangScript = `import sys, json, os
+seq = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}) + "\n")
+    elif m == "session/new":
+        seq += 1
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"sid-hang-%d-%d" % (os.getpid(), seq)}}) + "\n")
+    elif m == "session/resume" or m == "session/load":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+    elif m == "session/prompt":
+        seen = os.environ.get("FAKE_ACP_PROMPT_SEEN")
+        if seen:
+            with open(seen, "a") as f:
+                f.write("x")
+        if os.environ.get("FAKE_ACP_PROMPT_ERROR"):
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32000,"message":"prompt rejected"}}) + "\n")
+        # Otherwise never respond: the call stays in flight.
+    sys.stdout.flush()
+`
+
+func writeFakeACPHang(t *testing.T) string {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "fake-acp-hang.py")
+	if err := os.WriteFile(script, []byte(fakeACPHangScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return script
+}
+
+func waitForFile(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", path)
+}
+
+func TestACPRuntimeCancelReturnsStopProof(t *testing.T) {
+	ws := t.TempDir()
+	script := writeFakeACPHang(t)
+	marker := filepath.Join(t.TempDir(), "prompt.seen")
+	t.Setenv("FAKE_ACP_PROMPT_SEEN", marker)
+
+	acp := NewACPRuntime(ACPOptions{
+		Command:      "python3",
+		Args:         []string{script},
+		MaxIdleProcs: func() int { return 2 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+	t.Cleanup(acp.Shutdown)
+
+	sid, err := acp.EnsureSession(context.Background(), store.Agent{ID: "a1"}, store.Thread{ID: "th-1", WorkspacePath: ws}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The fake never answers session/prompt, so once the marker lands the
+	// turn is provably in flight. Cancelling makes proc.call return the
+	// context error; the runtime then kills the agent process and only
+	// the confirmed exit upgrades the error to the explicit proof.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := acp.RunTurn(ctx, sid, "hi", nil)
+		done <- err
+	}()
+	waitForFile(t, marker, 10*time.Second)
+	cancel()
+	err = <-done
+	if !errors.Is(err, ErrTurnStoppedByCancel) {
+		t.Fatalf("expected cancel proof, got %v", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("proof must stay in the canceled class, got %v", err)
+	}
+	if errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("proof must not satisfy outcome_unknown: %v", err)
+	}
+}
+
+func TestACPRuntimePreCancelNeverStartedProof(t *testing.T) {
+	ws := t.TempDir()
+	script := writeFakeACPHang(t)
+
+	acp := NewACPRuntime(ACPOptions{
+		Command:      "python3",
+		Args:         []string{script},
+		MaxIdleProcs: func() int { return 2 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+	t.Cleanup(acp.Shutdown)
+
+	sid, err := acp.EnsureSession(context.Background(), store.Agent{ID: "a1"}, store.Thread{ID: "th-1", WorkspacePath: ws}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Drop the session's process so RunTurn must reattach via
+	// session/resume before it could ever send the prompt.
+	if err := acp.Cancel(sid); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = acp.RunTurn(ctx, sid, "hi", nil)
+	if !errors.Is(err, ErrTurnStoppedByCancel) {
+		t.Fatalf("expected never-started proof, got %v", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("proof must stay in the canceled class, got %v", err)
+	}
+	if errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("never-started turn must not be outcome_unknown: %v", err)
+	}
+}
+
+func TestACPRuntimePromptRPCErrorIsNotProof(t *testing.T) {
+	ws := t.TempDir()
+	script := writeFakeACPHang(t)
+	t.Setenv("FAKE_ACP_PROMPT_ERROR", "1")
+
+	acp := NewACPRuntime(ACPOptions{
+		Command:      "python3",
+		Args:         []string{script},
+		MaxIdleProcs: func() int { return 2 },
+		IdleTimeout:  func() time.Duration { return time.Minute },
+	})
+	t.Cleanup(acp.Shutdown)
+
+	sid, err := acp.EnsureSession(context.Background(), store.Agent{ID: "a1"}, store.Thread{ID: "th-1", WorkspacePath: ws}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An ordinary RPC failure is not a cancellation and must never
+	// satisfy the strict proof verdict.
+	if _, err := acp.RunTurn(context.Background(), sid, "hi", nil); err == nil || errors.Is(err, ErrTurnStoppedByCancel) {
+		t.Fatalf("expected plain rpc error, got %v", err)
+	}
+}
+
+func TestMockRuntimeCancelProofContract(t *testing.T) {
+	agent := store.Agent{ID: "a1", Name: "A"}
+	th := store.Thread{ID: "th-1"}
+
+	t.Run("default handler in-flight cancel proves stop", func(t *testing.T) {
+		mr := NewMockRuntime(nil)
+		sid, err := mr.EnsureSession(context.Background(), agent, th, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			// Cancel as soon as the turn is observably in flight; the
+			// default handler's whole execution is the wait, so its
+			// ctx.Done return is a confirmed stop.
+			_, err := mr.RunTurn(ctx, sid, "hi", func(ev Event) {
+				if ev.Kind == "tool" {
+					cancel()
+				}
+			})
+			done <- err
+		}()
+		err = <-done
+		if !errors.Is(err, ErrTurnStoppedByCancel) {
+			t.Fatalf("expected cancel proof, got %v", err)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("proof must stay in the canceled class, got %v", err)
+		}
+	})
+
+	t.Run("session cancel proves stop for default handler", func(t *testing.T) {
+		mr := NewMockRuntime(nil)
+		sid, err := mr.EnsureSession(context.Background(), agent, th, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := mr.RunTurn(context.Background(), sid, "hi", func(ev Event) {
+				if ev.Kind == "tool" {
+					_ = mr.Cancel(sid)
+				}
+			})
+			done <- err
+		}()
+		err = <-done
+		if !errors.Is(err, ErrTurnStoppedByCancel) {
+			t.Fatalf("expected cancel proof, got %v", err)
+		}
+	})
+
+	t.Run("custom handler plain ctx error is not upgraded", func(t *testing.T) {
+		started := make(chan struct{})
+		mr := NewMockRuntime(func(ctx context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(Event)) (string, error) {
+			close(started)
+			<-ctx.Done()
+			return "", ctx.Err()
+		})
+		sid, err := mr.EnsureSession(context.Background(), agent, th, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := mr.RunTurn(ctx, sid, "hi", nil)
+			done <- err
+		}()
+		<-started
+		cancel()
+		err = <-done
+		if errors.Is(err, ErrTurnStoppedByCancel) {
+			t.Fatalf("custom handler's plain ctx error must not become proof: %v", err)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("custom handler proof passes through", func(t *testing.T) {
+		mr := NewMockRuntime(func(context.Context, store.Agent, store.Thread, string, string, func(Event)) (string, error) {
+			return "", fmt.Errorf("handler confirmed stop: %w", ErrTurnStoppedByCancel)
+		})
+		sid, err := mr.EnsureSession(context.Background(), agent, th, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = mr.RunTurn(context.Background(), sid, "hi", nil)
+		if !errors.Is(err, ErrTurnStoppedByCancel) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("handler proof must pass through unchanged, got %v", err)
+		}
+	})
+
+	t.Run("pre-cancelled context never dispatches", func(t *testing.T) {
+		calls := 0
+		mr := NewMockRuntime(func(context.Context, store.Agent, store.Thread, string, string, func(Event)) (string, error) {
+			calls++
+			return "should not run", nil
+		})
+		sid, err := mr.EnsureSession(context.Background(), agent, th, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = mr.RunTurn(ctx, sid, "hi", nil)
+		if !errors.Is(err, ErrTurnStoppedByCancel) {
+			t.Fatalf("expected never-started proof, got %v", err)
+		}
+		if calls != 0 {
+			t.Fatalf("handler ran on a pre-cancelled turn: calls=%d", calls)
+		}
+	})
 }
