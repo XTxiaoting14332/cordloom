@@ -929,3 +929,435 @@ func TestSerialTurnInFlightDisconnectStaysOutcomeUnknown(t *testing.T) {
 	}
 	waitSlotCount(t, f.sched, "w1", 0)
 }
+
+// stopWorkerAndWaitOffline kills the worker and waits until the hub
+// manager fully drops its connection — the deterministic precondition
+// for "the next RPC provably never reaches the wire".
+func stopWorkerAndWaitOffline(t *testing.T, f *rollFixture, rw *rollWorker, nodeID string) {
+	t.Helper()
+	f.stop(rw)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := f.mgr.Get(nodeID); err != nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker %s still online after stop", nodeID)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitOfflineReason polls until the thread's chain reports the offline
+// slot wait — the observable proof a requeued turn re-parked instead of
+// failing or freezing.
+func waitOfflineReason(t *testing.T, f *rollFixture, threadID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(waitReasonFor(t, f.sched, threadID), "离线") {
+		if time.Now().After(deadline) {
+			t.Fatalf("turn never re-parked in offline wait, waitReason=%q", waitReasonFor(t, f.sched, threadID))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// waitOfflineWait additionally asserts no run row exists — used where
+// the requeued turn never reached run dispatch at all.
+func waitOfflineWait(t *testing.T, f *rollFixture, threadID string) {
+	t.Helper()
+	waitOfflineReason(t, f, threadID)
+	runs, err := f.st.ListRuns(context.Background(), threadID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 0 {
+		t.Fatalf("turn executed while node offline: %+v", runs[0])
+	}
+}
+
+// A disconnect during session preparation — after the slot was bound to
+// the connection generation but before the main RunTurn was dispatched —
+// provably delivers nothing: the chain must requeue (release the slot,
+// re-read state and the live cap), park in the offline wait, and resume
+// exactly once on the reconnected worker.
+func TestSerialTurnRequeuesWhenSessionEnsureDisconnects(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	fm := &fakeMessenger{}
+	f.sched.SetMessenger(fm)
+
+	var oldCalls, newCalls int32
+	rtOld := runtime.NewMockRuntime(reportMockHandler(&oldCalls))
+	rw1 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtOld}
+	})
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+
+	var once sync.Once
+	sessionPrepareEvalHook = func() {
+		once.Do(func() {
+			sessionPrepareEvalHook = nil
+			stopWorkerAndWaitOffline(t, f, rw1, "w1")
+		})
+	}
+	defer func() { sessionPrepareEvalHook = nil }()
+
+	if err := f.sched.HandleHumanMessage(ctx, "th-1", "会话准备期间断线", "m-ensure-off-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The turn was never delivered: it must re-park in the offline wait
+	// with no run row, not fail.
+	waitOfflineWait(t, f, "th-1")
+	if fm.hasSystem("执行回合失败") || fm.hasSystem("无法执行本回合") {
+		t.Fatal("pre-delivery session disconnect must requeue, not fail the turn")
+	}
+
+	// Reconnect: the requeued chain resumes and completes exactly once.
+	rtNew := runtime.NewMockRuntime(reportMockHandler(&newCalls))
+	rw2 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtNew}
+	})
+	defer f.stop(rw2)
+	waitIdle(t, f.sched, "th-1")
+	runs, err := f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs after reconnect = %+v err=%v, want exactly 1", runs, err)
+	}
+	if runs[0].Status != "done" {
+		t.Fatalf("run status after reconnect = %s, want done", runs[0].Status)
+	}
+	if got := atomic.LoadInt32(&newCalls); got != 1 {
+		t.Fatalf("new connection RunTurn calls = %d, want exactly 1", got)
+	}
+	if got := atomic.LoadInt32(&oldCalls); got != 0 {
+		t.Fatalf("dead connection RunTurn calls = %d, want 0 (turn never sent)", got)
+	}
+	waitSlotCount(t, f.sched, "w1", 0)
+}
+
+// A persisted session whose ResumeSession dies with the connection falls
+// through to a rebuild, where EnsureSession hits the same dead worker —
+// the whole session-preparation phase is pre-delivery, so the turn still
+// requeues and resumes once on the new connection.
+func TestSerialTurnRequeuesWhenSessionResumeDisconnects(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	fm := &fakeMessenger{}
+	f.sched.SetMessenger(fm)
+
+	var oldCalls, newCalls int32
+	rtOld := runtime.NewMockRuntime(reportMockHandler(&oldCalls))
+	rw1 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtOld}
+	})
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1 completes on conn-A and persists a resumable session.
+	if err := f.sched.HandleHumanMessage(ctx, "th-1", "建立会话", "m-resume-setup-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, f.sched, "th-1")
+	runs, err := f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("setup turn = %+v err=%v, want 1 done run", runs, err)
+	}
+
+	// Turn 2 resumes that session; the hook kills conn-A inside
+	// ResumeSession — the rebuild's EnsureSession then hits the same
+	// dead worker, so the whole preparation phase proves pre-delivery.
+	var once sync.Once
+	sessionPrepareEvalHook = func() {
+		once.Do(func() {
+			sessionPrepareEvalHook = nil
+			stopWorkerAndWaitOffline(t, f, rw1, "w1")
+		})
+	}
+	defer func() { sessionPrepareEvalHook = nil }()
+
+	if err := f.sched.HandleHumanMessage(ctx, "th-1", "恢复会话期间断线", "m-resume-off-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Only the setup run may exist — the disconnected resume attempt
+	// must not have dispatched a second run.
+	waitOfflineReason(t, f, "th-1")
+	runs, err = f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs while parked = %+v err=%v, want only the setup run", runs, err)
+	}
+	if fm.hasSystem("执行回合失败") {
+		t.Fatal("pre-delivery resume disconnect must requeue, not fail the turn")
+	}
+
+	rtNew := runtime.NewMockRuntime(reportMockHandler(&newCalls))
+	rw2 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtNew}
+	})
+	defer f.stop(rw2)
+	waitIdle(t, f.sched, "th-1")
+	runs, err = f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("runs after reconnect = %+v err=%v, want 2 (setup + retried)", runs, err)
+	}
+	if runs[0].Status != "done" {
+		t.Fatalf("retried run status = %s, want done", runs[0].Status)
+	}
+	// conn-A served the setup turn once; the disconnected resume attempt
+	// never reached RunTurn, and conn-B delivered the retry exactly once.
+	if got := atomic.LoadInt32(&oldCalls); got != 1 {
+		t.Fatalf("old connection RunTurn calls = %d, want 1 (setup only)", got)
+	}
+	if got := atomic.LoadInt32(&newCalls); got != 1 {
+		t.Fatalf("new connection RunTurn calls = %d, want exactly 1", got)
+	}
+	waitSlotCount(t, f.sched, "w1", 0)
+}
+
+// The connection closing after session preparation but before the
+// run_turn write produces node.ErrTurnNotSent — provably undelivered —
+// so the chain requeues: the abandoned attempt leaves a failed (never
+// running) run row, the slot is released, and the turn is delivered
+// exactly once after reconnect.
+func TestSerialTurnRequeuesWhenRunTurnNotSent(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	fm := &fakeMessenger{}
+	f.sched.SetMessenger(fm)
+
+	var oldCalls, newCalls int32
+	rtOld := runtime.NewMockRuntime(reportMockHandler(&oldCalls))
+	rw1 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtOld}
+	})
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+
+	var once sync.Once
+	preRunTurnEvalHook = func() {
+		once.Do(func() {
+			preRunTurnEvalHook = nil
+			stopWorkerAndWaitOffline(t, f, rw1, "w1")
+		})
+	}
+	defer func() { preRunTurnEvalHook = nil }()
+
+	if err := f.sched.HandleHumanMessage(ctx, "th-1", "真正发送前关闭连接", "m-notsent-1"); err != nil {
+		t.Fatal(err)
+	}
+	// The unsent attempt leaves exactly one failed run row — never a
+	// running or done one — while the chain parks for reconnect.
+	waitOfflineReason(t, f, "th-1")
+	runs, err := f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs while parked = %+v err=%v, want only the unsent attempt", runs, err)
+	}
+	if runs[0].Status != "failed" {
+		t.Fatalf("unsent attempt run status = %s, want failed", runs[0].Status)
+	}
+	if fm.hasSystem("执行回合失败") || fm.hasSystem("执行结果未知") {
+		t.Fatal("provably-unsent turn must requeue, not fail or freeze")
+	}
+
+	rtNew := runtime.NewMockRuntime(reportMockHandler(&newCalls))
+	rw2 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtNew}
+	})
+	defer f.stop(rw2)
+	waitIdle(t, f.sched, "th-1")
+
+	runs, err = f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("runs = %+v err=%v, want 2 (unsent attempt + delivered retry)", runs, err)
+	}
+	if runs[0].Status != "done" {
+		t.Fatalf("retried run status = %s, want done", runs[0].Status)
+	}
+	if runs[1].Status != "failed" {
+		t.Fatalf("unsent attempt run status = %s, want failed (never running)", runs[1].Status)
+	}
+	if got := atomic.LoadInt32(&newCalls); got != 1 {
+		t.Fatalf("new connection RunTurn calls = %d, want exactly 1", got)
+	}
+	if got := atomic.LoadInt32(&oldCalls); got != 0 {
+		t.Fatalf("dead connection RunTurn calls = %d, want 0 (request never written)", got)
+	}
+	waitSlotCount(t, f.sched, "w1", 0)
+}
+
+// A context-limit retry whose session rebuild dies before delivery must
+// not spend the retry mark: the requeued pass has to observe the same
+// pending context_retry state, so the eventual rebuild still carries the
+// context-limit note and the retry is not granted a second time.
+func TestSerialTurnRequeuePreservesContextRetry(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	fm := &fakeMessenger{}
+	f.sched.SetMessenger(fm)
+
+	var oldCalls, newCalls int32
+	// conn-A's turn is delivered and rejected for context size — the
+	// safe auto-retry path — after which the worker dies.
+	rtOld := runtime.NewMockRuntime(func(_ context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		atomic.AddInt32(&oldCalls, 1)
+		return "", errors.New("request context length exceeded")
+	})
+	rw1 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtOld}
+	})
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// conn-B captures the delivered prompt to prove the rebuild reason.
+	var newPrompt atomic.Value
+	rtNew := runtime.NewMockRuntime(func(_ context.Context, agent store.Agent, _ store.Thread, _, prompt string, _ func(runtime.Event)) (string, error) {
+		atomic.AddInt32(&newCalls, 1)
+		newPrompt.Store(prompt)
+		return fmt.Sprintf("[%s] 已收到任务，Mock 回复完成。\n\n```action\n{\"action\":\"report\",\"summary\":\"Mock 完成\"}\n```", agent.Name), nil
+	})
+
+	// EnsureSession call #1 is the initial turn's session setup; call #2
+	// is the context-retry rebuild — kill conn-A inside it so the retry
+	// pass requeues with its mark intact.
+	var ensureCalls int32
+	var once sync.Once
+	sessionPrepareEvalHook = func() {
+		if atomic.AddInt32(&ensureCalls, 1) != 2 {
+			return
+		}
+		once.Do(func() {
+			sessionPrepareEvalHook = nil
+			stopWorkerAndWaitOffline(t, f, rw1, "w1")
+		})
+	}
+	defer func() { sessionPrepareEvalHook = nil }()
+
+	if err := f.sched.HandleHumanMessage(ctx, "th-1", "上下文超限重试后断线", "m-ctxretry-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The rejected turn's run row exists, but the requeued retry must
+	// park in the offline wait without dispatching another run.
+	waitOfflineReason(t, f, "th-1")
+	runs, err := f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs while parked = %+v err=%v, want only the rejected attempt", runs, err)
+	}
+
+	rw2 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtNew}
+	})
+	defer f.stop(rw2)
+	waitIdle(t, f.sched, "th-1")
+
+	prompt, _ := newPrompt.Load().(string)
+	if !strings.Contains(prompt, "上下文超限") {
+		t.Fatalf("retried turn lost the context-limit rebuild note; prompt:\n%s", prompt)
+	}
+	// conn-A delivered exactly the rejected turn; the unsent retry
+	// attempt never reached RunTurn, and conn-B delivered the rebuild
+	// exactly once.
+	if got := atomic.LoadInt32(&oldCalls); got != 1 {
+		t.Fatalf("old connection RunTurn calls = %d, want 1 (context-limit rejection only)", got)
+	}
+	if got := atomic.LoadInt32(&newCalls); got != 1 {
+		t.Fatalf("new connection RunTurn calls = %d, want exactly 1", got)
+	}
+	runs, err = f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("runs = %+v err=%v, want 2 (rejected + retried)", runs, err)
+	}
+	if runs[0].Status != "done" {
+		t.Fatalf("retried run status = %s, want done", runs[0].Status)
+	}
+	waitSlotCount(t, f.sched, "w1", 0)
+}
+
+// A main turn that succeeded must never be replayed because the
+// format-repair turn hit a provably-unsent disconnect: the repair
+// failure is absorbed by the existing repair_failed path, the chain
+// ends, and reconnecting delivers nothing extra.
+func TestSerialTurnRepairTurnNotSentDoesNotReplayMain(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	fm := &fakeMessenger{}
+	f.sched.SetMessenger(fm)
+
+	var oldCalls int32
+	// Main turn replies without an action block (triggers the repair
+	// turn); the repair turn is killed before it can be sent.
+	rtOld := runtime.NewMockRuntime(func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		atomic.AddInt32(&oldCalls, 1)
+		return fmt.Sprintf("[%s] 收到任务，但没有给出动作块。", agent.Name), nil
+	})
+	rw1 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtOld}
+	})
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// preRunTurnEvalHook fires for the main turn (call 1, no-op) and the
+	// repair turn (call 2 — kill conn-A inside it).
+	var turnCalls int32
+	var once sync.Once
+	preRunTurnEvalHook = func() {
+		if atomic.AddInt32(&turnCalls, 1) != 2 {
+			return
+		}
+		once.Do(func() {
+			preRunTurnEvalHook = nil
+			stopWorkerAndWaitOffline(t, f, rw1, "w1")
+		})
+	}
+	defer func() { preRunTurnEvalHook = nil }()
+
+	if err := f.sched.HandleHumanMessage(ctx, "th-1", "主回合成功修复回合断线", "m-repair-notsent-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, f.sched, "th-1")
+
+	// conn-A ran the main turn exactly once; the repair request was
+	// never written, so its RunTurn count stays at 1.
+	if got := atomic.LoadInt32(&oldCalls); got != 1 {
+		t.Fatalf("old connection RunTurn calls = %d, want 1 (main only, repair unsent)", got)
+	}
+	runs, err := f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("runs = %+v err=%v, want 2 (main + repair attempt)", runs, err)
+	}
+	if runs[0].Status != "failed" || runs[1].Status != "done" {
+		t.Fatalf("run statuses = %s/%s, want failed repair + done main", runs[0].Status, runs[1].Status)
+	}
+	th, err := f.st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status == "outcome_unknown" {
+		t.Fatal("unsent repair turn must not freeze the thread")
+	}
+
+	// Reconnect: nothing may replay — the chain already ended on the
+	// repair_failed path and no turn is pending.
+	var newCalls int32
+	rtNew := runtime.NewMockRuntime(reportMockHandler(&newCalls))
+	rw2 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtNew}
+	})
+	defer f.stop(rw2)
+	time.Sleep(400 * time.Millisecond)
+	if got := atomic.LoadInt32(&newCalls); got != 0 {
+		t.Fatalf("new connection RunTurn calls = %d, want 0 (main turn must not replay)", got)
+	}
+	runs, err = f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("runs after reconnect = %+v err=%v, want still 2", runs, err)
+	}
+	waitSlotCount(t, f.sched, "w1", 0)
+}
