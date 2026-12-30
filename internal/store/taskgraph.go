@@ -1042,6 +1042,53 @@ func (s *Store) PauseDagTaskCheckpoint(ctx context.Context, graphID, taskID stri
 	})
 }
 
+// PauseDagTaskCheckpointForGraphState moves a live task back to 'pending'
+// with the checkpoint that matches the graph's persisted status, decided
+// inside the same transaction: an 'active' graph takes activeCheckpoint
+// (the caller's not-delivered-turn requeue bookkeeping), while a graph
+// already persisted 'paused' takes pausedCheckpoint. The persisted graph
+// status is the single ordering point — PauseTaskGraph commits 'paused'
+// before marking the engine — so a hard pause that landed first always
+// wins and a stale requeue can never overwrite the recovery state the
+// pause requires, and the task is never left behind in running/in_review.
+// Terminal graph states reject the write with ErrConflict; artifact
+// columns are preserved exactly like PauseDagTaskCheckpoint with empty
+// artifact arguments.
+func (s *Store) PauseDagTaskCheckpointForGraphState(ctx context.Context, graphID, taskID string, from []string, activeCheckpoint, pausedCheckpoint string) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
+		var gstatus string
+		err := tx.QueryRowContext(ctx,
+			`SELECT status FROM task_graphs WHERE id = ?`, graphID).Scan(&gstatus)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		checkpoint := activeCheckpoint
+		switch gstatus {
+		case "active":
+		case "paused":
+			checkpoint = pausedCheckpoint
+		default:
+			return ErrConflict
+		}
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID, from, nil,
+			`status = 'pending',
+			 pause_checkpoint = ?,
+			 run_id = '', error = '', assigned_node = '', assign_reason = '',
+			 node_snapshot = '', assigned_at = 0, lease_owner = '', lease_expires_at = 0`,
+			checkpoint)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
 // CancelTaskGraphByID atomically cancels all non-terminal tasks of graphID
 // and transitions the graph from active|paused to cancelled. Safe to call
 // after process restart when no dagEngine is in memory.

@@ -271,6 +271,19 @@ type cancelReq struct {
 	RunID     string `json:"run_id,omitempty"`
 }
 
+// cancelResp is the worker's verifiable answer to runtime.cancel.
+// Cancelled reports that the worker took responsibility for stopping the
+// targeted turn: a registered turn's cancel func ran, or a cancel that
+// overtook run_turn registration was tombstoned so the turn aborts the
+// moment it registers (and can never execute). It stays false when
+// nothing matched — unknown run id, a turn that already finished, or a
+// tombstone table that could not record the cancel. Workers that predate
+// the field reply with an empty payload; hubs must treat a missing or
+// false flag as "unconfirmed", never as proof the turn stopped.
+type cancelResp struct {
+	Cancelled bool `json:"cancelled"`
+}
+
 type runtimeModelsReq struct {
 	Runtime string `json:"runtime"`
 	Refresh bool   `json:"refresh"`

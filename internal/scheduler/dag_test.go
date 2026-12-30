@@ -3097,14 +3097,20 @@ func TestDispatchInvalidSpecAutoRetryAndRecovers(t *testing.T) {
 			mu.Lock()
 			plannerCalls++
 			call := plannerCalls
-			if call > 1 {
+			if call == 2 {
 				retryPrompts = append(retryPrompts, p)
 			}
 			mu.Unlock()
-			if call == 1 {
+			switch call {
+			case 1:
 				return "派发任务图\n```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"ghost\",\"goal\":\"do work\"}]}}\n```", nil
+			case 2:
+				return "已修正重新派发\n```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"reviewer\",\"goal\":\"inspect\"}]}}\n```", nil
+			default:
+				// The graph-completion aggregation hands the coordinator
+				// one more turn; it must report, not dispatch a duplicate.
+				return "任务图已完成\n```action\n{\"action\":\"report\"}\n```", nil
 			}
-			return "已修正重新派发\n```action\n{\"action\":\"dispatch\",\"dispatch\":{\"tasks\":[{\"id\":\"t1\",\"agent\":\"reviewer\",\"goal\":\"inspect\"}]}}\n```", nil
 		}
 		return "done\n```action\n{\"action\":\"report\"}\n```", nil
 	})
@@ -3115,23 +3121,35 @@ func TestDispatchInvalidSpecAutoRetryAndRecovers(t *testing.T) {
 	}
 	waitIdle(t, sched, "th-1")
 
-	mu.Lock()
-	calls := plannerCalls
-	prompts := append([]string(nil), retryPrompts...)
-	mu.Unlock()
-
-	if calls != 2 {
-		t.Fatalf("plannerCalls = %d, want 2 (1 rejected + 1 corrected)", calls)
-	}
-	if len(prompts) != 1 || !strings.Contains(prompts[0], "ghost") || !strings.Contains(prompts[0], "1/2") {
-		t.Fatalf("expected retry prompt to carry rejection reason and 1/2 count, got %q", prompts)
-	}
 	graphs, err := st.ListTaskGraphs(ctx, "th-1", 10)
 	if err != nil || len(graphs) != 1 {
 		t.Fatalf("expected 1 persisted graph, got %+v err=%v", graphs, err)
 	}
 	waitDagTerminal(t, st, graphs[0].ID)
 	waitIdle(t, sched, "th-1")
+
+	// The aggregation resume is asynchronous: poll until the third
+	// planner turn (a report, not another dispatch) has run.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		calls := plannerCalls
+		mu.Unlock()
+		if calls == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("plannerCalls = %d, want 3 (1 rejected + 1 corrected + 1 aggregate resume)", calls)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	mu.Lock()
+	prompts := append([]string(nil), retryPrompts...)
+	mu.Unlock()
+	if len(prompts) != 1 || !strings.Contains(prompts[0], "ghost") || !strings.Contains(prompts[0], "1/2") {
+		t.Fatalf("expected retry prompt to carry rejection reason and 1/2 count, got %q", prompts)
+	}
 
 	sched.mu.Lock()
 	tc := sched.threads["th-1"]
