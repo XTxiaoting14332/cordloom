@@ -567,8 +567,11 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	e.progress.taskAssigned(t.ID, t.AgentName)
 
 	// Resume directly into per-task review if the previous hard pause
-	// captured a completed write phase awaiting review.
-	if prevCP.Phase == "in_review" && prevCP.WriteResult != "" &&
+	// captured a completed write phase awaiting review. The checkpoint
+	// is only written after the write turn succeeded, so Phase=="in_review"
+	// is authoritative even when the executor produced no text — an empty
+	// WriteResult must not fall through and replay the finished write turn.
+	if prevCP.Phase == "in_review" &&
 		t.Access == "write" && strings.TrimSpace(t.ReviewerAgentID) != "" {
 		e.runTaskReview(t, prevCP.WriteResult)
 		return
@@ -808,7 +811,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 	sctx := context.Background()
 	prevCP := parseDagTaskCheckpoint(t.PauseCheckpoint)
-	saveReviewPause := func(fresh store.DagTask, revNode string) {
+	saveReviewPause := func(fresh store.DagTask, revNode string) bool {
 		cp := store.DagTaskCheckpoint{
 			Phase:         "in_review",
 			AssignedNode:  revNode,
@@ -820,9 +823,31 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 			Reason:        e.getPauseReason(),
 		}
 		if perr := e.sched.store.PauseDagTaskCheckpoint(sctx, e.graphID, fresh.ID, []string{"in_review"},
-			marshalDagTaskCheckpoint(cp), "", "", ""); perr != nil && !isStoreConflict(perr) {
-			e.sched.logger.Warn("dag review pause checkpoint failed",
-				"component", "scheduler", "graph_id", e.graphID, "task_id", fresh.ID, "err", logging.Redact(perr.Error()))
+			marshalDagTaskCheckpoint(cp), "", "", ""); perr != nil {
+			if !isStoreConflict(perr) {
+				e.sched.logger.Warn("dag review pause checkpoint failed",
+					"component", "scheduler", "graph_id", e.graphID, "task_id", fresh.ID, "err", logging.Redact(perr.Error()))
+			}
+			return false
+		}
+		return true
+	}
+	// requeueLiveReview parks a still-live in_review claim back to
+	// 'pending' with a fresh checkpoint — used when the review turn
+	// provably never reached the node (connection swap, deferred node).
+	// The guarded checkpoint save is the claim: a task frozen by
+	// node-loss bookkeeping, finished, or moved on is left untouched
+	// and never reported as requeued.
+	requeueLiveReview := func(taskID, revNode string) {
+		cur, ok := e.dagTaskLive(taskID, "in_review")
+		if !ok {
+			return
+		}
+		if dagReviewRequeueEvalHook != nil {
+			dagReviewRequeueEvalHook()
+		}
+		if saveReviewPause(cur, revNode) {
+			e.progress.taskRequeued(taskID)
 		}
 	}
 	if err := e.sched.store.MarkDagTaskInReview(sctx, e.graphID, t.ID); err != nil {
@@ -863,6 +888,14 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 	if aerr != nil {
 		if e.isPausing() {
 			saveReviewPause(fresh, revNode)
+			return
+		}
+		if errors.Is(aerr, errNodeOffline) || errors.Is(aerr, errNodePaused) {
+			// The review node is only temporarily unschedulable and the
+			// review turn was never delivered: park the claim with the
+			// in_review checkpoint so a later pass retries the review
+			// instead of failing a task whose write phase committed.
+			requeueLiveReview(fresh.ID, revNode)
 			return
 		}
 		e.finishTask(fresh, "failed", writeResult, "review node assignment: "+aerr.Error())
@@ -1039,10 +1072,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 		if recoverable || eerr != nil {
 			e.sched.releaseSlot(revNode)
 			if recoverable {
-				if cur, ok := e.dagTaskLive(fresh.ID, "in_review"); ok {
-					saveReviewPause(cur, revNode)
-					e.progress.taskRequeued(fresh.ID)
-				}
+				requeueLiveReview(fresh.ID, revNode)
 			}
 			return "", nil, true
 		}
@@ -2715,6 +2745,13 @@ func (e *dagEngine) dagTurnConnCurrent(taskID, status, connID string) bool {
 	}
 	return dagSnapshotConnID(cur.NodeSnapshot) == connID
 }
+
+// dagReviewRequeueEvalHook, when non-nil, runs inside the in_review
+// requeue path after the liveness probe and before the guarded
+// checkpoint save — tests use it to move the task in that exact window
+// and prove a checkpoint conflict is never reported as a requeue.
+// Always nil outside tests.
+var dagReviewRequeueEvalHook func()
 
 // requeueDagTurnForConn parks a live, not-yet-delivered DAG turn back to
 // 'pending' after its connection generation went stale, so the next
