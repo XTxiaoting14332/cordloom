@@ -608,10 +608,16 @@ func (rn *RemoteNode) writeFrame(env Envelope) error {
 // whether WriteJSON was actually attempted. A caller context already
 // cancelled at the write boundary — including one that died while this
 // request queued on writeMu — aborts before any bytes are written and
-// returns the ctx error with attempted=false. The delivery marker is
-// set only after that final check, inside the same critical section as
-// the write itself, so "sent" means the frame was genuinely attempted —
-// never merely queued for the wire.
+// returns the ctx error with attempted=false. A connection that closed
+// while the request queued gets the same provably-unsent verdict: the
+// closed recheck and the delivery marker run inside one rn.mu critical
+// section, serialized against close()'s state change, so a request
+// queued on a dead connection is never marked sent and never written.
+// The delivery marker is set only after both checks pass — "sent" means
+// the frame was genuinely attempted on a live connection, never merely
+// queued for the wire. Lock order is writeMu -> rn.mu; no path holds
+// rn.mu while acquiring writeMu, and rn.mu is never held across the
+// blocking writeFrame.
 func (rn *RemoteNode) writeRequest(ctx context.Context, env Envelope, delivery *runtime.TurnDelivery) (attempted bool, err error) {
 	env.ConnID = rn.connID
 	rn.writeMu.Lock()
@@ -619,7 +625,13 @@ func (rn *RemoteNode) writeRequest(ctx context.Context, env Envelope, delivery *
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return false, ctxErr
 	}
+	rn.mu.Lock()
+	if rn.closed {
+		rn.mu.Unlock()
+		return false, ErrNodeOffline
+	}
 	delivery.MarkSent()
+	rn.mu.Unlock()
 	return true, rn.writeFrame(env)
 }
 
@@ -804,14 +816,18 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 // is registered or while the request queues on the write lock — aborts
 // before WriteJSON runs and reports errNotSent with the cancel cause
 // preserved, even while the connection stays live: the frame provably
-// never reached the peer. Once the write is attempted the outcome stays
-// conservative (a failed or interrupted write may have partially
-// reached the worker). The delivery marker is set inside the write
-// critical section, immediately before WriteJSON, so a concurrent
-// observer can distinguish "provably never sent" from "delivery
-// attempted" without racing the connection-close decision and without
-// the transport calling back into the scheduler (which could deadlock
-// on lock ordering).
+// never reached the peer. A connection that closes while the request
+// queues on the write lock gets the same provably-unsent verdict —
+// errNotSent wrapping ErrNodeOffline — because writeRequest re-checks
+// rn.closed under rn.mu (the mutex close() uses to flip state) in the
+// same critical section that sets the delivery marker. Once the write
+// is attempted the outcome stays conservative (a failed or interrupted
+// write may have partially reached the worker). The delivery marker is
+// set inside that critical section, immediately before WriteJSON, so a
+// concurrent observer can distinguish "provably never sent" from
+// "delivery attempted" without racing the connection-close decision and
+// without the transport calling back into the scheduler (which could
+// deadlock on lock ordering).
 func (rn *RemoteNode) callWithDelivery(ctx context.Context, method string, payload any, out any, delivery *runtime.TurnDelivery) error {
 	id := fmt.Sprintf("%s-req-%d", rn.connID, rn.mgr.reqSeq.Add(1))
 	ch := make(chan Envelope, 1)
@@ -842,9 +858,12 @@ func (rn *RemoteNode) callWithDelivery(ctx context.Context, method string, paylo
 		delete(rn.pending, id)
 		rn.mu.Unlock()
 		if !attempted {
-			// The ctx died while queued on the write lock, before
-			// WriteJSON ran — the same provably-unsent verdict as the
-			// closed-before-send path, cancel cause preserved.
+			// The send boundary was never crossed — the ctx died while
+			// queued on the write lock, or the connection closed while
+			// queued — so the frame provably never reached the peer:
+			// the same not-sent verdict as the closed-before-send path,
+			// with the original cause (cancel/deadline or offline)
+			// preserved for callers.
 			return fmt.Errorf("%w: %s to node %s: %w", errNotSent, method, nodeID, werr)
 		}
 		return fmt.Errorf("%w: send %s to node %s: %v", ErrNodeOffline, method, rn.info.ID, werr)
