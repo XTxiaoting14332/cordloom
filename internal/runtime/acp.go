@@ -832,8 +832,16 @@ func (a *ACPRuntime) startProcEx(ctx context.Context, wsPath string, spec acpSpa
 	if err != nil {
 		return nil, nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Explicit os.Pipe for stdout, same contract as claude: cmd.StdoutPipe
+	// lets cmd.Wait close the read end when the process exits, which can
+	// discard response bytes the agent wrote but the read loop has not
+	// consumed yet — a completed turn would then look cancelled or
+	// unknown. An inherited-fd pipe keeps EOF under our control: done
+	// tracks real process exit independently of the reader draining
+	// every buffered line.
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
+		_ = stdin.Close()
 		return nil, nil, err
 	}
 	// Rolling stderr tail: cmd.Stderr as an io.Writer is drained by exec's
@@ -841,10 +849,18 @@ func (a *ACPRuntime) startProcEx(ctx context.Context, wsPath string, spec acpSpa
 	// complete — no read/Wait race, and a crashed resident process keeps
 	// its newest error output for failAllPending.
 	stderrTail := newTailBuffer(procStderrTailBytes)
+	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrTail
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		return nil, nil, fmt.Errorf("start %s: %w", a.opts.Command, err)
 	}
+	// The child holds its own dup of the write end; closing ours lets the
+	// reader observe EOF once the process (and any fd-inheriting
+	// descendants) closes stdout.
+	_ = stdoutW.Close()
 
 	pgid := cmd.Process.Pid
 	tuneChildOOMScore(cmd.Process.Pid, 500)
@@ -860,7 +876,10 @@ func (a *ACPRuntime) startProcEx(ctx context.Context, wsPath string, spec acpSpa
 		stderr:         stderrTail,
 	}
 
-	go a.readLoop(proc, stdout)
+	go func() {
+		a.readLoop(proc, stdoutR)
+		_ = stdoutR.Close()
+	}()
 	go func() {
 		waitErr := cmd.Wait()
 		proc.waitErr = waitErr

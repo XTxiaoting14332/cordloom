@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -160,6 +161,77 @@ func TestACPRuntimeCancelDuringKillKeepsLateResult(t *testing.T) {
 		}
 		if res.reply != "kill-window-reply" {
 			t.Fatalf("expected kill-window-reply, got %q", res.reply)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("RunTurn did not return after cancel")
+	}
+}
+
+// The agent writes its session/prompt response and exits in the same
+// instant, so the bytes are still sitting unread in the pipe when the
+// process dies. The response must still reach the turn: a pipe closed
+// at process exit would silently discard it and turn a completed turn
+// into a false cancel or unknown verdict.
+func TestACPRuntimeResponseWrittenBeforeExitSurvivesDeath(t *testing.T) {
+	ws := t.TempDir()
+	// ~48KB of text keeps the pipe buffer busy so the reader is still
+	// draining when the process exits.
+	bigText := strings.Repeat("x", 48*1024)
+	script := writeFakeACPScript(t, fakeACPCancelScript(fmt.Sprintf(`
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+        os._exit(0)
+`, bigText)))
+
+	acp := newFakeACPRuntime(t, script)
+	sid := ensureACPSession(t, acp, ws)
+
+	res := runACPTurn(context.Background(), acp, sid, "hi")
+	select {
+	case r := <-res:
+		if r.err != nil {
+			t.Fatalf("response written before exit must be delivered, got err=%v", r.err)
+		}
+		if r.reply != bigText {
+			t.Fatalf("expected buffered reply, got %d bytes", len(r.reply))
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("RunTurn did not return after agent exit")
+	}
+}
+
+// Same unread-at-exit timing raced against a cancel: whichever side the
+// select takes, the already-written response must win over the cancel
+// proof and the unknown-outcome fallback.
+func TestACPRuntimeCancelRacingBufferedExitKeepsResult(t *testing.T) {
+	ws := t.TempDir()
+	seen := filepath.Join(t.TempDir(), "prompt.seen")
+	script := writeFakeACPScript(t, fakeACPCancelScript(fmt.Sprintf(`
+        open(%q, "a").write("x")
+        sys.stdout.flush()
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"raced-reply"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+        os._exit(0)
+`, seen)))
+
+	acp := newFakeACPRuntime(t, script)
+	sid := ensureACPSession(t, acp, ws)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := runACPTurn(ctx, acp, sid, "hi")
+	waitForFile(t, seen, 10*time.Second)
+	cancel()
+
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("completed turn raced with cancel must keep its result, got err=%v", r.err)
+		}
+		if r.reply != "raced-reply" {
+			t.Fatalf("expected raced-reply, got %q", r.reply)
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("RunTurn did not return after cancel")
