@@ -55,6 +55,11 @@ type codexSess struct {
 
 	pgid int
 	done chan struct{}
+	// cancelKill records that Cancel() targeted this turn's process
+	// group: together with a signal-caused exit it is explicit evidence
+	// the turn stopped on cancellation even when the turn context itself
+	// was never cancelled.
+	cancelKill atomic.Bool
 }
 
 func NewCodexRuntime(command string) *CodexRuntime {
@@ -177,6 +182,12 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 	stderrTail := newTailBuffer(procStderrTailBytes)
 	cmd.Stderr = stderrTail
 
+	// A context already done before dispatch proves the prompt never
+	// reached the agent — nothing was started, so no side effects can
+	// still be pending and the turn carries the cancel proof.
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrTurnStoppedByCancel, err)
+	}
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("start codex: %w", err)
 	}
@@ -187,12 +198,18 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 	c.mu.Lock()
 	sess.pgid = pgid
 	sess.done = doneCh
+	sess.cancelKill.Store(false)
 	c.mu.Unlock()
 
+	// cancelKill records that THIS turn's own cancel path fired the
+	// teardown kill; paired with a signal-caused exit it distinguishes a
+	// cancel-stopped turn from one that failed on its own.
+	var cancelKill atomic.Bool
 	cancelWatcher := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
+			cancelKill.Store(true)
 			killProcessGroup(pgid, doneCh)
 		case <-cancelWatcher:
 		}
@@ -205,6 +222,7 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 	var structErrMsg string
 	var turnFailedMsg string
 	var sawTurnFailed bool
+	var sawTurnCompleted bool
 	stdoutTail := newTailBuffer(procStderrTailBytes)
 
 	sc := bufio.NewScanner(stdout)
@@ -236,6 +254,9 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 		}
 		if ev.turnFailed {
 			sawTurnFailed = true
+		}
+		if ev.turnCompleted {
+			sawTurnCompleted = true
 		}
 		if ev.errMsg != "" {
 			structErrMsg = ev.errMsg
@@ -272,23 +293,62 @@ func (c *CodexRuntime) RunTurn(ctx context.Context, sessionID, prompt string, on
 	if authErrMsg != "" || isAuthErrorText(detail) {
 		return "", procExitAuthError(detail, authErrMsg)
 	}
-	if ctx.Err() != nil {
-		return "", ctx.Err()
-	}
-	if waitErr != nil {
-		return "", fmt.Errorf("codex exec failed: %w%s", waitErr, detailSuffix(detail))
-	}
-	if sawTurnFailed && strings.TrimSpace(finalText) == "" {
-		msg := turnFailedMsg
-		if msg == "" {
-			msg = "unknown error"
+	if waitErr == nil {
+		// Clean exit: codex exec ran the turn to completion — report the
+		// recorded outcome even when the caller's context died during
+		// teardown.
+		if sawTurnFailed && strings.TrimSpace(finalText) == "" {
+			msg := turnFailedMsg
+			if msg == "" {
+				msg = "unknown error"
+			}
+			return "", fmt.Errorf("codex turn failed: %s", msg)
 		}
-		return "", fmt.Errorf("codex turn failed: %s", msg)
+		if usageJSON != "" && onEvent != nil {
+			onEvent(Event{Kind: "usage", Text: usageJSON})
+		}
+		return strings.TrimSpace(finalText), nil
 	}
-	if usageJSON != "" && onEvent != nil {
-		onEvent(Event{Kind: "usage", Text: usageJSON})
+	if sawTurnCompleted {
+		// turn.completed is the terminal record: the turn finished before
+		// the abnormal exit (e.g. the cancel kill landing in post-turn
+		// teardown), so report its result rather than the exit noise.
+		if usageJSON != "" && onEvent != nil {
+			onEvent(Event{Kind: "usage", Text: usageJSON})
+		}
+		return strings.TrimSpace(finalText), nil
 	}
-	return strings.TrimSpace(finalText), nil
+	// A turn already terminally failed keeps its failure verdict: the
+	// abnormal exit — including a cancel teardown kill — must not
+	// relabel it as a cancel stop.
+	cancelStopped := !sawTurnFailed &&
+		(cancelKill.Load() || sess.cancelKill.Load()) &&
+		killedByCancelSignal(waitErr)
+	if cancelStopped {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", fmt.Errorf("%w: %w: codex exec %v%s", ErrTurnStoppedByCancel, ctxErr, waitErr, detailSuffix(detail))
+		}
+		return "", fmt.Errorf("%w: codex exec %v%s", ErrTurnStoppedByCancel, waitErr, detailSuffix(detail))
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	return "", fmt.Errorf("codex exec failed: %w%s", waitErr, detailSuffix(detail))
+}
+
+// killedByCancelSignal reports whether err is a subprocess exit caused by
+// SIGTERM or SIGKILL — the only signals killProcessGroup delivers — so a
+// turn stopped by cancellation teardown is distinguishable from the
+// agent's own crash or exit status. The check is string-based to stay
+// portable: on platforms without signal exits it simply never matches.
+func killedByCancelSignal(err error) bool {
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		return false
+	}
+	msg := ee.Error()
+	return strings.Contains(msg, "signal: terminated") ||
+		strings.Contains(msg, "signal: killed")
 }
 
 // codexSummaryRequiredFlags are the `codex exec --help` capabilities the
@@ -406,9 +466,18 @@ func (c *CodexRuntime) Summarize(ctx context.Context, model, input string, maxRu
 func (c *CodexRuntime) Cancel(sessionID string) error {
 	c.mu.Lock()
 	sess := c.sessions[sessionID]
-	c.mu.Unlock()
+	var pgid int
+	var done chan struct{}
 	if sess != nil && sess.pgid > 0 {
-		killProcessGroup(sess.pgid, sess.done)
+		// Mark before signalling, in the same critical section that
+		// reads the target, so a signal-caused exit observed by the
+		// in-flight RunTurn is attributable to this session cancel.
+		sess.cancelKill.Store(true)
+		pgid, done = sess.pgid, sess.done
+	}
+	c.mu.Unlock()
+	if pgid > 0 {
+		killProcessGroup(pgid, done)
 	}
 	return nil
 }
@@ -425,7 +494,9 @@ type codexLineEvent struct {
 	authErr    string
 	errMsg     string
 	turnFailed bool
-	ok         bool
+	// turnCompleted marks the turn.completed terminal record.
+	turnCompleted bool
+	ok            bool
 }
 
 // codexEventErrorMessage extracts the human-readable message from an
@@ -477,6 +548,7 @@ func parseCodexJSONLEvent(line string) codexLineEvent {
 			ev.sessionID = sid
 		}
 	case "turn.completed":
+		ev.turnCompleted = true
 		if u, ok := raw["usage"]; ok && u != nil {
 			if b, err := json.Marshal(u); err == nil {
 				ev.usageJSON = string(b)
