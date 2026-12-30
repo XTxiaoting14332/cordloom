@@ -23,6 +23,42 @@ var ErrAuthRequired = errors.New("authentication required")
 // to the thread/run 'outcome_unknown' state pending manual confirmation.
 var ErrOutcomeUnknown = errors.New("turn outcome unknown: prompt may have been delivered")
 
+// ErrTurnStoppedByCancel is the explicit cancellation proof for
+// Runtime.RunTurn: it certifies that THIS turn was stopped by
+// cancellation — or deterministically never started — so the caller may
+// treat the turn as finished with no further side effects pending. The
+// sentinel itself wraps context.Canceled, so every error carrying the
+// proof still satisfies errors.Is(err, context.Canceled); callers that
+// need the strict verdict check errors.Is(err, ErrTurnStoppedByCancel).
+//
+// A RunTurn implementation may return an error wrapping
+// ErrTurnStoppedByCancel ONLY when it can prove one of the following
+// about the target turn:
+//
+//   - the turn actually stopped on cancellation: the turn's own cancel
+//     path fired (its context was canceled, or the runtime/session
+//     cancel reached this turn) AND the runtime observed the turn's
+//     execution terminate on that signal — the agent process exited,
+//     the turn's result channel closed with the ctx error, or the
+//     remote worker confirmed the stop. The proof must be specific to
+//     this turn: a sibling turn on the same session stopping proves
+//     nothing about this one.
+//   - the turn deterministically never started: the prompt provably
+//     never reached the agent — a pre-cancelled context observed before
+//     dispatch, or the send boundary aborted before any bytes were
+//     written — so nothing can still be running.
+//
+// It must NOT be returned while the outcome is ambiguous: the turn may
+// have completed, may still be running, or may have produced side
+// effects before the cancel landed. Those keep their ordinary errors —
+// a bare context.Canceled/DeadlineExceeded, or ErrOutcomeUnknown when
+// delivery cannot be ruled out. An ordinary context error is NOT proof:
+// errors.Is(err, context.Canceled) alone never implies
+// errors.Is(err, ErrTurnStoppedByCancel). The proof is also mutually
+// exclusive with ErrOutcomeUnknown — a stopped or never-started turn
+// has no unknown outcome left to reconcile.
+var ErrTurnStoppedByCancel = fmt.Errorf("%w: turn stopped by cancellation", context.Canceled)
+
 // Runtime matches §7.2 interface for executing agent turns.
 type Runtime interface {
 	EnsureSession(ctx context.Context, agent store.Agent, thread store.Thread, initPrompt string) (string, error)
