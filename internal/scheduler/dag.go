@@ -165,18 +165,21 @@ type dagEngine struct {
 
 	mu     sync.Mutex
 	active map[string]bool
-	// turnDispatched marks tasks whose runtime RunTurn call is on the
-	// wire right now. The node-offline scan consults it through
-	// turnPreDispatch: a live engine driving a task that has NOT
-	// dispatched provably delivered nothing, so the offline freeze must
-	// not fire — the engine's own dispatch attempt resolves the claim
-	// (requeue on proven-unsent, outcome_unknown on possibly-delivered).
-	turnDispatched map[string]bool
-	approvalWaits  map[string]bool // guarded by s.mu; keeps tc.waitingApproval accurate across parallel cards
-	stopReason     string          // "", "pause", "cancel", "outcome_unknown"
-	pauseReason    string
-	finished       chan struct{}
-	done           chan struct{}
+	// turnDelivery maps task IDs to the delivery marker of their
+	// in-flight RunTurn. The node transport marks it Sent inside the
+	// same critical section that passes the connection's closed check
+	// — the exact write boundary — so the node-offline scan can tell
+	// "RunTurn entered but the request provably never reached the wire"
+	// apart from "delivery was attempted". A plain dispatched flag set
+	// at RunTurn entry could not: it claimed delivery before the closed
+	// check ran, freezing provably-unsent turns on same-generation
+	// disconnects.
+	turnDelivery  map[string]*runtime.TurnDelivery
+	approvalWaits map[string]bool // guarded by s.mu; keeps tc.waitingApproval accurate across parallel cards
+	stopReason    string          // "", "pause", "cancel", "outcome_unknown"
+	pauseReason   string
+	finished      chan struct{}
+	done          chan struct{}
 
 	progress *dagProgress
 }
@@ -212,33 +215,46 @@ func (e *dagEngine) isPausing() bool {
 	return e.stopReason == "pause"
 }
 
-// setTurnDispatched brackets the synchronous runtime.RunTurn call: true
-// for exactly the window the request may be on the wire, false once the
-// call resolved (success or error — either way the engine's own error
-// handling now owns the outcome).
-func (e *dagEngine) setTurnDispatched(taskID string, on bool) {
+// beginTurnDelivery registers a fresh delivery marker for taskID's
+// upcoming RunTurn and returns it for TurnMeta.TurnDelivery. The
+// record exists for exactly the window the engine drives the runtime
+// turn; the node transport marks it Sent at the wire boundary,
+// synchronized with the connection's closed check.
+func (e *dagEngine) beginTurnDelivery(taskID string) *runtime.TurnDelivery {
+	d := runtime.NewTurnDelivery()
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if on {
-		if e.turnDispatched == nil {
-			e.turnDispatched = make(map[string]bool)
-		}
-		e.turnDispatched[taskID] = true
-	} else {
-		delete(e.turnDispatched, taskID)
+	if e.turnDelivery == nil {
+		e.turnDelivery = make(map[string]*runtime.TurnDelivery)
 	}
+	e.turnDelivery[taskID] = d
+	e.mu.Unlock()
+	return d
+}
+
+// endTurnDelivery clears taskID's delivery record once RunTurn
+// resolved — success or error, the engine's own error handling now
+// owns the outcome.
+func (e *dagEngine) endTurnDelivery(taskID string) {
+	e.mu.Lock()
+	delete(e.turnDelivery, taskID)
+	e.mu.Unlock()
 }
 
 // turnPreDispatch reports whether a LIVE engine goroutine is actively
-// driving taskID and its runtime turn has not been dispatched to the
-// node yet. Only then is a node-offline event provably pre-delivery for
-// this task: session RPCs carry no turn side effects and nothing has
-// been written to run_turn. Dispatched turns, finished tasks, and tasks
-// no live engine owns keep the conservative outcome_unknown freeze.
+// driving taskID and its runtime turn has not provably crossed the node
+// send boundary yet. Only then is a node-offline event provably
+// pre-delivery for this task: session RPCs carry no turn side effects
+// and the run_turn frame was never written. Turns already marked sent,
+// finished tasks, and tasks no live engine owns keep the conservative
+// outcome_unknown freeze.
 func (e *dagEngine) turnPreDispatch(taskID string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.active[taskID] && !e.turnDispatched[taskID]
+	if !e.active[taskID] {
+		return false
+	}
+	d, ok := e.turnDelivery[taskID]
+	return !ok || !d.Sent()
 }
 
 func (e *dagEngine) getPauseReason() string {
@@ -1974,14 +1990,17 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		}
 		sid, err := rt.EnsureSession(sessCtx, agent, rtThread, sysPrompt)
 		if err != nil {
-			// Session preparation is pre-delivery: a lost worker
-			// connection here means the turn was never dispatched, so
-			// it carries no remote side effects and is safe to requeue
-			// once the node returns — same contract as the serial path.
-			// The reservation is refunded: budget limits delivered
-			// turns, and this attempt provably delivered none.
-			if ctx.Err() == nil && turnSessionConnInvalid(err) {
+			// Session preparation is pre-delivery: the run_turn was
+			// never dispatched, so the reservation provably bought no
+			// turn delivery. The refund is decoupled from ctx liveness
+			// and requeueability — a hard pause or cancel that killed
+			// the engine context mid-prepare must not leak the
+			// reservation either — and always runs on the detached
+			// store context. Only a live engine may requeue.
+			if turnSessionConnInvalid(err) || ctx.Err() != nil {
 				_ = s.store.RefundThreadTurn(sctx, th.ID)
+			}
+			if ctx.Err() == nil && turnSessionConnInvalid(err) {
 				return "", "", fmt.Errorf("%w: %w", errDagTurnUnsent, err)
 			}
 			return "", "", fmt.Errorf("ensure session: %w", err)
@@ -2042,11 +2061,14 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	turnProg := e.progress.beginTurn(t.ID, agent.Name, false)
 	defer turnProg.close()
 	defer e.setTaskApprovalWait(runID, false)
+	delivery := e.beginTurnDelivery(t.ID)
 	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
 		RunID:              runID,
 		ThreadID:           th.ID,
 		GitCoAuthorEnabled: &coAuthorEnabled,
 		OnMCPPrepare:       mt.setMCP,
+		TurnDelivery:       delivery,
+		PreDispatch:        preRunTurnPreDispatchHook,
 		IsBypass: func() bool {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -2100,9 +2122,8 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	if preRunTurnEvalHook != nil {
 		preRunTurnEvalHook()
 	}
-	e.setTurnDispatched(t.ID, true)
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, onEvent)
-	e.setTurnDispatched(t.ID, false)
+	e.endTurnDelivery(t.ID)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
 	runEnd := time.Now()
@@ -2142,13 +2163,17 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		// node.ErrTurnNotSent proves the run_turn request never reached
 		// the wire, so the turn produced no remote side effects and the
 		// claim can safely requeue — the same contract the serial path
-		// applies. The reservation is refunded for the same reason:
-		// nothing was delivered, so the budget must not pay for it.
+		// applies. The reservation is refunded for the same reason and
+		// the refund is decoupled from ctx liveness: a hard pause or
+		// cancel that killed the engine context mid-flight must not
+		// leak the reservation either. Only a live engine may requeue.
 		// Every possibly-delivered outcome keeps its existing
 		// freeze/failure handling below.
-		if ctx.Err() == nil && errors.Is(runErr, node.ErrTurnNotSent) {
+		if errors.Is(runErr, node.ErrTurnNotSent) {
 			_ = s.store.RefundThreadTurn(sctx, th.ID)
-			return reply, runtimeSID, fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
+			if ctx.Err() == nil {
+				return reply, runtimeSID, fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
+			}
 		}
 		return reply, runtimeSID, fmt.Errorf("runtime turn: %w", runErr)
 	}
@@ -2256,9 +2281,13 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		// preparation dying on a lost connection means the review
 		// turn was never dispatched, so the in_review claim can
 		// safely requeue instead of failing a committed write phase.
-		// The reservation is refunded — nothing was delivered.
-		if ctx.Err() == nil && turnSessionConnInvalid(err) {
+		// The reservation is refunded — nothing was delivered — and
+		// the refund is decoupled from ctx liveness exactly like the
+		// write path: pause/cancel mid-prepare must not leak it.
+		if turnSessionConnInvalid(err) || ctx.Err() != nil {
 			_ = s.store.RefundThreadTurn(sctx, th.ID)
+		}
+		if ctx.Err() == nil && turnSessionConnInvalid(err) {
 			return "", fmt.Errorf("%w: %w", errDagTurnUnsent, err)
 		}
 		return "", fmt.Errorf("ensure review session: %w", err)
@@ -2296,11 +2325,14 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 	turnProg := e.progress.beginTurn(t.ID, reviewer.Name, true)
 	defer turnProg.close()
 	defer e.setTaskApprovalWait(runID, false)
+	delivery := e.beginTurnDelivery(t.ID)
 	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
 		RunID:              runID,
 		ThreadID:           th.ID,
 		GitCoAuthorEnabled: &coAuthorEnabled,
 		OnMCPPrepare:       mt.setMCP,
+		TurnDelivery:       delivery,
+		PreDispatch:        preRunTurnPreDispatchHook,
 		OnApprovalWait: func(waiting bool) {
 			mt.onApprovalWait(waiting, time.Now())
 			e.setTaskApprovalWait(runID, waiting)
@@ -2338,9 +2370,8 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 	if preRunTurnEvalHook != nil {
 		preRunTurnEvalHook()
 	}
-	e.setTurnDispatched(t.ID, true)
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, reviewPrompt, onEvent)
-	e.setTurnDispatched(t.ID, false)
+	e.endTurnDelivery(t.ID)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
 	runEnd := time.Now()
@@ -2367,13 +2398,17 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 			runStatus = "interrupted"
 		}
 		finalizeRun(runStatus, runErr.Error())
-		// Same provably-undelivered contract as the write turn: only
-		// node.ErrTurnNotSent requeues and refunds the reservation;
-		// every possibly-delivered outcome keeps the outcome_unknown
-		// freeze below.
-		if ctx.Err() == nil && errors.Is(runErr, node.ErrTurnNotSent) {
+		// Same provably-undelivered contract as the write turn:
+		// node.ErrTurnNotSent requeues on a live engine and always
+		// refunds the reservation — the refund is decoupled from ctx
+		// liveness so a pause/cancel mid-flight cannot leak it. Every
+		// possibly-delivered outcome keeps the outcome_unknown freeze
+		// below.
+		if errors.Is(runErr, node.ErrTurnNotSent) {
 			_ = s.store.RefundThreadTurn(sctx, th.ID)
-			return "", fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
+			if ctx.Err() == nil {
+				return "", fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
+			}
 		}
 		return "", fmt.Errorf("review turn: %w", runErr)
 	}
@@ -2434,16 +2469,27 @@ func (e *dagEngine) claimDagTaskAgentAndNode(ctx context.Context, th store.Threa
 	// write work. Only fresh claims let the pool negotiate access by
 	// agent mode.
 	writeCommitted := dagTaskWriteCommitted(t)
-	// writeTurnPending is stricter: this re-claim will itself execute a
-	// write turn — review rework (feedback persisted) or an interrupted
-	// write phase resuming. A plan-mode runtime cannot perform that
-	// turn, so plan candidates are skipped entirely rather than winning
-	// the claim and running write work under read-only permissions.
-	// in_review resumes skip the write turn (review only), so plan
-	// candidates remain eligible there.
 	cp := parseDagTaskCheckpoint(t.PauseCheckpoint)
-	writeTurnPending := strings.TrimSpace(t.ReviewFeedback) != "" ||
-		(cp.Phase != "" && cp.Phase != "in_review")
+	// writeTurnPending is stricter than writeCommitted: it reports
+	// whether THIS re-claim will itself execute a write turn — review
+	// rework or an interrupted write phase resuming — which only
+	// write-capable agents may run, so plan candidates are skipped
+	// entirely rather than winning the claim and running write work
+	// under read-only permissions. The decision keys on the task's
+	// persisted Access and checkpoint phase rather than
+	// ReviewFeedback alone: review_feedback is never cleared, so it
+	// still holds the rejected round's notes while the task sits
+	// "in_review" — but that checkpoint proves the write phase already
+	// committed and only review remains, so plan candidates stay
+	// eligible there and keep write access via writeCommitted. A
+	// "running" checkpoint only owes a write turn when Access is
+	// "write"; on a read task it is an interrupted read turn plan
+	// candidates may resume. Real rework (feedback, no committed
+	// checkpoint) or an interrupted write still excludes plan.
+	writeTurnPending := false
+	if cp.Phase != "in_review" && t.Access == "write" {
+		writeTurnPending = strings.TrimSpace(t.ReviewFeedback) != "" || cp.Phase != ""
+	}
 	var bestAgent store.Agent
 	var bestAssign dagAssignment
 	var bestTask store.DagTask
