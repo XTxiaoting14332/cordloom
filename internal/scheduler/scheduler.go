@@ -1668,6 +1668,17 @@ var acquireSlotEvalHook func()
 // false: a claimed task whose node vanished mid-claim is frozen as
 // outcome_unknown by handleNodeOffline and must never proceed to execute.
 func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, agentID, nodeID string, waitForNodeOnline bool) (time.Duration, error) {
+	wait, _, err := s.acquireSlotBound(ctx, tc, threadID, agentID, nodeID, waitForNodeOnline)
+	return wait, err
+}
+
+// acquireSlotBound is acquireSlot plus the connection generation the
+// granted slot was accounted against (NodeInfo.ConnID; "" for the local
+// node or a missing node manager). Serial turns bind this generation into
+// the pre-delivery entry check so a reconnect landing between the cap
+// read and turn dispatch cannot silently move the turn — and its slot
+// accounting — onto a different connection.
+func (s *Scheduler) acquireSlotBound(ctx context.Context, tc *threadCtrl, threadID, agentID, nodeID string, waitForNodeOnline bool) (time.Duration, string, error) {
 	nid := node.NormalizeNodeID(nodeID)
 	waitStart := time.Now()
 	for {
@@ -1682,9 +1693,12 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 		// advertises its cap only after reconnecting, and a re-hello may
 		// change it while we wait.
 		nodeOnline := true
+		slotConnID := ""
 		if nm := s.getNodeMgr(); nm != nil {
 			if exec, err := nm.Get(nid); err == nil {
-				if nodeCap := exec.Info().Capabilities.MaxConcurrent; nodeCap > 0 && nodeCap < maxConc {
+				info := exec.Info()
+				slotConnID = info.ConnID
+				if nodeCap := info.Capabilities.MaxConcurrent; nodeCap > 0 && nodeCap < maxConc {
 					maxConc = nodeCap
 				}
 			} else {
@@ -1734,7 +1748,7 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 				s.mu.Lock()
 				tc.waitReason = ""
 				s.mu.Unlock()
-				return 0, ctx.Err()
+				return 0, "", ctx.Err()
 			case <-ch:
 			}
 			continue
@@ -1747,7 +1761,7 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 			s.mu.Unlock()
 			s.logger.Debug("execution slot acquired",
 				"component", "scheduler", "thread_id", threadID, "agent_id", agentID, "node_id", nid)
-			return time.Since(waitStart), nil
+			return time.Since(waitStart), slotConnID, nil
 		}
 		ch := s.semNotify
 		s.semMu.Unlock()
@@ -1766,7 +1780,7 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 			s.mu.Lock()
 			tc.waitReason = ""
 			s.mu.Unlock()
-			return 0, ctx.Err()
+			return 0, "", ctx.Err()
 		case <-ch:
 		}
 	}
@@ -1816,6 +1830,57 @@ var errTurnInvalidated = errors.New("thread state changed during slot wait")
 // so the caller releases the slot and retries the chain iteration,
 // which parks in acquireSlot's offline wait until the worker returns.
 var errSlotNodeOffline = errors.New("execution node offline after slot grant")
+
+// errSlotConnReplaced marks a post-grant entry check whose node
+// reconnected on a new connection generation: the slot was accounted
+// against the old connection's advertised cap, so the caller releases
+// it and loops to re-acquire — nothing was delivered yet.
+var errSlotConnReplaced = errors.New("execution node reconnected on a new connection")
+
+// turnEntryEvalHook, when non-nil, runs at the top of turnEntryForSlot —
+// tests use it to land a disconnect inside the window between the slot
+// grant and the execution-entry resolution. Always nil outside tests.
+var turnEntryEvalHook func()
+
+// sessionPrepareEvalHook, when non-nil, runs immediately before each
+// session-preparation RPC (ResumeSession and EnsureSession) inside
+// executeSingleTurn — tests use it to land a disconnect in the window
+// between the slot-bound entry check and the main turn dispatch.
+// Always nil outside tests.
+var sessionPrepareEvalHook func()
+
+// preRunTurnEvalHook, when non-nil, runs immediately before every
+// runtime.RunTurn dispatch (main turn and format-repair turn) — tests
+// use it to land a disconnect at the last provably-pre-delivery point.
+// Always nil outside tests.
+var preRunTurnEvalHook func()
+
+// turnEntryForSlot resolves the executor a serial turn will run on and
+// requires it to still be the connection generation the slot was granted
+// against: the concurrency cap was read from that connection, so moving
+// the turn to a replacement connection would account the slot against
+// the wrong ceiling. A missing entry means the node is offline; a
+// different ConnID means it reconnected — both are recoverable because
+// nothing has been delivered yet, so the caller releases the slot and
+// loops back through acquireSlot. Returns (nil, nil) with no node
+// manager: turns then run on in-process runtimes.
+func (s *Scheduler) turnEntryForSlot(nodeID, connID string) (node.Executor, error) {
+	if turnEntryEvalHook != nil {
+		turnEntryEvalHook()
+	}
+	nm := s.getNodeMgr()
+	if nm == nil {
+		return nil, nil
+	}
+	exec, err := nm.Get(node.NormalizeNodeID(nodeID))
+	if err != nil {
+		return nil, errSlotNodeOffline
+	}
+	if exec.Info().ConnID != connID {
+		return nil, errSlotConnReplaced
+	}
+	return exec, nil
+}
 
 // revalidateTurnSnapshot refreshes the thread/channel/agent snapshots
 // after a slot wait that may have lasted hours (node offline). It
@@ -2033,7 +2098,7 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 		tc.activeAgent = agent.Name
 		s.mu.Unlock()
 
-		queueWait, err := s.acquireSlot(ctx, tc, threadID, agent.ID, th.NodeID, true)
+		queueWait, slotConn, err := s.acquireSlotBound(ctx, tc, threadID, agent.ID, th.NodeID, true)
 		if err != nil {
 			return
 		}
@@ -2060,9 +2125,44 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			s.releaseSlot(th.NodeID)
 			return
 		}
+		// The slot grant, concurrency cap and execution entry must all
+		// describe the same connection generation: the worker may have
+		// reconnected (new ConnID) or dropped entirely while the chain
+		// prepared. Nothing has been delivered yet, so a stale or missing
+		// entry hands the slot back and loops — acquireSlot re-reads the
+		// live cap and parks if the node is down. Trigger, handoff,
+		// context-retry state and budget semantics all survive the loop
+		// untouched, and the recoverable check runs before
+		// executeSingleTurn can consume any of them.
+		entry, eerr := s.turnEntryForSlot(th.NodeID, slotConn)
+		if errors.Is(eerr, errSlotNodeOffline) || errors.Is(eerr, errSlotConnReplaced) {
+			s.releaseSlot(th.NodeID)
+			continue
+		}
+		if eerr != nil {
+			s.releaseSlot(th.NodeID)
+			return
+		}
 
-		outcome := s.executeSingleTurn(ctx, tc, th, ch, agent, curTriggerID, curHandoffNote, queueWait)
+		outcome := s.executeSingleTurn(ctx, tc, th, ch, agent, curTriggerID, curHandoffNote, queueWait, entry)
 		s.releaseSlot(th.NodeID)
+
+		if outcome.requeue {
+			// The turn provably never reached the worker — session
+			// preparation or the run_turn request itself was rejected
+			// before delivery — so nothing was sent, no remote side
+			// effects exist and every piece of chain state (agent,
+			// trigger, handoff, context-retry marks) was preserved by
+			// executeSingleTurn. The slot is already handed back; loop
+			// so the chain re-reads thread state, re-binds the live
+			// connection generation and re-reads the node cap — exactly
+			// like the recoverable slot-entry paths above.
+			if ctx.Err() != nil {
+				return
+			}
+			nextAgentID = agent.ID
+			continue
+		}
 
 		if outcome.stop {
 			s.mu.Lock()
@@ -2101,7 +2201,11 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 }
 
 type turnOutcome struct {
-	stop          bool
+	stop bool
+	// requeue marks a turn that provably never reached the execution
+	// node: runChain releases the slot and loops to re-acquire on the
+	// live connection generation instead of failing or freezing.
+	requeue       bool
 	nextAgentID   string
 	nextTriggerID int64
 	handoffNote   string
@@ -2157,6 +2261,7 @@ func (s *Scheduler) executeSingleTurn(
 	triggerMsgID int64,
 	handoffNote string,
 	queueWait time.Duration,
+	entry node.Executor,
 ) turnOutcome {
 	prepStart := time.Now()
 	mainMT := &turnMetrics{}
@@ -2166,6 +2271,8 @@ func (s *Scheduler) executeSingleTurn(
 	var runID string
 	contextRetryReason := ""
 	s.mu.Lock()
+	consumedRetryPending := tc.contextRetryPending
+	consumedRetryReason := tc.contextRetryReason
 	if tc.contextRetryPending {
 		contextRetryReason = tc.contextRetryReason
 		if contextRetryReason == "" {
@@ -2183,6 +2290,23 @@ func (s *Scheduler) executeSingleTurn(
 		}
 		s.mu.Unlock()
 	}()
+	// requeueUnsentTurn is the explicit requeue outcome for a turn that
+	// provably never reached the execution node: session preparation or
+	// the run_turn request itself was rejected before delivery, so no
+	// remote side effects exist and runChain may safely re-acquire the
+	// slot on the live connection generation. A context-limit retry mark
+	// consumed at the top of this pass is restored so the next pass
+	// observes exactly the same retry state — an unsent attempt must not
+	// spend the mark.
+	requeueUnsentTurn := func() turnOutcome {
+		if consumedRetryPending {
+			s.mu.Lock()
+			tc.contextRetryPending = true
+			tc.contextRetryReason = consumedRetryReason
+			s.mu.Unlock()
+		}
+		return turnOutcome{requeue: true}
+	}
 	// Persist stage metrics for the main run once the turn fully settles;
 	// handoff_ms covers everything after the last RunTurn returned.
 	defer func() {
@@ -2208,22 +2332,30 @@ func (s *Scheduler) executeSingleTurn(
 	var ok bool
 	var runtimeLookup func(string) (runtime.Runtime, bool)
 	nodeID := strings.TrimSpace(th.NodeID)
-	if nm := s.getNodeMgr(); nm != nil {
-		if nodeID == "" {
-			_ = s.store.UpdateThreadStatus(context.Background(), th.ID, "paused")
-			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, "⚠️ 该存量 Thread 的执行节点归属不明，已暂停执行，请在 WebUI 为其绑定执行节点后继续。")
+	if entry == nil {
+		if nm := s.getNodeMgr(); nm != nil {
+			if nodeID == "" {
+				_ = s.store.UpdateThreadStatus(context.Background(), th.ID, "paused")
+				if m := s.getMessenger(); m != nil {
+					_ = m.SendSystemMessage(ctx, th, "⚠️ 该存量 Thread 的执行节点归属不明，已暂停执行，请在 WebUI 为其绑定执行节点后继续。")
+				}
+				return turnOutcome{stop: true}
 			}
-			return turnOutcome{stop: true}
-		}
-		exec, nErr := nm.Get(nodeID)
-		if nErr != nil {
-			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("执行节点 `%s` 当前离线，无法执行本回合（请检查该机器上的 `agent-channel worker` 是否运行）。", nodeID))
+			var nErr error
+			entry, nErr = nm.Get(nodeID)
+			if nErr != nil {
+				if m := s.getMessenger(); m != nil {
+					_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("执行节点 `%s` 当前离线，无法执行本回合（请检查该机器上的 `agent-channel worker` 是否运行）。", nodeID))
+				}
+				return turnOutcome{stop: true}
 			}
-			return turnOutcome{stop: true}
 		}
-		runtimeLookup = exec.Runtime
+	}
+	if entry != nil {
+		// Bound by turnEntryForSlot to the connection generation the slot
+		// was granted against — never re-resolved by node ID here, which
+		// could silently land the turn on a replacement connection.
+		runtimeLookup = entry.Runtime
 	} else {
 		runtimeLookup = func(name string) (runtime.Runtime, bool) {
 			r, exists := s.runtimes[name]
@@ -2359,6 +2491,9 @@ func (s *Scheduler) executeSingleTurn(
 
 	if !needRebuild {
 		if resumer, ok := rt.(runtime.SessionResumer); ok {
+			if sessionPrepareEvalHook != nil {
+				sessionPrepareEvalHook()
+			}
 			resumedID, rErr := resumer.ResumeSession(sessCtx, sess.RuntimeSessionID, agent, th, sysPrompt)
 			if rErr == nil && resumedID != "" {
 				runtimeSID = resumedID
@@ -2521,8 +2656,19 @@ func (s *Scheduler) executeSingleTurn(
 			summaryText = s.refreshSessionSummary(ctx, th, sess, agentNames, histRes.KeptIDs, sumCfg)
 		}
 
+		if sessionPrepareEvalHook != nil {
+			sessionPrepareEvalHook()
+		}
 		sid, eErr := rt.EnsureSession(sessCtx, agent, th, sysPrompt)
 		if eErr != nil {
+			// The worker connection died during session preparation —
+			// before the main RunTurn was ever dispatched — so the turn
+			// provably carries no remote side effects. Requeue instead
+			// of failing: runChain releases the slot and re-acquires on
+			// the live connection (or parks in the offline wait).
+			if ctx.Err() == nil && turnSessionConnInvalid(eErr) {
+				return requeueUnsentTurn()
+			}
 			s.logger.Warn("runtime session setup failed",
 				"component", "scheduler",
 				"thread_id", th.ID,
@@ -2628,6 +2774,15 @@ func (s *Scheduler) executeSingleTurn(
 		s.mu.Lock()
 		alreadyContextRetried := tc.contextRetryAgent == agent.ID
 		s.mu.Unlock()
+		// node.ErrTurnNotSent proves the run_turn request never reached
+		// the wire — the connection was already closed before the write
+		// was attempted — so the turn produced no remote side effects
+		// and is safe to requeue. Every possibly-delivered outcome
+		// (ErrTurnOutcomeUnknown, in-flight disconnects, ordinary
+		// failures) keeps its existing handling below.
+		if ctx.Err() == nil && errors.Is(err, node.ErrTurnNotSent) {
+			return requeueUnsentTurn()
+		}
 		if ctx.Err() == nil && contextLimitRetrySafe(err) && !alreadyContextRetried {
 			invErr := s.store.InvalidateSessionRuntime(ctx, agent.ID, th.ID)
 			if invErr == nil {
@@ -3467,6 +3622,9 @@ func (s *Scheduler) runRuntimeWithProgress(
 	}
 
 	runStart = time.Now()
+	if preRunTurnEvalHook != nil {
+		preRunTurnEvalHook()
+	}
 	reply, err = rt.RunTurn(turnCtx, sessionID, turnPrompt, onEvent)
 	// Single end timestamp for duration_ms, runtime_ms and the approval-wait
 	// close so the three can never disagree by a millisecond boundary.
@@ -3665,6 +3823,18 @@ func (s *Scheduler) collectRebuildWorkspaceContext(ctx context.Context, th store
 // directly. Neither may be auto-retried.
 func isOutcomeUnknown(err error) bool {
 	return errors.Is(err, node.ErrTurnOutcomeUnknown) || errors.Is(err, runtime.ErrOutcomeUnknown)
+}
+
+// turnSessionConnInvalid reports whether a session-preparation error
+// (ResumeSession/EnsureSession) proves the worker connection is gone.
+// Those RPCs only establish the runtime session — the main RunTurn has
+// provably not been dispatched at this point — so a dropped connection
+// means the turn carries no remote side effects and is safe to requeue
+// once the node returns. Errors that do not prove connection loss
+// (runtime rejections, cancellations, outcome-unknown) keep their
+// normal handling; callers additionally require ctx.Err() == nil.
+func turnSessionConnInvalid(err error) bool {
+	return errors.Is(err, node.ErrNodeOffline) && !isOutcomeUnknown(err)
 }
 
 func (s *Scheduler) handleTurnError(ctx context.Context, th store.Thread, agent store.Agent, _ int64, _ bool, err error) turnOutcome {

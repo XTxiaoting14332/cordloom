@@ -778,7 +778,7 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 	if rn.closed {
 		nodeID := rn.info.ID
 		rn.mu.Unlock()
-		return fmt.Errorf("%w: %s", ErrNodeOffline, nodeID)
+		return fmt.Errorf("%w: %w: %s", ErrNodeOffline, errNotSent, nodeID)
 	}
 	rn.pending[id] = ch
 	rn.mu.Unlock()
@@ -1345,6 +1345,16 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 	if err != nil {
 		var inFlight *InFlightDisconnectError
 		lostContact := errors.As(err, &inFlight)
+		if errors.Is(err, errNotSent) {
+			// The request provably never reached the wire — the connection
+			// was already closed before the write was attempted — so the
+			// turn produced no remote side effects and is safe to requeue.
+			return "", fmt.Errorf("%w: %w", ErrTurnNotSent, err)
+		}
+		// A failed send or a lost in-flight response means the request may
+		// have been delivered: the outcome stays unknown unless the cancel
+		// path below settles it.
+		uncertain := lostContact || errors.Is(err, ErrNodeOffline)
 		if ctx.Err() != nil {
 			// Propagate cancellation to the remote worker so it stops its child process.
 			cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1358,10 +1368,10 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 			// request itself died in flight — the remote side may have executed.
 			// Report the outcome as unknown so callers require manual verification
 			// instead of auto-continuing a possibly-completed turn.
-			if lostContact || errors.Is(cancelErr, ErrNodeOffline) {
+			if uncertain || errors.Is(cancelErr, ErrNodeOffline) {
 				return "", fmt.Errorf("%w: %w", ErrTurnOutcomeUnknown, err)
 			}
-		} else if lostContact {
+		} else if uncertain {
 			return "", fmt.Errorf("%w: %w", ErrTurnOutcomeUnknown, err)
 		}
 	}
