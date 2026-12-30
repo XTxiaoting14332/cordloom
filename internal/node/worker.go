@@ -209,12 +209,23 @@ type workerConn struct {
 	turns    map[string]*workerTurn              // runID -> state
 	active   map[*workerTurn]struct{}            // every registered turn, including runID-less ones
 	sessTurn map[string]map[*workerTurn]struct{} // sessionID -> active turns
-	// turnDead tombstones runtime.cancel run ids that arrived before the
-	// matching run_turn handler registered — request handlers run on
-	// separate goroutines, so a cancel can overtake registration even
-	// though the frames are ordered on the wire. run_turn consumes the
-	// tombstone and aborts before any runtime work starts.
+	// turnDead tombstones runtime.cancel run ids whose run_turn the read
+	// loop already received (turnPending) but whose handler has not
+	// registered — request handlers run on separate goroutines, so a
+	// cancel can overtake registration even though the frames are ordered
+	// on the wire. run_turn consumes the tombstone and aborts before any
+	// runtime work starts. Cancels for run ids with no pending
+	// registration are never tombstoned: a missing record is not proof
+	// the turn never started.
 	turnDead map[string]struct{}
+	// turnPending records run ids whose runtime.run_turn frame the read
+	// loop already received but whose handler has not registered yet —
+	// marked in wire order before the handler goroutine is spawned, so a
+	// runtime.cancel can distinguish "received, not yet started"
+	// (tombstone → guaranteed abort → confirmed) from finished or
+	// never-seen (unconfirmed). Entries are consumed by registerTurn or
+	// cleared when the handler rejects the request before registering.
+	turnPending map[string]struct{}
 	// turnDone records run ids whose run_turn already finished. A late
 	// cancel must NOT claim it stopped the turn — the turn ran to
 	// completion and its outcome was delivered (or lost), so the honest
@@ -271,23 +282,24 @@ type workerTurn struct {
 
 func newWorkerConn(w *Worker, conn *websocket.Conn, ctx context.Context, cancel context.CancelFunc) *workerConn {
 	return &workerConn{
-		w:         w,
-		conn:      conn,
-		ctx:       ctx,
-		cancel:    cancel,
-		appWait:   make(map[string]chan approvalRespPayload),
-		turns:     make(map[string]*workerTurn),
-		active:    make(map[*workerTurn]struct{}),
-		sessTurn:  make(map[string]map[*workerTurn]struct{}),
-		turnDead:  make(map[string]struct{}),
-		turnDone:  make(map[string]struct{}),
-		execs:     make(map[string]context.CancelFunc),
-		execDead:  make(map[string]struct{}),
-		summaries: make(map[string]context.CancelFunc),
-		sumDead:   make(map[string]struct{}),
-		pushes:    make(map[string]context.CancelFunc),
-		pushDead:  make(map[string]struct{}),
-		bypass:    make(map[string]bypassState),
+		w:           w,
+		conn:        conn,
+		ctx:         ctx,
+		cancel:      cancel,
+		appWait:     make(map[string]chan approvalRespPayload),
+		turns:       make(map[string]*workerTurn),
+		active:      make(map[*workerTurn]struct{}),
+		sessTurn:    make(map[string]map[*workerTurn]struct{}),
+		turnDead:    make(map[string]struct{}),
+		turnPending: make(map[string]struct{}),
+		turnDone:    make(map[string]struct{}),
+		execs:       make(map[string]context.CancelFunc),
+		execDead:    make(map[string]struct{}),
+		summaries:   make(map[string]context.CancelFunc),
+		sumDead:     make(map[string]struct{}),
+		pushes:      make(map[string]context.CancelFunc),
+		pushDead:    make(map[string]struct{}),
+		bypass:      make(map[string]bypassState),
 	}
 }
 
@@ -716,22 +728,17 @@ func (w *Worker) connectAndServe(ctx context.Context) error {
 				})
 				continue
 			}
-			// Apply the run_turn bypass snapshot in read-loop order through
-			// the same seq guard as bypass_sync: the hub samples IsBypass
-			// before the frame is marshalled and written, so a !bypass
-			// toggle can overtake this request on the wire. The snapshot's
-			// seq is the generation it was taken at, so a stale one loses
-			// to the newer sync instead of resurrecting old state for the
-			// whole turn.
+			// A received runtime.run_turn is booked in read-loop order:
+			// the bypass snapshot is applied through the same seq guard
+			// as bypass_sync (the hub samples IsBypass before the frame is
+			// marshalled and written, so a !bypass toggle can overtake
+			// this request on the wire — the snapshot's seq is the
+			// generation it was taken at, so a stale one loses to the
+			// newer sync instead of resurrecting old state for the whole
+			// turn), and the run id is marked pending until the request
+			// handler registers or rejects the turn.
 			if env.Method == methodRuntimeRunTurn {
-				var probe struct {
-					ThreadID  string `json:"thread_id"`
-					Bypass    bool   `json:"bypass"`
-					BypassSeq uint64 `json:"bypass_seq"`
-				}
-				if err := json.Unmarshal(env.Payload, &probe); err == nil {
-					wc.applyThreadBypass(probe.ThreadID, probe.Bypass, probe.BypassSeq)
-				}
+				wc.noteRunTurnRequest(env.Payload)
 			}
 			// The idle_status probe must not count itself as in-flight
 			// work — otherwise the Hub's drain check can never converge.
@@ -747,6 +754,59 @@ func (w *Worker) connectAndServe(ctx context.Context) error {
 			}()
 		}
 	}
+}
+
+// noteRunTurnRequest performs the read loop's ordered bookkeeping for a
+// received runtime.run_turn frame: it applies the bypass snapshot and
+// marks the run id pending until the request handler registers (or
+// rejects) the turn. Running on the single read goroutine, it observes
+// frames in wire order — a runtime.cancel processed later can then tell
+// "received but not yet started" apart from finished or never-seen.
+func (wc *workerConn) noteRunTurnRequest(payload json.RawMessage) {
+	var probe struct {
+		RunID     string `json:"run_id"`
+		ThreadID  string `json:"thread_id"`
+		Bypass    bool   `json:"bypass"`
+		BypassSeq uint64 `json:"bypass_seq"`
+	}
+	if err := json.Unmarshal(payload, &probe); err != nil {
+		return
+	}
+	wc.applyThreadBypass(probe.ThreadID, probe.Bypass, probe.BypassSeq)
+	if probe.RunID == "" {
+		return
+	}
+	wc.turnMu.Lock()
+	if wc.turnPending == nil {
+		wc.turnPending = make(map[string]struct{})
+	}
+	wc.turnPending[probe.RunID] = struct{}{}
+	wc.turnMu.Unlock()
+}
+
+// clearTurnPending drops the read loop's pending mark for a run id whose
+// run_turn handler is giving up before registration — the turn will never
+// start, so it must not linger as "received but pending" for a later
+// cancel to misread.
+func (wc *workerConn) clearTurnPending(runID string) {
+	if runID == "" {
+		return
+	}
+	wc.turnMu.Lock()
+	delete(wc.turnPending, runID)
+	wc.turnMu.Unlock()
+}
+
+// runTurnIDFromPayload extracts just the run id, for cleaning up a
+// pending mark when the full run_turn payload fails to decode.
+func runTurnIDFromPayload(payload json.RawMessage) string {
+	var probe struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(payload, &probe); err != nil {
+		return ""
+	}
+	return probe.RunID
 }
 
 // applyThreadBypass records the newest known bypass state for a thread.
@@ -944,6 +1004,9 @@ func (wc *workerConn) registerTurn(req runTurnReq, cancel context.CancelFunc) (*
 	wc.turnMu.Lock()
 	defer wc.turnMu.Unlock()
 	if req.RunID != "" {
+		// The handler claimed the read loop's pending mark (or there
+		// was none — a run_turn whose probe failed to decode).
+		delete(wc.turnPending, req.RunID)
 		if _, dead := wc.turnDead[req.RunID]; dead {
 			delete(wc.turnDead, req.RunID)
 			wc.markTurnDoneLocked(req.RunID)
@@ -1689,11 +1752,16 @@ func (wc *workerConn) handleReq(env Envelope) {
 	case methodRuntimeRunTurn:
 		var req runTurnReq
 		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			// The read loop may already have marked this run id pending;
+			// the turn is being rejected before registration, so drop the
+			// mark — a later cancel must not confirm a turn that errored.
+			wc.clearTurnPending(runTurnIDFromPayload(env.Payload))
 			replyErr(err)
 			return
 		}
 		rt, ok := w.runtimes[req.Runtime]
 		if !ok {
+			wc.clearTurnPending(req.RunID)
 			replyErr(fmt.Errorf("runtime %q not available on node %s", req.Runtime, w.cfg.NodeID))
 			return
 		}
@@ -1752,18 +1820,26 @@ func (wc *workerConn) handleReq(env Envelope) {
 		// work the hub never asked to stop. A live match is confirmed only
 		// after the run_turn handler records that the runtime actually
 		// stopped on the cancelled context; merely invoking cancel is not
-		// proof. RunID-less (legacy) cancels keep the session-scoped
-		// fallback and remain best-effort.
+		// proof. A run id the read loop already saw but whose handler has
+		// not registered is tombstoned so the turn aborts before any
+		// runtime work — non-execution is guaranteed, so that confirms.
+		// Anything else — an already-finished run (even one whose done
+		// mark was evicted) or a run id never received on this connection
+		// — cannot prove the cancel stopped anything: report unconfirmed
+		// and write NO tombstone, since a missing record must not be
+		// allowed to kill a later turn reusing the id. RunID-less
+		// (legacy) cancels keep the session-scoped fallback and remain
+		// best-effort.
 		var cancelled bool
 		if req.RunID != "" {
 			var st *workerTurn
-			tombstoned := false
+			abortGuaranteed := false
 			wc.turnMu.Lock()
 			if cur := wc.turns[req.RunID]; cur != nil {
 				st = cur
 				st.cancelRequested = true
 				st.cancel()
-			} else if _, done := wc.turnDone[req.RunID]; !done {
+			} else if _, pending := wc.turnPending[req.RunID]; pending {
 				// The cancel overtook run_turn's handler goroutine:
 				// tombstone the run id so the turn aborts the moment it
 				// registers instead of executing after its cancel landed.
@@ -1771,13 +1847,13 @@ func (wc *workerConn) handleReq(env Envelope) {
 					wc.turnDead = make(map[string]struct{})
 				}
 				if _, seen := wc.turnDead[req.RunID]; seen {
-					tombstoned = true
+					abortGuaranteed = true
 				} else if len(wc.turnDead) < maxTurnDeadTombstones {
 					wc.turnDead[req.RunID] = struct{}{}
-					tombstoned = true
+					abortGuaranteed = true
 				}
-				// Table full: the late turn could still execute, so the
-				// stop cannot be guaranteed — report unconfirmed.
+				// Table full: the pending turn could still execute, so
+				// the stop cannot be guaranteed — report unconfirmed.
 			}
 			wc.turnMu.Unlock()
 			if st != nil {
@@ -1788,7 +1864,7 @@ func (wc *workerConn) handleReq(env Envelope) {
 				// actually exit on it.
 				cancelled = wc.waitTurnStopped(st)
 			} else {
-				cancelled = tombstoned
+				cancelled = abortGuaranteed
 			}
 		} else if req.SessionID != "" {
 			var states []*workerTurn
