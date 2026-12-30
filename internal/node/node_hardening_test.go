@@ -531,3 +531,69 @@ func TestRunTurnTimeoutThenDisconnectIsOutcomeUnknown(t *testing.T) {
 		t.Fatal("RunTurn did not return after disconnect")
 	}
 }
+
+// A delivered turn whose caller context dies is settled by the worker's
+// cancel verdict: the runtime ignores the cancel and still completes
+// successfully, so the worker answers cancelled:false and the Hub must
+// keep ErrTurnOutcomeUnknown — the cancel provably did not stop the turn.
+func TestRunTurnCancelIgnoredByRuntimeIsOutcomeUnknown(t *testing.T) {
+	ctx := context.Background()
+	mgr, wsURL, cleanup := startTestHub(t, "tok", nil)
+	defer cleanup()
+
+	gate := newGateRuntime("late")
+	stop := startBlockingCancelWorker(t, mgr, wsURL, gate)
+	defer func() { stop(); gate.unblock() }()
+
+	waitNodeOnline(t, mgr, "node-y", nil)
+	exec, err := mgr.Get("node-y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, ok := exec.Runtime("mock")
+	if !ok {
+		t.Fatal("mock runtime not advertised")
+	}
+	sid, err := rt.EnsureSession(ctx, store.Agent{ID: "a"}, store.Thread{ID: "th"}, "sys")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type turnResult struct {
+		reply string
+		err   error
+	}
+	resCh := make(chan turnResult, 1)
+	turnCtx, cancel := context.WithCancel(runtime.WithTurnMeta(ctx, runtime.TurnMeta{RunID: "run-unconfirmed"}))
+	go func() {
+		reply, err := rt.RunTurn(turnCtx, sid, "slow", nil)
+		resCh <- turnResult{reply, err}
+	}()
+
+	// The turn is registered and running on the worker before the caller
+	// context dies — the cancel must find a live turn, not a miss.
+	select {
+	case <-gate.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never started the gated turn")
+	}
+
+	cancel()
+
+	// Release the turn so it completes successfully despite the cancel:
+	// whichever side of the cancel/finishTurn race the worker observes,
+	// the stop is unconfirmed — never a bare cancelled:true.
+	gate.unblock()
+
+	select {
+	case res := <-resCh:
+		if !errors.Is(res.err, ErrTurnOutcomeUnknown) {
+			t.Fatalf("expected ErrTurnOutcomeUnknown for delivered turn + unconfirmed cancel, got reply=%q err=%v", res.reply, res.err)
+		}
+		if errors.Is(res.err, ErrTurnNotSent) {
+			t.Fatalf("a delivered turn must never be not-sent, got %v", res.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunTurn did not return after unconfirmed cancel")
+	}
+}

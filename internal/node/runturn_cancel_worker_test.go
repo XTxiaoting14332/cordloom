@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -306,11 +307,18 @@ func newWorkerConnFixture(t *testing.T, rt runtime.Runtime) *workerConnFixture {
 }
 
 func (f *workerConnFixture) sendReq(id, method string, payload any) {
+	raw := mustMarshal(payload)
+	// Mirror the read loop: a received runtime.run_turn is booked
+	// (bypass snapshot + pending mark) before its handler runs, so
+	// cancel-vs-registration ordering matches the wire.
+	if method == methodRuntimeRunTurn {
+		f.wc.noteRunTurnRequest(raw)
+	}
 	f.wc.handleReq(Envelope{
 		Type:    msgTypeReq,
 		ID:      id,
 		Method:  method,
-		Payload: mustMarshal(payload),
+		Payload: raw,
 	})
 }
 
@@ -378,15 +386,20 @@ func waitTurnDone(t *testing.T, f *workerConnFixture, runID string) {
 }
 
 // A runtime.cancel whose handler goroutine overtakes run_turn's
-// registration tombstones the run id: the late-arriving turn is refused
-// before any runtime work starts, and the cancel reports a verifiable
-// confirmation — the worker guarantees the run id will never execute.
+// registration tombstones the run id — but only because the read loop
+// already booked the run_turn as pending: the late-arriving turn is
+// refused before any runtime work starts, and the cancel reports a
+// verifiable confirmation — the worker guarantees the run id will never
+// execute.
 func TestWorkerCancelBeforeRunTurnRegistrationAbortsTurn(t *testing.T) {
 	rt := newGateTurnRuntime()
 	f := newWorkerConnFixture(t, rt)
 
-	// The cancel is processed while no turn is registered — exactly the
-	// reorder the per-request goroutines allow on the wire.
+	// The read loop already received run_turn for run-1 (pending mark),
+	// but its handler has not registered — the reorder the per-request
+	// goroutines allow between the read loop and handleReq.
+	f.wc.noteRunTurnRequest(mustMarshal(turnReqEnv("run-1", "sess-1")))
+
 	f.sendReq("c1", methodRuntimeCancel, cancelReq{
 		Runtime:   "mock",
 		SessionID: "sess-1",
@@ -397,7 +410,7 @@ func TestWorkerCancelBeforeRunTurnRegistrationAbortsTurn(t *testing.T) {
 		t.Fatalf("cancel RPC failed: %s", resp.Error)
 	}
 	if cr := decodeCancelResp(t, resp); !cr.Cancelled {
-		t.Fatal("tombstoned cancel must confirm: the run id is guaranteed to abort on arrival")
+		t.Fatal("cancel for a received-but-unregistered run must confirm: the run id is guaranteed to abort on arrival")
 	}
 	if rt.cancels() != 0 {
 		t.Fatal("rt.Cancel must not run for a cancel that matched no live turn")
@@ -430,7 +443,8 @@ func TestWorkerCancelBeforeRunTurnRegistrationAbortsTurn(t *testing.T) {
 // A cancel naming a run id must match ONLY that run: the session slot can
 // hold a different turn of the same session, and the old code's
 // sessTurn fallback would have killed it. The miss tombstones the named
-// run (confirmed — it can never execute) without touching the sibling.
+// run (confirmed — its received run_turn is guaranteed to abort) without
+// touching the sibling.
 func TestWorkerCancelRunIDMissDoesNotCancelSiblingTurn(t *testing.T) {
 	rt := newGateTurnRuntime()
 	f := newWorkerConnFixture(t, rt)
@@ -440,9 +454,12 @@ func TestWorkerCancelRunIDMissDoesNotCancelSiblingTurn(t *testing.T) {
 	f.sendReqAsync("rA", methodRuntimeRunTurn, turnReqEnv("run-A", "sess-1"))
 	rt.waitEntered(t)
 
-	// Cancel names run-B on the same session: no live match, so run-B is
-	// tombstoned (cancelled:true — guaranteed non-execution) while turn
-	// A keeps running and rt.Cancel is never reached.
+	// run-B's run_turn was received by the read loop (pending mark) but
+	// its handler has not registered. Cancel names run-B on the same
+	// session: no live match, so run-B is tombstoned (cancelled:true —
+	// guaranteed non-execution) while turn A keeps running and rt.Cancel
+	// is never reached.
+	f.wc.noteRunTurnRequest(mustMarshal(turnReqEnv("run-B", "sess-1")))
 	f.sendReq("cB", methodRuntimeCancel, cancelReq{
 		Runtime:   "mock",
 		SessionID: "sess-1",
@@ -453,7 +470,7 @@ func TestWorkerCancelRunIDMissDoesNotCancelSiblingTurn(t *testing.T) {
 		t.Fatalf("cancel RPC failed: %s", resp.Error)
 	}
 	if cr := decodeCancelResp(t, resp); !cr.Cancelled {
-		t.Fatal("tombstoned run-B cancel must confirm non-execution")
+		t.Fatal("cancel for a received-but-unregistered run-B must confirm non-execution")
 	}
 	if rt.cancels() != 0 {
 		t.Fatal("rt.Cancel must not run for a RunID miss — it would kill the sibling turn's session")
@@ -876,5 +893,143 @@ func TestHubWorkerConfirmedCancelKeepsCtxError(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("RunTurn did not return after confirmed cancel")
+	}
+}
+
+// turnTombstoned reports whether a cancel tombstone was recorded for runID.
+func turnTombstoned(f *workerConnFixture, runID string) bool {
+	f.wc.turnMu.Lock()
+	defer f.wc.turnMu.Unlock()
+	_, ok := f.wc.turnDead[runID]
+	return ok
+}
+
+// A cancel for a run id the worker never received — no live turn, no
+// pending registration, no done mark — proves nothing: it must report
+// unconfirmed AND write no tombstone, so a later run_turn reusing the id
+// still executes normally instead of being killed by a missing record.
+func TestWorkerCancelUnknownRunIDIsUnconfirmedAndDoesNotTombstone(t *testing.T) {
+	rt := newGateTurnRuntime()
+	f := newWorkerConnFixture(t, rt)
+
+	f.sendReq("c1", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+		RunID:     "run-ghost",
+	})
+	resp := f.awaitResp(t, "c1")
+	if resp.Error != "" {
+		t.Fatalf("cancel RPC failed: %s", resp.Error)
+	}
+	if cr := decodeCancelResp(t, resp); cr.Cancelled {
+		t.Fatal("cancel for a never-received run id must report unconfirmed")
+	}
+	if turnTombstoned(f, "run-ghost") {
+		t.Fatal("unknown run id must not be tombstoned — a missing record is not proof of non-start")
+	}
+
+	// A later run_turn with the same id must run normally: the
+	// unconfirmed cancel did not poison it.
+	f.sendReqAsync("r1", methodRuntimeRunTurn, turnReqEnv("run-ghost", "sess-1"))
+	rt.waitEntered(t)
+	rt.finish()
+	resp = f.awaitResp(t, "r1")
+	if resp.Error != "" {
+		t.Fatalf("run_turn after unconfirmed cancel failed: %s", resp.Error)
+	}
+	if got := rt.calls(); got != 1 {
+		t.Fatalf("runtime RunTurn invoked %d times, want 1", got)
+	}
+}
+
+// The finished-run bookkeeping is a bounded FIFO: once more than
+// maxTurnDoneMarks turns complete, the oldest done marks are evicted.
+// A cancel arriving after its target's done mark was evicted can no
+// longer prove the turn finished — it must report unconfirmed, never
+// fall back to tombstone+confirm for what is now an unverifiable id.
+func TestWorkerCancelAfterDoneMarkEvictionIsUnconfirmed(t *testing.T) {
+	rt := newGateTurnRuntime()
+	f := newWorkerConnFixture(t, rt)
+
+	// Evict run-old's done mark by finishing more than the bound's worth
+	// of later turns — directly through the same bookkeeping the real
+	// finishTurn path uses.
+	f.wc.turnMu.Lock()
+	f.wc.markTurnDoneLocked("run-old")
+	for i := 0; i < maxTurnDoneMarks; i++ {
+		f.wc.markTurnDoneLocked(fmt.Sprintf("run-fill-%d", i))
+	}
+	_, stillDone := f.wc.turnDone["run-old"]
+	f.wc.turnMu.Unlock()
+	if stillDone {
+		t.Fatal("setup failed: run-old done mark should have been evicted")
+	}
+
+	f.sendReq("c1", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+		RunID:     "run-old",
+	})
+	resp := f.awaitResp(t, "c1")
+	if resp.Error != "" {
+		t.Fatalf("cancel RPC failed: %s", resp.Error)
+	}
+	if cr := decodeCancelResp(t, resp); cr.Cancelled {
+		t.Fatal("cancel for a run whose done mark was evicted must report unconfirmed — the worker cannot prove it finished")
+	}
+	if turnTombstoned(f, "run-old") {
+		t.Fatal("evicted done mark must not be treated as never-registered: no tombstone may be written")
+	}
+}
+
+// A run_turn the read loop booked as pending but whose handler rejects
+// before registration (unknown runtime, undecodable payload) is no longer
+// pending — a later cancel must report unconfirmed instead of confirming
+// a turn that already errored out.
+func TestWorkerCancelPendingRunTurnRejectedBeforeRegistrationIsUnconfirmed(t *testing.T) {
+	rt := newGateTurnRuntime()
+	f := newWorkerConnFixture(t, rt)
+
+	// Unknown runtime: payload decodes, handler rejects before registerTurn.
+	req := turnReqEnv("run-nort", "sess-1")
+	req.Runtime = "nonexistent"
+	f.sendReq("r1", methodRuntimeRunTurn, req)
+	if resp := f.awaitResp(t, "r1"); resp.Error == "" {
+		t.Fatal("run_turn with unknown runtime must fail")
+	}
+
+	f.sendReq("c1", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+		RunID:     "run-nort",
+	})
+	resp := f.awaitResp(t, "c1")
+	if cr := decodeCancelResp(t, resp); cr.Cancelled {
+		t.Fatal("cancel for a run_turn rejected before registration must report unconfirmed")
+	}
+	if turnTombstoned(f, "run-nort") {
+		t.Fatal("rejected run_turn must not leave a pending mark for a later cancel to confirm")
+	}
+
+	// Undecodable payload: the read-loop probe still extracts run_id and
+	// marks pending, but the handler's stricter decode fails — the
+	// pending mark must be cleared the same way.
+	bad := json.RawMessage(`{"runtime":"mock","session_id":"sess-1","prompt":"hi","run_id":"run-bad","git_co_author_enabled":"yes"}`)
+	f.sendReq("r2", methodRuntimeRunTurn, bad)
+	if resp := f.awaitResp(t, "r2"); resp.Error == "" {
+		t.Fatal("run_turn with undecodable payload must fail")
+	}
+
+	f.sendReq("c2", methodRuntimeCancel, cancelReq{
+		Runtime:   "mock",
+		SessionID: "sess-1",
+		RunID:     "run-bad",
+	})
+	resp = f.awaitResp(t, "c2")
+	if cr := decodeCancelResp(t, resp); cr.Cancelled {
+		t.Fatal("cancel for a run_turn that failed to decode must report unconfirmed")
+	}
+	if turnTombstoned(f, "run-bad") {
+		t.Fatal("undecodable run_turn must not leave a pending mark for a later cancel to confirm")
 	}
 }
