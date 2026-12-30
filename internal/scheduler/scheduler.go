@@ -1683,6 +1683,20 @@ func (s *Scheduler) acquireSlotBound(ctx context.Context, tc *threadCtrl, thread
 	waitStart := time.Now()
 	for {
 		maxConc := s.store.GetSettingInt(ctx, "max_concurrent_runs", 1)
+		// Grab the wakeup channel BEFORE sampling node state: the node
+		// reads below happen outside semMu, so a broadcast landing
+		// between the sample and the decision would rotate semNotify
+		// and park the waiter on the post-broadcast channel — asleep
+		// through the very wakeup the stale verdict needed. Waiting on
+		// the channel captured here means every rotation during the
+		// sample closes it and forces an immediate re-evaluation. The
+		// grant path still uses the sampled (possibly stale) cap/conn on
+		// purpose: the entry checks downstream re-validate the
+		// connection generation and re-claim, so only the wait itself
+		// must never miss a broadcast.
+		s.semMu.Lock()
+		ch := s.semNotify
+		s.semMu.Unlock()
 		// A single manager read supplies BOTH the online verdict and the
 		// advertised ceiling (hello capabilities.max_concurrent; 0 means
 		// the node declared no cap of its own). Reading them through two
@@ -1724,15 +1738,13 @@ func (s *Scheduler) acquireSlotBound(ctx context.Context, tc *threadCtrl, thread
 			default:
 				waitMsg = fmt.Sprintf("节点 %s 正在升级（worker update in progress），等待恢复", nid)
 			}
-			ch := s.semNotify
 			s.semMu.Unlock()
-			// The hold checks ran before semNotify was grabbed: a release
-			// broadcast landing in between already rotated the channel,
-			// so blocking on the fresh one would sleep until an unrelated
-			// future event. Re-check once — every release path writes its
-			// state before broadcasting, so a hold that already cleared
-			// is visible here; a hold released after this point closes ch
-			// and wakes the select normally.
+			// ch was grabbed before the node-state sample: a broadcast
+			// landing anywhere in the sample→decision window already
+			// closed it, so re-checking the hold once covers state that
+			// cleared without this pass noticing — every release path
+			// writes its state before broadcasting, and a hold released
+			// after this point closes ch and wakes the select normally.
 			if !s.slotHoldActive(nid, waitForNodeOnline) {
 				continue
 			}
@@ -1763,7 +1775,6 @@ func (s *Scheduler) acquireSlotBound(ctx context.Context, tc *threadCtrl, thread
 				"component", "scheduler", "thread_id", threadID, "agent_id", agentID, "node_id", nid)
 			return time.Since(waitStart), slotConnID, nil
 		}
-		ch := s.semNotify
 		s.semMu.Unlock()
 
 		s.mu.Lock()
@@ -2789,10 +2800,13 @@ func (s *Scheduler) executeSingleTurn(
 		// node.ErrTurnNotSent proves the run_turn request never reached
 		// the wire — the connection was already closed before the write
 		// was attempted — so the turn produced no remote side effects
-		// and is safe to requeue. Every possibly-delivered outcome
-		// (ErrTurnOutcomeUnknown, in-flight disconnects, ordinary
-		// failures) keeps its existing handling below.
-		if ctx.Err() == nil && errors.Is(err, node.ErrTurnNotSent) {
+		// and is safe to requeue. The cause is read from the error
+		// chain, never from a timeout flag: a send killed by the turn's
+		// own deadline wraps context.DeadlineExceeded and must fail
+		// instead of requeueing forever. Every possibly-delivered
+		// outcome (ErrTurnOutcomeUnknown, in-flight disconnects,
+		// ordinary failures) keeps its existing handling below.
+		if ctx.Err() == nil && errors.Is(err, node.ErrTurnNotSent) && dagNotSentConnCaused(err) {
 			return requeueUnsentTurn()
 		}
 		if ctx.Err() == nil && contextLimitRetrySafe(err) && !alreadyContextRetried {
@@ -3663,6 +3677,16 @@ func (s *Scheduler) runRuntimeWithProgress(
 		} else if isTimedOut {
 			errMsg = "turn timeout"
 			retErr = fmt.Errorf("单回合已超时（%d 分钟），可在系统设置中调大单回合超时时间", timeoutMin)
+			// A definitive pre-send disconnect verdict outranks the
+			// deadline flag: the request provably never reached the
+			// wire, so the caller's ErrTurnNotSent check must still see
+			// the chain — masking it as a plain timeout would turn a
+			// recoverable unsent attempt into a failure. Deadline- or
+			// cancel-killed sends keep the timeout verdict: requeueing
+			// those would loop claim→timeout→requeue forever.
+			if errors.Is(err, node.ErrTurnNotSent) && dagNotSentConnCaused(err) {
+				retErr = err
+			}
 		} else if errors.Is(err, runtime.ErrAuthRequired) {
 			errMsg = "auth_required"
 		} else if ctx.Err() != nil {

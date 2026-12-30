@@ -839,7 +839,13 @@ func TestSerialTurnInFlightDisconnectStaysOutcomeUnknown(t *testing.T) {
 		once.Do(func() { close(started) })
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			// The worker shutdown cancels the in-flight turn before its
+			// result is observed — report outcome_unknown (like a real
+			// runtime missing its result record) so the verdict does not
+			// depend on whether this reply beats the socket close. If the
+			// reply is lost, the Hub-side in-flight disconnect yields the
+			// same outcome_unknown either way.
+			return "", fmt.Errorf("%w: %v", runtime.ErrOutcomeUnknown, ctx.Err())
 		case <-time.After(30 * time.Second):
 			return "", errors.New("test turn never cancelled")
 		}
@@ -1188,6 +1194,148 @@ func TestSerialTurnRequeuesWhenRunTurnNotSent(t *testing.T) {
 		t.Fatalf("dead connection RunTurn calls = %d, want 0 (request never written)", got)
 	}
 	waitSlotCount(t, f.sched, "w1", 0)
+}
+
+// A conn-caused ErrTurnNotSent verdict must survive the turn-timeout flag:
+// when the worker dies AND the deadline fires before the run_turn write,
+// the request provably never reached the wire, so the chain requeues and
+// delivers exactly once after reconnect — it must not be flattened into a
+// plain "turn timeout" failure.
+func TestSerialTurnConnCausedNotSentSurvivesTurnTimeout(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	f.sched.turnTimeout = 400 * time.Millisecond
+	fm := &fakeMessenger{}
+	f.sched.SetMessenger(fm)
+
+	var oldCalls, newCalls int32
+	rtOld := runtime.NewMockRuntime(reportMockHandler(&oldCalls))
+	rw1 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtOld}
+	})
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+
+	var once sync.Once
+	preRunTurnEvalHook = func() {
+		once.Do(func() {
+			preRunTurnEvalHook = nil
+			// Kill the connection, then keep the turn parked past the
+			// deadline: timedOut is already set when RunTurn reports the
+			// connection-closed unsent verdict.
+			stopWorkerAndWaitOffline(t, f, rw1, "w1")
+			time.Sleep(700 * time.Millisecond)
+		})
+	}
+	defer func() { preRunTurnEvalHook = nil }()
+
+	if err := f.sched.HandleHumanMessage(ctx, "th-1", "超时与断线同时落在发送前", "m-notsent-timeout-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitOfflineReason(t, f, "th-1")
+	runs, err := f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs while parked = %+v err=%v, want only the unsent attempt", runs, err)
+	}
+	if runs[0].Status != "failed" {
+		t.Fatalf("unsent attempt run status = %s, want failed", runs[0].Status)
+	}
+	if fm.hasSystem("执行回合失败") {
+		t.Fatal("conn-caused unsent turn must requeue, not fail as timeout")
+	}
+
+	rtNew := runtime.NewMockRuntime(reportMockHandler(&newCalls))
+	rw2 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtNew}
+	})
+	defer f.stop(rw2)
+	waitIdle(t, f.sched, "th-1")
+
+	runs, err = f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("runs = %+v err=%v, want 2 (unsent attempt + delivered retry)", runs, err)
+	}
+	if runs[0].Status != "done" {
+		t.Fatalf("retried run status = %s, want done", runs[0].Status)
+	}
+	if got := atomic.LoadInt32(&newCalls); got != 1 {
+		t.Fatalf("new connection RunTurn calls = %d, want exactly 1", got)
+	}
+	if got := atomic.LoadInt32(&oldCalls); got != 0 {
+		t.Fatalf("dead connection RunTurn calls = %d, want 0 (request never written)", got)
+	}
+	waitSlotCount(t, f.sched, "w1", 0)
+}
+
+// The mirror image: a live connection whose run_turn write is killed by
+// the turn's own deadline reports ErrTurnNotSent wrapping the context
+// verdict — provably nothing was delivered, but the failure is the turn's
+// own timeout and must fail, never requeue into an infinite
+// claim→timeout→requeue loop.
+func TestSerialTurnDeadlineKilledNotSentFailsNotRequeues(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	f.sched.turnTimeout = 400 * time.Millisecond
+	fm := &fakeMessenger{}
+	f.sched.SetMessenger(fm)
+
+	var calls int32
+	rt := runtime.NewMockRuntime(reportMockHandler(&calls))
+	rw1 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rt}
+	})
+	defer f.stop(rw1)
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+
+	var once sync.Once
+	preRunTurnEvalHook = func() {
+		once.Do(func() {
+			preRunTurnEvalHook = nil
+			// Park inside runRuntimeWithProgress past the deadline while
+			// the connection stays alive: the ticker cancels turnCtx, so
+			// the pre-send write aborts on the context verdict.
+			time.Sleep(700 * time.Millisecond)
+		})
+	}
+	defer func() { preRunTurnEvalHook = nil }()
+
+	if err := f.sched.HandleHumanMessage(ctx, "th-1", "仅自身超时杀死发送", "m-notsent-deadline-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		runs, err := f.st.ListRuns(ctx, "th-1", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs) == 1 && runs[0].Status == "failed" {
+			if runs[0].ErrorMsg != "turn timeout" {
+				t.Fatalf("run error = %q, want turn timeout", runs[0].ErrorMsg)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("turn never failed as timeout: %+v", runs)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// A requeue would dispatch another run on the still-live worker and
+	// time out again — the run count must stay at exactly one.
+	time.Sleep(1500 * time.Millisecond)
+	runs, err := f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("runs = %+v, want exactly 1 (deadline-killed send must not requeue)", runs)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("worker RunTurn calls = %d, want 0 (request never written)", got)
+	}
 }
 
 // A context-limit retry whose session rebuild dies before delivery must
