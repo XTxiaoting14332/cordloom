@@ -69,10 +69,10 @@ func waitWriteLockHeld(t *testing.T, rn *RemoteNode) {
 }
 
 // A caller context dying while writeRequest waits on rn.mu — after the
-// writeMu fast-path ctx check already passed — must still abort before
-// the send decision: the final recheck inside the rn.mu critical section
-// returns the ctx cause with attempted=false, the delivery marker stays
-// unset, and zero frames reach the peer.
+// writeMu wait already passed — must still abort before the send
+// decision: the ctx recheck inside the rn.mu critical section returns
+// the ctx cause with attempted=false, the delivery marker stays unset,
+// and zero frames reach the peer.
 func TestWriteRequestCtxDiesWhileWaitingOnNodeMuIsNotSent(t *testing.T) {
 	var frames atomic.Int32
 	rn := startTurnPeer(t, countPeerFrames(&frames))
