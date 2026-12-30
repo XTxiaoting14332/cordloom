@@ -54,8 +54,8 @@ func (g *gateRuntime) RunTurn(_ context.Context, _, _ string, _ func(runtime.Eve
 func (g *gateRuntime) Cancel(_ string) error { return nil }
 
 // ctxGateRuntime gates RunTurn like gateRuntime but honours context
-// cancellation, returning the context error — a cooperative remote turn
-// whose stop can actually be confirmed by the worker.
+// cancellation, returning the explicit stop proof — a cooperative remote
+// turn whose stop can actually be confirmed by the worker.
 type ctxGateRuntime struct {
 	release chan struct{}
 	once    sync.Once
@@ -78,7 +78,7 @@ func (g *ctxGateRuntime) RunTurn(ctx context.Context, _, _ string, _ func(runtim
 	case <-g.release:
 		return "late", nil
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return "", runtime.ErrTurnStoppedByCancel
 	}
 }
 
