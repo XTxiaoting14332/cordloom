@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"cordloom/internal/store"
@@ -79,6 +80,36 @@ type MCPPrepareStats struct {
 	InitDuration time.Duration
 }
 
+// TurnDelivery is a per-turn, concurrently-readable marker recording
+// whether the runtime turn request provably crossed the node send
+// boundary. Remote runtimes mark it inside the same critical section
+// that passes the connection's closed check — immediately before the
+// run_turn frame is written — so a concurrent observer (the DAG
+// node-offline scan) can distinguish "turn provably never reached the
+// wire" from "delivery was attempted" without racing the
+// connection-close decision and without the transport calling back
+// into the scheduler.
+type TurnDelivery struct {
+	sent atomic.Bool
+}
+
+// NewTurnDelivery returns a fresh, unmarked delivery marker.
+func NewTurnDelivery() *TurnDelivery { return &TurnDelivery{} }
+
+// MarkSent records that the turn request passed the send boundary.
+// Safe to call on a nil receiver and from any goroutine.
+func (d *TurnDelivery) MarkSent() {
+	if d != nil {
+		d.sent.Store(true)
+	}
+}
+
+// Sent reports whether the turn request provably crossed the send
+// boundary. Safe to call on a nil receiver and from any goroutine.
+func (d *TurnDelivery) Sent() bool {
+	return d != nil && d.sent.Load()
+}
+
 // TurnMeta passes run-level metadata (runID, approval pause hook, bypass flag) into Runtime.RunTurn via ctx.
 type TurnMeta struct {
 	RunID string
@@ -100,6 +131,18 @@ type TurnMeta struct {
 	// trailer for managed git commits executed during this turn (including
 	// across reused resident processes).
 	GitCoAuthorEnabled *bool
+	// TurnDelivery, when non-nil, is marked by remote runtimes at the
+	// exact send boundary inside RunTurn — after the connection's closed
+	// check passes and the run_turn frame is about to be written. Local
+	// runtimes never mark it (there is no wire boundary to cross).
+	TurnDelivery *TurnDelivery
+	// PreDispatch, when set, is invoked synchronously inside RunTurn
+	// immediately before the run_turn request is handed to the node
+	// transport — after the turn is registered but before the
+	// connection's closed check runs. Tests use it to land a
+	// same-generation disconnect in the exact pre-delivery window.
+	// Always nil in production.
+	PreDispatch func()
 }
 
 func WithTurnMeta(ctx context.Context, meta TurnMeta) context.Context {

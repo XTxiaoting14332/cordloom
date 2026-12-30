@@ -204,10 +204,23 @@ type workerConn struct {
 	hold atomic.Bool
 	// reqs counts in-flight request handlers (workspace.*/runtime.*
 	// RPCs) for the idle_status report.
-	reqs          atomic.Int64
-	turnMu        sync.Mutex
-	turns         map[string]context.CancelFunc // runID -> cancel
-	sessTurn      map[string]context.CancelFunc // sessionID -> cancel
+	reqs     atomic.Int64
+	turnMu   sync.Mutex
+	turns    map[string]*workerTurn              // runID -> state
+	active   map[*workerTurn]struct{}            // every registered turn, including runID-less ones
+	sessTurn map[string]map[*workerTurn]struct{} // sessionID -> active turns
+	// turnDead tombstones runtime.cancel run ids that arrived before the
+	// matching run_turn handler registered — request handlers run on
+	// separate goroutines, so a cancel can overtake registration even
+	// though the frames are ordered on the wire. run_turn consumes the
+	// tombstone and aborts before any runtime work starts.
+	turnDead map[string]struct{}
+	// turnDone records run ids whose run_turn already finished. A late
+	// cancel must NOT claim it stopped the turn — the turn ran to
+	// completion and its outcome was delivered (or lost), so the honest
+	// answer is "unconfirmed". Bounded FIFO like pushDead.
+	turnDone      map[string]struct{}
+	turnDoneOrder []string
 	execMu        sync.Mutex
 	execs         map[string]context.CancelFunc // execID -> cancel (workspace.exec)
 	execDead      map[string]struct{}           // cancel seen before exec registered
@@ -238,6 +251,24 @@ type bypassState struct {
 	seq uint64
 }
 
+// workerTurn is the worker-side execution state for one runtime.run_turn.
+// done closes only after rt.RunTurn has returned and the terminal state has
+// been recorded — before the run_turn response is written — so a cancel that
+// lands while the reply is still blocked sees the real outcome instead of a
+// stale "still running" registration. finished/cancelRequested/
+// stoppedByCancel are guarded by workerConn.turnMu; readers after <-done may
+// inspect them without the lock because close happens after the writes.
+type workerTurn struct {
+	runID     string
+	sessionID string
+	cancel    context.CancelFunc
+	done      chan struct{}
+
+	finished        bool
+	cancelRequested bool
+	stoppedByCancel bool
+}
+
 func newWorkerConn(w *Worker, conn *websocket.Conn, ctx context.Context, cancel context.CancelFunc) *workerConn {
 	return &workerConn{
 		w:         w,
@@ -245,8 +276,11 @@ func newWorkerConn(w *Worker, conn *websocket.Conn, ctx context.Context, cancel 
 		ctx:       ctx,
 		cancel:    cancel,
 		appWait:   make(map[string]chan approvalRespPayload),
-		turns:     make(map[string]context.CancelFunc),
-		sessTurn:  make(map[string]context.CancelFunc),
+		turns:     make(map[string]*workerTurn),
+		active:    make(map[*workerTurn]struct{}),
+		sessTurn:  make(map[string]map[*workerTurn]struct{}),
+		turnDead:  make(map[string]struct{}),
+		turnDone:  make(map[string]struct{}),
 		execs:     make(map[string]context.CancelFunc),
 		execDead:  make(map[string]struct{}),
 		summaries: make(map[string]context.CancelFunc),
@@ -484,7 +518,7 @@ func (w *Worker) connBusy() (turns, execs, approvals, reqs int) {
 	}
 	w.connsMu.Unlock()
 	for _, wc := range conns {
-		turns += len(wc.turnsSnapshot())
+		turns += wc.turnCount()
 		execs += wc.execCount()
 		approvals += wc.approvalCount()
 		reqs += int(wc.reqs.Load())
@@ -818,15 +852,11 @@ func (wc *workerConn) handleUpdateCoord(p UpdateCoordPayload) {
 	}
 }
 
-// turnsSnapshot returns the run ids with in-flight turns.
-func (wc *workerConn) turnsSnapshot() map[string]struct{} {
+// turnCount returns the number of registered in-flight turns.
+func (wc *workerConn) turnCount() int {
 	wc.turnMu.Lock()
 	defer wc.turnMu.Unlock()
-	out := make(map[string]struct{}, len(wc.turns))
-	for id := range wc.turns {
-		out[id] = struct{}{}
-	}
-	return out
+	return len(wc.active)
 }
 
 func (wc *workerConn) execCount() int {
@@ -855,17 +885,137 @@ func (wc *workerConn) cancelAllApprovals() {
 
 func (wc *workerConn) cancelAllTurns() {
 	wc.turnMu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(wc.turns))
-	for id, fn := range wc.turns {
-		cancels = append(cancels, fn)
-		delete(wc.turns, id)
-	}
-	for sid := range wc.sessTurn {
-		delete(wc.sessTurn, sid)
+	states := make([]*workerTurn, 0, len(wc.active))
+	for st := range wc.active {
+		st.cancelRequested = true
+		states = append(states, st)
 	}
 	wc.turnMu.Unlock()
-	for _, fn := range cancels {
-		fn()
+	for _, st := range states {
+		st.cancel()
+	}
+}
+
+const (
+	// maxTurnDeadTombstones bounds pre-registration cancel marks; like
+	// execDead/sumDead the table simply stops growing when full, and a
+	// cancel that cannot be recorded reports unconfirmed instead of
+	// claiming a stop it cannot guarantee.
+	maxTurnDeadTombstones = 1024
+	// maxTurnDoneMarks bounds finished-run bookkeeping with FIFO
+	// eviction (same pattern as pushDead).
+	maxTurnDoneMarks = 1024
+)
+
+// errTurnPreCancelled rejects a run_turn whose runtime.cancel tombstone
+// was already recorded: the hub asked for this turn to stop before it
+// registered, so the worker must not start any runtime work for it.
+var errTurnPreCancelled = errors.New("turn cancelled before it registered")
+
+// markTurnDoneLocked records that a run_turn finished so a later cancel
+// for the same run id reports "unconfirmed" rather than claiming it
+// stopped a turn that already ran to completion. Caller holds turnMu.
+func (wc *workerConn) markTurnDoneLocked(runID string) {
+	if runID == "" {
+		return
+	}
+	if wc.turnDone == nil {
+		wc.turnDone = make(map[string]struct{})
+	}
+	if _, exists := wc.turnDone[runID]; exists {
+		return
+	}
+	for len(wc.turnDone) >= maxTurnDoneMarks && len(wc.turnDoneOrder) > 0 {
+		oldest := wc.turnDoneOrder[0]
+		wc.turnDoneOrder = wc.turnDoneOrder[1:]
+		delete(wc.turnDone, oldest)
+	}
+	wc.turnDone[runID] = struct{}{}
+	wc.turnDoneOrder = append(wc.turnDoneOrder, runID)
+}
+
+// registerTurn installs the execution state for a run_turn and reports
+// whether a pre-registration cancel tombstone must abort it. The tombstone
+// check and registration are one critical section: a cancel either lands
+// before registration (and is consumed here) or after it (and finds the live
+// state). A consumed tombstone is immediately marked done so a repeated
+// cancel reports unconfirmed instead of claiming another stop.
+func (wc *workerConn) registerTurn(req runTurnReq, cancel context.CancelFunc) (*workerTurn, bool) {
+	wc.turnMu.Lock()
+	defer wc.turnMu.Unlock()
+	if req.RunID != "" {
+		if _, dead := wc.turnDead[req.RunID]; dead {
+			delete(wc.turnDead, req.RunID)
+			wc.markTurnDoneLocked(req.RunID)
+			return nil, true
+		}
+	}
+	st := &workerTurn{
+		runID:     req.RunID,
+		sessionID: req.SessionID,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+	}
+	wc.active[st] = struct{}{}
+	if st.runID != "" {
+		wc.turns[st.runID] = st
+	}
+	if st.sessionID != "" {
+		set := wc.sessTurn[st.sessionID]
+		if set == nil {
+			set = make(map[*workerTurn]struct{})
+			wc.sessTurn[st.sessionID] = set
+		}
+		set[st] = struct{}{}
+	}
+	return st, false
+}
+
+// finishTurn records the terminal state before the run_turn response is
+// written. A turn only counts as stopped-by-cancel when a cancel was actually
+// requested AND the runtime returned the context-cancellation error: a
+// successful reply, an unrelated runtime error, or a runtime that finishes
+// before the cancel takes effect all stay unconfirmed.
+func (wc *workerConn) finishTurn(st *workerTurn, turnCtx context.Context, runErr error) {
+	wc.turnMu.Lock()
+	defer wc.turnMu.Unlock()
+	if st.finished {
+		return
+	}
+	st.finished = true
+	st.stoppedByCancel = st.cancelRequested && turnCtx.Err() != nil && runErr != nil && errors.Is(runErr, context.Canceled)
+	delete(wc.active, st)
+	if st.sessionID != "" {
+		if set := wc.sessTurn[st.sessionID]; set != nil {
+			delete(set, st)
+			if len(set) == 0 {
+				delete(wc.sessTurn, st.sessionID)
+			}
+		}
+	}
+	if st.runID != "" {
+		if wc.turns[st.runID] == st {
+			delete(wc.turns, st.runID)
+		}
+		wc.markTurnDoneLocked(st.runID)
+	}
+	close(st.done)
+}
+
+// waitTurnStopped blocks until the run_turn handler records the runtime's
+// terminal state. Connection loss releases the waiter with an unconfirmed
+// answer; a runtime that ignores cancellation simply never confirms.
+func (wc *workerConn) waitTurnStopped(st *workerTurn) bool {
+	select {
+	case <-st.done:
+		return st.stoppedByCancel
+	default:
+	}
+	select {
+	case <-st.done:
+		return st.stoppedByCancel
+	case <-wc.ctx.Done():
+		return false
 	}
 }
 
@@ -1548,6 +1698,7 @@ func (wc *workerConn) handleReq(env Envelope) {
 			return
 		}
 		turnCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		turnCtx = withWorkerConn(turnCtx, wc)
 		turnCtx = runtime.WithTurnMeta(turnCtx, runtime.TurnMeta{
 			RunID:              req.RunID,
@@ -1564,25 +1715,16 @@ func (wc *workerConn) handleReq(env Envelope) {
 			},
 		})
 
-		wc.turnMu.Lock()
-		if req.RunID != "" {
-			wc.turns[req.RunID] = cancel
+		// Registration and the pre-registration tombstone check are one
+		// critical section; the terminal state is recorded by finishTurn
+		// before the response below is written.
+		st, preCancelled := wc.registerTurn(req, cancel)
+		if preCancelled {
+			// The hub already abandoned this turn's response and asked
+			// for it to stop: refuse to start any runtime work for it.
+			replyErr(errTurnPreCancelled)
+			return
 		}
-		if req.SessionID != "" {
-			wc.sessTurn[req.SessionID] = cancel
-		}
-		wc.turnMu.Unlock()
-		defer func() {
-			cancel()
-			wc.turnMu.Lock()
-			if req.RunID != "" {
-				delete(wc.turns, req.RunID)
-			}
-			if req.SessionID != "" {
-				delete(wc.sessTurn, req.SessionID)
-			}
-			wc.turnMu.Unlock()
-		}()
 
 		reply, err := rt.RunTurn(turnCtx, req.SessionID, req.Prompt, func(ev runtime.Event) {
 			_ = wc.writeEnvelope(Envelope{
@@ -1591,6 +1733,7 @@ func (wc *workerConn) handleReq(env Envelope) {
 				Payload: mustMarshal(eventPayload{Kind: ev.Kind, Text: ev.Text}),
 			})
 		})
+		wc.finishTurn(st, turnCtx, err)
 		if err != nil {
 			replyErr(err)
 			return
@@ -1603,22 +1746,79 @@ func (wc *workerConn) handleReq(env Envelope) {
 			replyErr(err)
 			return
 		}
-		wc.turnMu.Lock()
+		// RunID-precise matching: when the hub names a run, only that
+		// run's cancel func may fire — the session slot can hold a
+		// DIFFERENT turn of the same session and cancelling it would kill
+		// work the hub never asked to stop. A live match is confirmed only
+		// after the run_turn handler records that the runtime actually
+		// stopped on the cancelled context; merely invoking cancel is not
+		// proof. RunID-less (legacy) cancels keep the session-scoped
+		// fallback and remain best-effort.
+		var cancelled bool
 		if req.RunID != "" {
-			if fn := wc.turns[req.RunID]; fn != nil {
-				fn()
+			var st *workerTurn
+			tombstoned := false
+			wc.turnMu.Lock()
+			if cur := wc.turns[req.RunID]; cur != nil {
+				st = cur
+				st.cancelRequested = true
+				st.cancel()
+			} else if _, done := wc.turnDone[req.RunID]; !done {
+				// The cancel overtook run_turn's handler goroutine:
+				// tombstone the run id so the turn aborts the moment it
+				// registers instead of executing after its cancel landed.
+				if wc.turnDead == nil {
+					wc.turnDead = make(map[string]struct{})
+				}
+				if _, seen := wc.turnDead[req.RunID]; seen {
+					tombstoned = true
+				} else if len(wc.turnDead) < maxTurnDeadTombstones {
+					wc.turnDead[req.RunID] = struct{}{}
+					tombstoned = true
+				}
+				// Table full: the late turn could still execute, so the
+				// stop cannot be guaranteed — report unconfirmed.
+			}
+			wc.turnMu.Unlock()
+			if st != nil {
+				// A RunID-precise cancel never reaches rt.Cancel: that is
+				// session-scoped cleanup which could kill sibling turns
+				// sharing the session. The turn's own context is the only
+				// stop signal; confirmation waits for the runtime to
+				// actually exit on it.
+				cancelled = wc.waitTurnStopped(st)
+			} else {
+				cancelled = tombstoned
+			}
+		} else if req.SessionID != "" {
+			var states []*workerTurn
+			wc.turnMu.Lock()
+			if set := wc.sessTurn[req.SessionID]; set != nil {
+				for st := range set {
+					st.cancelRequested = true
+					st.cancel()
+					states = append(states, st)
+				}
+			}
+			wc.turnMu.Unlock()
+			// Session-scoped cleanup is the legacy contract: it may kill
+			// the session's runtime state, so it is never used to confirm a
+			// RunID-precise cancel (that path above never reaches rt.Cancel).
+			if rt, ok := w.runtimes[req.Runtime]; ok {
+				if err := rt.Cancel(req.SessionID); err != nil {
+					replyErr(fmt.Errorf("runtime cancel %s: %w", req.SessionID, err))
+					return
+				}
+			}
+			// With exactly one active turn the session target is unambiguous
+			// and can be verified the same way as a RunID cancel. Multiple
+			// turns share the session, so a session-level answer stays
+			// unconfirmed rather than guessing which run stopped.
+			if len(states) == 1 {
+				cancelled = wc.waitTurnStopped(states[0])
 			}
 		}
-		if req.SessionID != "" {
-			if fn := wc.sessTurn[req.SessionID]; fn != nil {
-				fn()
-			}
-		}
-		wc.turnMu.Unlock()
-		if rt, ok := w.runtimes[req.Runtime]; ok && req.SessionID != "" {
-			_ = rt.Cancel(req.SessionID)
-		}
-		replyOK(nil)
+		replyOK(cancelResp{Cancelled: cancelled})
 
 	case methodRuntimeSummarize:
 		var req summarizeReq
