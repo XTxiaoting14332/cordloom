@@ -771,6 +771,17 @@ func (rn *RemoteNode) handleApprovalReq(env Envelope) {
 }
 
 func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out any) error {
+	return rn.callWithDelivery(ctx, method, payload, out, nil)
+}
+
+// callWithDelivery is call plus an optional per-turn delivery marker.
+// When non-nil, the marker is set inside the SAME critical section
+// that passes the closed check — the moment the request is committed
+// to the wire — so a concurrent observer can distinguish "provably
+// never sent" from "delivery attempted" without racing the
+// connection-close decision and without the transport calling back
+// into the scheduler (which could deadlock on lock ordering).
+func (rn *RemoteNode) callWithDelivery(ctx context.Context, method string, payload any, out any, delivery *runtime.TurnDelivery) error {
 	id := fmt.Sprintf("%s-req-%d", rn.connID, rn.mgr.reqSeq.Add(1))
 	ch := make(chan Envelope, 1)
 
@@ -779,6 +790,9 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 		nodeID := rn.info.ID
 		rn.mu.Unlock()
 		return fmt.Errorf("%w: %w: %s", ErrNodeOffline, errNotSent, nodeID)
+	}
+	if delivery != nil {
+		delivery.MarkSent()
 	}
 	rn.pending[id] = ch
 	rn.mu.Unlock()
@@ -1331,8 +1345,16 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 	if v, ok := runtime.GitCoAuthorEnabledFromContext(ctx); ok {
 		coAuthor = &v
 	}
+	// The pre-dispatch hook (tests only) runs after the turn is
+	// registered but before the request reaches the transport's closed
+	// check — the exact window where a same-generation disconnect can
+	// complete its offline bookkeeping while delivery is still
+	// unproven.
+	if meta.PreDispatch != nil {
+		meta.PreDispatch()
+	}
 	var resp runTurnResp
-	err := r.node.call(ctx, methodRuntimeRunTurn, runTurnReq{
+	err := r.node.callWithDelivery(ctx, methodRuntimeRunTurn, runTurnReq{
 		Runtime:            r.name,
 		SessionID:          sessionID,
 		Prompt:             prompt,
@@ -1341,7 +1363,7 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 		BypassSeq:          bypassSeq,
 		ThreadID:           meta.ThreadID,
 		GitCoAuthorEnabled: coAuthor,
-	}, &resp)
+	}, &resp, meta.TurnDelivery)
 	if err != nil {
 		var inFlight *InFlightDisconnectError
 		lostContact := errors.As(err, &inFlight)
