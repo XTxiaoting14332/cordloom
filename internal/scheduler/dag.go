@@ -733,7 +733,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			wsPath, branch := "", ""
 			if tw != nil {
 				wsPath, branch = tw.Path, tw.Branch
-				_ = e.finishTaskWorktree(t, tw, false, taskNode)
+				e.releaseUndeliveredTaskWorktree(tw, taskNode)
 			}
 			if recoverable {
 				// Nothing was delivered, but a hard pause may have
@@ -797,7 +797,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			wsPath, branch := "", ""
 			if tw != nil {
 				wsPath, branch = tw.Path, tw.Branch
-				_ = e.finishTaskWorktree(t, tw, false, taskNode)
+				e.releaseUndeliveredTaskWorktree(tw, taskNode)
 			}
 			cpRunID := ""
 			if cur, cerr := e.sched.store.GetDagTask(sctx, e.graphID, t.ID); cerr == nil {
@@ -1917,6 +1917,27 @@ func (e *dagEngine) finishTaskWorktree(t store.DagTask, tw *workspace.TaskWorktr
 		_ = s.store.SetDagTaskArtifacts(ctx, e.graphID, t.ID, "", "", status)
 	}
 	return nil
+}
+
+// releaseUndeliveredTaskWorktree releases the attempt worktree for a turn
+// that provably never reached the node. Unlike finishTaskWorktree it
+// records no artifacts: the task keeps its committed baseline
+// (ResultSHA/ChangeSummary) and recovery checkpoint so the next claim —
+// a rework after review, a pause resume, or another conn-swap requeue —
+// builds on the last real commit instead of silently restarting from the
+// graph base. ReleaseTaskWorktree still refuses dirty trees and always
+// keeps the generated branch.
+func (e *dagEngine) releaseUndeliveredTaskWorktree(tw *workspace.TaskWorktree, taskNode string) {
+	if tw == nil {
+		return
+	}
+	exec, err := e.sched.nodeExecutorFor(taskNode)
+	if err != nil {
+		return
+	}
+	rctx, rcancel := e.remoteOpCtx()
+	_, _ = exec.ReleaseTaskWorktree(rctx, *tw)
+	rcancel()
 }
 
 // handleDagOutcomeUnknown freezes the parent thread exactly like the
