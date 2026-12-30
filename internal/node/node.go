@@ -29,6 +29,19 @@ var ErrNodeOffline = errors.New("execution node is offline")
 // sent over WebSocket and the connection dropped before a response arrived.
 var ErrTurnOutcomeUnknown = errors.New("turn execution outcome unknown after disconnect")
 
+// ErrTurnNotSent is returned when a remote runtime.run_turn request provably never began
+// writing to the worker connection — the node was already closed before the send was
+// attempted, so the turn produced no remote side effects and is safe to requeue. It wraps
+// ErrNodeOffline so existing offline handling keeps matching; callers that requeue unsent
+// turns must check errors.Is(err, ErrTurnNotSent) before the generic offline and
+// outcome-unknown classifications.
+var ErrTurnNotSent = fmt.Errorf("%w: turn request was not sent", ErrNodeOffline)
+
+// errNotSent marks a RemoteNode.call rejected before any bytes were written because the
+// connection was already closed. remoteRuntime.RunTurn maps it to ErrTurnNotSent; every
+// other RPC keeps reporting plain ErrNodeOffline.
+var errNotSent = errors.New("request was not sent")
+
 // ErrLocalWorktreeUnsupported is returned when a channel enables managed local
 // worktree isolation or requests local snapshot syncback on a node that does
 // not advertise the local_worktree capability.
