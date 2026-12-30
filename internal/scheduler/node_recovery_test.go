@@ -3,8 +3,10 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -671,4 +673,259 @@ func TestAssignDagTaskNodeAutoDefersWhileOnlyNodeOffline(t *testing.T) {
 	if err != nil || a.nodeID != "w1" {
 		t.Fatalf("post-reconnect auto assign = %+v err=%v", a, err)
 	}
+}
+
+// reportMockHandler counts RunTurn invocations and replies with the
+// standard mock report action so the turn completes cleanly.
+func reportMockHandler(calls *int32) runtime.MockHandler {
+	return func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		atomic.AddInt32(calls, 1)
+		return fmt.Sprintf("[%s] 已收到任务，Mock 回复完成。\n\n```action\n{\"action\":\"report\",\"summary\":\"Mock 完成\"}\n```", agent.Name), nil
+	}
+}
+
+// A worker reconnect landing between the slot grant and the delivery
+// entry must not move the turn onto the replacement connection under the
+// old connection's slot accounting: the entry check proves the ConnID
+// changed, hands the slot back and loops, so the turn is re-acquired and
+// delivered exactly once on the NEW connection — never on the dead one.
+func TestSerialTurnConnReplacedBeforeDeliveryRunsOnceOnNewConn(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	fm := &fakeMessenger{}
+	f.sched.SetMessenger(fm)
+
+	var oldCalls, newCalls int32
+	rtOld := runtime.NewMockRuntime(reportMockHandler(&oldCalls))
+	rw1 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtOld}
+	})
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+
+	var once sync.Once
+	var rw2 *rollWorker
+	acquireSlotEvalHook = func() {
+		once.Do(func() {
+			acquireSlotEvalHook = nil
+			// Swap the connection generation AFTER this pass already
+			// read conn-A's cap but BEFORE the slot grant returns: the
+			// grant still binds conn-A, the entry check must reject it.
+			f.stop(rw1)
+			rtNew := runtime.NewMockRuntime(reportMockHandler(&newCalls))
+			rw2 = f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+				c.Runtimes = map[string]runtime.Runtime{"mock": rtNew}
+			})
+		})
+	}
+	defer func() { acquireSlotEvalHook = nil }()
+
+	if err := f.sched.HandleHumanMessage(ctx, "th-1", "连接在投递前被替换", "m-connswap-1"); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, f.sched, "th-1")
+	if rw2 != nil {
+		defer f.stop(rw2)
+	}
+
+	runs, err := f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs = %+v err=%v, want exactly 1", runs, err)
+	}
+	if runs[0].Status != "done" {
+		t.Fatalf("run status = %s, want done", runs[0].Status)
+	}
+	if got := atomic.LoadInt32(&newCalls); got != 1 {
+		t.Fatalf("new connection RunTurn calls = %d, want exactly 1", got)
+	}
+	if got := atomic.LoadInt32(&oldCalls); got != 0 {
+		t.Fatalf("dead connection RunTurn calls = %d, want 0 (nothing delivered pre-disconnect)", got)
+	}
+	if fm.hasSystem("执行回合失败") || fm.hasSystem("无法执行本回合") {
+		t.Fatal("pre-delivery conn swap must recover silently, not fail the turn")
+	}
+	waitSlotCount(t, f.sched, "w1", 0)
+}
+
+// A node that drops AFTER the slot grant and snapshot revalidation but
+// BEFORE the execution entry is resolved must hand the slot back and
+// re-park in the offline wait — the turn was never delivered, so waiting
+// is side-effect free and the chain resumes on reconnect.
+func TestSerialTurnWaitsWhenEntryConfirmsOfflineAfterGrant(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	fm := &fakeMessenger{}
+	f.sched.SetMessenger(fm)
+	rw := f.spawn("w1", "1.0.0", nil)
+
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+
+	var once sync.Once
+	turnEntryEvalHook = func() {
+		once.Do(func() {
+			turnEntryEvalHook = nil
+			f.stop(rw)
+			// Wait for the manager to drop the dead connection so the
+			// entry resolution below observes a definitive offline.
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if _, err := f.mgr.Get("w1"); err != nil {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Errorf("worker w1 still online after stop")
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+	defer func() { turnEntryEvalHook = nil }()
+
+	if err := f.sched.HandleHumanMessage(ctx, "th-1", "入口确认离线时投递前断线", "m-entryoff-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The chain must re-park in the offline wait — no run row may exist
+	// while the node is down, and the turn must not be failed.
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(waitReasonFor(t, f.sched, "th-1"), "离线") {
+		if time.Now().After(deadline) {
+			t.Fatalf("turn never re-parked in offline wait, waitReason=%q", waitReasonFor(t, f.sched, "th-1"))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	runs, err := f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 0 {
+		t.Fatalf("turn executed while entry confirmed offline: %+v", runs[0])
+	}
+	if fm.hasSystem("无法执行本回合") {
+		t.Fatal("pre-delivery offline entry must re-park, not fail the turn")
+	}
+
+	// Reconnect: the parked chain resumes and completes exactly once.
+	rw2 := f.spawn("w1", "1.0.0", nil)
+	defer f.stop(rw2)
+	waitIdle(t, f.sched, "th-1")
+	runs, err = f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs after reconnect = %+v err=%v, want exactly 1", runs, err)
+	}
+	if runs[0].Status != "done" {
+		t.Fatalf("run status after reconnect = %s, want done", runs[0].Status)
+	}
+	waitSlotCount(t, f.sched, "w1", 0)
+}
+
+// A disconnect while the turn request is genuinely in flight is the
+// possibly-delivered case: the outcome stays frozen as outcome_unknown,
+// the reconnect does NOT auto-replay the turn, and only the human
+// !retry/!confirm path can resume it.
+func TestSerialTurnInFlightDisconnectStaysOutcomeUnknown(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	fm := &fakeMessenger{}
+	f.sched.SetMessenger(fm)
+
+	started := make(chan struct{})
+	var once sync.Once
+	blocking := func(ctx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		once.Do(func() { close(started) })
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(30 * time.Second):
+			return "", errors.New("test turn never cancelled")
+		}
+	}
+	rtOld := runtime.NewMockRuntime(blocking)
+	rw := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtOld}
+	})
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.sched.HandleHumanMessage(ctx, "th-1", "投递后断线结果未知", "m-inflight-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Wait until the remote turn is actually executing — proof the
+	// run_turn request was delivered before the disconnect.
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("remote turn never started")
+	}
+
+	f.stop(rw)
+	waitIdle(t, f.sched, "th-1")
+
+	th, err := f.st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread status = %s, want outcome_unknown", th.Status)
+	}
+	runs, err := f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs = %+v err=%v, want exactly 1", runs, err)
+	}
+	if runs[0].Status != "outcome_unknown" {
+		t.Fatalf("run status = %s, want outcome_unknown", runs[0].Status)
+	}
+
+	// Reconnect: the frozen thread must NOT auto-replay — no new run, no
+	// new remote turn — only the reconnect reminder is posted.
+	var newCalls int32
+	rtNew := runtime.NewMockRuntime(reportMockHandler(&newCalls))
+	rw2 := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtNew}
+	})
+	defer f.stop(rw2)
+	deadline := time.Now().Add(5 * time.Second)
+	for !fm.hasSystem("已恢复连接") {
+		if time.Now().After(deadline) {
+			t.Fatal("no reconnect reminder for outcome_unknown thread")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	th, err = f.st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread auto-resumed after reconnect: status=%s", th.Status)
+	}
+	runs, err = f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("auto-replay created runs = %+v err=%v, want still 1", runs, err)
+	}
+	if got := atomic.LoadInt32(&newCalls); got != 0 {
+		t.Fatalf("new connection RunTurn calls = %d, want 0 (no auto-replay)", got)
+	}
+
+	// The human path still works: !retry re-drives the turn once.
+	if err := f.sched.RetryUnknownThread(ctx, "th-1"); err != nil {
+		t.Fatalf("!retry: %v", err)
+	}
+	waitIdle(t, f.sched, "th-1")
+	runs, err = f.st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("runs after !retry = %+v err=%v, want 2", runs, err)
+	}
+	if runs[0].Status != "done" {
+		t.Fatalf("retried run status = %s, want done", runs[0].Status)
+	}
+	if got := atomic.LoadInt32(&newCalls); got != 1 {
+		t.Fatalf("RunTurn calls after !retry = %d, want exactly 1", got)
+	}
+	waitSlotCount(t, f.sched, "w1", 0)
 }

@@ -1668,6 +1668,17 @@ var acquireSlotEvalHook func()
 // false: a claimed task whose node vanished mid-claim is frozen as
 // outcome_unknown by handleNodeOffline and must never proceed to execute.
 func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, agentID, nodeID string, waitForNodeOnline bool) (time.Duration, error) {
+	wait, _, err := s.acquireSlotBound(ctx, tc, threadID, agentID, nodeID, waitForNodeOnline)
+	return wait, err
+}
+
+// acquireSlotBound is acquireSlot plus the connection generation the
+// granted slot was accounted against (NodeInfo.ConnID; "" for the local
+// node or a missing node manager). Serial turns bind this generation into
+// the pre-delivery entry check so a reconnect landing between the cap
+// read and turn dispatch cannot silently move the turn — and its slot
+// accounting — onto a different connection.
+func (s *Scheduler) acquireSlotBound(ctx context.Context, tc *threadCtrl, threadID, agentID, nodeID string, waitForNodeOnline bool) (time.Duration, string, error) {
 	nid := node.NormalizeNodeID(nodeID)
 	waitStart := time.Now()
 	for {
@@ -1682,9 +1693,12 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 		// advertises its cap only after reconnecting, and a re-hello may
 		// change it while we wait.
 		nodeOnline := true
+		slotConnID := ""
 		if nm := s.getNodeMgr(); nm != nil {
 			if exec, err := nm.Get(nid); err == nil {
-				if nodeCap := exec.Info().Capabilities.MaxConcurrent; nodeCap > 0 && nodeCap < maxConc {
+				info := exec.Info()
+				slotConnID = info.ConnID
+				if nodeCap := info.Capabilities.MaxConcurrent; nodeCap > 0 && nodeCap < maxConc {
 					maxConc = nodeCap
 				}
 			} else {
@@ -1734,7 +1748,7 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 				s.mu.Lock()
 				tc.waitReason = ""
 				s.mu.Unlock()
-				return 0, ctx.Err()
+				return 0, "", ctx.Err()
 			case <-ch:
 			}
 			continue
@@ -1747,7 +1761,7 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 			s.mu.Unlock()
 			s.logger.Debug("execution slot acquired",
 				"component", "scheduler", "thread_id", threadID, "agent_id", agentID, "node_id", nid)
-			return time.Since(waitStart), nil
+			return time.Since(waitStart), slotConnID, nil
 		}
 		ch := s.semNotify
 		s.semMu.Unlock()
@@ -1766,7 +1780,7 @@ func (s *Scheduler) acquireSlot(ctx context.Context, tc *threadCtrl, threadID, a
 			s.mu.Lock()
 			tc.waitReason = ""
 			s.mu.Unlock()
-			return 0, ctx.Err()
+			return 0, "", ctx.Err()
 		case <-ch:
 		}
 	}
@@ -1816,6 +1830,44 @@ var errTurnInvalidated = errors.New("thread state changed during slot wait")
 // so the caller releases the slot and retries the chain iteration,
 // which parks in acquireSlot's offline wait until the worker returns.
 var errSlotNodeOffline = errors.New("execution node offline after slot grant")
+
+// errSlotConnReplaced marks a post-grant entry check whose node
+// reconnected on a new connection generation: the slot was accounted
+// against the old connection's advertised cap, so the caller releases
+// it and loops to re-acquire — nothing was delivered yet.
+var errSlotConnReplaced = errors.New("execution node reconnected on a new connection")
+
+// turnEntryEvalHook, when non-nil, runs at the top of turnEntryForSlot —
+// tests use it to land a disconnect inside the window between the slot
+// grant and the execution-entry resolution. Always nil outside tests.
+var turnEntryEvalHook func()
+
+// turnEntryForSlot resolves the executor a serial turn will run on and
+// requires it to still be the connection generation the slot was granted
+// against: the concurrency cap was read from that connection, so moving
+// the turn to a replacement connection would account the slot against
+// the wrong ceiling. A missing entry means the node is offline; a
+// different ConnID means it reconnected — both are recoverable because
+// nothing has been delivered yet, so the caller releases the slot and
+// loops back through acquireSlot. Returns (nil, nil) with no node
+// manager: turns then run on in-process runtimes.
+func (s *Scheduler) turnEntryForSlot(nodeID, connID string) (node.Executor, error) {
+	if turnEntryEvalHook != nil {
+		turnEntryEvalHook()
+	}
+	nm := s.getNodeMgr()
+	if nm == nil {
+		return nil, nil
+	}
+	exec, err := nm.Get(node.NormalizeNodeID(nodeID))
+	if err != nil {
+		return nil, errSlotNodeOffline
+	}
+	if exec.Info().ConnID != connID {
+		return nil, errSlotConnReplaced
+	}
+	return exec, nil
+}
 
 // revalidateTurnSnapshot refreshes the thread/channel/agent snapshots
 // after a slot wait that may have lasted hours (node offline). It
@@ -2033,7 +2085,7 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 		tc.activeAgent = agent.Name
 		s.mu.Unlock()
 
-		queueWait, err := s.acquireSlot(ctx, tc, threadID, agent.ID, th.NodeID, true)
+		queueWait, slotConn, err := s.acquireSlotBound(ctx, tc, threadID, agent.ID, th.NodeID, true)
 		if err != nil {
 			return
 		}
@@ -2060,8 +2112,26 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			s.releaseSlot(th.NodeID)
 			return
 		}
+		// The slot grant, concurrency cap and execution entry must all
+		// describe the same connection generation: the worker may have
+		// reconnected (new ConnID) or dropped entirely while the chain
+		// prepared. Nothing has been delivered yet, so a stale or missing
+		// entry hands the slot back and loops — acquireSlot re-reads the
+		// live cap and parks if the node is down. Trigger, handoff,
+		// context-retry state and budget semantics all survive the loop
+		// untouched, and the recoverable check runs before
+		// executeSingleTurn can consume any of them.
+		entry, eerr := s.turnEntryForSlot(th.NodeID, slotConn)
+		if errors.Is(eerr, errSlotNodeOffline) || errors.Is(eerr, errSlotConnReplaced) {
+			s.releaseSlot(th.NodeID)
+			continue
+		}
+		if eerr != nil {
+			s.releaseSlot(th.NodeID)
+			return
+		}
 
-		outcome := s.executeSingleTurn(ctx, tc, th, ch, agent, curTriggerID, curHandoffNote, queueWait)
+		outcome := s.executeSingleTurn(ctx, tc, th, ch, agent, curTriggerID, curHandoffNote, queueWait, entry)
 		s.releaseSlot(th.NodeID)
 
 		if outcome.stop {
@@ -2157,6 +2227,7 @@ func (s *Scheduler) executeSingleTurn(
 	triggerMsgID int64,
 	handoffNote string,
 	queueWait time.Duration,
+	entry node.Executor,
 ) turnOutcome {
 	prepStart := time.Now()
 	mainMT := &turnMetrics{}
@@ -2208,22 +2279,30 @@ func (s *Scheduler) executeSingleTurn(
 	var ok bool
 	var runtimeLookup func(string) (runtime.Runtime, bool)
 	nodeID := strings.TrimSpace(th.NodeID)
-	if nm := s.getNodeMgr(); nm != nil {
-		if nodeID == "" {
-			_ = s.store.UpdateThreadStatus(context.Background(), th.ID, "paused")
-			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, "⚠️ 该存量 Thread 的执行节点归属不明，已暂停执行，请在 WebUI 为其绑定执行节点后继续。")
+	if entry == nil {
+		if nm := s.getNodeMgr(); nm != nil {
+			if nodeID == "" {
+				_ = s.store.UpdateThreadStatus(context.Background(), th.ID, "paused")
+				if m := s.getMessenger(); m != nil {
+					_ = m.SendSystemMessage(ctx, th, "⚠️ 该存量 Thread 的执行节点归属不明，已暂停执行，请在 WebUI 为其绑定执行节点后继续。")
+				}
+				return turnOutcome{stop: true}
 			}
-			return turnOutcome{stop: true}
-		}
-		exec, nErr := nm.Get(nodeID)
-		if nErr != nil {
-			if m := s.getMessenger(); m != nil {
-				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("执行节点 `%s` 当前离线，无法执行本回合（请检查该机器上的 `agent-channel worker` 是否运行）。", nodeID))
+			var nErr error
+			entry, nErr = nm.Get(nodeID)
+			if nErr != nil {
+				if m := s.getMessenger(); m != nil {
+					_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("执行节点 `%s` 当前离线，无法执行本回合（请检查该机器上的 `agent-channel worker` 是否运行）。", nodeID))
+				}
+				return turnOutcome{stop: true}
 			}
-			return turnOutcome{stop: true}
 		}
-		runtimeLookup = exec.Runtime
+	}
+	if entry != nil {
+		// Bound by turnEntryForSlot to the connection generation the slot
+		// was granted against — never re-resolved by node ID here, which
+		// could silently land the turn on a replacement connection.
+		runtimeLookup = entry.Runtime
 	} else {
 		runtimeLookup = func(name string) (runtime.Runtime, bool) {
 			r, exists := s.runtimes[name]
