@@ -651,7 +651,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		}
 		var timing dagTurnTiming
 		wsPrepStart := time.Now()
-		tw, sharedWS, prepErr := e.prepareTaskWorktree(t, taskNode)
+		tw, sharedWS, prepErr := e.prepareTaskWorktree(t, taskNode, runID)
 		timing.wsPrepDur = time.Since(wsPrepStart)
 		switch {
 		case prepErr == nil:
@@ -948,6 +948,13 @@ func (e *dagEngine) runningPauseCheckpoint(t store.DagTask, taskNode string, rec
 func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 	sctx := context.Background()
 	prevCP := parseDagTaskCheckpoint(t.PauseCheckpoint)
+	// Every physical review/verify worktree recreation needs a unique
+	// identity: ReleaseTaskWorktree always keeps the generated branch,
+	// so reusing a TaskID after an undelivered-turn requeue or pause
+	// resume would fail `git worktree add -b`. The retry/pause counters
+	// stay in the name for readability; this per-call token guarantees
+	// uniqueness across claims and engine restarts.
+	reviewAttemptID := nextRunID()
 	reviewCheckpointJSON := func(fresh store.DagTask, revNode, reason string) string {
 		cp := store.DagTaskCheckpoint{
 			Phase:         "in_review",
@@ -1101,7 +1108,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 		vtw, vtwErr := verifyExec.PrepareTaskWorktree(e.ctx, workspace.TaskWorktreeRequest{
 			ParentWS: th.WorkspacePath,
 			GraphID:  e.graphID,
-			TaskID:   fmt.Sprintf("%s-rv-%d-p%d-%d", fresh.ID, fresh.RetryCount, prevCP.PauseCount, vseq),
+			TaskID:   fmt.Sprintf("%s-rv-%d-p%d-%d-%s", fresh.ID, fresh.RetryCount, prevCP.PauseCount, vseq, reviewAttemptID),
 			BaseSHA:  expectedSHA,
 		})
 		if vtwErr != nil {
@@ -1252,7 +1259,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 			tw, twErr := exec.PrepareTaskWorktree(e.ctx, workspace.TaskWorktreeRequest{
 				ParentWS:      th.WorkspacePath,
 				GraphID:       e.graphID,
-				TaskID:        fmt.Sprintf("%s-rev-%d-p%d", fresh.ID, fresh.RetryCount, prevCP.PauseCount),
+				TaskID:        fmt.Sprintf("%s-rev-%d-p%d-%s", fresh.ID, fresh.RetryCount, prevCP.PauseCount, reviewAttemptID),
 				BaseSHA:       revBase,
 				MergeBranches: mergeBranches,
 				ExpectedHeads: expectedHeads,
@@ -1500,12 +1507,16 @@ func (e *dagEngine) resolveReviewerAgent(ctx context.Context, t store.DagTask) (
 // the fixed base and asks the task's node for a managed worktree. Write
 // dependencies' task branches are merged in (declared order) so the
 // task starts from a tree containing their artifacts; read dependencies
-// contribute results via the prompt only. Returns the worktree plus the
+// contribute results via the prompt only. runID is the claiming run's
+// unique id and is appended to the worktree TaskID: ReleaseTaskWorktree
+// always keeps the generated branch, so a re-claimed attempt (conn-swap
+// requeue, pause resume, engine restart) that reused the same name would
+// fail `git worktree add -b`. Returns the worktree plus the
 // node-local shared workspace path to use when the task degrades (empty
 // when the task runs on the workspace node — th.WorkspacePath already
 // applies). Returns ErrTaskWorktreeUnsupported when the
 // workspace/node cannot isolate.
-func (e *dagEngine) prepareTaskWorktree(t store.DagTask, taskNode string) (*workspace.TaskWorktree, string, error) {
+func (e *dagEngine) prepareTaskWorktree(t store.DagTask, taskNode, runID string) (*workspace.TaskWorktree, string, error) {
 	s := e.sched
 	ctx := e.ctx
 	th, err := s.store.GetThread(ctx, e.threadID)
@@ -1578,6 +1589,10 @@ func (e *dagEngine) prepareTaskWorktree(t store.DagTask, taskNode string) (*work
 	case prevCP.PauseCount > 0:
 		wtTaskID = fmt.Sprintf("%s-p%d", t.ID, prevCP.PauseCount)
 	}
+	// The run id is unique per claim and survives engine restarts, so
+	// every physical worktree recreation gets a distinct branch/path
+	// even when retry/pause counters are unchanged by a requeue.
+	wtTaskID = fmt.Sprintf("%s-%s", wtTaskID, runID)
 	if (t.RetryCount > 0 || prevCP.PauseCount > 0) && !crossNode && strings.TrimSpace(t.ResultSHA) != "" {
 		baseSHA = strings.TrimSpace(t.ResultSHA)
 	}
