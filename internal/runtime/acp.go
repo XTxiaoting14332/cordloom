@@ -28,6 +28,16 @@ import (
 // window.
 const acpCancelDoneTimeout = time.Second
 
+// acpReadLoopFlushTimeout bounds how long process-exit handling waits for
+// the stdout read loop to deliver the final buffered bytes to pending
+// calls before failing them with the exit error. It only engages when a
+// stray descendant keeps the pipe open past process death.
+const acpReadLoopFlushTimeout = 500 * time.Millisecond
+
+// acpPromptDrainTimeout bounds the post-exit drain for a session/prompt
+// response the agent managed to write before dying.
+const acpPromptDrainTimeout = 500 * time.Millisecond
+
 type ACPOptions struct {
 	Command string // defaults to "agy"
 	Args    []string
@@ -91,11 +101,15 @@ type acpSession struct {
 }
 
 type acpProc struct {
-	cmd    *exec.Cmd
-	pgid   int
-	stdin  io.WriteCloser
-	done   chan struct{}
-	nextID atomic.Int64
+	cmd   *exec.Cmd
+	pgid  int
+	stdin io.WriteCloser
+	done  chan struct{}
+	// readDone closes when the stdout read loop exits; process-exit
+	// handling waits on it (bounded) so a response written just before
+	// death reaches its pending call before failAllPending fires.
+	readDone chan struct{}
+	nextID   atomic.Int64
 
 	writeMu sync.Mutex
 	pendMu  sync.Mutex
@@ -142,6 +156,11 @@ type rpcEnvelope struct {
 	Params  json.RawMessage `json:"params,omitempty"`
 	Result  json.RawMessage `json:"result,omitempty"`
 	Error   *rpcError       `json:"error,omitempty"`
+	// synthetic marks client-internal envelopes — currently only
+	// failAllPending's process-exit notice — that never arrived on the
+	// wire, so callers can tell "the agent answered" from "the transport
+	// gave up".
+	synthetic bool
 }
 
 type rpcError struct {
@@ -517,26 +536,43 @@ func (a *ACPRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 	}
 	a.mu.Unlock()
 
-	resp, err := proc.call(ctx, "session/prompt", map[string]any{
+	if ctx.Err() != nil {
+		// The context died before session/prompt was sent: the turn
+		// provably never started.
+		return "", turnCancelProofErr(ctx)
+	}
+
+	idKey, respCh, err := proc.beginCall("session/prompt", map[string]any{
 		"sessionId": sessionID,
 		"prompt": []map[string]any{
 			{"type": "text", "text": promptText},
 		},
 	})
 	if err != nil {
-		if ctx.Err() != nil {
-			_ = a.Cancel(sessionID)
-			// The prompt request was already written to the agent
-			// before the context died, so the turn was in flight: the
-			// session cancel above is the stop signal. Only a context
-			// error from the call itself plus a confirmed process exit
-			// earns the explicit stop proof — an unrelated RPC/exit
-			// error keeps its own verdict.
-			if errors.Is(err, ctx.Err()) && proc.awaitDone(acpCancelDoneTimeout) {
-				return "", turnCancelProofErr(ctx)
-			}
-		}
 		return "", err
+	}
+
+	var resp json.RawMessage
+	select {
+	case env := <-respCh:
+		if env.synthetic {
+			// The agent process died before answering session/prompt:
+			// the prompt may have run, so the outcome stays unknown.
+			msg := "acp process exited"
+			if env.Error != nil {
+				msg = env.Error.Message
+			}
+			return "", fmt.Errorf("%w: %s", ErrOutcomeUnknown, msg)
+		}
+		resp, err = acpCallResult(env)
+		if err != nil {
+			return "", err
+		}
+	case <-ctx.Done():
+		resp, err = a.finishPromptCancel(ctx, proc, sessionID, idKey, respCh)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	var pRes struct {
@@ -557,6 +593,64 @@ func (a *ACPRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEv
 		onEvent(Event{Kind: "usage", Text: usageJSON})
 	}
 	return strings.TrimSpace(finalText), nil
+}
+
+// takeCallAnswer returns the agent's answer already queued on ch. The
+// synthetic process-exit notice counts as no answer: it only says the
+// transport gave up, not what the turn did.
+func takeCallAnswer(ch <-chan rpcEnvelope) (rpcEnvelope, bool) {
+	select {
+	case env := <-ch:
+		if env.synthetic {
+			return rpcEnvelope{}, false
+		}
+		return env, true
+	default:
+		return rpcEnvelope{}, false
+	}
+}
+
+// finishPromptCancel resolves a session/prompt exchange whose turn
+// context died while the request was in flight. The prompt bytes were
+// already written, so the agent may still complete the turn and write
+// its response — even while the session cancel kills the process. The
+// response channel stays registered through the whole sequence and is
+// drained only after the read loop has flushed the final stdout bytes,
+// so a completed turn keeps its normal result instead of being
+// misreported as cancelled (which would let recovery re-execute work
+// that already ran).
+//
+// The explicit stop proof requires all of: the process was alive when
+// the cancel path started, its exit was observed, the exit came from a
+// fatal SIGTERM/SIGKILL (a natural exit or crash leaves the outcome
+// unknown), and no prompt response ever arrived.
+func (a *ACPRuntime) finishPromptCancel(ctx context.Context, proc *acpProc, sessionID, idKey string, ch <-chan rpcEnvelope) (json.RawMessage, error) {
+	// A response already delivered wins over the cancel: the turn
+	// finished before the stop signal landed.
+	if env, ok := takeCallAnswer(ch); ok {
+		return acpCallResult(env)
+	}
+
+	wasAlive := !proc.isDead()
+	_ = a.Cancel(sessionID)
+	exited := proc.awaitDone(acpCancelDoneTimeout)
+	// Wait for the read loop to flush the final stdout bytes — a
+	// response written just before the process died still lands on ch —
+	// then drain once; after exit plus this flush the channel content is
+	// final.
+	select {
+	case <-proc.readDone:
+	case <-time.After(acpPromptDrainTimeout):
+	}
+	if env, ok := takeCallAnswer(ch); ok {
+		return acpCallResult(env)
+	}
+	proc.dropPending(idKey)
+
+	if wasAlive && exited && proc.exitBySignal() {
+		return nil, turnCancelProofErr(ctx)
+	}
+	return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, ctx.Err())
 }
 
 func (a *ACPRuntime) Cancel(sessionID string) error {
@@ -760,6 +854,7 @@ func (a *ACPRuntime) startProcEx(ctx context.Context, wsPath string, spec acpSpa
 		pgid:           pgid,
 		stdin:          stdin,
 		done:           make(chan struct{}),
+		readDone:       make(chan struct{}),
 		pending:        make(map[string]chan rpcEnvelope),
 		summarizeGuard: spec.SummarizeGuard,
 		stderr:         stderrTail,
@@ -770,6 +865,15 @@ func (a *ACPRuntime) startProcEx(ctx context.Context, wsPath string, spec acpSpa
 		waitErr := cmd.Wait()
 		proc.waitErr = waitErr
 		close(proc.done)
+		// Let the read loop flush the final stdout bytes into pending
+		// calls first: a session/prompt response written just before the
+		// process died must reach its waiter ahead of the exit error, or
+		// a completed turn gets misreported. Bounded for the case where
+		// a stray descendant keeps the pipe open.
+		select {
+		case <-proc.readDone:
+		case <-time.After(acpReadLoopFlushTimeout):
+		}
 		proc.failAllPending(exitError("acp process", waitErr, proc.stderrTail()))
 	}()
 
@@ -930,6 +1034,7 @@ func (a *ACPRuntime) ConfirmedModel(sessionID string) string {
 }
 
 func (a *ACPRuntime) readLoop(p *acpProc, r io.Reader) {
+	defer close(p.readDone)
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for sc.Scan() {
@@ -1595,6 +1700,15 @@ func (p *acpProc) awaitDone(d time.Duration) bool {
 	}
 }
 
+// exitBySignal reports whether the observed process exit came from a
+// fatal SIGTERM/SIGKILL — the evidence a cancel path needs to attribute
+// the death to its own kill. A natural exit or a crash signal (SIGSEGV,
+// SIGABRT, ...) leaves the outcome ambiguous. Call only after done has
+// closed: waitErr is written before done.
+func (p *acpProc) exitBySignal() bool {
+	return procExitBySignal(p.waitErr)
+}
+
 func (p *acpProc) stderrTail() string {
 	if p.stderr == nil {
 		return ""
@@ -1608,18 +1722,15 @@ func (p *acpProc) exitErr() error {
 	return exitError("acp process", p.waitErr, p.stderrTail())
 }
 
-func (p *acpProc) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+// beginCall registers a pending request and writes it to the agent,
+// returning the pending key and the response channel. Unlike call it
+// never waits: the caller owns the receive side, which lets RunTurn keep
+// draining the channel across its cancel sequence so a response written
+// before the process died is still observed.
+func (p *acpProc) beginCall(method string, params any) (string, chan rpcEnvelope, error) {
 	id := p.nextID.Add(1)
 	idKey := fmt.Sprintf("%d", id)
 	ch := make(chan rpcEnvelope, 1)
-
-	p.pendMu.Lock()
-	if p.isDead() {
-		p.pendMu.Unlock()
-		return nil, p.exitErr()
-	}
-	p.pending[idKey] = ch
-	p.pendMu.Unlock()
 
 	msg := map[string]any{
 		"jsonrpc": "2.0",
@@ -1629,35 +1740,64 @@ func (p *acpProc) call(ctx context.Context, method string, params any) (json.Raw
 	}
 	b, err := json.Marshal(msg)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
+
+	p.pendMu.Lock()
+	if p.isDead() {
+		p.pendMu.Unlock()
+		return "", nil, p.exitErr()
+	}
+	p.pending[idKey] = ch
+	p.pendMu.Unlock()
+
 	p.writeMu.Lock()
 	_, wErr := p.stdin.Write(append(b, '\n'))
 	p.writeMu.Unlock()
 	if wErr != nil {
-		p.pendMu.Lock()
-		delete(p.pending, idKey)
-		p.pendMu.Unlock()
+		p.dropPending(idKey)
 		if p.isDead() {
-			return nil, p.exitErr()
+			return "", nil, p.exitErr()
 		}
-		return nil, wErr
+		return "", nil, wErr
+	}
+	return idKey, ch, nil
+}
+
+func (p *acpProc) dropPending(idKey string) {
+	p.pendMu.Lock()
+	delete(p.pending, idKey)
+	p.pendMu.Unlock()
+}
+
+// acpCallResult maps a response envelope to call's result contract.
+func acpCallResult(env rpcEnvelope) (json.RawMessage, error) {
+	if env.Error != nil {
+		if isAuthErrorText(env.Error.Message) || isAuthErrorText(string(env.Error.Data)) {
+			return nil, fmt.Errorf("%w: %s", ErrAuthRequired, env.Error.Message)
+		}
+		return nil, fmt.Errorf("acp rpc error %d: %s", env.Error.Code, env.Error.Message)
+	}
+	return env.Result, nil
+}
+
+func (p *acpProc) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	idKey, ch, err := p.beginCall(method, params)
+	if err != nil {
+		return nil, err
 	}
 
 	select {
 	case <-ctx.Done():
-		p.pendMu.Lock()
-		delete(p.pending, idKey)
-		p.pendMu.Unlock()
+		// A response delivered concurrently with the cancel still wins:
+		// the request observably completed.
+		if env, ok := takeCallAnswer(ch); ok {
+			return acpCallResult(env)
+		}
+		p.dropPending(idKey)
 		return nil, ctx.Err()
 	case env := <-ch:
-		if env.Error != nil {
-			if isAuthErrorText(env.Error.Message) || isAuthErrorText(string(env.Error.Data)) {
-				return nil, fmt.Errorf("%w: %s", ErrAuthRequired, env.Error.Message)
-			}
-			return nil, fmt.Errorf("acp rpc error %d: %s", env.Error.Code, env.Error.Message)
-		}
-		return env.Result, nil
+		return acpCallResult(env)
 	}
 }
 
@@ -1689,7 +1829,7 @@ func (p *acpProc) failAllPending(err error) {
 	p.pendMu.Lock()
 	defer p.pendMu.Unlock()
 	for k, ch := range p.pending {
-		ch <- rpcEnvelope{Error: &rpcError{Code: -32000, Message: err.Error()}}
+		ch <- rpcEnvelope{Error: &rpcError{Code: -32000, Message: err.Error()}, synthetic: true}
 		delete(p.pending, k)
 	}
 }

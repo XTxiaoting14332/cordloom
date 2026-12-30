@@ -17,3 +17,8 @@ func killProcessGroup(pid int, _ <-chan struct{}) {
 		_ = p.Kill()
 	}
 }
+
+// procExitBySignal cannot distinguish a kill from a natural exit on
+// Windows, so it conservatively reports false: cancel paths keep the
+// outcome unknown instead of claiming a stop they cannot prove.
+func procExitBySignal(error) bool { return false }
