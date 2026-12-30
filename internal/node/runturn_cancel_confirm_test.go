@@ -166,9 +166,10 @@ func TestWriteRequestCtxLiveWhileWaitingOnNodeMuSends(t *testing.T) {
 }
 
 // A delivered run_turn whose caller context dies while awaiting the
-// response is settled by a confirmed cancel: the worker acknowledges
-// runtime.cancel, so RunTurn keeps the normal ctx-error semantics —
-// context.Canceled, never outcome_unknown and never not-sent.
+// response is settled by a confirmed cancel: a worker new enough to
+// report cancelResp.cancelled acknowledges the runtime.cancel, so
+// RunTurn keeps the normal ctx-error semantics — context.Canceled,
+// never outcome_unknown and never not-sent.
 func TestRunTurnConfirmedCancelKeepsCtxError(t *testing.T) {
 	gotTurn := make(chan Envelope, 1)
 	gotCancel := make(chan Envelope, 1)
@@ -178,7 +179,8 @@ func TestRunTurnConfirmedCancelKeepsCtxError(t *testing.T) {
 			return
 		}
 		gotTurn <- turnEnv
-		// Never answer run_turn; acknowledge the cancel relay.
+		// Never answer run_turn; acknowledge the cancel relay with an
+		// explicit cancelled confirmation.
 		var cancelEnv Envelope
 		if err := c.ReadJSON(&cancelEnv); err != nil {
 			return
@@ -188,7 +190,7 @@ func TestRunTurnConfirmedCancelKeepsCtxError(t *testing.T) {
 			Type:    msgTypeResp,
 			ID:      cancelEnv.ID,
 			ConnID:  cancelEnv.ConnID,
-			Payload: mustMarshal(struct{}{}),
+			Payload: mustMarshal(cancelResp{Cancelled: true}),
 		})
 	})
 	go rn.run()
@@ -254,6 +256,138 @@ func TestRunTurnConfirmedCancelKeepsCtxError(t *testing.T) {
 	}
 	if errors.Is(res.err, ErrTurnOutcomeUnknown) {
 		t.Fatalf("a confirmed cancel must not be outcome_unknown, got %v", res.err)
+	}
+	if errors.Is(res.err, ErrTurnNotSent) {
+		t.Fatalf("a delivered turn must never be not-sent, got %v", res.err)
+	}
+}
+
+// cancelAckPeer is a turn peer that never answers run_turn and replies to
+// runtime.cancel with the given raw payload — the scripted stand-in for
+// whatever confirmation dialect the "worker" speaks.
+func cancelAckPeer(t *testing.T, payload func() json.RawMessage) (*RemoteNode, <-chan struct{}, <-chan Envelope) {
+	t.Helper()
+	gotTurn := make(chan struct{}, 1)
+	gotCancel := make(chan Envelope, 1)
+	rn := startTurnPeer(t, func(c *websocket.Conn) {
+		var turnEnv Envelope
+		if err := c.ReadJSON(&turnEnv); err != nil {
+			return
+		}
+		gotTurn <- struct{}{}
+		var cancelEnv Envelope
+		if err := c.ReadJSON(&cancelEnv); err != nil {
+			return
+		}
+		gotCancel <- cancelEnv
+		_ = c.WriteJSON(Envelope{
+			Type:    msgTypeResp,
+			ID:      cancelEnv.ID,
+			ConnID:  cancelEnv.ConnID,
+			Payload: payload(),
+		})
+	})
+	return rn, gotTurn, gotCancel
+}
+
+// An old worker answers runtime.cancel with a bare success and no payload:
+// the hub cannot tell whether anything was actually stopped, so a
+// delivered-but-unresolved turn must stay ErrTurnOutcomeUnknown — never
+// degrade to a plain ctx error that invites an unsafe requeue.
+func TestRunTurnCancelOldProtocolAckIsOutcomeUnknown(t *testing.T) {
+	rn, gotTurn, gotCancel := cancelAckPeer(t, func() json.RawMessage { return nil })
+	go rn.run()
+	rt := turnPeerRuntime(t, rn)
+
+	// The peer only acks the cancel after run_turn arrives; drive the
+	// sequence manually so the ctx dies while the turn is in flight.
+	d := runtime.NewTurnDelivery()
+	ctx, cancel := context.WithCancel(runtime.WithTurnMeta(context.Background(), runtime.TurnMeta{
+		RunID:        "run-cancel-oldproto",
+		TurnDelivery: d,
+	}))
+	defer cancel()
+
+	resCh := make(chan queuedTurnResult, 1)
+	go func() {
+		reply, err := rt.RunTurn(ctx, "sess-1", "hello", nil)
+		resCh <- queuedTurnResult{reply, err}
+	}()
+
+	select {
+	case <-gotTurn:
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer never received run_turn")
+	}
+	if !d.Sent() {
+		t.Fatal("delivery marker must be set once run_turn reaches the wire")
+	}
+	cancel()
+
+	select {
+	case <-gotCancel:
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer never received runtime.cancel")
+	}
+
+	var res queuedTurnResult
+	select {
+	case res = <-resCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunTurn did not return after cancel ack")
+	}
+	if !errors.Is(res.err, ErrTurnOutcomeUnknown) {
+		t.Fatalf("old-protocol cancel ack must stay outcome_unknown, got %v", res.err)
+	}
+	if errors.Is(res.err, ErrTurnNotSent) {
+		t.Fatalf("a delivered turn must never be not-sent, got %v", res.err)
+	}
+}
+
+// A new worker that explicitly reports cancelled:false — the cancel
+// matched nothing (miss, already-finished turn, or runtime-level failure)
+// — is equally unconfirmed: the delivered turn's outcome stays unknown.
+func TestRunTurnCancelUnconfirmedFlagIsOutcomeUnknown(t *testing.T) {
+	rn, gotTurn, gotCancel := cancelAckPeer(t, func() json.RawMessage {
+		return mustMarshal(cancelResp{Cancelled: false})
+	})
+	go rn.run()
+	rt := turnPeerRuntime(t, rn)
+
+	d := runtime.NewTurnDelivery()
+	ctx, cancel := context.WithCancel(runtime.WithTurnMeta(context.Background(), runtime.TurnMeta{
+		RunID:        "run-cancel-unconfirmed",
+		TurnDelivery: d,
+	}))
+	defer cancel()
+
+	resCh := make(chan queuedTurnResult, 1)
+	go func() {
+		reply, err := rt.RunTurn(ctx, "sess-1", "hello", nil)
+		resCh <- queuedTurnResult{reply, err}
+	}()
+
+	select {
+	case <-gotTurn:
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer never received run_turn")
+	}
+	cancel()
+
+	select {
+	case <-gotCancel:
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer never received runtime.cancel")
+	}
+
+	var res queuedTurnResult
+	select {
+	case res = <-resCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunTurn did not return after cancel response")
+	}
+	if !errors.Is(res.err, ErrTurnOutcomeUnknown) {
+		t.Fatalf("cancelled:false must stay outcome_unknown, got %v", res.err)
 	}
 	if errors.Is(res.err, ErrTurnNotSent) {
 		t.Fatalf("a delivered turn must never be not-sent, got %v", res.err)

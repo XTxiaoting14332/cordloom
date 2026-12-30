@@ -1447,26 +1447,33 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// Propagate cancellation to the remote worker so it stops its child process.
 			cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			var cresp cancelResp
 			cancelErr := r.node.call(cancelCtx, methodRuntimeCancel, cancelReq{
 				Runtime:   r.name,
 				SessionID: sessionID,
 				RunID:     runID,
-			}, nil)
+			}, &cresp)
 			cancel()
 			// errors.Is(err, ctxErr) means the call was still awaiting the
 			// run_turn response when the context died — the only outcome the
 			// cancel can still settle. A definitive response error keeps its
 			// own verdict regardless of what the cancel does.
 			unresolved := errors.Is(err, ctxErr)
-			// Only a clean cancel round-trip confirms the remote turn was
-			// stopped. A cancel that itself stayed unsent (dead cancel
-			// context while queued on the write lock), lost its connection,
-			// or went unanswered proves nothing about the original turn —
-			// which was already attempted — so its delivery state, not the
-			// cancel request's, decides: possibly delivered plus unconfirmed
-			// cancel must stay outcome_unknown rather than degrade to a
-			// plain timeout that invites an unsafe requeue.
-			if uncertain || (unresolved && cancelErr != nil) {
+			// Only an explicit worker confirmation proves the remote turn
+			// was stopped: the cancelResp.cancelled flag reported by a
+			// worker new enough to send it. Old workers answer
+			// runtime.cancel with an empty payload, and new workers report
+			// cancelled:false on a miss, an already-finished turn, or a
+			// runtime-level cancel failure — a bare successful round-trip
+			// proves nothing. A cancel that itself stayed unsent (dead
+			// cancel context while queued on the write lock), lost its
+			// connection, timed out, or went unanswered is likewise
+			// unconfirmed: the original turn was already attempted, so
+			// possibly delivered plus unconfirmed cancel must stay
+			// outcome_unknown rather than degrade to a plain timeout that
+			// invites an unsafe requeue.
+			cancelConfirmed := cancelErr == nil && cresp.Cancelled
+			if uncertain || (unresolved && !cancelConfirmed) {
 				return "", fmt.Errorf("%w: %w", ErrTurnOutcomeUnknown, err)
 			}
 		} else if uncertain {
