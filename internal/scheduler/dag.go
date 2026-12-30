@@ -165,18 +165,21 @@ type dagEngine struct {
 
 	mu     sync.Mutex
 	active map[string]bool
-	// turnDispatched marks tasks whose runtime RunTurn call is on the
-	// wire right now. The node-offline scan consults it through
-	// turnPreDispatch: a live engine driving a task that has NOT
-	// dispatched provably delivered nothing, so the offline freeze must
-	// not fire — the engine's own dispatch attempt resolves the claim
-	// (requeue on proven-unsent, outcome_unknown on possibly-delivered).
-	turnDispatched map[string]bool
-	approvalWaits  map[string]bool // guarded by s.mu; keeps tc.waitingApproval accurate across parallel cards
-	stopReason     string          // "", "pause", "cancel", "outcome_unknown"
-	pauseReason    string
-	finished       chan struct{}
-	done           chan struct{}
+	// turnDelivery maps task IDs to the delivery marker of their
+	// in-flight RunTurn. The node transport marks it Sent inside the
+	// same critical section that passes the connection's closed check
+	// — the exact write boundary — so the node-offline scan can tell
+	// "RunTurn entered but the request provably never reached the wire"
+	// apart from "delivery was attempted". A plain dispatched flag set
+	// at RunTurn entry could not: it claimed delivery before the closed
+	// check ran, freezing provably-unsent turns on same-generation
+	// disconnects.
+	turnDelivery  map[string]*runtime.TurnDelivery
+	approvalWaits map[string]bool // guarded by s.mu; keeps tc.waitingApproval accurate across parallel cards
+	stopReason    string          // "", "pause", "cancel", "outcome_unknown"
+	pauseReason   string
+	finished      chan struct{}
+	done          chan struct{}
 
 	progress *dagProgress
 }
@@ -212,33 +215,46 @@ func (e *dagEngine) isPausing() bool {
 	return e.stopReason == "pause"
 }
 
-// setTurnDispatched brackets the synchronous runtime.RunTurn call: true
-// for exactly the window the request may be on the wire, false once the
-// call resolved (success or error — either way the engine's own error
-// handling now owns the outcome).
-func (e *dagEngine) setTurnDispatched(taskID string, on bool) {
+// beginTurnDelivery registers a fresh delivery marker for taskID's
+// upcoming RunTurn and returns it for TurnMeta.TurnDelivery. The
+// record exists for exactly the window the engine drives the runtime
+// turn; the node transport marks it Sent at the wire boundary,
+// synchronized with the connection's closed check.
+func (e *dagEngine) beginTurnDelivery(taskID string) *runtime.TurnDelivery {
+	d := runtime.NewTurnDelivery()
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if on {
-		if e.turnDispatched == nil {
-			e.turnDispatched = make(map[string]bool)
-		}
-		e.turnDispatched[taskID] = true
-	} else {
-		delete(e.turnDispatched, taskID)
+	if e.turnDelivery == nil {
+		e.turnDelivery = make(map[string]*runtime.TurnDelivery)
 	}
+	e.turnDelivery[taskID] = d
+	e.mu.Unlock()
+	return d
+}
+
+// endTurnDelivery clears taskID's delivery record once RunTurn
+// resolved — success or error, the engine's own error handling now
+// owns the outcome.
+func (e *dagEngine) endTurnDelivery(taskID string) {
+	e.mu.Lock()
+	delete(e.turnDelivery, taskID)
+	e.mu.Unlock()
 }
 
 // turnPreDispatch reports whether a LIVE engine goroutine is actively
-// driving taskID and its runtime turn has not been dispatched to the
-// node yet. Only then is a node-offline event provably pre-delivery for
-// this task: session RPCs carry no turn side effects and nothing has
-// been written to run_turn. Dispatched turns, finished tasks, and tasks
-// no live engine owns keep the conservative outcome_unknown freeze.
+// driving taskID and its runtime turn has not provably crossed the node
+// send boundary yet. Only then is a node-offline event provably
+// pre-delivery for this task: session RPCs carry no turn side effects
+// and the run_turn frame was never written. Turns already marked sent,
+// finished tasks, and tasks no live engine owns keep the conservative
+// outcome_unknown freeze.
 func (e *dagEngine) turnPreDispatch(taskID string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.active[taskID] && !e.turnDispatched[taskID]
+	if !e.active[taskID] {
+		return false
+	}
+	d, ok := e.turnDelivery[taskID]
+	return !ok || !d.Sent()
 }
 
 func (e *dagEngine) getPauseReason() string {
@@ -700,11 +716,26 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		}
 		if recoverable || eerr != nil {
 			e.sched.releaseSlot(taskNode)
+			wsPath, branch := "", ""
 			if tw != nil {
+				wsPath, branch = tw.Path, tw.Branch
 				_ = e.finishTaskWorktree(t, tw, false, taskNode)
 			}
 			if recoverable {
-				e.requeueDagTurnForConn(t.ID, "running", t.PauseCheckpoint)
+				// Nothing was delivered, but a hard pause may have
+				// persisted 'paused' in the check-then-write window:
+				// the ordered write then keeps the pause-shaped
+				// checkpoint instead of the plain requeue one.
+				cpRunID := ""
+				if cur, cerr := e.sched.store.GetDagTask(sctx, e.graphID, t.ID); cerr == nil {
+					cpRunID = cur.RunID
+				}
+				e.requeueDagTurnForConn(t.ID, "running", t.PauseCheckpoint,
+					marshalDagTaskCheckpoint(e.runningPauseCheckpoint(t, taskNode, dagPauseRecovery{
+						WorkspacePath: wsPath,
+						TaskBranch:    branch,
+						RunID:         cpRunID,
+					}, prevCP)))
 			}
 			return "", nil, true
 		}
@@ -749,10 +780,23 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			// live connection generation and re-acquires under its
 			// advertised cap. Possibly-delivered outcomes never reach
 			// here — they froze above or keep their normal handling.
+			wsPath, branch := "", ""
 			if tw != nil {
+				wsPath, branch = tw.Path, tw.Branch
 				_ = e.finishTaskWorktree(t, tw, false, taskNode)
 			}
-			e.requeueDagTurnForConn(t.ID, "running", t.PauseCheckpoint)
+			cpRunID := ""
+			if cur, cerr := e.sched.store.GetDagTask(sctx, e.graphID, t.ID); cerr == nil {
+				cpRunID = cur.RunID
+			}
+			e.requeueDagTurnForConn(t.ID, "running", t.PauseCheckpoint,
+				marshalDagTaskCheckpoint(e.runningPauseCheckpoint(t, taskNode, dagPauseRecovery{
+					RuntimeSID:    runtimeSID,
+					WorkspacePath: wsPath,
+					TaskBranch:    branch,
+					RunID:         cpRunID,
+					PartialResult: result,
+				}, prevCP)))
 			return "", nil, true
 		}
 		if runErr != nil && e.isPausing() {
@@ -802,20 +846,15 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			if cur, cerr := e.sched.store.GetDagTask(sctx, e.graphID, t.ID); cerr == nil {
 				cpRunID = cur.RunID
 			}
-			cp := store.DagTaskCheckpoint{
-				Phase:         "running",
-				RunID:         cpRunID,
-				SessionID:     runtimeSID,
-				AssignedNode:  taskNode,
+			cp := e.runningPauseCheckpoint(t, taskNode, dagPauseRecovery{
+				RuntimeSID:    runtimeSID,
 				WorkspacePath: wsPath,
 				TaskBranch:    branch,
-				ResultSHA:     firstNonEmpty(resSHA, t.ResultSHA),
-				ChangeSummary: firstNonEmpty(chgSum, t.ChangeSummary),
-				PartialResult: boundRunes(strings.TrimSpace(result), 1000),
-				PauseCount:    prevCP.PauseCount + 1,
-				PausedAt:      time.Now().Unix(),
-				Reason:        e.getPauseReason(),
-			}
+				RunID:         cpRunID,
+				ResultSHA:     resSHA,
+				ChangeSummary: chgSum,
+				PartialResult: result,
+			}, prevCP)
 			if perr := e.sched.store.PauseDagTaskCheckpoint(sctx, e.graphID, t.ID, []string{"running"},
 				marshalDagTaskCheckpoint(cp), resSHA, chgSum, intStatus); perr != nil && !isStoreConflict(perr) {
 				e.sched.logger.Warn("dag task pause checkpoint failed",
@@ -872,10 +911,44 @@ func (e *dagEngine) runTask(t store.DagTask) {
 	e.finishTask(t, "succeeded", result, "")
 }
 
+// dagPauseRecovery carries the per-attempt recovery details persisted
+// into a Phase="running" pause checkpoint.
+type dagPauseRecovery struct {
+	RuntimeSID    string
+	WorkspacePath string
+	TaskBranch    string
+	RunID         string
+	ResultSHA     string
+	ChangeSummary string
+	PartialResult string
+}
+
+// runningPauseCheckpoint builds the Phase="running" recovery checkpoint
+// persisted when a hard pause interrupts the write turn — shared by the
+// isPausing branch and the ordered requeue fallback so a pause that wins
+// the persisted-state ordering records the same recovery info (run and
+// session ids, worktree coordinates, committed artifacts).
+func (e *dagEngine) runningPauseCheckpoint(t store.DagTask, taskNode string, rec dagPauseRecovery, prevCP store.DagTaskCheckpoint) store.DagTaskCheckpoint {
+	return store.DagTaskCheckpoint{
+		Phase:         "running",
+		RunID:         rec.RunID,
+		SessionID:     rec.RuntimeSID,
+		AssignedNode:  taskNode,
+		WorkspacePath: rec.WorkspacePath,
+		TaskBranch:    rec.TaskBranch,
+		ResultSHA:     firstNonEmpty(rec.ResultSHA, t.ResultSHA),
+		ChangeSummary: firstNonEmpty(rec.ChangeSummary, t.ChangeSummary),
+		PartialResult: boundRunes(strings.TrimSpace(rec.PartialResult), 1000),
+		PauseCount:    prevCP.PauseCount + 1,
+		PausedAt:      time.Now().Unix(),
+		Reason:        e.getPauseReason(),
+	}
+}
+
 func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 	sctx := context.Background()
 	prevCP := parseDagTaskCheckpoint(t.PauseCheckpoint)
-	saveReviewPause := func(fresh store.DagTask, revNode string) bool {
+	reviewCheckpointJSON := func(fresh store.DagTask, revNode, reason string) string {
 		cp := store.DagTaskCheckpoint{
 			Phase:         "in_review",
 			AssignedNode:  revNode,
@@ -884,10 +957,13 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 			ChangeSummary: fresh.ChangeSummary,
 			PauseCount:    prevCP.PauseCount + 1,
 			PausedAt:      time.Now().Unix(),
-			Reason:        e.getPauseReason(),
+			Reason:        reason,
 		}
+		return marshalDagTaskCheckpoint(cp)
+	}
+	saveReviewPause := func(fresh store.DagTask, revNode string) bool {
 		if perr := e.sched.store.PauseDagTaskCheckpoint(sctx, e.graphID, fresh.ID, []string{"in_review"},
-			marshalDagTaskCheckpoint(cp), "", "", ""); perr != nil {
+			reviewCheckpointJSON(fresh, revNode, e.getPauseReason()), "", "", ""); perr != nil {
 			if !isStoreConflict(perr) {
 				e.sched.logger.Warn("dag review pause checkpoint failed",
 					"component", "scheduler", "graph_id", e.graphID, "task_id", fresh.ID, "err", logging.Redact(perr.Error()))
@@ -899,10 +975,13 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 	// requeueLiveReview parks a still-live in_review claim back to
 	// 'pending' with a fresh checkpoint — used when the review turn
 	// provably never reached the node (connection swap, deferred node).
-	// The guarded checkpoint save is the claim: a task frozen by
-	// node-loss bookkeeping, finished, or moved on is left untouched
-	// and never reported as requeued.
-	requeueLiveReview := func(taskID, revNode string) {
+	// The write is ordered against the graph's persisted status inside
+	// one transaction: a graph already 'paused' keeps the real pause
+	// reason while a live graph records the requeue cause — the phase
+	// and write result are identical either way. The guarded update is
+	// the claim: a task frozen by node-loss bookkeeping, finished, or
+	// moved on is left untouched and never reported as requeued.
+	requeueLiveReview := func(taskID, revNode, reason string) {
 		cur, ok := e.dagTaskLive(taskID, "in_review")
 		if !ok {
 			return
@@ -910,9 +989,18 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 		if dagReviewRequeueEvalHook != nil {
 			dagReviewRequeueEvalHook()
 		}
-		if saveReviewPause(cur, revNode) {
-			e.progress.taskRequeued(taskID)
+		if err := e.sched.store.PauseDagTaskCheckpointForGraphState(sctx, e.graphID, taskID,
+			[]string{"in_review"},
+			reviewCheckpointJSON(cur, revNode, reason),
+			reviewCheckpointJSON(cur, revNode, e.getPauseReason())); err != nil {
+			if !isStoreConflict(err) {
+				e.sched.logger.Warn("dag review requeue failed",
+					"component", "scheduler", "graph_id", e.graphID, "task_id", taskID,
+					"err", logging.Redact(err.Error()))
+			}
+			return
 		}
+		e.progress.taskRequeued(taskID)
 	}
 	if err := e.sched.store.MarkDagTaskInReview(sctx, e.graphID, t.ID); err != nil {
 		if !isStoreConflict(err) {
@@ -959,7 +1047,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 			// review turn was never delivered: park the claim with the
 			// in_review checkpoint so a later pass retries the review
 			// instead of failing a task whose write phase committed.
-			requeueLiveReview(fresh.ID, revNode)
+			requeueLiveReview(fresh.ID, revNode, "审查节点暂不可用，已重新排队")
 			return
 		}
 		e.finishTask(fresh, "failed", writeResult, "review node assignment: "+aerr.Error())
@@ -1136,7 +1224,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 		if recoverable || eerr != nil {
 			e.sched.releaseSlot(revNode)
 			if recoverable {
-				requeueLiveReview(fresh.ID, revNode)
+				requeueLiveReview(fresh.ID, revNode, "审查回合未送达节点，已重新排队")
 			}
 			return "", nil, true
 		}
@@ -1261,7 +1349,7 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 		// never replayed and the review retries on the live connection.
 		// Reaching this case means the engine is not pausing and ctx is
 		// live (earlier cases returned otherwise).
-		requeueLiveReview(fresh.ID, revNode)
+		requeueLiveReview(fresh.ID, revNode, "审查回合未投递，已重新排队")
 		return
 	case revErr != nil && !revRejected:
 		errMsg := fmt.Sprintf("review failed (attempt %d/%d): %v", fresh.RetryCount+1, fresh.MaxRetries+1, revErr)
@@ -1974,14 +2062,17 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		}
 		sid, err := rt.EnsureSession(sessCtx, agent, rtThread, sysPrompt)
 		if err != nil {
-			// Session preparation is pre-delivery: a lost worker
-			// connection here means the turn was never dispatched, so
-			// it carries no remote side effects and is safe to requeue
-			// once the node returns — same contract as the serial path.
-			// The reservation is refunded: budget limits delivered
-			// turns, and this attempt provably delivered none.
-			if ctx.Err() == nil && turnSessionConnInvalid(err) {
+			// Session preparation is pre-delivery: the run_turn was
+			// never dispatched, so the reservation provably bought no
+			// turn delivery. The refund is decoupled from ctx liveness
+			// and requeueability — a hard pause or cancel that killed
+			// the engine context mid-prepare must not leak the
+			// reservation either — and always runs on the detached
+			// store context. Only a live engine may requeue.
+			if turnSessionConnInvalid(err) || ctx.Err() != nil {
 				_ = s.store.RefundThreadTurn(sctx, th.ID)
+			}
+			if ctx.Err() == nil && turnSessionConnInvalid(err) {
 				return "", "", fmt.Errorf("%w: %w", errDagTurnUnsent, err)
 			}
 			return "", "", fmt.Errorf("ensure session: %w", err)
@@ -2042,11 +2133,14 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	turnProg := e.progress.beginTurn(t.ID, agent.Name, false)
 	defer turnProg.close()
 	defer e.setTaskApprovalWait(runID, false)
+	delivery := e.beginTurnDelivery(t.ID)
 	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
 		RunID:              runID,
 		ThreadID:           th.ID,
 		GitCoAuthorEnabled: &coAuthorEnabled,
 		OnMCPPrepare:       mt.setMCP,
+		TurnDelivery:       delivery,
+		PreDispatch:        preRunTurnPreDispatchHook,
 		IsBypass: func() bool {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -2100,9 +2194,8 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	if preRunTurnEvalHook != nil {
 		preRunTurnEvalHook()
 	}
-	e.setTurnDispatched(t.ID, true)
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, onEvent)
-	e.setTurnDispatched(t.ID, false)
+	e.endTurnDelivery(t.ID)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
 	runEnd := time.Now()
@@ -2142,13 +2235,17 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		// node.ErrTurnNotSent proves the run_turn request never reached
 		// the wire, so the turn produced no remote side effects and the
 		// claim can safely requeue — the same contract the serial path
-		// applies. The reservation is refunded for the same reason:
-		// nothing was delivered, so the budget must not pay for it.
+		// applies. The reservation is refunded for the same reason and
+		// the refund is decoupled from ctx liveness: a hard pause or
+		// cancel that killed the engine context mid-flight must not
+		// leak the reservation either. Only a live engine may requeue.
 		// Every possibly-delivered outcome keeps its existing
 		// freeze/failure handling below.
-		if ctx.Err() == nil && errors.Is(runErr, node.ErrTurnNotSent) {
+		if errors.Is(runErr, node.ErrTurnNotSent) {
 			_ = s.store.RefundThreadTurn(sctx, th.ID)
-			return reply, runtimeSID, fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
+			if ctx.Err() == nil {
+				return reply, runtimeSID, fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
+			}
 		}
 		return reply, runtimeSID, fmt.Errorf("runtime turn: %w", runErr)
 	}
@@ -2256,9 +2353,13 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		// preparation dying on a lost connection means the review
 		// turn was never dispatched, so the in_review claim can
 		// safely requeue instead of failing a committed write phase.
-		// The reservation is refunded — nothing was delivered.
-		if ctx.Err() == nil && turnSessionConnInvalid(err) {
+		// The reservation is refunded — nothing was delivered — and
+		// the refund is decoupled from ctx liveness exactly like the
+		// write path: pause/cancel mid-prepare must not leak it.
+		if turnSessionConnInvalid(err) || ctx.Err() != nil {
 			_ = s.store.RefundThreadTurn(sctx, th.ID)
+		}
+		if ctx.Err() == nil && turnSessionConnInvalid(err) {
 			return "", fmt.Errorf("%w: %w", errDagTurnUnsent, err)
 		}
 		return "", fmt.Errorf("ensure review session: %w", err)
@@ -2296,11 +2397,14 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 	turnProg := e.progress.beginTurn(t.ID, reviewer.Name, true)
 	defer turnProg.close()
 	defer e.setTaskApprovalWait(runID, false)
+	delivery := e.beginTurnDelivery(t.ID)
 	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
 		RunID:              runID,
 		ThreadID:           th.ID,
 		GitCoAuthorEnabled: &coAuthorEnabled,
 		OnMCPPrepare:       mt.setMCP,
+		TurnDelivery:       delivery,
+		PreDispatch:        preRunTurnPreDispatchHook,
 		OnApprovalWait: func(waiting bool) {
 			mt.onApprovalWait(waiting, time.Now())
 			e.setTaskApprovalWait(runID, waiting)
@@ -2338,9 +2442,8 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 	if preRunTurnEvalHook != nil {
 		preRunTurnEvalHook()
 	}
-	e.setTurnDispatched(t.ID, true)
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, reviewPrompt, onEvent)
-	e.setTurnDispatched(t.ID, false)
+	e.endTurnDelivery(t.ID)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
 	runEnd := time.Now()
@@ -2367,13 +2470,17 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 			runStatus = "interrupted"
 		}
 		finalizeRun(runStatus, runErr.Error())
-		// Same provably-undelivered contract as the write turn: only
-		// node.ErrTurnNotSent requeues and refunds the reservation;
-		// every possibly-delivered outcome keeps the outcome_unknown
-		// freeze below.
-		if ctx.Err() == nil && errors.Is(runErr, node.ErrTurnNotSent) {
+		// Same provably-undelivered contract as the write turn:
+		// node.ErrTurnNotSent requeues on a live engine and always
+		// refunds the reservation — the refund is decoupled from ctx
+		// liveness so a pause/cancel mid-flight cannot leak it. Every
+		// possibly-delivered outcome keeps the outcome_unknown freeze
+		// below.
+		if errors.Is(runErr, node.ErrTurnNotSent) {
 			_ = s.store.RefundThreadTurn(sctx, th.ID)
-			return "", fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
+			if ctx.Err() == nil {
+				return "", fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
+			}
 		}
 		return "", fmt.Errorf("review turn: %w", runErr)
 	}
@@ -2393,13 +2500,43 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 // capable candidate when the task carries an agent pool) and atomically claims
 // both agent and execution node under assignMu.
 func (e *dagEngine) claimDagTaskAgentAndNode(ctx context.Context, th store.Thread, t store.DagTask, hasWriteDeps bool) (store.Agent, dagAssignment, store.DagTask, error) {
+	cp := parseDagTaskCheckpoint(t.PauseCheckpoint)
+	// A persisted in_review continuation routes straight into
+	// runTaskReview — the pool claimant runs NO turn, so the resolved
+	// reviewer owns the upcoming execution and its runtime is what the
+	// node must advertise. Judging capability by each candidate's own
+	// runtime would reject a claim the reviewer can serve (e.g. a
+	// plan-only member whose runtime the node does not advertise once
+	// the write-capable members are disabled). Genuine rework or an
+	// interrupted write still executes on the claimant, so those keep
+	// per-candidate capability checks — "真正返工禁止 plan 执行" is
+	// enforced by writeTurnPending below, unchanged.
+	reviewContinuation := cp.Phase == "in_review" && strings.TrimSpace(t.ReviewerAgentID) != ""
+	var reviewAgent store.Agent
+	if reviewContinuation {
+		var rerr error
+		reviewAgent, rerr = e.resolveReviewerAgent(ctx, t)
+		if rerr != nil {
+			return store.Agent{}, dagAssignment{}, t, fmt.Errorf("resolve in_review reviewer: %w", rerr)
+		}
+	}
+	// capabilityAgent picks whose runtime gates node selection for this
+	// claim: the reviewer when the claim will only run the review turn
+	// (write-committed in_review continuation), the claimant otherwise.
+	capabilityAgent := func(cand store.Agent, access string) store.Agent {
+		if reviewContinuation && access == "write" {
+			return reviewAgent
+		}
+		return cand
+	}
+
 	pool, perr := store.DagTaskAgentPool(t)
 	if perr != nil || len(pool) == 0 {
 		agent, err := e.sched.store.GetAgent(ctx, t.AgentID)
 		if err != nil {
 			return store.Agent{}, dagAssignment{}, t, fmt.Errorf("load agent: %w", err)
 		}
-		assign, err := e.sched.assignDagTaskNode(ctx, th, t, agent, hasWriteDeps)
+		assign, err := e.sched.assignDagTaskNode(ctx, th, t, capabilityAgent(agent, t.Access), hasWriteDeps)
 		if err != nil {
 			return store.Agent{}, dagAssignment{}, t, err
 		}
@@ -2434,16 +2571,26 @@ func (e *dagEngine) claimDagTaskAgentAndNode(ctx context.Context, th store.Threa
 	// write work. Only fresh claims let the pool negotiate access by
 	// agent mode.
 	writeCommitted := dagTaskWriteCommitted(t)
-	// writeTurnPending is stricter: this re-claim will itself execute a
-	// write turn — review rework (feedback persisted) or an interrupted
-	// write phase resuming. A plan-mode runtime cannot perform that
-	// turn, so plan candidates are skipped entirely rather than winning
-	// the claim and running write work under read-only permissions.
-	// in_review resumes skip the write turn (review only), so plan
-	// candidates remain eligible there.
-	cp := parseDagTaskCheckpoint(t.PauseCheckpoint)
-	writeTurnPending := strings.TrimSpace(t.ReviewFeedback) != "" ||
-		(cp.Phase != "" && cp.Phase != "in_review")
+	// writeTurnPending is stricter than writeCommitted: it reports
+	// whether THIS re-claim will itself execute a write turn — review
+	// rework or an interrupted write phase resuming — which only
+	// write-capable agents may run, so plan candidates are skipped
+	// entirely rather than winning the claim and running write work
+	// under read-only permissions. The decision keys on the task's
+	// persisted Access and checkpoint phase rather than
+	// ReviewFeedback alone: review_feedback is never cleared, so it
+	// still holds the rejected round's notes while the task sits
+	// "in_review" — but that checkpoint proves the write phase already
+	// committed and only review remains, so plan candidates stay
+	// eligible there and keep write access via writeCommitted. A
+	// "running" checkpoint only owes a write turn when Access is
+	// "write"; on a read task it is an interrupted read turn plan
+	// candidates may resume. Real rework (feedback, no committed
+	// checkpoint) or an interrupted write still excludes plan.
+	writeTurnPending := false
+	if cp.Phase != "in_review" && t.Access == "write" {
+		writeTurnPending = strings.TrimSpace(t.ReviewFeedback) != "" || cp.Phase != ""
+	}
 	var bestAgent store.Agent
 	var bestAssign dagAssignment
 	var bestTask store.DagTask
@@ -2472,7 +2619,7 @@ func (e *dagEngine) claimDagTaskAgentAndNode(ctx context.Context, th store.Threa
 				candTask.Access = "read"
 			}
 		}
-		assign, aerr := e.sched.assignDagTaskNode(ctx, th, candTask, candAgent, hasWriteDeps)
+		assign, aerr := e.sched.assignDagTaskNode(ctx, th, candTask, capabilityAgent(candAgent, candTask.Access), hasWriteDeps)
 		if aerr != nil {
 			if errors.Is(aerr, errNodePaused) {
 				sawPaused = true
@@ -2924,18 +3071,33 @@ func (e *dagEngine) dagTurnConnCurrent(taskID, status, connID string) bool {
 // Always nil outside tests.
 var dagReviewRequeueEvalHook func()
 
+// dagRequeueEvalHook, when non-nil, runs inside the write-turn requeue
+// path after the liveness probe and before the graph-ordered checkpoint
+// write — tests use it to persist 'paused' in that exact window and
+// prove the requeue can never overwrite the recovery state a hard pause
+// requires. Always nil outside tests.
+var dagRequeueEvalHook func()
+
 // requeueDagTurnForConn parks a live, not-yet-delivered DAG turn back to
 // 'pending' after its connection generation went stale, so the next
 // engine pass re-claims it with a fresh node snapshot on the live
 // connection and re-acquires the slot under that connection's cap. The
-// guarded update is the claim: a task already frozen by handleNodeOffline,
-// finished, or moved on is left untouched and never revived.
-func (e *dagEngine) requeueDagTurnForConn(taskID, status, checkpointJSON string) {
+// write is ordered against the graph's persisted status inside one
+// transaction: a graph already persisted 'paused' — PauseTaskGraph
+// commits before marking the engine — always wins and receives the
+// pause-shaped checkpoint, while a live graph records the plain requeue
+// checkpoint. The guarded update is the claim: a task already frozen by
+// handleNodeOffline, finished, or moved on is left untouched and never
+// revived.
+func (e *dagEngine) requeueDagTurnForConn(taskID, status, requeueCheckpoint, pauseCheckpoint string) {
 	if _, ok := e.dagTaskLive(taskID, status); !ok {
 		return
 	}
-	if err := e.sched.store.PauseDagTaskCheckpoint(context.Background(), e.graphID, taskID,
-		[]string{status}, checkpointJSON, "", "", ""); err != nil {
+	if dagRequeueEvalHook != nil {
+		dagRequeueEvalHook()
+	}
+	if err := e.sched.store.PauseDagTaskCheckpointForGraphState(context.Background(), e.graphID, taskID,
+		[]string{status}, requeueCheckpoint, pauseCheckpoint); err != nil {
 		if !isStoreConflict(err) {
 			e.sched.logger.Warn("dag conn-swap requeue failed",
 				"component", "scheduler", "graph_id", e.graphID, "task_id", taskID,
