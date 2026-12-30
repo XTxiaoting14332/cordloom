@@ -91,6 +91,18 @@ func (s *Scheduler) effectiveTurnTimeout(ctx context.Context) time.Duration {
 
 var errTaskReportedFailure = errors.New("task reported failure")
 
+// errDagTurnUnsent marks a DAG turn error that proves the remote turn
+// never began: either session preparation died on a lost worker
+// connection before the turn was dispatched (session RPCs carry no turn
+// side effects, so even an in-flight disconnect there is retryable) or
+// the run_turn request itself was rejected before any bytes reached the
+// worker (node.ErrTurnNotSent). Only the two dispatch sites wrap this
+// sentinel — infrastructure failures around them (worktree prepare,
+// verify probes, store errors) never qualify, and possibly-delivered
+// outcomes (node.ErrTurnOutcomeUnknown and friends) keep their
+// outcome_unknown freeze instead of being requeued.
+var errDagTurnUnsent = errors.New("dag turn provably never reached the node")
+
 // dagSessionScope returns the synthetic thread scope that isolates a DAG
 // task's runtime session and message cursor from the parent thread's
 // (agent, thread) session row. Two tasks for the same agent therefore get
@@ -691,6 +703,22 @@ func (e *dagEngine) runTask(t store.DagTask) {
 			e.handleDagOutcomeUnknown(runErr)
 			return "", nil, true
 		}
+		if runErr != nil && e.ctx.Err() == nil && !e.isPausing() && errors.Is(runErr, errDagTurnUnsent) {
+			// The turn provably never reached the node — session
+			// preparation died on a lost connection or the run_turn
+			// request was rejected before any bytes were written — so
+			// no remote side effects exist. Hand the slot back (the
+			// deferred release below), release the worktree and park
+			// the claim to 'pending': the next pass re-claims on the
+			// live connection generation and re-acquires under its
+			// advertised cap. Possibly-delivered outcomes never reach
+			// here — they froze above or keep their normal handling.
+			if tw != nil {
+				_ = e.finishTaskWorktree(t, tw, false, taskNode)
+			}
+			e.requeueDagTurnForConn(t.ID, "running", t.PauseCheckpoint)
+			return "", nil, true
+		}
 		if runErr != nil && e.isPausing() {
 			var resSHA, chgSum, intStatus, wsPath, branch string
 			if tw != nil {
@@ -1187,6 +1215,17 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 			errMsg = e.ctx.Err().Error()
 		}
 		e.finishTask(fresh, "cancelled", revClean, errMsg)
+		return
+	case revErr != nil && errors.Is(revErr, errDagTurnUnsent):
+		// The review turn provably never reached the node (session
+		// preparation lost the connection, or the run_turn request was
+		// rejected before any bytes were written): no remote side
+		// effects exist, so the in_review claim parks back to 'pending'
+		// with its checkpoint intact — the committed write phase is
+		// never replayed and the review retries on the live connection.
+		// Reaching this case means the engine is not pausing and ctx is
+		// live (earlier cases returned otherwise).
+		requeueLiveReview(fresh.ID, revNode)
 		return
 	case revErr != nil && !revRejected:
 		errMsg := fmt.Sprintf("review failed (attempt %d/%d): %v", fresh.RetryCount+1, fresh.MaxRetries+1, revErr)
@@ -1884,6 +1923,9 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	if candidateSID != "" {
 		if resumer, ok := rt.(runtime.SessionResumer); ok {
 			canResume = true
+			if sessionPrepareEvalHook != nil {
+				sessionPrepareEvalHook()
+			}
 			if resumed, rErr := resumer.ResumeSession(sessCtx, candidateSID, agent, rtThread, sysPrompt); rErr == nil && resumed != "" {
 				runtimeSID = resumed
 				needEnsure = false
@@ -1891,8 +1933,18 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		}
 	}
 	if needEnsure {
+		if sessionPrepareEvalHook != nil {
+			sessionPrepareEvalHook()
+		}
 		sid, err := rt.EnsureSession(sessCtx, agent, rtThread, sysPrompt)
 		if err != nil {
+			// Session preparation is pre-delivery: a lost worker
+			// connection here means the turn was never dispatched, so
+			// it carries no remote side effects and is safe to requeue
+			// once the node returns — same contract as the serial path.
+			if ctx.Err() == nil && turnSessionConnInvalid(err) {
+				return "", "", fmt.Errorf("%w: %w", errDagTurnUnsent, err)
+			}
 			return "", "", fmt.Errorf("ensure session: %w", err)
 		}
 		runtimeSID = sid
@@ -2006,6 +2058,9 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		turnProg.onEvent(ev)
 	}
 	runStart = time.Now()
+	if preRunTurnEvalHook != nil {
+		preRunTurnEvalHook()
+	}
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, onEvent)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
@@ -2043,6 +2098,14 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 			}
 		}
 		finalizeRun(runStatus, runErr.Error())
+		// node.ErrTurnNotSent proves the run_turn request never reached
+		// the wire, so the turn produced no remote side effects and the
+		// claim can safely requeue — the same contract the serial path
+		// applies. Every possibly-delivered outcome keeps its existing
+		// freeze/failure handling below.
+		if ctx.Err() == nil && errors.Is(runErr, node.ErrTurnNotSent) {
+			return reply, runtimeSID, fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
+		}
 		return reply, runtimeSID, fmt.Errorf("runtime turn: %w", runErr)
 	}
 	// Action blocks are protocol for the serial chain; inside a task they
@@ -2140,8 +2203,18 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		defer cancelEnsure()
 	}
 	sessEnsureStart := time.Now()
+	if sessionPrepareEvalHook != nil {
+		sessionPrepareEvalHook()
+	}
 	runtimeSID, err := rt.EnsureSession(revSessCtx, reviewer, rtThread, sysPrompt)
 	if err != nil {
+		// Same pre-delivery contract as the write turn: session
+		// preparation dying on a lost connection means the review
+		// turn was never dispatched, so the in_review claim can
+		// safely requeue instead of failing a committed write phase.
+		if ctx.Err() == nil && turnSessionConnInvalid(err) {
+			return "", fmt.Errorf("%w: %w", errDagTurnUnsent, err)
+		}
 		return "", fmt.Errorf("ensure review session: %w", err)
 	}
 	sessionEnsureDur := time.Since(sessEnsureStart)
@@ -2216,6 +2289,9 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		turnProg.onEvent(ev)
 	}
 	runStart = time.Now()
+	if preRunTurnEvalHook != nil {
+		preRunTurnEvalHook()
+	}
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, reviewPrompt, onEvent)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
@@ -2243,6 +2319,12 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 			runStatus = "interrupted"
 		}
 		finalizeRun(runStatus, runErr.Error())
+		// Same provably-undelivered contract as the write turn: only
+		// node.ErrTurnNotSent requeues; every possibly-delivered outcome
+		// keeps the outcome_unknown freeze below.
+		if ctx.Err() == nil && errors.Is(runErr, node.ErrTurnNotSent) {
+			return "", fmt.Errorf("%w: %w", errDagTurnUnsent, runErr)
+		}
 		return "", fmt.Errorf("review turn: %w", runErr)
 	}
 	clean, _, _, _ := prompt.ParseAction(reply)
@@ -2295,6 +2377,13 @@ func (e *dagEngine) claimDagTaskAgentAndNode(ctx context.Context, th store.Threa
 		}
 	}
 
+	// A task whose persisted state proves write-phase work is already
+	// owed must keep write access on re-claim: downgrading it to "read"
+	// for a plan-mode candidate would route runTask past the review
+	// branch — skipping the pending review and replaying committed
+	// write work. Only fresh claims let the pool negotiate access by
+	// agent mode.
+	writeCommitted := dagTaskWriteCommitted(t)
 	var bestAgent store.Agent
 	var bestAssign dagAssignment
 	var bestTask store.DagTask
@@ -2315,7 +2404,7 @@ func (e *dagEngine) claimDagTaskAgentAndNode(ctx context.Context, th store.Threa
 		}
 		candTask := t
 		candTask.Access = "write"
-		if candAgent.Mode == "plan" {
+		if candAgent.Mode == "plan" && !writeCommitted {
 			candTask.Access = "read"
 		}
 		assign, aerr := e.sched.assignDagTaskNode(ctx, th, candTask, candAgent, hasWriteDeps)
@@ -2362,6 +2451,23 @@ func (e *dagEngine) claimDagTaskAgentAndNode(ctx context.Context, th store.Threa
 		return store.Agent{}, dagAssignment{}, t, err
 	}
 	return bestAgent, bestAssign, bestTask, nil
+}
+
+// dagTaskWriteCommitted reports whether the task's persisted state
+// proves write-phase work is already owed: an "in_review" checkpoint
+// means the write turn committed and only review remains, a "running"
+// checkpoint means the write turn was interrupted mid-flight and must
+// re-run with write semantics, and review feedback means a rejected
+// write awaits rework. Re-claiming any of these as "read" would skip
+// the pending review or silently drop the write contract.
+func dagTaskWriteCommitted(t store.DagTask) bool {
+	if t.Access != "write" {
+		return false
+	}
+	if cp := parseDagTaskCheckpoint(t.PauseCheckpoint); cp.Phase != "" {
+		return true
+	}
+	return strings.TrimSpace(t.ReviewFeedback) != ""
 }
 
 func parseTaskFailureMarker(clean string) (string, bool) {

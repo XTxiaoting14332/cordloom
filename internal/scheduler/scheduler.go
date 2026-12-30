@@ -1844,15 +1844,16 @@ var turnEntryEvalHook func()
 
 // sessionPrepareEvalHook, when non-nil, runs immediately before each
 // session-preparation RPC (ResumeSession and EnsureSession) inside
-// executeSingleTurn — tests use it to land a disconnect in the window
-// between the slot-bound entry check and the main turn dispatch.
-// Always nil outside tests.
+// executeSingleTurn and the DAG executeTask/executeReviewTurnWithVerify
+// paths — tests use it to land a disconnect in the window between the
+// slot-bound entry check and the main turn dispatch. Always nil outside
+// tests.
 var sessionPrepareEvalHook func()
 
 // preRunTurnEvalHook, when non-nil, runs immediately before every
-// runtime.RunTurn dispatch (main turn and format-repair turn) — tests
-// use it to land a disconnect at the last provably-pre-delivery point.
-// Always nil outside tests.
+// runtime.RunTurn dispatch (serial main/format-repair turns and DAG
+// task/review turns) — tests use it to land a disconnect at the last
+// provably-pre-delivery point. Always nil outside tests.
 var preRunTurnEvalHook func()
 
 // turnEntryForSlot resolves the executor a serial turn will run on and
