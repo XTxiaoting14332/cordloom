@@ -607,17 +607,20 @@ func (rn *RemoteNode) writeFrame(env Envelope) error {
 // writeRequest commits one request envelope under writeMu and reports
 // whether WriteJSON was actually attempted. A caller context already
 // cancelled at the write boundary — including one that died while this
-// request queued on writeMu — aborts before any bytes are written and
-// returns the ctx error with attempted=false. A connection that closed
-// while the request queued gets the same provably-unsent verdict: the
-// closed recheck and the delivery marker run inside one rn.mu critical
-// section, serialized against close()'s state change, so a request
-// queued on a dead connection is never marked sent and never written.
-// The delivery marker is set only after both checks pass — "sent" means
-// the frame was genuinely attempted on a live connection, never merely
-// queued for the wire. Lock order is writeMu -> rn.mu; no path holds
-// rn.mu while acquiring writeMu, and rn.mu is never held across the
-// blocking writeFrame.
+// request queued on writeMu or on rn.mu — aborts before any bytes are
+// written and returns the ctx error with attempted=false. A connection
+// that closed while the request queued gets the same provably-unsent
+// verdict: the closed recheck and the delivery marker run inside one
+// rn.mu critical section, serialized against close()'s state change, so
+// a request queued on a dead connection is never marked sent and never
+// written. The ctx is rechecked inside that same critical section — a
+// context that expired while this request waited on rn.mu still aborts
+// before the send decision, so "queued with a dead ctx" is always
+// provably unsent. The delivery marker is set only after both checks
+// pass — "sent" means the frame was genuinely attempted on a live
+// connection, never merely queued for the wire. Lock order is
+// writeMu -> rn.mu; no path holds rn.mu while acquiring writeMu, and
+// rn.mu is never held across the blocking writeFrame.
 func (rn *RemoteNode) writeRequest(ctx context.Context, env Envelope, delivery *runtime.TurnDelivery) (attempted bool, err error) {
 	env.ConnID = rn.connID
 	rn.writeMu.Lock()
@@ -626,6 +629,10 @@ func (rn *RemoteNode) writeRequest(ctx context.Context, env Envelope, delivery *
 		return false, ctxErr
 	}
 	rn.mu.Lock()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		rn.mu.Unlock()
+		return false, ctxErr
+	}
 	if rn.closed {
 		rn.mu.Unlock()
 		return false, ErrNodeOffline
@@ -1433,11 +1440,11 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 			// turn produced no remote side effects and is safe to requeue.
 			return "", fmt.Errorf("%w: %w", ErrTurnNotSent, err)
 		}
-		// A failed send or a lost in-flight response means the request may
-		// have been delivered: the outcome stays unknown unless the cancel
-		// path below settles it.
+		// Every error past the errNotSent check means the send boundary
+		// was crossed — the run_turn frame was genuinely attempted — so
+		// the turn may have been delivered and executed remotely.
 		uncertain := lostContact || errors.Is(err, ErrNodeOffline)
-		if ctx.Err() != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
 			// Propagate cancellation to the remote worker so it stops its child process.
 			cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			cancelErr := r.node.call(cancelCtx, methodRuntimeCancel, cancelReq{
@@ -1446,11 +1453,20 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 				RunID:     runID,
 			}, nil)
 			cancel()
-			// When contact is lost before the cancel is confirmed — or the turn
-			// request itself died in flight — the remote side may have executed.
-			// Report the outcome as unknown so callers require manual verification
-			// instead of auto-continuing a possibly-completed turn.
-			if uncertain || errors.Is(cancelErr, ErrNodeOffline) {
+			// errors.Is(err, ctxErr) means the call was still awaiting the
+			// run_turn response when the context died — the only outcome the
+			// cancel can still settle. A definitive response error keeps its
+			// own verdict regardless of what the cancel does.
+			unresolved := errors.Is(err, ctxErr)
+			// Only a clean cancel round-trip confirms the remote turn was
+			// stopped. A cancel that itself stayed unsent (dead cancel
+			// context while queued on the write lock), lost its connection,
+			// or went unanswered proves nothing about the original turn —
+			// which was already attempted — so its delivery state, not the
+			// cancel request's, decides: possibly delivered plus unconfirmed
+			// cancel must stay outcome_unknown rather than degrade to a
+			// plain timeout that invites an unsafe requeue.
+			if uncertain || (unresolved && cancelErr != nil) {
 				return "", fmt.Errorf("%w: %w", ErrTurnOutcomeUnknown, err)
 			}
 		} else if uncertain {
