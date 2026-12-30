@@ -275,8 +275,15 @@ func dagSnapshotConnID(snapshot string) string {
 //     stage — conservatively they go to awaiting_human so a human
 //     confirms no worktree/branch was left behind on the dead node.
 //
-// Terminal tasks are untouched (guarded updates). Live engines are
-// woken so dependency re-evaluation observes the new statuses.
+// Every write is pinned to the claim the scan observed (assigned_node +
+// node_snapshot, which embeds the connection generation): a task
+// re-claimed, finished, or requeued between the scan and the update
+// makes the guarded UPDATE miss, and a missed update freezes neither
+// run nor thread nor sends a notice. A scanned-'assigned' task that
+// already advanced to in-flight on the SAME claim is routed to the
+// outcome_unknown freeze instead. Terminal tasks are untouched.
+// Live engines are woken so dependency re-evaluation observes the new
+// statuses.
 func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
 	// Only the MARKED planned restart is exempt: the roll confirmed the
 	// drain (zero in-flight on every signal) and the worker accepted the
@@ -296,52 +303,112 @@ func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
 			"component", "scheduler", "node_id", nodeID, "err", err)
 		return
 	}
+	s.applyNodeOfflineScan(ctx, nodeID, connID, tasks)
+	// Slot waiters bound to the dead node must re-evaluate NOW — parked
+	// on a freed slot or a stale pause reason they would otherwise keep
+	// waiting without ever showing the offline state or its notice.
+	s.notifySlots()
+	s.wakeDagEngines()
+}
+
+// applyNodeOfflineScan applies the freeze/requeue decisions for one
+// node-loss scan snapshot. It is separated from handleNodeOffline so a
+// caller (or test) holding a stale snapshot can replay the exact
+// scan-then-update interleaving: every store write re-verifies the
+// scanned claim atomically, so replaying an old snapshot against a
+// re-claimed row is a guaranteed no-op rather than a wrongful freeze.
+func (s *Scheduler) applyNodeOfflineScan(ctx context.Context, nodeID, connID string, tasks []store.DagTask) {
 	frozenThreads := make(map[string]bool)
 	for _, t := range tasks {
 		if cid := dagSnapshotConnID(t.NodeSnapshot); cid != "" && cid != connID {
 			// Claimed on a different (newer) connection — not ours to freeze.
 			continue
 		}
-		reason := fmt.Sprintf("execution node %s (connection %s) disconnected", nodeID, connID)
-		switch t.Status {
-		case "running", "in_review":
-			if err := s.store.SetDagTaskNodeOutcome(ctx, t.GraphID, t.ID,
-				"outcome_unknown", reason+" while task was running"); err != nil && !errors.Is(err, store.ErrConflict) {
-				s.logger.Warn("dag node-loss outcome update failed",
-					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
-				continue
-			}
-			if err := s.store.MarkDagRunOutcomeUnknown(ctx, t.RunID, reason); err != nil {
-				s.logger.Warn("dag node-loss run freeze failed",
-					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
-			}
+		if s.applyNodeOfflineToTask(ctx, nodeID, connID, t) {
 			frozenThreads[t.ThreadID] = true
-		case "assigned":
-			if t.Access == "read" && t.MigrateTries < dagMaxNodeMigrations {
-				if err := s.store.RequeueDagTaskNode(ctx, t.GraphID, t.ID); err != nil && !errors.Is(err, store.ErrConflict) {
-					s.logger.Warn("dag node-loss requeue failed",
-						"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
-				}
-			} else {
-				// Write tasks and over-cap read tasks wait for a human:
-				// a write task may have left a branch/worktree on the
-				// dead node that must be inspected before re-dispatch.
-				if err := s.store.SetDagTaskNodeOutcome(ctx, t.GraphID, t.ID,
-					"awaiting_human", reason+" before task started (access="+t.Access+")"); err != nil && !errors.Is(err, store.ErrConflict) {
-					s.logger.Warn("dag node-loss outcome update failed",
-						"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
-				}
-			}
 		}
 	}
 	for threadID := range frozenThreads {
 		s.freezeThreadForUnknownOutcome(threadID, nodeID)
 	}
-	// Slot waiters bound to the dead node must re-evaluate NOW — parked
-	// on a freed slot or a stale pause reason they would otherwise keep
-	// waiting without ever showing the offline state or its notice.
-	s.notifySlots()
-	s.wakeDagEngines()
+}
+
+// applyNodeOfflineToTask applies the node-loss decision for ONE task
+// row from an offline scan snapshot. Every store write is pinned to the
+// claim the scan observed, so a task re-claimed or finished in between
+// makes the update miss — the function then touches nothing. It returns
+// true only when the task was actually frozen outcome_unknown, which is
+// the sole case the parent thread must be parked.
+func (s *Scheduler) applyNodeOfflineToTask(ctx context.Context, nodeID, connID string, t store.DagTask) bool {
+	claim := store.DagTaskNodeClaim{AssignedNode: t.AssignedNode, NodeSnapshot: t.NodeSnapshot}
+	reason := fmt.Sprintf("execution node %s (connection %s) disconnected", nodeID, connID)
+	switch t.Status {
+	case "running", "in_review":
+		return s.freezeClaimedDagTask(ctx, t, claim, reason)
+	case "assigned":
+		// The row may have advanced between the scan and now. Still
+		// 'assigned' on the SAME claim → migrate read work or park for a
+		// human; already in-flight on the same claim → the freeze path
+		// below; a re-claimed or finished row makes every guarded
+		// update miss and nothing happens.
+		if t.Access == "read" && t.MigrateTries < dagMaxNodeMigrations {
+			err := s.store.RequeueDagTaskNodeForClaim(ctx, t.GraphID, t.ID, claim)
+			switch {
+			case err == nil:
+				return false
+			case errors.Is(err, store.ErrConflict):
+				// Claim moved on — re-check as possibly in-flight below.
+			default:
+				s.logger.Warn("dag node-loss requeue failed",
+					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
+				return false
+			}
+		} else {
+			// Write tasks and over-cap read tasks wait for a human: a
+			// write task may have left a branch/worktree on the dead
+			// node that must be inspected before re-dispatch. Guarded on
+			// 'assigned' exactly — a task that already started belongs
+			// to the outcome_unknown freeze, not the pre-start park.
+			err := s.store.SetDagTaskNodeOutcomeForClaim(ctx, t.GraphID, t.ID,
+				"awaiting_human", reason+" before task started (access="+t.Access+")",
+				claim, []string{"assigned"})
+			switch {
+			case err == nil:
+				return false
+			case errors.Is(err, store.ErrConflict):
+				// Claim moved on — re-check as possibly in-flight below.
+			default:
+				s.logger.Warn("dag node-loss outcome update failed",
+					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
+				return false
+			}
+		}
+		return s.freezeClaimedDagTask(ctx, t, claim, reason)
+	}
+	return false
+}
+
+// freezeClaimedDagTask atomically freezes a scanned claimed task as
+// outcome_unknown together with the run its verified claim currently
+// links. A conflict means the claim moved on — re-claimed on a new
+// connection, finished, or requeued — so neither run nor thread may be
+// touched and false is returned.
+func (s *Scheduler) freezeClaimedDagTask(ctx context.Context, t store.DagTask, claim store.DagTaskNodeClaim, reason string) bool {
+	runID, err := s.store.FreezeDagTaskNodeClaim(ctx, t.GraphID, t.ID,
+		reason+" while task was running", claim)
+	if err != nil {
+		if !errors.Is(err, store.ErrConflict) {
+			s.logger.Warn("dag node-loss outcome update failed",
+				"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
+		}
+		return false
+	}
+	if runID != "" {
+		s.logger.Info("dag node-loss froze in-flight task",
+			"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID,
+			"node_id", t.AssignedNode, "run_id", runID)
+	}
+	return true
 }
 
 // freezeThreadForUnknownOutcome parks a thread in outcome_unknown after

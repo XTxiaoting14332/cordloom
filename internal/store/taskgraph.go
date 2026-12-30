@@ -362,12 +362,25 @@ func (s *Store) GetDagTask(ctx context.Context, graphID, taskID string) (DagTask
 	return t, err
 }
 
+// DagTaskNodeClaim is the node-claim identity a scan observed: the
+// assigned node plus the capability snapshot persisted at claim time.
+// The snapshot embeds the connection generation (conn_id), so a task
+// re-claimed after a reconnect never matches the stale claim — the
+// guarded UPDATE simply misses instead of touching the new claim.
+type DagTaskNodeClaim struct {
+	AssignedNode string
+	NodeSnapshot string
+}
+
 // guardedDagTaskUpdate runs an UPDATE restricted to rows whose status is in
 // `from`. `set` may contain '?' placeholders whose args are passed via
 // `args`; they bind before the graph/task/from parameters because the SET
-// clause precedes WHERE. It returns false when the guard rejected the
-// transition (already moved or terminal).
-func guardedDagTaskUpdate(ctx context.Context, tx sqlTx, graphID, taskID string, from []string, set string, args ...any) (bool, error) {
+// clause precedes WHERE. When claim is non-nil the row must additionally
+// still carry the scanned assigned_node and node_snapshot, pinning the
+// transition to the exact claim the caller observed. It returns false
+// when the guard rejected the transition (already moved, re-claimed, or
+// terminal).
+func guardedDagTaskUpdate(ctx context.Context, tx sqlTx, graphID, taskID string, from []string, claim *DagTaskNodeClaim, set string, args ...any) (bool, error) {
 	if len(from) == 0 {
 		return false, errors.New("dag: empty transition guard")
 	}
@@ -382,6 +395,10 @@ func guardedDagTaskUpdate(ctx context.Context, tx sqlTx, graphID, taskID string,
 		params = append(params, f)
 	}
 	q += `)`
+	if claim != nil {
+		q += ` AND assigned_node = ? AND node_snapshot = ?`
+		params = append(params, claim.AssignedNode, claim.NodeSnapshot)
+	}
 	res, err := tx.ExecContext(ctx, q, params...)
 	if err != nil {
 		return false, err
@@ -407,7 +424,7 @@ func (s *Store) dagTaskTx(ctx context.Context, fn func(tx sqlTx) error) error {
 func (s *Store) MarkDagTaskReady(ctx context.Context, graphID, taskID string) error {
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"pending"}, "status = 'ready'")
+			[]string{"pending"}, nil, "status = 'ready'")
 		if err != nil {
 			return err
 		}
@@ -426,7 +443,7 @@ func (s *Store) StartDagTask(ctx context.Context, graphID, taskID, runID string)
 	now := time.Now().Unix()
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"ready", "assigned"},
+			[]string{"ready", "assigned"}, nil,
 			"status = 'running', run_id = ?, started_at = ?, lease_expires_at = ?",
 			runID, now, now+dagLeaseTTLSeconds)
 		if err != nil {
@@ -445,7 +462,7 @@ func (s *Store) StartDagTask(ctx context.Context, graphID, taskID, runID string)
 func (s *Store) SetDagTaskRunID(ctx context.Context, graphID, taskID, runID string) error {
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"running", "in_review"},
+			[]string{"running", "in_review"}, nil,
 			"run_id = ?",
 			runID)
 		if err != nil {
@@ -472,7 +489,7 @@ func (s *Store) ClaimDagTaskNode(ctx context.Context, graphID, taskID, nodeID, r
 	now := time.Now().Unix()
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"ready"},
+			[]string{"ready"}, nil,
 			`status = 'assigned', assigned_node = ?, assign_reason = ?,
 			 node_snapshot = ?, assigned_at = ?, lease_owner = ?, lease_expires_at = ?`,
 			nodeID, reason, snapshot, now, graphID+":"+taskID, now+dagLeaseTTLSeconds)
@@ -495,7 +512,7 @@ func (s *Store) FinishDagTask(ctx context.Context, graphID, taskID, status, resu
 	now := time.Now().Unix()
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"ready", "assigned", "running", "in_review"},
+			[]string{"ready", "assigned", "running", "in_review"}, nil,
 			`status = ?, result = ?, error = ?, finished_at = ?,
 			 lease_owner = '', lease_expires_at = 0`,
 			status, result, errMsg, now)
@@ -514,7 +531,7 @@ func (s *Store) FinishDagTask(ctx context.Context, graphID, taskID, status, resu
 func (s *Store) ClaimDagTaskAgent(ctx context.Context, graphID, taskID, agentID, agentName, access string) error {
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"ready", "assigned"},
+			[]string{"ready", "assigned"}, nil,
 			`agent_id = ?, agent_name = ?, access = ?`,
 			agentID, agentName, access)
 		if err != nil {
@@ -532,7 +549,7 @@ func (s *Store) ClaimDagTaskAgent(ctx context.Context, graphID, taskID, agentID,
 func (s *Store) MarkDagTaskInReview(ctx context.Context, graphID, taskID string) error {
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"running"},
+			[]string{"running"}, nil,
 			`status = 'in_review'`)
 		if err != nil {
 			return err
@@ -550,7 +567,7 @@ func (s *Store) MarkDagTaskInReview(ctx context.Context, graphID, taskID string)
 func (s *Store) RequeueDagTaskForRework(ctx context.Context, graphID, taskID, feedback string) error {
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"in_review"},
+			[]string{"in_review"}, nil,
 			`status = 'pending', retry_count = retry_count + 1, review_feedback = ?,
 			 run_id = '', error = '', assigned_node = '', assign_reason = '',
 			 node_snapshot = '', assigned_at = 0, lease_owner = '', lease_expires_at = 0,
@@ -643,7 +660,7 @@ func (s *Store) SetDagTaskNodeOutcome(ctx context.Context, graphID, taskID, stat
 	now := time.Now().Unix()
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"assigned", "running", "in_review"},
+			[]string{"assigned", "running", "in_review"}, nil,
 			`status = ?, error = ?, finished_at = ?,
 			 lease_owner = '', lease_expires_at = 0`,
 			status, errMsg, now)
@@ -666,7 +683,7 @@ func (s *Store) SetDagTaskNodeOutcome(ctx context.Context, graphID, taskID, stat
 func (s *Store) ReleaseDagTaskReady(ctx context.Context, graphID, taskID string) error {
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"ready"},
+			[]string{"ready"}, nil,
 			`status = 'pending', assigned_node = '', assign_reason = '',
 			 node_snapshot = '', lease_owner = '', lease_expires_at = 0`)
 		if err != nil {
@@ -687,7 +704,7 @@ func (s *Store) ReleaseDagTaskReady(ctx context.Context, graphID, taskID string)
 func (s *Store) RequeueDagTaskNode(ctx context.Context, graphID, taskID string) error {
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"assigned"},
+			[]string{"assigned"}, nil,
 			`status = 'pending', migrate_attempts = migrate_attempts + 1,
 			 lease_owner = '', lease_expires_at = 0`)
 		if err != nil {
@@ -698,6 +715,108 @@ func (s *Store) RequeueDagTaskNode(ctx context.Context, graphID, taskID string) 
 		}
 		return nil
 	})
+}
+
+// SetDagTaskNodeOutcomeForClaim is SetDagTaskNodeOutcome pinned to the
+// node claim a scan observed: the UPDATE only applies while the row
+// still sits in one of `from` AND still carries the scanned
+// assigned_node and node_snapshot. A task re-claimed on a new
+// connection — or finished, requeued, or migrated — between the scan
+// and this write makes the guard miss (ErrConflict), so a stale
+// offline callback can never park a live claim for a human.
+func (s *Store) SetDagTaskNodeOutcomeForClaim(ctx context.Context, graphID, taskID, status, errMsg string, claim DagTaskNodeClaim, from []string) error {
+	switch status {
+	case "outcome_unknown", "awaiting_human", "interrupted":
+	default:
+		return errors.New("dag: invalid node-outcome status " + status)
+	}
+	now := time.Now().Unix()
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID, from, &claim,
+			`status = ?, error = ?, finished_at = ?,
+			 lease_owner = '', lease_expires_at = 0`,
+			status, errMsg, now)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// RequeueDagTaskNodeForClaim is RequeueDagTaskNode pinned to the node
+// claim a scan observed: the migration only applies while the task is
+// still 'assigned' under the SAME assigned_node and node_snapshot. A
+// re-claimed task makes the guard miss instead of double-counting a
+// migration attempt against a live claim.
+func (s *Store) RequeueDagTaskNodeForClaim(ctx context.Context, graphID, taskID string, claim DagTaskNodeClaim) error {
+	return s.dagTaskTx(ctx, func(tx sqlTx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"assigned"}, &claim,
+			`status = 'pending', migrate_attempts = migrate_attempts + 1,
+			 lease_owner = '', lease_expires_at = 0`)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// FreezeDagTaskNodeClaim atomically freezes a running/in_review task as
+// outcome_unknown AND freezes the run the verified claim currently
+// links, in one transaction. The task UPDATE is pinned to the scanned
+// claim (assigned_node + node_snapshot) so a re-claimed, finished, or
+// requeued row makes the whole freeze miss with ErrConflict — the run
+// freeze inside the same transaction then never runs, so a stale
+// offline callback cannot freeze a live claim's run either.
+//
+// The run freeze uses the run_id read AFTER the guarded task UPDATE
+// inside the same transaction: every run_id writer requires a live
+// status this UPDATE just ended, so the value is the claim's final
+// run link — covering the write-run → review-run rotation that a
+// scan-time run_id could not. Returns the linked run_id ("" when the
+// task had none) so callers can log which run was frozen.
+func (s *Store) FreezeDagTaskNodeClaim(ctx context.Context, graphID, taskID, errMsg string, claim DagTaskNodeClaim) (string, error) {
+	now := time.Now().Unix()
+	var runID string
+	err := s.dagTaskTx(ctx, func(tx sqlTx) error {
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
+			[]string{"running", "in_review"}, &claim,
+			`status = 'outcome_unknown', error = ?, finished_at = ?,
+			 lease_owner = '', lease_expires_at = 0`,
+			errMsg, now)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrConflict
+		}
+		if err := tx.QueryRowContext(ctx,
+			`SELECT run_id FROM dag_tasks WHERE graph_id = ? AND id = ?`,
+			graphID, taskID).Scan(&runID); err != nil {
+			return err
+		}
+		if runID == "" {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `
+			UPDATE runs
+			SET status = 'outcome_unknown',
+			    error_msg = CASE WHEN error_msg = '' THEN ? ELSE error_msg END,
+			    ended_at = CASE WHEN ended_at = 0 THEN ? ELSE ended_at END
+			WHERE id = ? AND status IN ('queued','running','waiting_approval')
+		`, errMsg, now, runID)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return runID, nil
 }
 
 // MarkDagRunOutcomeUnknown freezes a DAG task's run row as
@@ -866,7 +985,7 @@ func (s *Store) SkipDagTasks(ctx context.Context, graphID string, taskIDs []stri
 func (s *Store) ReleaseDagTaskAssigned(ctx context.Context, graphID, taskID string) error {
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
 		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID,
-			[]string{"assigned"},
+			[]string{"assigned"}, nil,
 			`status = 'pending', assigned_node = '', assign_reason = '',
 			 node_snapshot = '', assigned_at = 0, lease_owner = '', lease_expires_at = 0`)
 		if err != nil {
@@ -901,7 +1020,7 @@ func (s *Store) ReleaseUnstartedDagTasks(ctx context.Context, graphID string) (i
 // strings preserve previously recorded artifacts (e.g. pre-review result_sha).
 func (s *Store) PauseDagTaskCheckpoint(ctx context.Context, graphID, taskID string, from []string, checkpointJSON, resultSHA, changeSummary, integrationStatus string) error {
 	return s.dagTaskTx(ctx, func(tx sqlTx) error {
-		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID, from,
+		ok, err := guardedDagTaskUpdate(ctx, tx, graphID, taskID, from, nil,
 			`status = 'pending',
 			 pause_checkpoint = ?,
 			 result_sha = CASE WHEN ? != '' THEN ? ELSE result_sha END,
