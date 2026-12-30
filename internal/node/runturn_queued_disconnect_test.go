@@ -45,6 +45,42 @@ func inFlightCounts(rn *RemoteNode) (pending, turns int) {
 	return len(rn.pending), len(rn.turns)
 }
 
+// assertQueuedUnsentVerdict applies the shared provably-unsent
+// contract to a RunTurn result whose request died while queued on the
+// write lock: ErrTurnNotSent still matching ErrNodeOffline, never
+// ErrTurnOutcomeUnknown and never an InFlightDisconnectError, the
+// delivery marker unset, pending and turn bookkeeping cleaned, and
+// zero frames on the wire.
+func assertQueuedUnsentVerdict(t *testing.T, rn *RemoteNode, d *runtime.TurnDelivery, frames *atomic.Int32, res queuedTurnResult) {
+	t.Helper()
+	if res.reply != "" {
+		t.Fatalf("expected empty reply, got %q", res.reply)
+	}
+	if !errors.Is(res.err, ErrTurnNotSent) {
+		t.Fatalf("expected ErrTurnNotSent, got %v", res.err)
+	}
+	if !errors.Is(res.err, ErrNodeOffline) {
+		t.Fatalf("ErrTurnNotSent must remain compatible with ErrNodeOffline checks, got %v", res.err)
+	}
+	if errors.Is(res.err, ErrTurnOutcomeUnknown) {
+		t.Fatalf("a provably unsent turn must not be outcome_unknown, got %v", res.err)
+	}
+	var inFlight *InFlightDisconnectError
+	if errors.As(res.err, &inFlight) {
+		t.Fatalf("a queued-then-aborted request was never in flight, got %v", res.err)
+	}
+	if d.Sent() {
+		t.Fatal("delivery marker must stay unset when the send was aborted while queued")
+	}
+	if pending, turns := inFlightCounts(rn); pending != 0 || turns != 0 {
+		t.Fatalf("pending=%d turns=%d, want 0/0 (queued request must clean up)", pending, turns)
+	}
+	settlePeerFrames()
+	if c := frames.Load(); c != 0 {
+		t.Fatalf("peer received %d frames, want 0 (queued-then-aborted turn must never reach the wire)", c)
+	}
+}
+
 // A connection closed while the run_turn request queues on the write
 // lock must produce the provably-unsent verdict: ErrTurnNotSent still
 // matching ErrNodeOffline, never ErrTurnOutcomeUnknown and never an
@@ -84,34 +120,7 @@ func TestRunTurnDisconnectWhileQueuedOnWriteLockIsNotSent(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("RunTurn did not return after write-lock release")
 	}
-	if res.reply != "" {
-		t.Fatalf("expected empty reply, got %q", res.reply)
-	}
-	if !errors.Is(res.err, ErrTurnNotSent) {
-		t.Fatalf("expected ErrTurnNotSent for queued disconnect, got %v", res.err)
-	}
-	if !errors.Is(res.err, ErrNodeOffline) {
-		t.Fatalf("ErrTurnNotSent must remain compatible with ErrNodeOffline checks, got %v", res.err)
-	}
-	if errors.Is(res.err, ErrTurnOutcomeUnknown) {
-		t.Fatalf("a provably unsent turn must not be outcome_unknown, got %v", res.err)
-	}
-	var inFlight *InFlightDisconnectError
-	if errors.As(res.err, &inFlight) {
-		t.Fatalf("a queued-then-closed request was never in flight, got %v", res.err)
-	}
-	if d.Sent() {
-		t.Fatal("delivery marker must stay unset when the connection closed while queued")
-	}
-
-	if pending, turns := inFlightCounts(rn); pending != 0 || turns != 0 {
-		t.Fatalf("pending=%d turns=%d, want 0/0 (queued request must clean up)", pending, turns)
-	}
-
-	settlePeerFrames()
-	if c := frames.Load(); c != 0 {
-		t.Fatalf("peer received %d frames, want 0 (queued-then-closed turn must never reach the wire)", c)
-	}
+	assertQueuedUnsentVerdict(t, rn, d, &frames, res)
 }
 
 // The same queued window with a caller deadline firing before the write
@@ -151,25 +160,110 @@ func TestRunTurnDeadlineWhileQueuedOnWriteLockIsNotSent(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("RunTurn did not return after write-lock release")
 	}
-	if !errors.Is(res.err, ErrTurnNotSent) {
-		t.Fatalf("expected ErrTurnNotSent for queued deadline, got %v", res.err)
-	}
+	assertQueuedUnsentVerdict(t, rn, d, &frames, res)
 	if !errors.Is(res.err, context.DeadlineExceeded) {
 		t.Fatalf("deadline cause must be preserved, got %v", res.err)
 	}
-	if errors.Is(res.err, ErrTurnOutcomeUnknown) {
-		t.Fatalf("a provably unsent turn must not be outcome_unknown, got %v", res.err)
-	}
-	if d.Sent() {
-		t.Fatal("delivery marker must stay unset when the deadline fired before the write")
-	}
-	if pending, turns := inFlightCounts(rn); pending != 0 || turns != 0 {
-		t.Fatalf("pending=%d turns=%d, want 0/0 (queued request must clean up)", pending, turns)
-	}
+}
 
-	settlePeerFrames()
-	if c := frames.Load(); c != 0 {
-		t.Fatalf("peer received %d frames, want 0 (deadline-aborted turn must never reach the wire)", c)
+// The overlap the verdict ordering exists for: while the run_turn
+// request queues on the write lock the connection closes FIRST and the
+// turn deadline fires SECOND. When the lock is finally released the
+// send decision must attribute the abort to the dead connection — the
+// same conn-caused verdict callWithDelivery's admission check produces
+// — never to the caller deadline that happened to expire in the same
+// window. The wrap chain must carry no context cause so the
+// scheduler's conn-caused requeue check (which rejects any
+// DeadlineExceeded/Canceled in the chain) still sees a recoverable
+// disconnect: a send genuinely killed by the turn's own deadline keeps
+// its context cause and fails instead of looping claim→timeout→
+// requeue. Before the fix, writeRequest checked ctx.Err() before
+// rn.closed, so this ordering surfaced as ErrTurnNotSent wrapping
+// context.DeadlineExceeded — a recoverable disconnect misreported as
+// the turn's own timeout.
+func TestRunTurnDisconnectThenDeadlineWhileQueuedOnWriteLockIsConnCaused(t *testing.T) {
+	var frames atomic.Int32
+	rn := startTurnPeer(t, countPeerFrames(&frames))
+	rt := turnPeerRuntime(t, rn)
+
+	d := runtime.NewTurnDelivery()
+	ctx, cancel := context.WithTimeout(turnMetaWithDelivery(d, nil), 300*time.Millisecond)
+	defer cancel()
+
+	rn.writeMu.Lock()
+	resCh := make(chan queuedTurnResult, 1)
+	go func() {
+		reply, err := rt.RunTurn(ctx, "sess-1", "hello", nil)
+		resCh <- queuedTurnResult{reply, err}
+	}()
+	waitPendingQueued(t, rn)
+
+	// Deterministic order: the connection dies while queued, THEN the
+	// turn deadline expires, THEN the write lock is released.
+	rn.close()
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		rn.writeMu.Unlock()
+		t.Fatal("turn deadline never fired while queued")
+	}
+	rn.writeMu.Unlock()
+
+	var res queuedTurnResult
+	select {
+	case res = <-resCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunTurn did not return after write-lock release")
+	}
+	assertQueuedUnsentVerdict(t, rn, d, &frames, res)
+	if errors.Is(res.err, context.DeadlineExceeded) || errors.Is(res.err, context.Canceled) {
+		t.Fatalf("conn-closed-first abort must not carry a ctx cause (scheduler reads it as turn timeout), got %v", res.err)
+	}
+}
+
+// The same overlap with the causes reversed — the turn deadline expires
+// while queued and the connection closes before the write lock is
+// released — still reports the connection verdict: the send decision
+// observes rn.closed before ctx.Err() under rn.mu, exactly like the
+// admission check, so a request queued on a dead connection is never
+// attributed to the caller's deadline no matter which fired first.
+func TestRunTurnDeadlineThenDisconnectWhileQueuedOnWriteLockIsConnCaused(t *testing.T) {
+	var frames atomic.Int32
+	rn := startTurnPeer(t, countPeerFrames(&frames))
+	rt := turnPeerRuntime(t, rn)
+
+	d := runtime.NewTurnDelivery()
+	ctx, cancel := context.WithTimeout(turnMetaWithDelivery(d, nil), 300*time.Millisecond)
+	defer cancel()
+
+	rn.writeMu.Lock()
+	resCh := make(chan queuedTurnResult, 1)
+	go func() {
+		reply, err := rt.RunTurn(ctx, "sess-1", "hello", nil)
+		resCh <- queuedTurnResult{reply, err}
+	}()
+	waitPendingQueued(t, rn)
+
+	// Deterministic order: the turn deadline expires while queued,
+	// THEN the connection dies, THEN the write lock is released.
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		rn.writeMu.Unlock()
+		t.Fatal("turn deadline never fired while queued")
+	}
+	rn.close()
+	rn.writeMu.Unlock()
+
+	var res queuedTurnResult
+	select {
+	case res = <-resCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunTurn did not return after write-lock release")
+	}
+	assertQueuedUnsentVerdict(t, rn, d, &frames, res)
+	if errors.Is(res.err, context.DeadlineExceeded) || errors.Is(res.err, context.Canceled) {
+		t.Fatalf("queued-on-dead-connection abort must not carry a ctx cause, got %v", res.err)
 	}
 }
 

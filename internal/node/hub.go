@@ -605,37 +605,39 @@ func (rn *RemoteNode) writeFrame(env Envelope) error {
 }
 
 // writeRequest commits one request envelope under writeMu and reports
-// whether WriteJSON was actually attempted. A caller context already
-// cancelled at the write boundary — including one that died while this
-// request queued on writeMu or on rn.mu — aborts before any bytes are
-// written and returns the ctx error with attempted=false. A connection
-// that closed while the request queued gets the same provably-unsent
-// verdict: the closed recheck and the delivery marker run inside one
-// rn.mu critical section, serialized against close()'s state change, so
-// a request queued on a dead connection is never marked sent and never
-// written. The ctx is rechecked inside that same critical section — a
-// context that expired while this request waited on rn.mu still aborts
-// before the send decision, so "queued with a dead ctx" is always
-// provably unsent. The delivery marker is set only after both checks
-// pass — "sent" means the frame was genuinely attempted on a live
-// connection, never merely queued for the wire. Lock order is
-// writeMu -> rn.mu; no path holds rn.mu while acquiring writeMu, and
-// rn.mu is never held across the blocking writeFrame.
+// whether WriteJSON was actually attempted. The send decision runs
+// inside one rn.mu critical section that checks rn.closed BEFORE
+// ctx.Err() — the same order callWithDelivery's admission check uses —
+// so a connection that closed while this request queued on writeMu or
+// on rn.mu keeps the connection verdict (ErrNodeOffline, no context
+// cause in the wrap chain) even when the caller deadline expired in
+// the same window: the send was doomed by the dropped connection, not
+// by the turn's own timeout, and the scheduler's conn-caused requeue
+// check must not see a context cause it would misread as a deadline
+// kill. A caller context that dies while the connection stays live
+// still aborts before any bytes are written and returns the ctx error
+// with attempted=false — including one that expired while this request
+// waited on rn.mu, since the ctx is rechecked inside that same
+// critical section. The closed recheck and the delivery marker run
+// inside one rn.mu critical section, serialized against close()'s
+// state change, so a request queued on a dead connection is never
+// marked sent and never written. The delivery marker is set only
+// after both checks pass — "sent" means the frame was genuinely
+// attempted on a live connection, never merely queued for the wire.
+// Lock order is writeMu -> rn.mu; no path holds rn.mu while acquiring
+// writeMu, and rn.mu is never held across the blocking writeFrame.
 func (rn *RemoteNode) writeRequest(ctx context.Context, env Envelope, delivery *runtime.TurnDelivery) (attempted bool, err error) {
 	env.ConnID = rn.connID
 	rn.writeMu.Lock()
 	defer rn.writeMu.Unlock()
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return false, ctxErr
-	}
 	rn.mu.Lock()
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		rn.mu.Unlock()
-		return false, ctxErr
-	}
 	if rn.closed {
 		rn.mu.Unlock()
 		return false, ErrNodeOffline
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		rn.mu.Unlock()
+		return false, ctxErr
 	}
 	delivery.MarkSent()
 	rn.mu.Unlock()
@@ -825,9 +827,10 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 // preserved, even while the connection stays live: the frame provably
 // never reached the peer. A connection that closes while the request
 // queues on the write lock gets the same provably-unsent verdict —
-// errNotSent wrapping ErrNodeOffline — because writeRequest re-checks
-// rn.closed under rn.mu (the mutex close() uses to flip state) in the
-// same critical section that sets the delivery marker. Once the write
+// errNotSent wrapping ErrNodeOffline — because writeRequest checks
+// rn.closed before ctx.Err() under rn.mu (the mutex close() uses to
+// flip state) in the same critical section that sets the delivery
+// marker, matching this admission check's ordering. Once the write
 // is attempted the outcome stays conservative (a failed or interrupted
 // write may have partially reached the worker). The delivery marker is
 // set inside that critical section, immediately before WriteJSON, so a
