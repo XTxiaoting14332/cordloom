@@ -1856,6 +1856,17 @@ var sessionPrepareEvalHook func()
 // provably-pre-delivery point. Always nil outside tests.
 var preRunTurnEvalHook func()
 
+// preRunTurnPreDispatchHook, when non-nil, is carried into RunTurn via
+// TurnMeta.PreDispatch and invoked inside remoteRuntime.RunTurn after
+// the turn is registered but before the request reaches the
+// transport's closed check — the exact window where a
+// same-generation disconnect can complete its offline bookkeeping
+// while delivery is still unproven. Only the DAG task/review paths set
+// it (through their TurnMeta); tests use it to assert the delivery
+// marker — not RunTurn entry — gates the offline freeze. Always nil
+// outside tests.
+var preRunTurnPreDispatchHook func()
+
 // turnEntryForSlot resolves the executor a serial turn will run on and
 // requires it to still be the connection generation the slot was granted
 // against: the concurrency cap was read from that connection, so moving
