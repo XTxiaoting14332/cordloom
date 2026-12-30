@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -437,16 +438,38 @@ func TestDagReviewCheckpointConflictNotReportedRequeue(t *testing.T) {
 	waitSlotCount(t, f.sched, "w1", 0)
 }
 
-// A review claim frozen by node-loss bookkeeping while its connection
-// generation was being swapped must never be revived: the guarded
-// requeue sees the task is no longer live, leaves it outcome_unknown,
-// and nothing is ever delivered on either connection.
+// A review claim frozen by node-loss bookkeeping while its review turn
+// is genuinely ON THE WIRE must never be revived: the request may have
+// reached the worker, so the task stays outcome_unknown, nothing is
+// ever delivered on the replacement connection, and the write phase is
+// never replayed. (A provably PRE-dispatch review attempt no longer
+// freezes here — the live engine resolves it via the unsent-requeue
+// path instead.)
 func TestDagReviewFrozenByNodeOfflineNeverRevives(t *testing.T) {
 	ctx := context.Background()
 	f := newRollFixture(t)
 
 	var connA, connB reviewTurnCounts
-	rtOld := runtime.NewMockRuntime(connA.handler("实现完成。", passReview))
+	// The review turn blocks inside the worker handler so the offline
+	// event lands while run_turn is in flight — possibly delivered,
+	// hence outcome_unknown rather than recoverable-unsent.
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	rtOld := runtime.NewMockRuntime(func(ctx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		switch agent.ID {
+		case "executor":
+			connA.write.Add(1)
+			return "实现完成。", nil
+		case "reviewer":
+			connA.review.Add(1)
+			startedOnce.Do(func() { close(started) })
+			<-ctx.Done()
+			return "", ctx.Err()
+		default:
+			connA.other.Add(1)
+			return "协调完成。\n\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+		}
+	})
 	rwA := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
 		c.MaxConcurrent = 2
 		c.Runtimes = map[string]runtime.Runtime{"mock": rtOld}
@@ -472,26 +495,8 @@ func TestDagReviewFrozenByNodeOfflineNeverRevives(t *testing.T) {
 	// aggregate() skips the chain anyway.
 	seedDagGraph(t, f.st, "th-1", "g-rev-frozen", "planner", task)
 
-	// Inside the review turn's pre-delivery entry check (call 2 — the
-	// write turn took call 1): swap the connection AND land the dead
-	// conn's offline event — the claim snapshot still names conn-A, so
-	// handleNodeOffline freezes the in_review task before the entry
-	// check can hand the slot back.
 	var rwB *rollWorker
-	var hookErr error
-	var entryCalls int32
-	turnEntryEvalHook = func() {
-		if atomic.AddInt32(&entryCalls, 1) != 2 {
-			return
-		}
-		turnEntryEvalHook = nil
-		_, rwB, hookErr = replaceWorkerConn(f, rwA, "w1", connAID, 0, connB.handler("", passReview))
-		if hookErr == nil {
-			f.sched.handleNodeOffline("w1", connAID)
-		}
-	}
 	defer func() {
-		turnEntryEvalHook = nil
 		if rwB != nil {
 			f.stop(rwB)
 		}
@@ -499,10 +504,24 @@ func TestDagReviewFrozenByNodeOfflineNeverRevives(t *testing.T) {
 	defer waitIdle(t, f.sched, "th-1")
 	f.sched.launchTaskGraph(ctx, "th-1", "g-rev-frozen")
 
-	finalG := waitDagTerminal(t, f.st, "g-rev-frozen")
+	// Wait until the review turn is dispatched and blocked in-flight,
+	// then swap the connection AND land the dead conn's offline event:
+	// the in_review claim snapshot still names conn-A, so
+	// handleNodeOffline freezes the task while the in-flight call
+	// resolves as outcome_unknown.
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("review turn never reached the worker")
+	}
+	var hookErr error
+	_, rwB, hookErr = replaceWorkerConn(f, rwA, "w1", connAID, 0, connB.handler("", passReview))
 	if hookErr != nil {
 		t.Fatal(hookErr)
 	}
+	f.sched.handleNodeOffline("w1", connAID)
+
+	finalG := waitDagTerminal(t, f.st, "g-rev-frozen")
 	if finalG.Status == "done" {
 		t.Fatalf("graph unexpectedly done: %+v", finalG)
 	}
@@ -518,14 +537,15 @@ func TestDagReviewFrozenByNodeOfflineNeverRevives(t *testing.T) {
 		t.Fatalf("thread status = %s, want outcome_unknown", th.Status)
 	}
 
-	// Nothing was ever delivered to the reviewer on either connection;
-	// the write ran exactly once on conn-A and the stale slot returned.
+	// The write ran exactly once on conn-A; the in-flight review was
+	// delivered once there too but its outcome stayed unknown — nothing
+	// is ever delivered on the replacement connection.
 	time.Sleep(300 * time.Millisecond)
 	if c := connA.write.Load(); c != 1 {
 		t.Fatalf("conn-A write turns = %d, want exactly 1", c)
 	}
-	if c := connA.review.Load(); c != 0 {
-		t.Fatalf("conn-A review turns = %d, want 0", c)
+	if c := connA.review.Load(); c != 1 {
+		t.Fatalf("conn-A review turns = %d, want exactly 1 (in-flight delivery)", c)
 	}
 	if c := connB.write.Load(); c != 0 {
 		t.Fatalf("conn-B write turns = %d, want 0", c)

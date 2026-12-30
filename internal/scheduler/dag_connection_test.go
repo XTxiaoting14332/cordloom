@@ -406,17 +406,30 @@ func TestDagReviewConnReplacedBeforeDeliveryHonoursNewCap(t *testing.T) {
 	waitAgentRunDone(t, f.st, "th-1", "planner")
 }
 
-// A DAG task frozen by handleNodeOffline while its slot was granted
-// against the dead connection must never be revived by the conn-swap
-// requeue path: the guarded requeue sees the task is no longer live and
-// leaves it outcome_unknown, and nothing is ever delivered on the
-// replacement connection.
+// A DAG task frozen by handleNodeOffline while its turn is genuinely
+// ON THE WIRE must never be revived by the conn-swap requeue path: the
+// request may have reached the worker, so the task stays
+// outcome_unknown, nothing is ever delivered on the replacement
+// connection, and the stale slot is handed back. (A provably
+// PRE-dispatch attempt no longer freezes here — the live engine
+// resolves it via the unsent-requeue path instead.)
 func TestDagTaskFrozenByNodeOfflineNeverRevives(t *testing.T) {
 	ctx := context.Background()
 	f := newRollFixture(t)
 
-	var oldCalls, newCalls int32
-	rtOld := runtime.NewMockRuntime(agentTurnHandler(&oldCalls, "planner"))
+	// The planner turn blocks inside the worker handler so the test can
+	// land the offline event while run_turn is in flight — possibly
+	// delivered, hence outcome_unknown rather than recoverable-unsent.
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	rtOld := runtime.NewMockRuntime(func(ctx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		if agent.ID == "planner" {
+			startedOnce.Do(func() { close(started) })
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return "协调完成。\n\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+	})
 	rwA := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
 		c.MaxConcurrent = 2
 		c.Runtimes = map[string]runtime.Runtime{"mock": rtOld}
@@ -441,26 +454,9 @@ func TestDagTaskFrozenByNodeOfflineNeverRevives(t *testing.T) {
 	// would not pollute the planner counters.
 	seedDagGraph(t, f.st, "th-1", "g-conn-frozen", "executor", task)
 
-	// Inside the pre-delivery entry check: swap the connection AND land
-	// the dead conn's offline event — the claim snapshot still names
-	// conn-A, so handleNodeOffline freezes the running task before the
-	// entry check can hand the slot back. Installed BEFORE
-	// launchTaskGraph so the engine goroutine's hook reads are ordered
-	// after this write.
 	var rwB *rollWorker
-	var hookErr error
-	var once sync.Once
-	turnEntryEvalHook = func() {
-		once.Do(func() {
-			turnEntryEvalHook = nil
-			_, rwB, hookErr = swapWorkerConn(f, rwA, "w1", connA, 0, &newCalls, "planner")
-			if hookErr == nil {
-				f.sched.handleNodeOffline("w1", connA)
-			}
-		})
-	}
+	var newCalls int32
 	defer func() {
-		turnEntryEvalHook = nil
 		if rwB != nil {
 			f.stop(rwB)
 		}
@@ -468,10 +464,24 @@ func TestDagTaskFrozenByNodeOfflineNeverRevives(t *testing.T) {
 	defer waitIdle(t, f.sched, "th-1")
 	f.sched.launchTaskGraph(ctx, "th-1", "g-conn-frozen")
 
-	finalG := waitDagTerminal(t, f.st, "g-conn-frozen")
+	// Wait until the planner turn is dispatched and blocked in-flight,
+	// then swap the connection AND land the dead conn's offline event:
+	// the claim snapshot still names conn-A, so handleNodeOffline
+	// freezes the running task while the in-flight call resolves as
+	// outcome_unknown.
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("planner turn never reached the worker")
+	}
+	var hookErr error
+	_, rwB, hookErr = swapWorkerConn(f, rwA, "w1", connA, 0, &newCalls, "planner")
 	if hookErr != nil {
 		t.Fatal(hookErr)
 	}
+	f.sched.handleNodeOffline("w1", connA)
+
+	finalG := waitDagTerminal(t, f.st, "g-conn-frozen")
 	if finalG.Status == "done" {
 		t.Fatalf("graph unexpectedly done: %+v", finalG)
 	}
@@ -486,12 +496,10 @@ func TestDagTaskFrozenByNodeOfflineNeverRevives(t *testing.T) {
 	if th.Status != "outcome_unknown" {
 		t.Fatalf("thread status = %s, want outcome_unknown", th.Status)
 	}
-	// Nothing was ever delivered — neither on the dead conn nor on the
-	// replacement — and the stale slot was handed back.
+	// Nothing was ever delivered on the replacement connection — the
+	// in-flight turn's outcome stayed unknown — and the stale slot was
+	// handed back.
 	time.Sleep(300 * time.Millisecond)
-	if c := atomic.LoadInt32(&oldCalls); c != 0 {
-		t.Fatalf("dead connection RunTurn calls = %d, want 0", c)
-	}
 	if c := atomic.LoadInt32(&newCalls); c != 0 {
 		t.Fatalf("new connection RunTurn calls = %d, want 0 (frozen task never replayed)", c)
 	}

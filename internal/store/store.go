@@ -1771,6 +1771,23 @@ func (s *Store) ReserveThreadTurn(ctx context.Context, id string, budget int) (i
 	return turns, true, nil
 }
 
+// RefundThreadTurn returns one previously reserved turn to the budget
+// when the attempt provably never reached the node — session
+// preparation lost the worker connection or the run_turn request was
+// rejected before any bytes were written. Callers refund at most once
+// per ReserveThreadTurn, inside the same attempt that made the
+// reservation, so refunds can never exceed reservations. The decrement
+// is atomic and floored at zero; freeing a slot lets another reservation
+// take it, which is correct because the budget limits delivered turns,
+// not queued attempts.
+func (s *Store) RefundThreadTurn(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE threads SET turns_used = MAX(turns_used - 1, 0), updated_at = ?
+		WHERE id = ?
+	`, time.Now().Unix(), id)
+	return err
+}
+
 func (s *Store) ResetThreadTurns(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE threads

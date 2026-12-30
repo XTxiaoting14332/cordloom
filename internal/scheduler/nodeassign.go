@@ -268,6 +268,11 @@ func dagSnapshotConnID(snapshot string) string {
 //     its run row is frozen the same way, and the parent thread is
 //     parked in outcome_unknown (auto-scheduling pauses; !confirm /
 //     !retry / !reset are the recovery path). Never auto-migrated.
+//     Exception: a LIVE engine driving the task whose runtime turn has
+//     provably not been dispatched yet delivered nothing, so the scan
+//     leaves the claim alone — the engine's own dispatch attempt
+//     resolves it (requeue on proven-unsent, outcome_unknown freeze on
+//     possibly-delivered).
 //   - 'assigned': the claim exists but StartDagTask (and therefore the
 //     remote turn) has not run yet — nothing was delivered. Read tasks
 //     are requeued to 'pending' for reassignment on a surviving node,
@@ -344,6 +349,17 @@ func (s *Scheduler) applyNodeOfflineToTask(ctx context.Context, nodeID, connID s
 	reason := fmt.Sprintf("execution node %s (connection %s) disconnected", nodeID, connID)
 	switch t.Status {
 	case "running", "in_review":
+		// A live engine driving this task that has NOT dispatched its
+		// runtime turn provably delivered nothing — session RPCs carry
+		// no turn side effects and run_turn was never written. Freezing
+		// here would wrongly park recoverable work as outcome_unknown
+		// before the engine's own dispatch attempt can prove unsent and
+		// requeue. The engine resolves every outcome itself: unsent →
+		// requeue, possibly-delivered → its own outcome_unknown freeze.
+		// Dispatched turns and tasks no live engine owns keep freezing.
+		if eng := s.dagEngineFor(t.ThreadID); eng != nil && eng.graphID == t.GraphID && eng.turnPreDispatch(t.ID) {
+			return false
+		}
 		return s.freezeClaimedDagTask(ctx, t, claim, reason)
 	case "assigned":
 		// The row may have advanced between the scan and now. Still

@@ -82,15 +82,15 @@ func TestDagWriteTurnNotSentRequeuesAndCompletesOnNewConn(t *testing.T) {
 	ctx := context.Background()
 	f := newRollFixture(t)
 
-	// Tighten the thread budget to exactly the two attempts this test
-	// needs (unsent dispatch + successful retry): completion proves the
-	// requeue consumed budget honestly and stayed bounded — any extra
-	// retry would exhaust the budget and fail the task visibly.
+	// Tighten the thread budget to exactly ONE turn — the successful
+	// retry is the only delivery the budget may pay for. The unsent
+	// attempt must refund its reservation, or the retry would hit
+	// budget exhaustion and fail the task visibly.
 	ch, err := f.st.GetChannel(ctx, "ch-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch.TurnBudget = 2
+	ch.TurnBudget = 1
 	if err := f.st.UpdateChannel(ctx, ch); err != nil {
 		t.Fatal(err)
 	}
@@ -178,15 +178,15 @@ func TestDagWriteTurnNotSentRequeuesAndCompletesOnNewConn(t *testing.T) {
 		t.Fatalf("executor run rows = %v, want exactly one failed (unsent) + one done", statuses)
 	}
 	waitSlotCount(t, f.sched, "w1", 0)
-	// Budget was exactly 2: the unsent attempt and the successful retry
-	// consumed it, so the post-graph coordinator turn is skipped and the
-	// thread settles at turns_used == 2.
+	// Budget was exactly 1: the unsent attempt's reservation was
+	// refunded, so only the delivered retry was charged — turns_used
+	// settles at 1 and the post-graph coordinator turn is skipped.
 	th, err := f.st.GetThread(ctx, "th-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if th.TurnsUsed != 2 {
-		t.Fatalf("turns_used = %d, want exactly 2 (unsent attempt + successful retry)", th.TurnsUsed)
+	if th.TurnsUsed != 1 {
+		t.Fatalf("turns_used = %d, want exactly 1 (unsent attempt refunded; only the delivered retry charged)", th.TurnsUsed)
 	}
 }
 
@@ -299,6 +299,17 @@ func TestDagReviewTurnNotSentRequeuesAndReviewsOnce(t *testing.T) {
 	task.NodeHint = "w1"
 	task.ReviewerAgentID = "reviewer"
 	task.MaxRetries = 1
+	// Budget exactly covers the two DELIVERED turns (write + review):
+	// the unsent review attempt must refund its reservation or the
+	// review retry would hit budget exhaustion.
+	ch, err := f.st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.TurnBudget = 2
+	if err := f.st.UpdateChannel(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
 	seedDagGraph(t, f.st, "th-1", "g-unsent-review", "planner", task)
 
 	// preRunTurnEvalHook call order is deterministic: call 1 is the
@@ -365,7 +376,16 @@ func TestDagReviewTurnNotSentRequeuesAndReviewsOnce(t *testing.T) {
 		t.Fatalf("reviewer run rows = %v, want exactly one failed (unsent) + one done", statuses)
 	}
 	waitSlotCount(t, f.sched, "w1", 0)
-	waitAgentRunDone(t, f.st, "th-1", "planner")
+	// Budget was exactly 2: write (1) + delivered review (1). The unsent
+	// review attempt refunded its reservation, so turns_used settles at
+	// 2 and the post-graph coordinator turn is skipped.
+	th, err := f.st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.TurnsUsed != 2 {
+		t.Fatalf("turns_used = %d, want exactly 2 (unsent review attempt refunded)", th.TurnsUsed)
+	}
 }
 
 // Review session preparation gets the same treatment: EnsureSession
@@ -660,6 +680,351 @@ func TestDagMixedPoolInReviewReclaimKeepsWriteAccess(t *testing.T) {
 	}
 	if c := poolCalls.Load(); c != 0 {
 		t.Fatalf("planner2 turns = %d, want 0 (in_review resume must not replay a write/read turn)", c)
+	}
+	waitSlotCount(t, f.sched, "w1", 0)
+}
+
+// A REAL disconnect — the worker process dies and the hub's offline
+// callback genuinely fires — must not freeze a task whose turn has
+// provably not been dispatched yet. The offline scan sees status
+// 'running' but the live engine reports turnPreDispatch, so the freeze
+// is skipped; session preparation then fails on the dead connection,
+// the sentinel requeue parks the claim, and the respawned worker
+// completes the turn. With a budget of exactly one, completion also
+// proves the unsent attempt's reservation was refunded.
+func TestDagWriteRealDisconnectCallbackFirstRecovers(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+
+	ch, err := f.st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.TurnBudget = 1
+	if err := f.st.UpdateChannel(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+
+	var connA, connB reviewTurnCounts
+	rtOld := runtime.NewMockRuntime(connA.handler("实现完成。", passReview))
+	rwA := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.MaxConcurrent = 2
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtOld}
+	})
+	defer f.stop(rwA) // no-op if the hook already killed it
+	execA, err := f.mgr.Get("w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connAID := execA.Info().ConnID
+	if connAID == "" {
+		t.Fatal("old connection has no conn id")
+	}
+
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+	task := dagTask("t1", "executor", "执行者", "write", "真实断线回调不得冻结未投递任务")
+	task.NodeHint = "w1"
+	seedDagGraph(t, f.st, "th-1", "g-real-disc-write", "planner", task)
+
+	// Inside the write turn's session preparation — task is 'running'
+	// but turnDispatched is still false — kill the worker for real:
+	// the hub fires the offline callback while the claim is provably
+	// pre-delivery. The manual handleNodeOffline makes the callback's
+	// freeze scan deterministic (the real one races asynchronously and
+	// is idempotent against the same guards). Respawn immediately so
+	// the requeued claim can be assigned and delivered on conn-B.
+	var rwB *rollWorker
+	hookFired := make(chan struct{})
+	sessionPrepareEvalHook = func() {
+		sessionPrepareEvalHook = nil
+		defer close(hookFired)
+		stopWorkerAndWaitOffline(t, f, rwA, "w1")
+		f.sched.handleNodeOffline("w1", connAID)
+		rtNew := runtime.NewMockRuntime(connB.handler("实现完成。", passReview))
+		rwB = f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+			c.MaxConcurrent = 2
+			c.Runtimes = map[string]runtime.Runtime{"mock": rtNew}
+		})
+	}
+	defer func() {
+		sessionPrepareEvalHook = nil
+		if rwB != nil {
+			f.stop(rwB)
+		}
+	}()
+	defer waitIdle(t, f.sched, "th-1")
+	f.sched.launchTaskGraph(ctx, "th-1", "g-real-disc-write")
+
+	select {
+	case <-hookFired:
+	case <-time.After(10 * time.Second):
+		t.Fatal("sessionPrepareEvalHook never fired for the write turn")
+	}
+
+	finalG := waitDagTerminal(t, f.st, "g-real-disc-write")
+	if finalG.Status != "done" {
+		t.Fatalf("graph = %+v, want done (pre-dispatch task must recover, not freeze)", finalG)
+	}
+	got := graphTasks(t, f.st, "g-real-disc-write")["t1"]
+	if got.Status != "succeeded" {
+		t.Fatalf("task = %s err=%s, want succeeded", got.Status, got.Error)
+	}
+	if c := connA.write.Load(); c != 0 {
+		t.Fatalf("conn-A write turns = %d, want 0 (EnsureSession died before dispatch)", c)
+	}
+	if c := connB.write.Load(); c != 1 {
+		t.Fatalf("conn-B write turns = %d, want exactly 1", c)
+	}
+	// Budget was exactly 1: the killed attempt refunded its reservation,
+	// so only the delivered retry was charged.
+	th, err := f.st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.TurnsUsed != 1 {
+		t.Fatalf("turns_used = %d, want exactly 1 (unsent attempt refunded under real disconnect)", th.TurnsUsed)
+	}
+	waitSlotCount(t, f.sched, "w1", 0)
+}
+
+// Same real-disconnect ordering one stage later: the REVIEW turn's
+// session preparation dies on the killed connection while the task sits
+// 'in_review' with turnDispatched still false. The offline callback must
+// not freeze the claim; the sentinel requeue preserves the in_review
+// checkpoint, and the respawned worker runs the review exactly once —
+// the committed write phase is never replayed.
+func TestDagReviewRealDisconnectCallbackFirstRecovers(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+
+	ch, err := f.st.GetChannel(ctx, "ch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.TurnBudget = 2
+	if err := f.st.UpdateChannel(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+
+	var connA, connB reviewTurnCounts
+	rtOld := runtime.NewMockRuntime(connA.handler("实现完成。", passReview))
+	rwA := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.MaxConcurrent = 2
+		c.Runtimes = map[string]runtime.Runtime{"mock": rtOld}
+	})
+	defer f.stop(rwA) // no-op if the hook already killed it
+	execA, err := f.mgr.Get("w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connAID := execA.Info().ConnID
+	if connAID == "" {
+		t.Fatal("old connection has no conn id")
+	}
+
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+	task := dagTask("t1", "executor", "执行者", "write", "真实断线回调不得冻结未投递审查")
+	task.NodeHint = "w1"
+	task.ReviewerAgentID = "reviewer"
+	task.MaxRetries = 1
+	seedDagGraph(t, f.st, "th-1", "g-real-disc-review", "planner", task)
+
+	// sessionPrepareEvalHook call order: call 1 is the write turn's
+	// EnsureSession (succeeds on conn-A), call 2 is the review turn's —
+	// the kill + offline callback + respawn land there while the task
+	// sits 'in_review' pre-dispatch.
+	var rwB *rollWorker
+	var calls int32
+	hookFired := make(chan struct{})
+	sessionPrepareEvalHook = func() {
+		if atomic.AddInt32(&calls, 1) != 2 {
+			return
+		}
+		sessionPrepareEvalHook = nil
+		defer close(hookFired)
+		stopWorkerAndWaitOffline(t, f, rwA, "w1")
+		f.sched.handleNodeOffline("w1", connAID)
+		rtNew := runtime.NewMockRuntime(connB.handler("不应到达", passReview))
+		rwB = f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+			c.MaxConcurrent = 2
+			c.Runtimes = map[string]runtime.Runtime{"mock": rtNew}
+		})
+	}
+	defer func() {
+		sessionPrepareEvalHook = nil
+		if rwB != nil {
+			f.stop(rwB)
+		}
+	}()
+	defer waitIdle(t, f.sched, "th-1")
+	f.sched.launchTaskGraph(ctx, "th-1", "g-real-disc-review")
+
+	select {
+	case <-hookFired:
+	case <-time.After(10 * time.Second):
+		t.Fatal("sessionPrepareEvalHook never fired for the review turn")
+	}
+
+	finalG := waitDagTerminal(t, f.st, "g-real-disc-review")
+	if finalG.Status != "done" {
+		t.Fatalf("graph = %+v, want done (pre-dispatch review must recover, not freeze)", finalG)
+	}
+	got := graphTasks(t, f.st, "g-real-disc-review")["t1"]
+	if got.Status != "succeeded" {
+		t.Fatalf("task = %s err=%s, want succeeded", got.Status, got.Error)
+	}
+	if got.RetryCount != 0 {
+		t.Fatalf("retry_count = %d, want 0", got.RetryCount)
+	}
+	if c := connA.write.Load(); c != 1 {
+		t.Fatalf("conn-A write turns = %d, want exactly 1", c)
+	}
+	if c := connA.review.Load(); c != 0 {
+		t.Fatalf("conn-A review turns = %d, want 0 (EnsureSession died before dispatch)", c)
+	}
+	if c := connB.write.Load(); c != 0 {
+		t.Fatalf("conn-B write turns = %d, want 0 (write phase must not replay)", c)
+	}
+	if c := connB.review.Load(); c != 1 {
+		t.Fatalf("conn-B review turns = %d, want exactly 1", c)
+	}
+	// Budget was exactly 2: write (1) + delivered review (1); the killed
+	// review attempt refunded its reservation.
+	th, err := f.st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.TurnsUsed != 2 {
+		t.Fatalf("turns_used = %d, want exactly 2 (unsent review attempt refunded under real disconnect)", th.TurnsUsed)
+	}
+	waitSlotCount(t, f.sched, "w1", 0)
+}
+
+// A review REJECTION requeues the task for write rework. When the pool
+// mixes a plan-mode agent with a write-capable one, the rework claim
+// must skip plan candidates entirely: a plan-mode runtime cannot
+// execute the owed write turn, so letting it win the claim would run
+// write work under read-only permissions. Here planner2 is enabled
+// only after the rejection — the re-claim must fall through to
+// executor, which runs the rework write and the second review.
+func TestDagMixedPoolReworkSkipsPlanAgents(t *testing.T) {
+	ctx := context.Background()
+	f := newRollFixture(t)
+	// The paused-node claim defer backs off dagNodePauseRetry (15s by
+	// default) before releasing the task — far beyond the test's
+	// terminal wait. Shrink it so the post-unpause re-claim lands
+	// quickly; same trick the in_review pool test uses.
+	oldRetry := dagNodePauseRetry
+	dagNodePauseRetry = 50 * time.Millisecond
+	defer func() { dagNodePauseRetry = oldRetry }()
+
+	if err := f.st.CreateAgent(ctx, store.Agent{
+		ID:         "planner2",
+		Name:       "规划二",
+		RolePrompt: "第二规划者",
+		Runtime:    "mock",
+		Mode:       "plan",
+		Enabled:    false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var writeCalls, reviewCalls, plannerCalls atomic.Int32
+	var pauseOnce atomic.Bool
+	rt := runtime.NewMockRuntime(func(_ context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		switch agent.ID {
+		case "executor":
+			writeCalls.Add(1)
+			return "实现完成。", nil
+		case "reviewer":
+			n := reviewCalls.Add(1)
+			if n == 1 {
+				// Pause the node as the rejection lands: the rework
+				// re-claim must defer while the node is down, giving
+				// the test a deterministic window to enable the
+				// plan-mode pool member BEFORE the re-claim happens.
+				if pauseOnce.CompareAndSwap(false, true) {
+					f.sched.PauseNode("w1", "test rework window")
+				}
+				return "TASK_FAILED: 边界处理缺失，请返工", nil
+			}
+			return "复审通过。", nil
+		case "planner2":
+			plannerCalls.Add(1)
+			return "规划二不应执行返工写回合。", nil
+		default:
+			return "协调完成。\n\n```action\n{\"action\":\"report\",\"summary\":\"done\"}\n```", nil
+		}
+	})
+	rw := f.spawnConfig("w1", "1.0.0", func(c *node.WorkerConfig) {
+		c.MaxConcurrent = 2
+		c.Runtimes = map[string]runtime.Runtime{"mock": rt}
+	})
+	defer f.stop(rw)
+
+	if err := f.st.UpdateThreadNodeID(ctx, "th-1", "w1"); err != nil {
+		t.Fatal(err)
+	}
+	task := dagTask("t1", "", "", "write", "混合池返工不得交给只读 Agent")
+	task.AgentPool = `["planner2","executor"]`
+	task.NodeHint = "w1"
+	task.ReviewerAgentID = "reviewer"
+	task.MaxRetries = 1
+	seedDagGraph(t, f.st, "th-1", "g-pool-rework", "planner", task)
+
+	defer waitIdle(t, f.sched, "th-1")
+	f.sched.launchTaskGraph(ctx, "th-1", "g-pool-rework")
+
+	// First review rejects: the task requeues with review_feedback —
+	// write-phase work is owed again. The engine promotes pending ->
+	// ready before the (paused) node assignment defers, so accept both.
+	waitDagTaskState(t, f.st, "g-pool-rework", "t1", func(cur store.DagTask) bool {
+		return (cur.Status == "pending" || cur.Status == "ready") &&
+			cur.ReviewFeedback != "" && cur.RetryCount == 1
+	}, "rework queued after review rejection")
+
+	// Enable the plan-mode pool member and release the node: the
+	// re-claim must skip planner2 — writeTurnPending excludes plan
+	// candidates — and land on executor for the rework write turn.
+	pl2, err := f.st.GetAgent(ctx, "planner2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl2.Enabled = true
+	if err := f.st.UpdateAgent(ctx, pl2); err != nil {
+		t.Fatal(err)
+	}
+	f.sched.UnpauseNode("w1")
+
+	finalG := waitDagTerminal(t, f.st, "g-pool-rework")
+	if finalG.Status != "done" {
+		t.Fatalf("graph = %+v, want done", finalG)
+	}
+	got := graphTasks(t, f.st, "g-pool-rework")["t1"]
+	if got.Status != "succeeded" {
+		t.Fatalf("task = %s err=%s, want succeeded", got.Status, got.Error)
+	}
+	if got.AgentID != "executor" {
+		t.Fatalf("rework agent = %q, want executor (plan-mode planner2 must be skipped)", got.AgentID)
+	}
+	if got.RetryCount != 1 {
+		t.Fatalf("retry_count = %d, want 1", got.RetryCount)
+	}
+
+	// executor ran the initial write AND the rework write; the reviewer
+	// rejected once then passed; planner2 never ran a task turn.
+	if c := writeCalls.Load(); c != 2 {
+		t.Fatalf("write turns = %d, want exactly 2 (initial + rework, both write-capable)", c)
+	}
+	if c := reviewCalls.Load(); c != 2 {
+		t.Fatalf("review turns = %d, want exactly 2 (reject + pass)", c)
+	}
+	if c := plannerCalls.Load(); c != 0 {
+		t.Fatalf("planner2 turns = %d, want 0 (plan-mode agent must not take write rework)", c)
 	}
 	waitSlotCount(t, f.sched, "w1", 0)
 }
