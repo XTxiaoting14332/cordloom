@@ -39,6 +39,17 @@ const dagAutoNodeHint = "auto"
 // the engine requeues the claim and retries once the node resumes.
 var errNodePaused = errors.New("execution node paused for upgrade")
 
+// errNodeOffline marks an assignment decision deferred because the required
+// node is known but not currently schedulable as an online candidate —
+// unreachable (worker disconnected) or caught mid-reconnect between the
+// candidate and known-node snapshots. Like errNodePaused it is NOT a task
+// failure: the engine returns the claim to 'pending' and retries —
+// unattended recovery waits for the worker's auto-reconnect instead of
+// failing the whole graph on a transient drop. It is only produced when
+// the node's last-known capabilities still satisfy the task, so a node
+// that genuinely cannot serve the work fails fast.
+var errNodeOffline = errors.New("execution node offline")
+
 // normalizeNodeHint canonicalizes the dispatch node hint. "" and
 // "auto" (case-insensitive) are keywords; anything else is an explicit
 // node id kept verbatim — capability checks at assign time produce the
@@ -84,7 +95,7 @@ func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t st
 	bound := node.NormalizeNodeID(th.NodeID)
 	hint := strings.TrimSpace(t.NodeHint)
 
-	cands, err := s.dagNodeCandidates(ctx)
+	cands, known, err := s.dagNodeCandidates(ctx)
 	if err != nil {
 		return dagAssignment{}, err
 	}
@@ -96,6 +107,21 @@ func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t st
 	pick := func(id, reason string) (dagAssignment, error) {
 		c := byID[id]
 		if c == nil {
+			// A KNOWN node that is not an online candidate defers like
+			// a paused node — while its last-known capabilities still
+			// satisfy the task. This covers both the offline case and
+			// the narrow race where the node reconnected between the
+			// candidate snapshot and this lookup (online nodes are
+			// always candidates, so "known but not a candidate" can
+			// only mean unreachable-or-just-reconnected). Unknown
+			// nodes and known nodes that cannot serve the work keep
+			// failing fast.
+			if k := s.knownNodeInfo(id); k != nil {
+				if err := checkDagNodeCapability(*k, t, agent, bound); err != nil {
+					return dagAssignment{}, fmt.Errorf("node %s cannot run task %s: %w", id, t.ID, err)
+				}
+				return dagAssignment{}, fmt.Errorf("%w: %s", errNodeOffline, id)
+			}
 			return dagAssignment{}, fmt.Errorf("node %s is not online", id)
 		}
 		if c.paused {
@@ -155,6 +181,15 @@ func (s *Scheduler) assignDagTaskNode(ctx context.Context, th store.Thread, t st
 		if best == nil {
 			if sawPaused {
 				return dagAssignment{}, fmt.Errorf("%w: all capable nodes paused for upgrade", errNodePaused)
+			}
+			// No ONLINE node can serve the task, but a known offline
+			// node still could — defer so unattended recovery waits for
+			// its reconnect instead of failing the graph on a drop. `known`
+			// is the SAME node snapshot the candidates were built from,
+			// so a worker reconnecting mid-evaluation cannot fall between
+			// two separate ListNodes reads and fail the task outright.
+			if anyKnownOfflineCapableNode(known, t, agent, bound) {
+				return dagAssignment{}, fmt.Errorf("%w: no online node can run task %s", errNodeOffline, t.ID)
 			}
 			return dagAssignment{}, fmt.Errorf("no online node can run task %s (runtime %q, access %s)", t.ID, agent.Runtime, t.Access)
 		}
@@ -233,6 +268,11 @@ func dagSnapshotConnID(snapshot string) string {
 //     its run row is frozen the same way, and the parent thread is
 //     parked in outcome_unknown (auto-scheduling pauses; !confirm /
 //     !retry / !reset are the recovery path). Never auto-migrated.
+//     Exception: a LIVE engine driving the task whose runtime turn has
+//     provably not been dispatched yet delivered nothing, so the scan
+//     leaves the claim alone — the engine's own dispatch attempt
+//     resolves it (requeue on proven-unsent, outcome_unknown freeze on
+//     possibly-delivered).
 //   - 'assigned': the claim exists but StartDagTask (and therefore the
 //     remote turn) has not run yet — nothing was delivered. Read tasks
 //     are requeued to 'pending' for reassignment on a surviving node,
@@ -240,8 +280,15 @@ func dagSnapshotConnID(snapshot string) string {
 //     stage — conservatively they go to awaiting_human so a human
 //     confirms no worktree/branch was left behind on the dead node.
 //
-// Terminal tasks are untouched (guarded updates). Live engines are
-// woken so dependency re-evaluation observes the new statuses.
+// Every write is pinned to the claim the scan observed (assigned_node +
+// node_snapshot, which embeds the connection generation): a task
+// re-claimed, finished, or requeued between the scan and the update
+// makes the guarded UPDATE miss, and a missed update freezes neither
+// run nor thread nor sends a notice. A scanned-'assigned' task that
+// already advanced to in-flight on the SAME claim is routed to the
+// outcome_unknown freeze instead. Terminal tasks are untouched.
+// Live engines are woken so dependency re-evaluation observes the new
+// statuses.
 func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
 	// Only the MARKED planned restart is exempt: the roll confirmed the
 	// drain (zero in-flight on every signal) and the worker accepted the
@@ -261,45 +308,32 @@ func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
 			"component", "scheduler", "node_id", nodeID, "err", err)
 		return
 	}
+	s.applyNodeOfflineScan(ctx, nodeID, connID, tasks)
+	// Slot waiters bound to the dead node must re-evaluate NOW — parked
+	// on a freed slot or a stale pause reason they would otherwise keep
+	// waiting without ever showing the offline state or its notice.
+	s.notifySlots()
+	s.wakeDagEngines()
+}
+
+// applyNodeOfflineScan applies the freeze/requeue decisions for one
+// node-loss scan snapshot. It is separated from handleNodeOffline so a
+// caller (or test) holding a stale snapshot can replay the exact
+// scan-then-update interleaving: every store write re-verifies the
+// scanned claim atomically, so replaying an old snapshot against a
+// re-claimed row is a guaranteed no-op rather than a wrongful freeze.
+func (s *Scheduler) applyNodeOfflineScan(ctx context.Context, nodeID, connID string, tasks []store.DagTask) {
 	frozenThreads := make(map[string]map[string]bool)
 	for _, t := range tasks {
 		if cid := dagSnapshotConnID(t.NodeSnapshot); cid != "" && cid != connID {
 			// Claimed on a different (newer) connection — not ours to freeze.
 			continue
 		}
-		reason := fmt.Sprintf("execution node %s (connection %s) disconnected", nodeID, connID)
-		switch t.Status {
-		case "running", "in_review":
-			if err := s.store.SetDagTaskNodeOutcome(ctx, t.GraphID, t.ID,
-				"outcome_unknown", reason+" while task was running"); err != nil && !errors.Is(err, store.ErrConflict) {
-				s.logger.Warn("dag node-loss outcome update failed",
-					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
-				continue
-			}
-			if err := s.store.MarkDagRunOutcomeUnknown(ctx, t.RunID, reason, "node", nodeID, connID); err != nil {
-				s.logger.Warn("dag node-loss run freeze failed",
-					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
-			}
+		if s.applyNodeOfflineToTask(ctx, nodeID, connID, t) {
 			if frozenThreads[t.ThreadID] == nil {
 				frozenThreads[t.ThreadID] = make(map[string]bool)
 			}
 			frozenThreads[t.ThreadID][t.GraphID] = true
-		case "assigned":
-			if t.Access == "read" && t.MigrateTries < dagMaxNodeMigrations {
-				if err := s.store.RequeueDagTaskNode(ctx, t.GraphID, t.ID); err != nil && !errors.Is(err, store.ErrConflict) {
-					s.logger.Warn("dag node-loss requeue failed",
-						"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
-				}
-			} else {
-				// Write tasks and over-cap read tasks wait for a human:
-				// a write task may have left a branch/worktree on the
-				// dead node that must be inspected before re-dispatch.
-				if err := s.store.SetDagTaskNodeOutcome(ctx, t.GraphID, t.ID,
-					"awaiting_human", reason+" before task started (access="+t.Access+")"); err != nil && !errors.Is(err, store.ErrConflict) {
-					s.logger.Warn("dag node-loss outcome update failed",
-						"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
-				}
-			}
 		}
 	}
 	for threadID, gids := range frozenThreads {
@@ -310,7 +344,105 @@ func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
 		sort.Strings(refs)
 		s.freezeThreadForUnknownOutcome(threadID, nodeID, connID, refs)
 	}
-	s.wakeDagEngines()
+}
+
+// applyNodeOfflineToTask applies the node-loss decision for ONE task
+// row from an offline scan snapshot. Every store write is pinned to the
+// claim the scan observed, so a task re-claimed or finished in between
+// makes the update miss — the function then touches nothing. It returns
+// true only when the task was actually frozen outcome_unknown, which is
+// the sole case the parent thread must be parked.
+func (s *Scheduler) applyNodeOfflineToTask(ctx context.Context, nodeID, connID string, t store.DagTask) bool {
+	claim := store.DagTaskNodeClaim{AssignedNode: t.AssignedNode, NodeSnapshot: t.NodeSnapshot}
+	reason := fmt.Sprintf("execution node %s (connection %s) disconnected", nodeID, connID)
+	switch t.Status {
+	case "running", "in_review":
+		// A live engine driving this task that has NOT dispatched its
+		// runtime turn provably delivered nothing — session RPCs carry
+		// no turn side effects and run_turn was never written. Freezing
+		// here would wrongly park recoverable work as outcome_unknown
+		// before the engine's own dispatch attempt can prove unsent and
+		// requeue. The engine resolves every outcome itself: unsent →
+		// requeue, possibly-delivered → its own outcome_unknown freeze.
+		// Dispatched turns and tasks no live engine owns keep freezing.
+		if eng := s.dagEngineFor(t.ThreadID); eng != nil && eng.graphID == t.GraphID && eng.turnPreDispatch(t.ID) {
+			return false
+		}
+		return s.freezeClaimedDagTask(ctx, t, claim, reason, nodeID, connID)
+	case "assigned":
+		// The row may have advanced between the scan and now. Still
+		// 'assigned' on the SAME claim → migrate read work or park for a
+		// human; already in-flight on the same claim → the freeze path
+		// below; a re-claimed or finished row makes every guarded
+		// update miss and nothing happens.
+		if t.Access == "read" && t.MigrateTries < dagMaxNodeMigrations {
+			err := s.store.RequeueDagTaskNodeForClaim(ctx, t.GraphID, t.ID, claim)
+			switch {
+			case err == nil:
+				return false
+			case errors.Is(err, store.ErrConflict):
+				// Claim moved on — re-check as possibly in-flight below.
+			default:
+				s.logger.Warn("dag node-loss requeue failed",
+					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
+				return false
+			}
+		} else {
+			// Write tasks and over-cap read tasks wait for a human: a
+			// write task may have left a branch/worktree on the dead
+			// node that must be inspected before re-dispatch. Guarded on
+			// 'assigned' exactly — a task that already started belongs
+			// to the outcome_unknown freeze, not the pre-start park.
+			err := s.store.SetDagTaskNodeOutcomeForClaim(ctx, t.GraphID, t.ID,
+				"awaiting_human", reason+" before task started (access="+t.Access+")",
+				claim, []string{"assigned"})
+			switch {
+			case err == nil:
+				return false
+			case errors.Is(err, store.ErrConflict):
+				// Claim moved on — re-check as possibly in-flight below.
+			default:
+				s.logger.Warn("dag node-loss outcome update failed",
+					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
+				return false
+			}
+		}
+		// The guarded updates above missed because the row advanced on
+		// the SAME claim — typically 'assigned' → 'running' after the
+		// scan. A live engine whose turn has not provably crossed the
+		// send boundary owns that advance exactly like the running case
+		// above: freezing here would park provably-undelivered work as
+		// outcome_unknown before the engine's own dispatch attempt can
+		// prove unsent and requeue.
+		if eng := s.dagEngineFor(t.ThreadID); eng != nil && eng.graphID == t.GraphID && eng.turnPreDispatch(t.ID) {
+			return false
+		}
+		return s.freezeClaimedDagTask(ctx, t, claim, reason, nodeID, connID)
+	}
+	return false
+}
+
+// freezeClaimedDagTask atomically freezes a scanned claimed task as
+// outcome_unknown together with the run its verified claim currently
+// links. A conflict means the claim moved on — re-claimed on a new
+// connection, finished, or requeued — so neither run nor thread may be
+// touched and false is returned.
+func (s *Scheduler) freezeClaimedDagTask(ctx context.Context, t store.DagTask, claim store.DagTaskNodeClaim, reason, nodeID, connID string) bool {
+	runID, err := s.store.FreezeDagTaskNodeClaim(ctx, t.GraphID, t.ID,
+		reason+" while task was running", claim, "node", nodeID, connID)
+	if err != nil {
+		if !errors.Is(err, store.ErrConflict) {
+			s.logger.Warn("dag node-loss outcome update failed",
+				"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
+		}
+		return false
+	}
+	if runID != "" {
+		s.logger.Info("dag node-loss froze in-flight task",
+			"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID,
+			"node_id", t.AssignedNode, "run_id", runID)
+	}
+	return true
 }
 
 // freezeThreadForUnknownOutcome parks a thread in outcome_unknown after
@@ -434,9 +566,13 @@ func (s *Scheduler) wakeDagEngines() {
 }
 
 // dagNodeCandidates enumerates online execution nodes with their current
-// load signals. Without a node manager (single-process tests) the Hub
-// local node is the only candidate, synthesized from scheduler state.
-func (s *Scheduler) dagNodeCandidates(ctx context.Context) ([]nodeCandidate, error) {
+// load signals, plus the FULL known-node snapshot (online and offline)
+// both views were built from in a single ListNodes read. Without a node
+// manager (single-process tests) the Hub local node is the only entry,
+// synthesized from scheduler state. Returning the shared snapshot lets
+// callers reason about offline nodes without a second query that could
+// observe a different connection generation.
+func (s *Scheduler) dagNodeCandidates(ctx context.Context) ([]nodeCandidate, []node.NodeInfo, error) {
 	var infos []node.NodeInfo
 	if nm := s.getNodeMgr(); nm != nil {
 		infos = nm.ListNodes()
@@ -489,5 +625,42 @@ func (s *Scheduler) dagNodeCandidates(ctx context.Context) ([]nodeCandidate, err
 		out = append(out, c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].info.ID < out[j].info.ID })
-	return out, nil
+	return out, infos, nil
+}
+
+// knownNodeInfo returns the Manager's latest NodeInfo for a node it has
+// ever seen — online or not — or nil when the node is unknown or no node
+// manager is configured. Online entries come from the live connection's
+// hello snapshot; offline entries are the last-known capabilities
+// retained after disconnect, so capability checks still evaluate the
+// node's most recently advertised features.
+func (s *Scheduler) knownNodeInfo(nodeID string) *node.NodeInfo {
+	nm := s.getNodeMgr()
+	if nm == nil {
+		return nil
+	}
+	for _, info := range nm.ListNodes() {
+		if info.ID == nodeID {
+			cp := info
+			return &cp
+		}
+	}
+	return nil
+}
+
+// anyKnownOfflineCapableNode reports whether the shared node snapshot
+// contains at least one known-but-offline node that could still serve
+// the task under its last-known capabilities — the 'auto' allocator's
+// defer signal when every ONLINE candidate is exhausted. Local nodes
+// never qualify (they are always online).
+func anyKnownOfflineCapableNode(infos []node.NodeInfo, t store.DagTask, agent store.Agent, bound string) bool {
+	for _, info := range infos {
+		if info.Online || info.IsLocal {
+			continue
+		}
+		if checkDagNodeCapability(info, t, agent, bound) == nil {
+			return true
+		}
+	}
+	return false
 }

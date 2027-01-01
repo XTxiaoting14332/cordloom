@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Agent, Channel, NodeInfo } from '../types'
 import { ChannelsView } from './ChannelsView'
@@ -177,5 +177,28 @@ describe('ChannelsView local_worktree_enabled toggle', () => {
       expect(mockApi.inspectWorkspacePath).toHaveBeenCalledWith('/tmp/plain-dir', 'old-w', true),
     )
     expect(await screen.findByText('节点不支持托管隔离')).toBeTruthy()
+  })
+})
+
+describe('ChannelsView mobile sticky header', () => {
+  it('avoids overflow-y-auto on mobile/short-landscape root and keeps only header actions sticky', async () => {
+    render(<ChannelsView channels={[makeChannel()]} agents={AGENTS} onRefresh={async () => {}} toast={() => {}} />)
+    await waitFor(() => expect(mockApi.nodes).toHaveBeenCalled())
+
+    const root = screen.getByTestId('channels-view')
+    expect(root.className).toContain('overflow-y-visible')
+    expect(root.className).toContain('md:overflow-y-auto')
+    expect(root.className).toContain('[@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:overflow-y-visible')
+    expect(root.className).not.toContain('overflow-hidden')
+    expect(root.className).not.toContain('overflow-x-hidden')
+
+    const header = screen.getByTestId('channels-sticky-header')
+    expect(header.className).toContain('app-sticky-bar')
+    expect(header.parentElement).toBe(root)
+    expect(within(header).getByRole('heading', { name: '频道绑定' })).toBeTruthy()
+    expect(within(header).getByPlaceholderText('搜索频道名称或仓库...')).toBeTruthy()
+    expect(within(header).getByRole('button', { name: '绑定频道' })).toBeTruthy()
+    expect(within(header).queryByText('执行节点')).toBeNull()
+    expect(within(header).queryByRole('button', { name: '刷新节点' })).toBeNull()
   })
 })

@@ -89,6 +89,21 @@ func (f *fakeMessenger) countSystem(substr string) int {
 	}
 	return count
 }
+
+// countSystemExcept counts system events containing substr but not except.
+// Used to exclude the node-reconnect reminder, which legitimately mentions
+// outcome_unknown without being a freeze notice.
+func (f *fakeMessenger) countSystemExcept(substr, except string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	count := 0
+	for _, e := range f.events {
+		if e.kind == "system" && strings.Contains(e.content, substr) && !strings.Contains(e.content, except) {
+			count++
+		}
+	}
+	return count
+}
 func (f *fakeMessenger) speeches() []recordedEvent {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -125,9 +125,13 @@ type piTurn struct {
 	settledOnce   sync.Once
 	pendingSettle *time.Timer
 	aborted       bool
-	usage         string
-	authErr       string
-	turnErr       string
+	// cancelAbort records that the runtime's session Cancel() targeted
+	// this turn's abort: explicit evidence the stop was requested even
+	// when the turn context itself was never cancelled.
+	cancelAbort bool
+	usage       string
+	authErr     string
+	turnErr     string
 }
 
 // reply returns the accumulated assistant text. Callers must not hold t.mu.
@@ -141,6 +145,12 @@ func (t *piTurn) wasAborted() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.aborted
+}
+
+func (t *piTurn) cancelAbortRequested() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cancelAbort
 }
 
 func (t *piTurn) usageText() string {
@@ -604,10 +614,20 @@ func (r *PiRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEve
 		r.mu.Unlock()
 	}()
 
+	// A context already done before dispatch proves the prompt RPC was
+	// never written to the process: the turn deterministically never
+	// started, so the cancel proof applies without any abort evidence.
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrTurnStoppedByCancel, err)
+	}
+
 	resp, err := proc.call(ctx, "prompt", map[string]any{"message": prompt})
 	if err != nil {
 		if ctx.Err() != nil {
-			r.abortAndSettle(proc, turn)
+			killed := r.abortAndSettle(proc, turn)
+			if reply, cerr, ok := piCanceledTurnResult(ctx, proc, turn, killed, onEvent); ok {
+				return reply, cerr
+			}
 		}
 		return "", err
 	}
@@ -625,16 +645,38 @@ func (r *PiRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEve
 	select {
 	case <-turn.settled:
 	case <-ctx.Done():
-		r.abortAndSettle(proc, turn)
+		killed := r.abortAndSettle(proc, turn)
+		if reply, cerr, ok := piCanceledTurnResult(ctx, proc, turn, killed, onEvent); ok {
+			return reply, cerr
+		}
 		return "", ctx.Err()
 	case <-proc.done:
-		return "", piProcExitError(proc, turn)
+		if !turn.settledFired() {
+			return "", piProcExitError(proc, turn)
+		}
+		// The turn reached its terminal event before the process exited;
+		// fall through and report the settled outcome — a late process
+		// exit must not mask a turn that already finished.
 	}
 
-	if ctx.Err() != nil {
-		return "", ctx.Err()
-	}
+	return piSettledResult(turn, ctx.Err(), onEvent)
+}
+
+// piSettledResult evaluates a turn that reached its terminal event. The
+// turn's own settled/aborted state decides the verdict: a real abort
+// requested by the turn's cancel path carries the ErrTurnStoppedByCancel
+// proof, an abort without any cancel evidence stays a plain failure, and
+// a normally settled turn reports its reply even when the caller's
+// context died during teardown — a late ctx.Err() must not override a
+// completed turn.
+func piSettledResult(turn *piTurn, ctxErr error, onEvent func(Event)) (string, error) {
 	if turn.wasAborted() {
+		if ctxErr != nil {
+			return "", fmt.Errorf("%w: %w: pi turn aborted", ErrTurnStoppedByCancel, ctxErr)
+		}
+		if turn.cancelAbortRequested() {
+			return "", fmt.Errorf("%w: pi turn aborted", ErrTurnStoppedByCancel)
+		}
 		return "", errors.New("pi turn aborted")
 	}
 	if authErr := turn.authError(); authErr != "" {
@@ -649,10 +691,33 @@ func (r *PiRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEve
 	return turn.reply(), nil
 }
 
+// piCanceledTurnResult classifies the turn after its context was
+// cancelled and the abort/kill cleanup ran. It returns ok=true with a
+// definitive verdict whenever the evidence is sufficient: the turn's own
+// settled/aborted terminal events, a normally completed reply, or a
+// process exit caused by the cancel teardown signal. ok=false means
+// nothing definitive was observed — callers keep the ambiguous context
+// error rather than claiming the cancel succeeded.
+func piCanceledTurnResult(ctx context.Context, proc *piProc, turn *piTurn, killed bool, onEvent func(Event)) (reply string, err error, ok bool) {
+	if turn.settledFired() {
+		reply, err := piSettledResult(turn, ctx.Err(), onEvent)
+		return reply, err, true
+	}
+	if proc.isDead() {
+		if killed && killedByCancelSignal(proc.waitErr) {
+			return "", fmt.Errorf("%w: %w: pi process %v", ErrTurnStoppedByCancel, ctx.Err(), proc.waitErr), true
+		}
+		return "", piProcExitError(proc, turn), true
+	}
+	return "", nil, false
+}
+
 // abortAndSettle asks pi to abort the active run, waits briefly for
 // agent_settled, and escalates to SIGKILL on the process group if the turn
-// does not settle in time.
-func (r *PiRuntime) abortAndSettle(proc *piProc, turn *piTurn) {
+// does not settle in time. It reports whether the kill escalation ran and
+// waits for the process exit to be observed, so callers can distinguish a
+// proven cancel stop from an ambiguous one.
+func (r *PiRuntime) abortAndSettle(proc *piProc, turn *piTurn) (killed bool) {
 	abortCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	_, _ = proc.call(abortCtx, "abort", nil)
 	cancel()
@@ -661,9 +726,15 @@ func (r *PiRuntime) abortAndSettle(proc *piProc, turn *piTurn) {
 	case <-time.After(2 * time.Second):
 	case <-proc.done:
 	}
-	if !turn.settledFired() {
-		killProcessGroup(proc.pgid, proc.done)
+	if turn.settledFired() {
+		return false
 	}
+	killProcessGroup(proc.pgid, proc.done)
+	select {
+	case <-proc.done:
+	case <-time.After(2 * time.Second):
+	}
+	return true
 }
 
 func (t *piTurn) settledFired() bool {
@@ -731,6 +802,17 @@ func (r *PiRuntime) Cancel(sessionID string) error {
 	r.mu.Unlock()
 
 	if proc != nil && !proc.isDead() {
+		// Mark the active turn before sending abort so a settled-aborted
+		// outcome is attributable to this session cancel even when the
+		// turn's own context was never cancelled.
+		proc.turnMu.Lock()
+		turn := proc.activeTurn
+		proc.turnMu.Unlock()
+		if turn != nil {
+			turn.mu.Lock()
+			turn.cancelAbort = true
+			turn.mu.Unlock()
+		}
 		// Best-effort graceful abort; RunTurn's ctx path also sends abort and
 		// escalates to SIGKILL if the turn does not settle.
 		go func() {

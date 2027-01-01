@@ -655,8 +655,54 @@ func (rn *RemoteNode) writeEnvelopeCtx(ctx context.Context, env Envelope) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return rn.writeFrame(env)
+}
+
+// writeFrame performs the deadline-armed frame write; callers must hold
+// writeMu so frames never interleave on the wire.
+func (rn *RemoteNode) writeFrame(env Envelope) error {
 	_ = rn.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	return rn.conn.WriteJSON(env)
+}
+
+// writeRequest commits one request envelope under writeMu and reports
+// whether WriteJSON was actually attempted. The send decision runs
+// inside one rn.mu critical section that checks rn.closed BEFORE
+// ctx.Err() — the same order callWithDelivery's admission check uses —
+// so a connection that closed while this request queued on writeMu or
+// on rn.mu keeps the connection verdict (ErrNodeOffline, no context
+// cause in the wrap chain) even when the caller deadline expired in
+// the same window: the send was doomed by the dropped connection, not
+// by the turn's own timeout, and the scheduler's conn-caused requeue
+// check must not see a context cause it would misread as a deadline
+// kill. A caller context that dies while the connection stays live
+// still aborts before any bytes are written and returns the ctx error
+// with attempted=false — including one that expired while this request
+// waited on rn.mu, since the ctx is rechecked inside that same
+// critical section. The closed recheck and the delivery marker run
+// inside one rn.mu critical section, serialized against close()'s
+// state change, so a request queued on a dead connection is never
+// marked sent and never written. The delivery marker is set only
+// after both checks pass — "sent" means the frame was genuinely
+// attempted on a live connection, never merely queued for the wire.
+// Lock order is writeMu -> rn.mu; no path holds rn.mu while acquiring
+// writeMu, and rn.mu is never held across the blocking writeFrame.
+func (rn *RemoteNode) writeRequest(ctx context.Context, env Envelope, delivery *runtime.TurnDelivery) (attempted bool, err error) {
+	env.ConnID = rn.connID
+	rn.writeMu.Lock()
+	defer rn.writeMu.Unlock()
+	rn.mu.Lock()
+	if rn.closed {
+		rn.mu.Unlock()
+		return false, ErrNodeOffline
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		rn.mu.Unlock()
+		return false, ctxErr
+	}
+	delivery.MarkSent()
+	rn.mu.Unlock()
+	return true, rn.writeFrame(env)
 }
 
 func (rn *RemoteNode) close() {
@@ -872,31 +918,7 @@ func (rn *RemoteNode) handleApprovalReq(env Envelope) {
 }
 
 func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out any) error {
-	return rn.callWithResponseHook(ctx, method, payload, out, responseHooks{})
-}
-
-// matchedDeliveryTimeout bounds how long callWithResponseHook waits for
-// a response the connection read loop already matched — dequeued under
-// rn.mu and mid-delivery through the response hooks — after the caller's
-// context has ended or the connection has closed. Once a reply is
-// matched it is owed to its caller: a local timeout/cancel or a dropped
-// connection must not replace the structured response (e.g. the worker's
-// outcome_unknown attestation) with a plain deadline/cancel/disconnect
-// error. The hooks are contractually non-blocking, so this bound is only
-// a safety net — it must comfortably exceed the slowest legitimate hook
-// (the scheduler's verdict persistence is a detached store write bounded
-// by SQLite's busy timeout) while guaranteeing a stuck hook cannot park
-// the caller forever. It is a var so tests can shrink it.
-var matchedDeliveryTimeout = 30 * time.Second
-
-// SetMatchedDeliveryTimeoutForTest overrides matchedDeliveryTimeout and
-// returns a restore function. Cross-package scheduler tests use it to
-// exercise the bounded matched-delivery expiry deterministically.
-// Tests only.
-func SetMatchedDeliveryTimeoutForTest(d time.Duration) func() {
-	old := matchedDeliveryTimeout
-	matchedDeliveryTimeout = d
-	return func() { matchedDeliveryTimeout = old }
+	return rn.callRequest(ctx, method, payload, out, nil, responseHooks{})
 }
 
 // callWithResponseHook is call plus optional per-request callbacks bound
@@ -931,14 +953,77 @@ func SetMatchedDeliveryTimeoutForTest(d time.Duration) func() {
 // return quickly and must not block; rn.mu is never held while they (or
 // the delivery wait) run, so other RPCs' cancellation is unaffected.
 func (rn *RemoteNode) callWithResponseHook(ctx context.Context, method string, payload any, out any, hooks responseHooks) error {
+	return rn.callRequest(ctx, method, payload, out, nil, hooks)
+}
+
+// callWithDelivery is call plus an optional per-turn delivery marker.
+// A caller context already cancelled — either before the pending entry
+// is registered or while the request queues on the write lock — aborts
+// before WriteJSON runs and reports errNotSent with the cancel cause
+// preserved, even while the connection stays live: the frame provably
+// never reached the peer. A connection that closes while the request
+// queues on the write lock gets the same provably-unsent verdict —
+// errNotSent wrapping ErrNodeOffline — because writeRequest checks
+// rn.closed before ctx.Err() under rn.mu (the mutex close() uses to
+// flip state) in the same critical section that sets the delivery
+// marker, matching this admission check's ordering. Once the write
+// is attempted the outcome stays conservative (a failed or interrupted
+// write may have partially reached the worker). The delivery marker is
+// set inside that critical section, immediately before WriteJSON, so a
+// concurrent observer can distinguish "provably never sent" from
+// "delivery attempted" without racing the connection-close decision and
+// without the transport calling back into the scheduler (which could
+// deadlock on lock ordering).
+func (rn *RemoteNode) callWithDelivery(ctx context.Context, method string, payload any, out any, delivery *runtime.TurnDelivery) error {
+	return rn.callRequest(ctx, method, payload, out, delivery, responseHooks{})
+}
+
+// matchedDeliveryTimeout bounds how long callRequest waits for
+// a response the connection read loop already matched — dequeued under
+// rn.mu and mid-delivery through the response hooks — after the caller's
+// context has ended or the connection has closed. Once a reply is
+// matched it is owed to its caller: a local timeout/cancel or a dropped
+// connection must not replace the structured response (e.g. the worker's
+// outcome_unknown attestation) with a plain deadline/cancel/disconnect
+// error. The hooks are contractually non-blocking, so this bound is only
+// a safety net — it must comfortably exceed the slowest legitimate hook
+// (the scheduler's verdict persistence is a detached store write bounded
+// by SQLite's busy timeout) while guaranteeing a stuck hook cannot park
+// the caller forever. It is a var so tests can shrink it.
+var matchedDeliveryTimeout = 30 * time.Second
+
+// SetMatchedDeliveryTimeoutForTest overrides matchedDeliveryTimeout and
+// returns a restore function. Cross-package scheduler tests use it to
+// exercise the bounded matched-delivery expiry deterministically.
+// Tests only.
+func SetMatchedDeliveryTimeoutForTest(d time.Duration) func() {
+	old := matchedDeliveryTimeout
+	matchedDeliveryTimeout = d
+	return func() { matchedDeliveryTimeout = old }
+}
+
+// callRequest is the shared request transport behind call,
+// callWithResponseHook and callWithDelivery: it carries an optional
+// per-turn delivery marker (marked inside writeRequest's send-boundary
+// critical section) and optional per-request response hooks (fired by
+// the read loop on a matched reply), combining both proofs on one call —
+// a run_turn can be simultaneously delivery-tracked for the scheduler's
+// not-sent requeue check and hook-observed for its structured verdict.
+func (rn *RemoteNode) callRequest(ctx context.Context, method string, payload any, out any, delivery *runtime.TurnDelivery, hooks responseHooks) error {
 	id := fmt.Sprintf("%s-req-%d", rn.connID, rn.mgr.reqSeq.Add(1))
 	ch := make(chan Envelope, 1)
 
 	rn.mu.Lock()
+	nodeID := rn.info.ID
 	if rn.closed {
-		nodeID := rn.info.ID
 		rn.mu.Unlock()
-		return fmt.Errorf("%w: %s", ErrNodeOffline, nodeID)
+		return fmt.Errorf("%w: %w: %s", ErrNodeOffline, errNotSent, nodeID)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// Cancelled before the send boundary on a still-live
+		// connection: nothing is registered and nothing is written.
+		rn.mu.Unlock()
+		return fmt.Errorf("%w: %s to node %s: %w", errNotSent, method, nodeID, ctxErr)
 	}
 	rn.pending[id] = ch
 	if hooks.receipt != nil || hooks.verdict != nil {
@@ -946,20 +1031,27 @@ func (rn *RemoteNode) callWithResponseHook(ctx context.Context, method string, p
 	}
 	rn.mu.Unlock()
 
-	if err := rn.writeEnvelopeCtx(ctx, Envelope{
+	attempted, werr := rn.writeRequest(ctx, Envelope{
 		Type:    msgTypeReq,
 		ID:      id,
 		Method:  method,
 		Payload: mustMarshal(payload),
-	}); err != nil {
+	}, delivery)
+	if werr != nil {
 		rn.mu.Lock()
 		delete(rn.pending, id)
 		delete(rn.respHooks, id)
 		rn.mu.Unlock()
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if !attempted {
+			// The send boundary was never crossed — the ctx died while
+			// queued on the write lock, or the connection closed while
+			// queued — so the frame provably never reached the peer:
+			// the same not-sent verdict as the closed-before-send path,
+			// with the original cause (cancel/deadline or offline)
+			// preserved for callers.
+			return fmt.Errorf("%w: %s to node %s: %w", errNotSent, method, nodeID, werr)
 		}
-		return fmt.Errorf("%w: send %s to node %s: %v", ErrNodeOffline, method, rn.info.ID, err)
+		return fmt.Errorf("%w: send %s to node %s: %v", ErrNodeOffline, method, rn.info.ID, werr)
 	}
 
 	decodeResp := func(resp Envelope) error {
@@ -1735,8 +1827,16 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 			fn(v)
 		}
 	}
+	// The pre-dispatch hook (tests only) runs after the turn is
+	// registered but before the request reaches the transport's closed
+	// check — the exact window where a same-generation disconnect can
+	// complete its offline bookkeeping while delivery is still
+	// unproven.
+	if meta.PreDispatch != nil {
+		meta.PreDispatch()
+	}
 	var resp runTurnResp
-	err := r.node.callWithResponseHook(ctx, methodRuntimeRunTurn, runTurnReq{
+	err := r.node.callRequest(ctx, methodRuntimeRunTurn, runTurnReq{
 		Runtime:            r.name,
 		SessionID:          sessionID,
 		Prompt:             prompt,
@@ -1745,27 +1845,53 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 		BypassSeq:          bypassSeq,
 		ThreadID:           meta.ThreadID,
 		GitCoAuthorEnabled: coAuthor,
-	}, &resp, hooks)
+	}, &resp, meta.TurnDelivery, hooks)
 	if err != nil {
 		var inFlight *InFlightDisconnectError
 		lostContact := errors.As(err, &inFlight)
-		if ctx.Err() != nil {
+		if errors.Is(err, errNotSent) {
+			// The request provably never reached the wire — the connection
+			// was already closed before the write was attempted — so the
+			// turn produced no remote side effects and is safe to requeue.
+			return "", fmt.Errorf("%w: %w", ErrTurnNotSent, err)
+		}
+		// Every error past the errNotSent check means the send boundary
+		// was crossed — the run_turn frame was genuinely attempted — so
+		// the turn may have been delivered and executed remotely.
+		uncertain := lostContact || errors.Is(err, ErrNodeOffline)
+		if ctxErr := ctx.Err(); ctxErr != nil {
 			// Propagate cancellation to the remote worker so it stops its child process.
 			cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			var cresp cancelResp
 			cancelErr := r.node.call(cancelCtx, methodRuntimeCancel, cancelReq{
 				Runtime:   r.name,
 				SessionID: sessionID,
 				RunID:     runID,
-			}, nil)
+			}, &cresp)
 			cancel()
-			// When contact is lost before the cancel is confirmed — or the turn
-			// request itself died in flight — the remote side may have executed.
-			// Report the outcome as unknown so callers require manual verification
-			// instead of auto-continuing a possibly-completed turn.
-			if lostContact || errors.Is(cancelErr, ErrNodeOffline) {
+			// errors.Is(err, ctxErr) means the call was still awaiting the
+			// run_turn response when the context died — the only outcome the
+			// cancel can still settle. A definitive response error keeps its
+			// own verdict regardless of what the cancel does.
+			unresolved := errors.Is(err, ctxErr)
+			// Only an explicit worker confirmation proves the remote turn
+			// was stopped: the cancelResp.cancelled flag reported by a
+			// worker new enough to send it. Old workers answer
+			// runtime.cancel with an empty payload, and new workers report
+			// cancelled:false on a miss, an already-finished turn, or a
+			// runtime-level cancel failure — a bare successful round-trip
+			// proves nothing. A cancel that itself stayed unsent (dead
+			// cancel context while queued on the write lock), lost its
+			// connection, timed out, or went unanswered is likewise
+			// unconfirmed: the original turn was already attempted, so
+			// possibly delivered plus unconfirmed cancel must stay
+			// outcome_unknown rather than degrade to a plain timeout that
+			// invites an unsafe requeue.
+			cancelConfirmed := cancelErr == nil && cresp.Cancelled
+			if uncertain || (unresolved && !cancelConfirmed) {
 				return "", fmt.Errorf("%w: %w", ErrTurnOutcomeUnknown, err)
 			}
-		} else if lostContact {
+		} else if uncertain {
 			return "", fmt.Errorf("%w: %w", ErrTurnOutcomeUnknown, err)
 		}
 	}

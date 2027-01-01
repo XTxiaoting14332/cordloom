@@ -1204,3 +1204,223 @@ func TestSetDagTaskRunIDGuarded(t *testing.T) {
 		t.Fatalf("succeeded SetDagTaskRunID err = %v, want ErrConflict", err)
 	}
 }
+
+// claimTestTask drives a task to 'running' claimed by node-a on the
+// conn-1 snapshot generation and returns the claim a node-loss scan
+// would have observed.
+func claimTestTask(t *testing.T, st *Store, ctx context.Context, graphID, taskID, runID string) DagTaskNodeClaim {
+	t.Helper()
+	if err := st.MarkDagTaskReady(ctx, graphID, taskID); err != nil {
+		t.Fatalf("ready %s: %v", taskID, err)
+	}
+	snap := `{"id":"node-a","conn_id":"conn-1"}`
+	if err := st.ClaimDagTaskNode(ctx, graphID, taskID, "node-a", "test", snap); err != nil {
+		t.Fatalf("claim %s: %v", taskID, err)
+	}
+	if err := st.StartDagTask(ctx, graphID, taskID, runID); err != nil {
+		t.Fatalf("start %s: %v", taskID, err)
+	}
+	return DagTaskNodeClaim{AssignedNode: "node-a", NodeSnapshot: snap}
+}
+
+func TestFreezeDagTaskNodeClaimGuardsClaim(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-claim")
+
+	g, tasks := dagTestGraph("g-claim", "th-claim",
+		DagTask{ID: "t1", Goal: "freeze me", AgentID: "executor", Access: "read"},
+		DagTask{ID: "t2", Goal: "re-claimed", AgentID: "executor", Access: "read"},
+		DagTask{ID: "t3", Goal: "finished", AgentID: "executor", Access: "read"},
+		DagTask{ID: "t4", Goal: "rotated run", AgentID: "executor", Access: "read"},
+	)
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	for _, id := range []string{"t1", "t2", "t3", "t4"} {
+		if err := st.CreateRun(ctx, Run{ID: "run-" + id, ThreadID: "th-claim", AgentID: "executor", Status: "running"}); err != nil {
+			t.Fatalf("create run %s: %v", id, err)
+		}
+	}
+	claim1 := claimTestTask(t, st, ctx, "g-claim", "t1", "run-t1")
+	claim2 := claimTestTask(t, st, ctx, "g-claim", "t2", "run-t2")
+	claim3 := claimTestTask(t, st, ctx, "g-claim", "t3", "run-t3")
+	claim4 := claimTestTask(t, st, ctx, "g-claim", "t4", "run-t4")
+
+	// t2 is re-claimed on a NEW connection generation before the stale
+	// scan's update lands: pending -> ready -> assigned(conn-2) ->
+	// running. Every guarded write must miss.
+	if err := st.RequeueDagTaskNode(ctx, "g-claim", "t2"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("requeue running t2 err = %v, want ErrConflict", err)
+	}
+	// Drive the re-claim through the legal path: pause-checkpoint style
+	// return to pending is not available for running tasks, so simulate
+	// the observed sequence with the guarded writers themselves.
+	if err := st.PauseDagTaskCheckpoint(ctx, "g-claim", "t2", []string{"running"}, `{"phase":"running"}`, "", "", ""); err != nil {
+		t.Fatalf("pause t2: %v", err)
+	}
+	if err := st.MarkDagTaskReady(ctx, "g-claim", "t2"); err != nil {
+		t.Fatalf("ready t2: %v", err)
+	}
+	snap2 := `{"id":"node-a","conn_id":"conn-2"}`
+	if err := st.ClaimDagTaskNode(ctx, "g-claim", "t2", "node-a", "test", snap2); err != nil {
+		t.Fatalf("re-claim t2: %v", err)
+	}
+	if err := st.StartDagTask(ctx, "g-claim", "t2", ""); err != nil {
+		t.Fatalf("start t2: %v", err)
+	}
+	if err := st.CreateRun(ctx, Run{ID: "run-t2b", ThreadID: "th-claim", AgentID: "executor", Status: "running"}); err != nil {
+		t.Fatalf("create run-t2b: %v", err)
+	}
+	if err := st.SetDagTaskRunID(ctx, "g-claim", "t2", "run-t2b"); err != nil {
+		t.Fatalf("link t2 run: %v", err)
+	}
+
+	// t3 finishes before the stale update lands.
+	if err := st.FinishDagTask(ctx, "g-claim", "t3", "succeeded", "done", ""); err != nil {
+		t.Fatalf("finish t3: %v", err)
+	}
+
+	// t4's run link rotates (write run -> review run) while the claim
+	// stays identical: the freeze must hit the CURRENT run, not the
+	// scan-time one.
+	if err := st.CreateRun(ctx, Run{ID: "run-t4-review", ThreadID: "th-claim", AgentID: "executor", Status: "running"}); err != nil {
+		t.Fatalf("create review run: %v", err)
+	}
+	if err := st.SetDagTaskRunID(ctx, "g-claim", "t4", "run-t4-review"); err != nil {
+		t.Fatalf("rotate t4 run: %v", err)
+	}
+
+	// Stale claim (wrong snapshot) misses outright.
+	stale := DagTaskNodeClaim{AssignedNode: "node-a", NodeSnapshot: `{"id":"node-a","conn_id":"conn-0"}`}
+	if _, err := st.FreezeDagTaskNodeClaim(ctx, "g-claim", "t1", "node lost", stale, "node", "node-a", "conn-1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale-claim freeze err = %v, want ErrConflict", err)
+	}
+	// Re-claimed t2: scanned conn-1 claim no longer matches.
+	if _, err := st.FreezeDagTaskNodeClaim(ctx, "g-claim", "t2", "node lost", claim2, "node", "node-a", "conn-1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("re-claimed freeze err = %v, want ErrConflict", err)
+	}
+	// Finished t3 misses on status.
+	if _, err := st.FreezeDagTaskNodeClaim(ctx, "g-claim", "t3", "node lost", claim3, "node", "node-a", "conn-1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("finished freeze err = %v, want ErrConflict", err)
+	}
+
+	// t4 freezes: same claim, run rotated — the REVIEW run is frozen,
+	// the write run (already superseded) is untouched by this path.
+	frozenRun, err := st.FreezeDagTaskNodeClaim(ctx, "g-claim", "t4", "node lost", claim4, "node", "node-a", "conn-1")
+	if err != nil {
+		t.Fatalf("freeze t4: %v", err)
+	}
+	if frozenRun != "run-t4-review" {
+		t.Fatalf("frozen run = %q, want current run-t4-review", frozenRun)
+	}
+	rev, err := st.GetRun(ctx, "run-t4-review")
+	if err != nil || rev.Status != "outcome_unknown" {
+		t.Fatalf("review run = %+v err=%v, want outcome_unknown", rev, err)
+	}
+
+	// t1 freezes with its linked run.
+	frozenRun, err = st.FreezeDagTaskNodeClaim(ctx, "g-claim", "t1", "node lost", claim1, "node", "node-a", "conn-1")
+	if err != nil {
+		t.Fatalf("freeze t1: %v", err)
+	}
+	if frozenRun != "run-t1" {
+		t.Fatalf("frozen run = %q, want run-t1", frozenRun)
+	}
+	run1, err := st.GetRun(ctx, "run-t1")
+	if err != nil || run1.Status != "outcome_unknown" {
+		t.Fatalf("run-t1 = %+v err=%v, want outcome_unknown", run1, err)
+	}
+
+	// Nothing else moved: t2 still running on conn-2's claim, t3
+	// succeeded, both runs untouched.
+	t2, _ := st.GetDagTask(ctx, "g-claim", "t2")
+	if t2.Status != "running" || t2.NodeSnapshot != snap2 || t2.RunID != "run-t2b" {
+		t.Fatalf("re-claimed t2 disturbed: %+v", t2)
+	}
+	t3, _ := st.GetDagTask(ctx, "g-claim", "t3")
+	if t3.Status != "succeeded" {
+		t.Fatalf("finished t3 disturbed: %+v", t3)
+	}
+	runT2, _ := st.GetRun(ctx, "run-t2b")
+	if runT2.Status != "running" {
+		t.Fatalf("re-claimed run disturbed: %+v", runT2)
+	}
+	runT3, _ := st.GetRun(ctx, "run-t3")
+	if runT3.Status != "running" {
+		t.Fatalf("finished-task run disturbed: %+v", runT3)
+	}
+}
+
+func TestClaimGuardedNodeLossOutcomes(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-claim2")
+
+	g, tasks := dagTestGraph("g-claim2", "th-claim2",
+		DagTask{ID: "asg", Goal: "assigned", AgentID: "executor", Access: "write"},
+		DagTask{ID: "rd", Goal: "read assigned", AgentID: "executor", Access: "read"},
+	)
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	snap := `{"id":"node-a","conn_id":"conn-1"}`
+	claim := DagTaskNodeClaim{AssignedNode: "node-a", NodeSnapshot: snap}
+	for _, id := range []string{"asg", "rd"} {
+		if err := st.MarkDagTaskReady(ctx, "g-claim2", id); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ClaimDagTaskNode(ctx, "g-claim2", id, "node-a", "test", snap); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// awaiting_human pinned to the claim: hit on the scanned claim.
+	if err := st.SetDagTaskNodeOutcomeForClaim(ctx, "g-claim2", "asg", "awaiting_human", "node lost", claim, []string{"assigned"}); err != nil {
+		t.Fatalf("awaiting_human: %v", err)
+	}
+	got, _ := st.GetDagTask(ctx, "g-claim2", "asg")
+	if got.Status != "awaiting_human" {
+		t.Fatalf("asg = %s, want awaiting_human", got.Status)
+	}
+
+	// The same call against a drifted claim misses.
+	if err := st.SetDagTaskNodeOutcomeForClaim(ctx, "g-claim2", "rd", "awaiting_human", "node lost",
+		DagTaskNodeClaim{AssignedNode: "node-a", NodeSnapshot: `{"id":"node-a","conn_id":"conn-9"}`},
+		[]string{"assigned"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("wrong-claim awaiting_human err = %v, want ErrConflict", err)
+	}
+
+	// Requeue pinned to the claim: hit, migrate counter bumped once.
+	if err := st.RequeueDagTaskNodeForClaim(ctx, "g-claim2", "rd", claim); err != nil {
+		t.Fatalf("requeue: %v", err)
+	}
+	got, _ = st.GetDagTask(ctx, "g-claim2", "rd")
+	if got.Status != "pending" || got.MigrateTries != 1 {
+		t.Fatalf("rd after requeue = %+v", got)
+	}
+	// A second stale requeue misses — the row is pending now.
+	if err := st.RequeueDagTaskNodeForClaim(ctx, "g-claim2", "rd", claim); !errors.Is(err, ErrConflict) {
+		t.Fatalf("second requeue err = %v, want ErrConflict", err)
+	}
+
+	// awaiting_human refuses to touch a running task even with a valid
+	// claim: from={assigned} keeps in-flight work on the freeze path.
+	if err := st.MarkDagTaskReady(ctx, "g-claim2", "rd"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.StartDagTask(ctx, "g-claim2", "rd", "run-rd"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetDagTaskNodeOutcomeForClaim(ctx, "g-claim2", "rd", "awaiting_human", "node lost", claim, []string{"assigned"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("running awaiting_human err = %v, want ErrConflict", err)
+	}
+	// And the freeze path takes it instead.
+	if _, err := st.FreezeDagTaskNodeClaim(ctx, "g-claim2", "rd", "node lost", claim, "node", "node-a", "conn-1"); err != nil {
+		t.Fatalf("freeze running rd: %v", err)
+	}
+	got, _ = st.GetDagTask(ctx, "g-claim2", "rd")
+	if got.Status != "outcome_unknown" {
+		t.Fatalf("rd = %s, want outcome_unknown", got.Status)
+	}
+}

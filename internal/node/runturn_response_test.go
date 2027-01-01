@@ -418,10 +418,15 @@ func TestRunTurnResponseHookSilentWithoutGenuineResponse(t *testing.T) {
 	}
 
 	cancelTurn()
+	// The worker's cancel confirmation waits for the turn to actually
+	// stop; gateA ignores the turn context, so release it now — the
+	// stop stays unconfirmed (cancelled:false) and the delivered turn
+	// resolves as outcome_unknown rather than a plain cancel.
+	gateA.unblock()
 	select {
 	case err := <-resChA:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
+		if !errors.Is(err, ErrTurnOutcomeUnknown) {
+			t.Fatalf("expected ErrTurnOutcomeUnknown, got %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("RunTurn did not return after cancel")
@@ -434,8 +439,7 @@ func TestRunTurnResponseHookSilentWithoutGenuineResponse(t *testing.T) {
 	}
 	// Cancellation ended the call, so the receipt hook was dropped with
 	// the pending entry: the worker's genuine but LATE run_turn reply —
-	// released only now — must not fire it.
-	gateA.unblock()
+	// released by the unblock above — must not fire it.
 	time.Sleep(300 * time.Millisecond)
 	if firedA.Load() != 0 {
 		t.Fatal("hook fired for a response arriving after cancellation")

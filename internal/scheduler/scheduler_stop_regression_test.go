@@ -824,10 +824,12 @@ func assertTriggerlessBoundaryEndState(t *testing.T, st *store.Store, fm *sqMess
 		if !queuedSeen {
 			t.Fatalf("%s queued human message vanished", c.threadID)
 		}
-		// systemCount with an empty substring counts EVERY system
-		// notice: an online-attributed freeze must never announce an
-		// automatic recovery it cannot perform.
-		if n := fm.systemCount(c.threadID, ""); n != 0 {
+		// systemCountExcept with an empty substring counts EVERY system
+		// notice except the node-reconnect reminder ("已恢复连接...仍处于"),
+		// which legitimately fires for a still-frozen thread: an
+		// online-attributed freeze must never announce an automatic
+		// recovery it cannot perform.
+		if n := fm.systemCountExcept(c.threadID, "", "已恢复连接"); n != 0 {
 			t.Fatalf("%s system notices = %d, want 0", c.threadID, n)
 		}
 	}

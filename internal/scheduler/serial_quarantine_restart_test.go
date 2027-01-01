@@ -82,6 +82,21 @@ func (m *sqMessenger) systemCount(threadID, substr string) int {
 	return n
 }
 
+// systemCountExcept counts system events containing substr but not except —
+// used to exclude the node-reconnect reminder, which legitimately mentions
+// outcome_unknown without announcing a recovery.
+func (m *sqMessenger) systemCountExcept(threadID, substr, except string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, e := range m.events {
+		if e.threadID == threadID && e.kind == "system" && strings.Contains(e.content, substr) && !strings.Contains(e.content, except) {
+			n++
+		}
+	}
+	return n
+}
+
 func (m *sqMessenger) SendProgress(_ context.Context, th store.Thread, _ store.Agent, text string) (string, error) {
 	m.record(th.ID, "progress", text)
 	return "prog", nil

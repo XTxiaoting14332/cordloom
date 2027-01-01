@@ -1040,6 +1040,71 @@ func TestUnconsumedHumanBoundaryAndStatuses(t *testing.T) {
 	}
 }
 
+// The reconnect reminder scan must match threads frozen because of a
+// specific node — via the thread's own node binding OR a DAG task claimed
+// by that node — while ignoring unfrozen threads and other nodes.
+func TestListOutcomeUnknownThreadsForNode(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	mkThread := func(id, nodeID, status string) {
+		t.Helper()
+		if err := st.CreateThread(ctx, Thread{
+			ID: id, ChannelID: "ch-1", DiscordThreadID: "dth-" + id,
+			Title: id, WorkspacePath: t.TempDir(), WorkspaceType: "empty",
+			NodeID: nodeID, Status: status, TurnBudget: 12,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkThread("th-w1", "w1", "outcome_unknown")
+	mkThread("th-w2", "w2", "outcome_unknown")
+	mkThread("th-open", "w1", "open")
+	// th-dag is bound to the local node but lost a DAG task on w2.
+	mkThread("th-dag", "local", "outcome_unknown")
+
+	g, tasks := dagTestGraph("g-node", "th-dag",
+		DagTask{ID: "t1", Goal: "g", AgentID: "executor", Status: "pending"},
+	)
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkDagTaskReady(ctx, "g-node", "t1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ClaimDagTaskNode(ctx, "g-node", "t1", "w2", "test", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetDagTaskNodeOutcome(ctx, "g-node", "t1", "outcome_unknown", "node lost"); err != nil {
+		t.Fatal(err)
+	}
+
+	ids := func(nodeID string) map[string]bool {
+		t.Helper()
+		threads, err := st.ListOutcomeUnknownThreadsForNode(ctx, nodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]bool{}
+		for _, th := range threads {
+			out[th.ID] = true
+		}
+		return out
+	}
+
+	got := ids("w1")
+	if !got["th-w1"] || len(got) != 1 {
+		t.Fatalf("w1 threads = %v, want only th-w1", got)
+	}
+	got = ids("w2")
+	if !got["th-w2"] || !got["th-dag"] || len(got) != 2 {
+		t.Fatalf("w2 threads = %v, want th-w2 + th-dag", got)
+	}
+	if got := ids("w3"); len(got) != 0 {
+		t.Fatalf("w3 threads = %v, want none", got)
+	}
+}
+
 // An explicit stop must fence off every message stored before it: they are
 // cancelled work and must never be resurrected by restart/drain resume,
 // while messages arriving after the stop stay resumable. The boundary is

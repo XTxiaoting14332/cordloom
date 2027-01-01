@@ -1423,7 +1423,13 @@ type queryRower interface {
 }
 
 func (s *Store) listThreadsWithUnconsumedHuman(ctx context.Context, q queryRower) ([]Thread, error) {
-	tRows, err := q.QueryContext(ctx, unconsumedHumanThreadsQuery)
+	return s.listThreadsMatching(ctx, q, unconsumedHumanThreadsQuery)
+}
+
+// listThreadsMatching runs a thread-select query using the shared thread
+// column list and scanThread row mapping.
+func (s *Store) listThreadsMatching(ctx context.Context, q queryRower, query string, args ...any) ([]Thread, error) {
+	tRows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1444,6 +1450,27 @@ func (s *Store) listThreadsWithUnconsumedHuman(ctx context.Context, q queryRower
 // resume after a restart or an aborted update drain.
 func (s *Store) ListThreadsWithUnconsumedHuman(ctx context.Context) ([]Thread, error) {
 	return s.listThreadsWithUnconsumedHuman(ctx, s.db)
+}
+
+// outcomeUnknownThreadsForNodeQuery selects threads frozen in
+// outcome_unknown whose lost work is attributable to nodeID — either the
+// thread's own bound node or a DAG task claimed by it. Used for the
+// node-reconnect reminder so humans revisit pending !confirm/!retry
+// decisions after an unattended outage.
+const outcomeUnknownThreadsForNodeQuery = `
+	SELECT t.id, t.channel_id, t.discord_thread_id, t.title, t.workspace_path, t.workspace_type,
+	       t.branch_name, t.base_ref, t.node_id, t.status, t.turn_budget, t.turns_used, t.reset_seq, t.cancel_seq, t.created_at, t.updated_at
+	FROM threads t
+	WHERE t.status = 'outcome_unknown'
+	  AND (t.node_id = ? OR EXISTS (
+	    SELECT 1 FROM dag_tasks d
+	    WHERE d.thread_id = t.id AND d.assigned_node = ? AND d.status = 'outcome_unknown'))
+`
+
+// ListOutcomeUnknownThreadsForNode returns outcome_unknown threads whose
+// freeze is attributable to the given execution node.
+func (s *Store) ListOutcomeUnknownThreadsForNode(ctx context.Context, nodeID string) ([]Thread, error) {
+	return s.listThreadsMatching(ctx, s.db, outcomeUnknownThreadsForNodeQuery, nodeID, nodeID)
 }
 
 // HumanConsumptionBoundary returns the newest message ID definitely consumed
@@ -3428,6 +3455,23 @@ func (s *Store) ReserveThreadTurn(ctx context.Context, id string, budget int) (i
 		return 0, false, err
 	}
 	return turns, true, nil
+}
+
+// RefundThreadTurn returns one previously reserved turn to the budget
+// when the attempt provably never reached the node — session
+// preparation lost the worker connection or the run_turn request was
+// rejected before any bytes were written. Callers refund at most once
+// per ReserveThreadTurn, inside the same attempt that made the
+// reservation, so refunds can never exceed reservations. The decrement
+// is atomic and floored at zero; freeing a slot lets another reservation
+// take it, which is correct because the budget limits delivered turns,
+// not queued attempts.
+func (s *Store) RefundThreadTurn(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE threads SET turns_used = MAX(turns_used - 1, 0), updated_at = ?
+		WHERE id = ?
+	`, time.Now().Unix(), id)
+	return err
 }
 
 func (s *Store) ResetThreadTurns(ctx context.Context, id string) error {

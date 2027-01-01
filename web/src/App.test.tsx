@@ -452,4 +452,229 @@ describe('App mobile scroll shell & safe-area layout', () => {
     expect(screen.getByTestId('app-view-container').className).toContain('pb-[env(safe-area-inset-bottom)]')
     expect(screen.getByTestId('app-view-container').className).toContain('md:pb-0')
   })
+
+  it('keeps the global mobile header sticky outside main while UpdateBanner stays in scrolling content', async () => {
+    mockApi.updateStatus.mockResolvedValue({
+      ...UPDATE_STATUS,
+      downloading: true,
+      pending: { version: 'v0.4.0', path: '', size: 1, notes: '', reason: '' },
+    })
+
+    render(<App />)
+    for (let i = 0; i < 6; i++) await flush()
+
+    const header = screen.getByTestId('app-mobile-header')
+    expect(header.className).toContain('app-mobile-header')
+    expect(header.className).toContain('lg:hidden')
+    expect(header.className).toContain('pt-[env(safe-area-inset-top)]')
+    expect(header.className).toContain('pl-[env(safe-area-inset-left)]')
+    expect(header.className).toContain('pr-[env(safe-area-inset-right)]')
+
+    const main = screen.getByTestId('app-shell').querySelector('main')
+    const banner = screen.getByRole('status')
+    expect(main?.contains(banner)).toBe(true)
+    expect(header.contains(banner)).toBe(false)
+    expect(banner.className).not.toContain('sticky')
+    expect(banner.className).not.toContain('app-sticky-bar')
+  })
+
+  it('syncs --app-mobile-header-height from rendered header height across ResizeObserver, orientationchange, desktop hide, and unmount', async () => {
+    let currentHeight = 92.4
+    const getRectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.testid === 'app-mobile-header') {
+        return {
+          x: 0,
+          y: 0,
+          top: 0,
+          left: 0,
+          right: 390,
+          bottom: currentHeight,
+          width: 390,
+          height: currentHeight,
+          toJSON: () => ({}),
+        }
+      }
+      return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) }
+    })
+
+    let roCallback: ResizeObserverCallback | null = null
+    const disconnectSpy = vi.fn()
+    const observeSpy = vi.fn()
+    const OriginalRO = globalThis.ResizeObserver
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        roCallback = cb
+      }
+      observe = observeSpy
+      unobserve = vi.fn()
+      disconnect = disconnectSpy
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver)
+
+    try {
+      const { unmount } = render(<App />)
+      for (let i = 0; i < 6; i++) await flush()
+
+      expect(observeSpy).toHaveBeenCalledWith(screen.getByTestId('app-mobile-header'))
+      expect(document.documentElement.style.getPropertyValue('--app-mobile-header-height')).toBe('93px')
+
+      // Nav wrap / badge / safe-area growth triggers ResizeObserver.
+      currentHeight = 118
+      act(() => {
+        roCallback?.([], {} as ResizeObserver)
+      })
+      expect(document.documentElement.style.getPropertyValue('--app-mobile-header-height')).toBe('118px')
+
+      // Rotating to landscape shrinks safe-area-inset-top.
+      currentHeight = 89
+      act(() => {
+        window.dispatchEvent(new Event('orientationchange'))
+      })
+      expect(document.documentElement.style.getPropertyValue('--app-mobile-header-height')).toBe('89px')
+
+      // Desktop hides <header> (height 0): clear inline override so CSS fallback stays valid.
+      currentHeight = 0
+      act(() => {
+        window.dispatchEvent(new Event('resize'))
+      })
+      expect(document.documentElement.style.getPropertyValue('--app-mobile-header-height')).toBe('')
+
+      // Returning to mobile viewport restores live measurement.
+      currentHeight = 104
+      act(() => {
+        window.dispatchEvent(new Event('resize'))
+      })
+      expect(document.documentElement.style.getPropertyValue('--app-mobile-header-height')).toBe('104px')
+
+      unmount()
+      expect(disconnectSpy).toHaveBeenCalled()
+      expect(document.documentElement.style.getPropertyValue('--app-mobile-header-height')).toBe('')
+    } finally {
+      getRectSpy.mockRestore()
+      vi.stubGlobal('ResizeObserver', OriginalRO)
+    }
+  })
+
+  it('falls back to window resize/orientationchange when ResizeObserver is unavailable', async () => {
+    let currentHeight = 96
+    const getRectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.testid === 'app-mobile-header') {
+        return {
+          x: 0,
+          y: 0,
+          top: 0,
+          left: 0,
+          right: 390,
+          bottom: currentHeight,
+          width: 390,
+          height: currentHeight,
+          toJSON: () => ({}),
+        }
+      }
+      return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) }
+    })
+    const OriginalRO = globalThis.ResizeObserver
+    vi.stubGlobal('ResizeObserver', undefined)
+
+    try {
+      render(<App />)
+      for (let i = 0; i < 6; i++) await flush()
+      expect(document.documentElement.style.getPropertyValue('--app-mobile-header-height')).toBe('96px')
+
+      currentHeight = 128
+      act(() => {
+        window.dispatchEvent(new Event('resize'))
+      })
+      expect(document.documentElement.style.getPropertyValue('--app-mobile-header-height')).toBe('128px')
+    } finally {
+      getRectSpy.mockRestore()
+      vi.stubGlobal('ResizeObserver', OriginalRO)
+      document.documentElement.style.removeProperty('--app-mobile-header-height')
+    }
+  })
+
+  it('clears --app-mobile-header-height on logout', async () => {
+    mockApi.health.mockResolvedValue({ ok: true, token_enabled: true, authenticated: true })
+    mockApi.logout.mockResolvedValue({ ok: true })
+    const getRectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.testid === 'app-mobile-header') {
+        return {
+          x: 0,
+          y: 0,
+          top: 0,
+          left: 0,
+          right: 390,
+          bottom: 100,
+          width: 390,
+          height: 100,
+          toJSON: () => ({}),
+        }
+      }
+      return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) }
+    })
+
+    try {
+      render(<App />)
+      for (let i = 0; i < 6; i++) await flush()
+      expect(document.documentElement.style.getPropertyValue('--app-mobile-header-height')).toBe('100px')
+
+      await act(async () => {
+        fireEvent.click(screen.getAllByTitle('退出登录')[0])
+      })
+      expect(document.documentElement.style.getPropertyValue('--app-mobile-header-height')).toBe('')
+    } finally {
+      getRectSpy.mockRestore()
+      document.documentElement.style.removeProperty('--app-mobile-header-height')
+    }
+  })
+
+  it('publishes mobile sticky offset variables, layered utility classes, and short-landscape wb-list-pane offsets in index.css', async () => {
+    const fsModule = 'node:fs'
+    const pathModule = 'node:path'
+    const urlModule = 'node:url'
+    const { readFileSync } = (await import(/* @vite-ignore */ fsModule)) as {
+      readFileSync: (path: string, encoding: string) => string
+    }
+    const { dirname, resolve } = (await import(/* @vite-ignore */ pathModule)) as {
+      dirname: (p: string) => string
+      resolve: (...parts: string[]) => string
+    }
+    const { fileURLToPath } = (await import(/* @vite-ignore */ urlModule)) as {
+      fileURLToPath: (url: string) => string
+    }
+    const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), 'index.css'), 'utf8')
+
+    expect(css).toContain('--app-mobile-header-height: calc(5.5625rem + env(safe-area-inset-top, 0px));')
+    expect(css).toContain('--app-sticky-top: var(--app-mobile-header-height);')
+    expect(css).toContain('--app-z-in-page-sticky: 10;')
+    expect(css).toContain('--app-z-sticky-bar: 20;')
+    expect(css).toContain('--app-z-mobile-header: 30;')
+    expect(css).toContain('scroll-padding-top: var(--app-sticky-top, 0px);')
+
+    expect(css).toContain('@layer components')
+    expect(css).toContain('.app-mobile-header')
+    expect(css).toContain('.app-sticky-bar')
+    expect(css).toContain('.app-sticky-offset')
+    expect(css).toContain('.app-sticky-surface')
+
+    // Ensure md+ resets --app-sticky-top to 0px and short-landscape re-enables it AFTER md+.
+    const mdIdx = css.indexOf('@media (min-width: 768px) {')
+    const shortIdx = css.indexOf('@media (min-width: 768px) and (max-width: 1023px) and (max-height: 500px) {')
+    expect(mdIdx).toBeGreaterThan(-1)
+    expect(shortIdx).toBeGreaterThan(mdIdx)
+    const mdBlock = css.slice(mdIdx, shortIdx)
+    const shortBlock = css.slice(shortIdx)
+    expect(mdBlock).toContain('--app-sticky-top: 0px;')
+    expect(shortBlock).toContain('--app-sticky-top: var(--app-mobile-header-height);')
+    expect(shortBlock).toContain('top: var(--app-sticky-top, 0px);')
+    expect(shortBlock).toContain('max-height: calc(100dvh - var(--app-sticky-top, 0px));')
+    expect(shortBlock).toContain('z-index: var(--app-z-in-page-sticky);')
+    expect(shortBlock).toContain('min-height: calc(100dvh - var(--app-sticky-top, 0px));')
+    expect(shortBlock).toContain('.wb-msg-scroll')
+    expect(shortBlock).toContain('.wb-tab-scroll')
+    expect(shortBlock).toContain('overflow-y: visible;')
+    expect(shortBlock).toContain('.wb-composer')
+    expect(shortBlock).toContain('.wb-list-header')
+    expect(shortBlock).toContain('.wb-cleanups')
+  })
 })

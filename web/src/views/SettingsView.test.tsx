@@ -681,3 +681,102 @@ describe('SettingsView git co-author setting', () => {
     expect(toast).toHaveBeenCalledWith('network error', 'err')
   })
 })
+
+describe('SettingsView mobile sticky header and section navigation', () => {
+  it('uses unified sticky header outside overflow-y-auto, syncs offset height, jumps to sections, and surfaces dirty state', async () => {
+    const origResizeObserver = globalThis.ResizeObserver
+    const observerCallbacks: ResizeObserverCallback[] = []
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        observerCallbacks.push(cb)
+      }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
+
+    try {
+      const { unmount } = renderView({ updateStatus: upd(), nodes: [HUB_NODE] })
+      await screen.findByText('上下文管理')
+
+      const root = screen.getByTestId('settings-view')
+      expect(root.className).toContain('overflow-y-visible')
+      expect(root.className).toContain('md:overflow-y-auto')
+      expect(root.className).toContain('[@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:overflow-y-visible')
+      expect(root.className).not.toContain('overflow-hidden')
+      expect(root.className).not.toContain('overflow-x-hidden')
+
+      const header = screen.getByTestId('settings-sticky-header')
+      expect(header.className).toContain('app-sticky-bar')
+      expect(header.parentElement).toBe(root)
+      expect(within(header).getByRole('heading', { name: '系统设置' })).toBeTruthy()
+      expect(within(header).queryByText(/所有字符预算均按/)).toBeNull()
+
+      const rectSpy = vi.spyOn(header, 'getBoundingClientRect').mockReturnValue({
+        height: 73.2,
+        width: 375,
+        top: 0,
+        left: 0,
+        right: 375,
+        bottom: 73.2,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      })
+      observerCallbacks.forEach((cb) => cb([], {} as ResizeObserver))
+      expect(root.style.getPropertyValue('--settings-sticky-header-h')).toBe('74px')
+
+      const nav = within(header).getByRole('navigation', { name: '设置分区导航' })
+      expect(within(nav).getByRole('button', { name: '更新' })).toBeTruthy()
+      expect(within(nav).getByRole('button', { name: '节点' })).toBeTruthy()
+      expect(within(nav).getByRole('button', { name: '调度' })).toBeTruthy()
+      expect(within(nav).getByRole('button', { name: '上下文' })).toBeTruthy()
+      expect(within(nav).getByRole('button', { name: '署名' })).toBeTruthy()
+      expect(within(nav).getByRole('button', { name: '运行时' })).toBeTruthy()
+
+      const runtimeSection = document.getElementById('settings-runtimes')
+      expect(runtimeSection).toBeTruthy()
+      expect(runtimeSection?.style.scrollMarginTop).toBe(
+        'calc(var(--app-sticky-top, 0px) + var(--settings-sticky-header-h, 0px) + 16px)',
+      )
+      const scrollToSpy = vi.fn()
+      const origScrollTo = window.scrollTo
+      window.scrollTo = scrollToSpy
+      const origScrollY = window.scrollY
+      Object.defineProperty(window, 'scrollY', { configurable: true, value: 120 })
+      const runtimeRectSpy = runtimeSection
+        ? vi.spyOn(runtimeSection, 'getBoundingClientRect').mockReturnValue({
+            top: 400,
+            bottom: 600,
+            left: 0,
+            right: 375,
+            width: 375,
+            height: 200,
+            x: 0,
+            y: 400,
+            toJSON: () => ({}),
+          })
+        : null
+      try {
+        fireEvent.click(within(nav).getByRole('button', { name: '运行时' }))
+        // 120 (scrollY) + 400 (el.top) - 0 (stickyTop in jsdom) - 74 (headerH) - 16 (gap) = 430
+        expect(scrollToSpy).toHaveBeenCalledWith({ top: 430, behavior: 'smooth' })
+      } finally {
+        runtimeRectSpy?.mockRestore()
+        Object.defineProperty(window, 'scrollY', { configurable: true, value: origScrollY })
+        window.scrollTo = origScrollTo
+      }
+
+      expect(within(header).queryByText('未保存')).toBeNull()
+      fireEvent.click(screen.getByRole('switch', { name: '启用 AI 摘要压缩' }))
+      expect(within(header).getByText('未保存')).toBeTruthy()
+
+      rectSpy.mockRestore()
+      unmount()
+      expect(root.style.getPropertyValue('--settings-sticky-header-h')).toBe('')
+    } finally {
+      globalThis.ResizeObserver = origResizeObserver
+    }
+  })
+})

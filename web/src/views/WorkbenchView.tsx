@@ -225,28 +225,81 @@ function BatchStatsCard({ batch, agentMap }: { batch: ThreadBatchWithStats; agen
   )
 }
 
+// Kept in sync with web/src/index.css breakpoints:
+// - MOBILE_MEDIA_QUERY: single-pane mobile layout + document scroll
+// - SHORT_LANDSCAPE_MEDIA_QUERY: dual-pane layout + document scroll
 const MOBILE_MEDIA_QUERY = '(max-width: 767px)'
+const SHORT_LANDSCAPE_MEDIA_QUERY = '(min-width: 768px) and (max-width: 1023px) and (max-height: 500px)'
 
-function readIsMobile(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
-  return window.matchMedia(MOBILE_MEDIA_QUERY).matches
+type ScrollMode = 'doc' | 'el'
+
+interface MessageAnchor {
+  msgId: number
+  offset: number
 }
 
-function useIsMobile(): boolean {
-  const [isMobile, setIsMobile] = useState<boolean>(readIsMobile)
+interface ScrollSnapshot {
+  mode: ScrollMode
+  height: number
+  top: number
+  threadId: string
+  requestId: number
+  ready: boolean
+  anchor: MessageAnchor | null
+}
+
+function readMediaQuery(query: string): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  return window.matchMedia(query).matches
+}
+
+interface ViewportMode {
+  isMobile: boolean
+  isShortLandscape: boolean
+}
+
+function readViewportMode(): ViewportMode {
+  const isMobile = readMediaQuery(MOBILE_MEDIA_QUERY)
+  // Guard against query-agnostic matchMedia mocks in <768px mobile tests.
+  const isShortLandscape = !isMobile && readMediaQuery(SHORT_LANDSCAPE_MEDIA_QUERY)
+  return { isMobile, isShortLandscape }
+}
+
+// Read both breakpoints atomically so rotating between <768px portrait and
+// 768..1023px short landscape never passes through a phantom desktop/el frame.
+function useViewportMode(): ViewportMode {
+  const [mode, setMode] = useState<ViewportMode>(readViewportMode)
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
-    const mq = window.matchMedia(MOBILE_MEDIA_QUERY)
-    const update = () => setIsMobile(mq.matches)
-    update()
-    if (typeof mq.addEventListener === 'function') {
-      mq.addEventListener('change', update)
-      return () => mq.removeEventListener('change', update)
+    const mqMobile = window.matchMedia(MOBILE_MEDIA_QUERY)
+    const mqShort = window.matchMedia(SHORT_LANDSCAPE_MEDIA_QUERY)
+    const update = () => {
+      const next = readViewportMode()
+      setMode((prev) =>
+        prev.isMobile === next.isMobile && prev.isShortLandscape === next.isShortLandscape ? prev : next,
+      )
     }
-    mq.addListener(update)
-    return () => mq.removeListener(update)
+    update()
+    const bind = (mq: MediaQueryList) => {
+      if (typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', update)
+        return () => mq.removeEventListener('change', update)
+      }
+      mq.addListener(update)
+      return () => mq.removeListener(update)
+    }
+    const offMobile = bind(mqMobile)
+    const offShort = bind(mqShort)
+    window.addEventListener('resize', update)
+    window.addEventListener('orientationchange', update)
+    return () => {
+      offMobile()
+      offShort()
+      window.removeEventListener('resize', update)
+      window.removeEventListener('orientationchange', update)
+    }
   }, [])
-  return isMobile
+  return mode
 }
 
 function useKeyboardInset(enabled: boolean): number {
@@ -301,6 +354,116 @@ function isDocumentNearBottom(docEl: HTMLElement): boolean {
   return docEl.scrollHeight - getDocumentScrollTop() - viewportHeight <= BOTTOM_FOLLOW_THRESHOLD
 }
 
+function getConversationScroller(mode: ScrollMode, el: HTMLElement | null): HTMLElement | null {
+  return mode === 'doc' ? getDocumentScroller() : el
+}
+
+function getConversationScrollTop(mode: ScrollMode, el: HTMLElement | null): number {
+  if (mode === 'doc') return getDocumentScrollTop()
+  return el ? el.scrollTop : 0
+}
+
+function isConversationNearBottom(mode: ScrollMode, el: HTMLElement | null): boolean {
+  const scroller = getConversationScroller(mode, el)
+  if (!scroller) return true
+  return mode === 'doc' ? isDocumentNearBottom(scroller) : isElementNearBottom(scroller)
+}
+
+function scrollConversationToBottom(mode: ScrollMode, el: HTMLElement | null): void {
+  const scroller = getConversationScroller(mode, el)
+  if (!scroller) return
+  scroller.scrollTop = scroller.scrollHeight
+}
+
+function getConversationViewportBounds(mode: ScrollMode, el: HTMLElement | null): { top: number; bottom: number } {
+  const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 0
+  if (mode === 'el' && el) {
+    const r = el.getBoundingClientRect()
+    return { top: r.top, bottom: r.bottom }
+  }
+  const pane = el?.closest?.('[data-testid="workbench-detail-pane"]')
+  const subtabs = pane?.querySelector?.('[data-testid="workbench-subtabs-bar"]')
+  const actionBar = pane?.querySelector?.('[data-testid="workbench-detail-action-bar"]')
+  const composer = pane?.querySelector?.('[data-testid="workbench-composer"]')
+  const mobileHeader = typeof document !== 'undefined' ? document.querySelector<HTMLElement>('[data-testid="app-mobile-header"]') : null
+  // Compute the *stuck* top bound from actual bar heights so restoring an
+  // anchor when scrollY is still 0 (before the subtabs bar sticks below the
+  // non-sticky thread header) lands at the exact final reading position.
+  const hdrH = mobileHeader ? mobileHeader.getBoundingClientRect().height : 0
+  const actH = actionBar ? actionBar.getBoundingClientRect().height : 0
+  const tabH = subtabs ? subtabs.getBoundingClientRect().height : 0
+  const stuckTop = hdrH + actH + tabH
+  const rawSubBottom = subtabs ? Math.max(0, subtabs.getBoundingClientRect().bottom) : 0
+  const top = stuckTop > 0 ? stuckTop : rawSubBottom
+  const bottom = composer ? Math.min(vh || composer.getBoundingClientRect().top, composer.getBoundingClientRect().top) : vh
+  return { top, bottom }
+}
+
+function captureVisibleMessageAnchor(mode: ScrollMode, el: HTMLElement | null): MessageAnchor | null {
+  if (!el) return null
+  const bounds = getConversationViewportBounds(mode, el)
+  if (bounds.bottom <= bounds.top) return null
+  const nodes = el.querySelectorAll<HTMLElement>('[data-msg-id]')
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i]
+    const rect = node.getBoundingClientRect()
+    if (rect.height <= 0) continue
+    if (rect.bottom > bounds.top + 4 && rect.top < bounds.bottom) {
+      const msgId = Number(node.getAttribute('data-msg-id'))
+      if (Number.isFinite(msgId) && msgId > 0) {
+        return { msgId, offset: rect.top - bounds.top }
+      }
+    }
+  }
+  return null
+}
+
+function restoreVisibleMessageAnchor(anchor: MessageAnchor, mode: ScrollMode, el: HTMLElement | null): boolean {
+  if (!el) return false
+  const scroller = getConversationScroller(mode, el)
+  if (!scroller) return false
+  const target = el.querySelector<HTMLElement>(`[data-msg-id="${anchor.msgId}"]`)
+  if (!target) return false
+  const rect = target.getBoundingClientRect()
+  if (rect.height <= 0) return false
+  const bounds = getConversationViewportBounds(mode, el)
+  const delta = (rect.top - bounds.top) - anchor.offset
+  if (Math.abs(delta) > 0.5) {
+    scroller.scrollTop = Math.max(0, getConversationScrollTop(mode, el) + delta)
+  }
+  return true
+}
+
+function captureConversationScroll(
+  mode: ScrollMode,
+  el: HTMLElement | null,
+  threadId: string,
+  requestId: number,
+): ScrollSnapshot | null {
+  const scroller = getConversationScroller(mode, el)
+  if (!scroller) return null
+  return {
+    mode,
+    height: scroller.scrollHeight,
+    top: getConversationScrollTop(mode, el),
+    threadId,
+    requestId,
+    ready: false,
+    anchor: captureVisibleMessageAnchor(mode, el),
+  }
+}
+
+function restoreConversationScroll(snapshot: ScrollSnapshot, activeMode: ScrollMode, el: HTMLElement | null): boolean {
+  if (snapshot.anchor && restoreVisibleMessageAnchor(snapshot.anchor, activeMode, el)) {
+    return true
+  }
+  if (snapshot.mode !== activeMode) return false
+  const scroller = getConversationScroller(activeMode, el)
+  if (!scroller) return false
+  scroller.scrollTop = Math.max(0, scroller.scrollHeight - snapshot.height + snapshot.top)
+  return true
+}
+
 function fmtTokenUsage(raw: string): { label: string; title: string } {
   const trimmed = raw.trim()
   if (!trimmed) return { label: '', title: '' }
@@ -343,7 +506,10 @@ export function WorkbenchView({
   onFocusRunHandled,
   toast,
 }: WorkbenchViewProps) {
-  const isMobile = useIsMobile()
+  const { isMobile, isShortLandscape } = useViewportMode()
+  const showStickyActionBar = isMobile || isShortLandscape
+  const usesDocumentScroll = isMobile || isShortLandscape
+  const scrollMode: ScrollMode = usesDocumentScroll ? 'doc' : 'el'
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>(() => {
     if (focusRunId) return 'detail'
     if (selectedThreadId && threads.some((t) => t.id === selectedThreadId)) return 'detail'
@@ -356,7 +522,29 @@ export function WorkbenchView({
     selectedThreadId && !threads.some((t) => t.id === selectedThreadId) ? selectedThreadId : '',
   )
   const prevSelectionRef = useRef({ threadId: selectedThreadId, focusRunId: focusRunId || '' })
-  const keyboardInset = useKeyboardInset(isMobile && mobilePane === 'detail' && activeSubTab === 'messages')
+  const scrollModeRef = useRef<ScrollMode>(scrollMode)
+  const isConversationVisibleRef = useRef(false)
+  const [prevIsMobile, setPrevIsMobile] = useState(isMobile)
+  const [mobileRetainedThreadId, setMobileRetainedThreadId] = useState('')
+  const lastDualPaneThreadIdRef = useRef('')
+  const suppressNextThreadPaneScrollRef = useRef('')
+  const visibleAnchorRef = useRef<{ threadId: string; anchor: MessageAnchor } | null>(null)
+  const scrollRestoreSeqRef = useRef(0)
+
+  // Synchronously retain the currently displayed auto-selected thread when
+  // rotating from dual-pane (e.g. short landscape) to single-pane mobile so
+  // the user stays inside that conversation instead of bouncing back to list.
+  if (prevIsMobile !== isMobile) {
+    setPrevIsMobile(isMobile)
+    if (isMobile && !selectedThreadId && lastDualPaneThreadIdRef.current && threads.some((t) => t.id === lastDualPaneThreadIdRef.current)) {
+      const retained = lastDualPaneThreadIdRef.current
+      setMobileRetainedThreadId(retained)
+      setMobilePane('detail')
+      suppressNextThreadPaneScrollRef.current = retained
+    } else if (!isMobile && mobileRetainedThreadId) {
+      setMobileRetainedThreadId('')
+    }
+  }
 
   const [search, setSearch] = useState('')
 
@@ -371,6 +559,8 @@ export function WorkbenchView({
   const draftThreadRef = useRef('')
   const composerTextRef = useRef('')
   const composerFormRef = useRef<HTMLFormElement | null>(null)
+  const detailPaneRef = useRef<HTMLElement | null>(null)
+  const [mobileActionBarEl, setMobileActionBarEl] = useState<HTMLDivElement | null>(null)
   const msgEndRef = useRef<HTMLDivElement | null>(null)
   const msgScrollRef = useRef<HTMLDivElement | null>(null)
   const [msgScrollEl, setMsgScrollEl] = useState<HTMLDivElement | null>(null)
@@ -380,7 +570,8 @@ export function WorkbenchView({
   }, [])
   const pendingBottomScrollRef = useRef<{ threadId: string; emptyToTop: boolean } | null>(null)
   const stickToBottomRef = useRef(true)
-  const prevMsgContextRef = useRef<{ threadId: string; visible: boolean } | null>(null)
+  const prevMsgContextRef = useRef<{ threadId: string; visible: boolean; scrollMode: ScrollMode; isMobile: boolean } | null>(null)
+  const layoutModeRef = useRef<ViewportMode>({ isMobile, isShortLandscape })
   const latestMessagesMetaRef = useRef<{ threadId: string; count: number; lastId: number; lastContent: string }>({
     threadId: '',
     count: 0,
@@ -467,9 +658,20 @@ export function WorkbenchView({
 
   const selectedThread = useMemo(() => {
     const matched = threads.find((t) => t.id === selectedThreadId) || null
-    if (isMobile) return matched
+    if (isMobile) {
+      if (matched) return matched
+      return mobileRetainedThreadId ? threads.find((t) => t.id === mobileRetainedThreadId) || null : null
+    }
     return matched || filteredThreads[0] || threads[0] || null
-  }, [isMobile, threads, filteredThreads, selectedThreadId])
+  }, [isMobile, threads, filteredThreads, selectedThreadId, mobileRetainedThreadId])
+
+  useEffect(() => {
+    if (!isMobile) {
+      lastDualPaneThreadIdRef.current = selectedThread?.id || ''
+    } else if (mobileRetainedThreadId && !selectedThreadId && threads.some((t) => t.id === mobileRetainedThreadId)) {
+      onSelectThread(mobileRetainedThreadId)
+    }
+  }, [isMobile, selectedThread?.id, mobileRetainedThreadId, selectedThreadId, threads, onSelectThread])
 
   // Sync mobile single-page pane transitions for explicit jumps, deletions,
   // and late-arriving thread lists — without hijacking manual "back to list".
@@ -491,8 +693,13 @@ export function WorkbenchView({
       }
       if (threadChanged) {
         if (selectedThreadId && threads.some((t) => t.id === selectedThreadId)) {
-          setMobilePane('detail')
-          pendingPaneScrollRef.current = { target: 'top' }
+          if (suppressNextThreadPaneScrollRef.current === selectedThreadId) {
+            suppressNextThreadPaneScrollRef.current = ''
+            setMobilePane('detail')
+          } else {
+            setMobilePane('detail')
+            pendingPaneScrollRef.current = { target: 'top' }
+          }
         } else if (!selectedThreadId) {
           setMobilePane('list')
           pendingPaneScrollRef.current = { target: 'restoreList', top: listScrollTopRef.current }
@@ -547,6 +754,12 @@ export function WorkbenchView({
 
   const showMobileDetail = isMobile && mobilePane === 'detail' && Boolean(selectedThread)
   const isConversationVisible = activeSubTab === 'messages' && Boolean(selectedThread) && (!isMobile || showMobileDetail)
+  const keyboardInset = useKeyboardInset(usesDocumentScroll && isConversationVisible)
+
+  useLayoutEffect(() => {
+    scrollModeRef.current = scrollMode
+    isConversationVisibleRef.current = isConversationVisible
+  }, [scrollMode, isConversationVisible])
 
   const handleOpenThread = useCallback(
     (id: string) => {
@@ -561,9 +774,45 @@ export function WorkbenchView({
   )
 
   const handleBackToList = useCallback(() => {
+    setMobileRetainedThreadId('')
+    suppressNextThreadPaneScrollRef.current = ''
     pendingPaneScrollRef.current = { target: 'restoreList', top: listScrollTopRef.current }
     setMobilePane('list')
   }, [])
+
+  // Sync --wb-action-bar-h synchronously before paint so sticky sub-tabs sit
+  // flush beneath the action bar immediately across orientation switches.
+  useLayoutEffect(() => {
+    const pane = detailPaneRef.current
+    if (!pane) return
+    const clearVar = () => pane.style.removeProperty('--wb-action-bar-h')
+    if (!showStickyActionBar || !mobileActionBarEl) {
+      clearVar()
+      return
+    }
+    const syncHeight = () => {
+      const h = Math.ceil(mobileActionBarEl.getBoundingClientRect().height)
+      if (h > 0) {
+        pane.style.setProperty('--wb-action-bar-h', `${h}px`)
+      } else {
+        clearVar()
+      }
+    }
+    syncHeight()
+    let observer: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(syncHeight)
+      observer.observe(mobileActionBarEl)
+    }
+    window.addEventListener('resize', syncHeight)
+    window.addEventListener('orientationchange', syncHeight)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', syncHeight)
+      window.removeEventListener('orientationchange', syncHeight)
+      clearVar()
+    }
+  }, [showStickyActionBar, mobileActionBarEl])
 
   const selectedQueueInfo = selectedThread ? queueMap.get(selectedThread.id) : undefined
   const selectedPendingApproval = useMemo(
@@ -591,15 +840,30 @@ export function WorkbenchView({
   // beforeId > 0 loads an older page (prepended); otherwise refreshes the
   // newest page and merges so previously loaded history is preserved.
   const loadThreadMessages = useCallback(
-    async (tid: string, opts?: { silent?: boolean; beforeId?: number }) => {
+    async (tid: string, opts?: { silent?: boolean; beforeId?: number; restoreRequestId?: number }) => {
       const silent = opts?.silent === true
       const beforeId = opts?.beforeId ?? 0
+      const restoreRequestId = opts?.restoreRequestId
       const req = beforeId > 0 ? msgEarlierGuard.begin() : msgPageGuard.begin()
       if (!silent && beforeId === 0) setMessagesLoading(true)
       if (beforeId > 0) setMsgsPage((prev) => ({ ...prev, loadingMore: true }))
       try {
         const page = await api.threadMessages(tid, { limit: 200, beforeId: beforeId || undefined, signal: req.signal })
-        if (!req.isCurrent() || activeThreadRef.current !== tid) return
+        if (!req.isCurrent() || activeThreadRef.current !== tid) {
+          if (restoreRequestId && pendingScrollRestore.current?.requestId === restoreRequestId) {
+            pendingScrollRestore.current = null
+          }
+          return
+        }
+        // Bind snapshot readiness strictly to this beforeId request succeeding
+        // so an intervening silent refresh cannot consume it prematurely.
+        if (beforeId > 0 && restoreRequestId && pendingScrollRestore.current?.requestId === restoreRequestId) {
+          if (page.items.length > 0) {
+            pendingScrollRestore.current = { ...pendingScrollRestore.current, ready: true }
+          } else {
+            pendingScrollRestore.current = null
+          }
+        }
         setMessages((prev) => mergeById(page.items, prev, (m) => m.id, byMsgOrder))
         setMsgsPage((prev) =>
           beforeId > 0
@@ -608,10 +872,10 @@ export function WorkbenchView({
         )
         if (beforeId === 0) setLoadedMessagesThreadId(tid)
       } catch (err) {
-        if (req.signal.aborted || !req.isCurrent()) return
-        if (beforeId > 0 && pendingScrollRestore.current?.threadId === tid) {
+        if (restoreRequestId && pendingScrollRestore.current?.requestId === restoreRequestId) {
           pendingScrollRestore.current = null
         }
+        if (req.signal.aborted || !req.isCurrent()) return
         if (!silent && beforeId === 0) {
           setMessages([])
           setLoadedMessagesThreadId(tid)
@@ -627,42 +891,62 @@ export function WorkbenchView({
     [msgPageGuard, msgEarlierGuard, toast],
   )
 
-  const pendingScrollRestore = useRef<{ mode: 'el' | 'doc'; height: number; top: number; threadId: string } | null>(null)
+  const pendingScrollRestore = useRef<ScrollSnapshot | null>(null)
   const curThreadId = selectedThread?.id || ''
 
+  const isBreakpointTransitionPending = useCallback(() => {
+    const live = readViewportMode()
+    return live.isMobile !== layoutModeRef.current.isMobile || live.isShortLandscape !== layoutModeRef.current.isShortLandscape
+  }, [])
+
   const handleDesktopMsgScroll = useCallback(() => {
-    if (isMobile) return
-    const el = msgScrollRef.current
-    if (!el) return
-    stickToBottomRef.current = isElementNearBottom(el)
-  }, [isMobile])
+    if (scrollMode !== 'el') return
+    if (isBreakpointTransitionPending()) return
+    stickToBottomRef.current = isConversationNearBottom('el', msgScrollRef.current)
+    const anchor = captureVisibleMessageAnchor('el', msgScrollRef.current)
+    if (anchor && activeThreadRef.current) {
+      visibleAnchorRef.current = { threadId: activeThreadRef.current, anchor }
+    }
+  }, [scrollMode, isBreakpointTransitionPending])
 
   useEffect(() => {
-    if (!isMobile || !isConversationVisible) return
+    if (scrollMode !== 'doc' || !isConversationVisible) return
     const handleWindowScroll = () => {
-      const docEl = getDocumentScroller()
-      if (!docEl) return
-      stickToBottomRef.current = isDocumentNearBottom(docEl)
+      // Ignore synthetic scroll events fired by browser reflow during a real
+      // cross-breakpoint switch before React commits the new mode and restores
+      // the saved message anchor; never block same-breakpoint resizes.
+      if (isBreakpointTransitionPending()) return
+      stickToBottomRef.current = isConversationNearBottom('doc', msgScrollRef.current)
+      const anchor = captureVisibleMessageAnchor('doc', msgScrollRef.current)
+      if (anchor && activeThreadRef.current) {
+        visibleAnchorRef.current = { threadId: activeThreadRef.current, anchor }
+      }
     }
     window.addEventListener('scroll', handleWindowScroll, { passive: true })
     return () => window.removeEventListener('scroll', handleWindowScroll)
-  }, [isMobile, isConversationVisible])
+  }, [scrollMode, isConversationVisible, isBreakpointTransitionPending])
 
   useLayoutEffect(() => {
     const prevCtx = prevMsgContextRef.current
     const threadChanged = !prevCtx || prevCtx.threadId !== curThreadId
     const becameVisible = !prevCtx ? isConversationVisible : !prevCtx.visible && isConversationVisible
-    prevMsgContextRef.current = { threadId: curThreadId, visible: isConversationVisible }
+    const scrollModeChanged = Boolean(prevCtx && prevCtx.scrollMode !== scrollMode)
+    const layoutModeChanged = Boolean(prevCtx && prevCtx.isMobile !== isMobile)
+    const viewportModeChanged = scrollModeChanged || layoutModeChanged
+    prevMsgContextRef.current = { threadId: curThreadId, visible: isConversationVisible, scrollMode, isMobile }
+    layoutModeRef.current = { isMobile, isShortLandscape }
 
     if (!isConversationVisible || !curThreadId) {
       pendingBottomScrollRef.current = null
       pendingScrollRestore.current = null
+      visibleAnchorRef.current = null
       return
     }
 
     if (threadChanged || becameVisible) {
-      pendingBottomScrollRef.current = { threadId: curThreadId, emptyToTop: isMobile }
+      pendingBottomScrollRef.current = { threadId: curThreadId, emptyToTop: scrollMode === 'doc' }
       stickToBottomRef.current = true
+      visibleAnchorRef.current = null
     }
 
     const lastMsg = messages[messages.length - 1]
@@ -675,25 +959,19 @@ export function WorkbenchView({
 
     const p = pendingScrollRestore.current
     if (p && p.threadId === curThreadId) {
-      pendingScrollRestore.current = null
-      if (p.mode === 'el') {
-        const el = msgScrollRef.current
-        if (el) el.scrollTop = el.scrollHeight - p.height + p.top
-      } else {
-        const docEl = getDocumentScroller()
-        if (docEl) docEl.scrollTop = Math.max(0, docEl.scrollHeight - p.height + p.top)
+      if (p.ready) {
+        pendingScrollRestore.current = null
+        restoreConversationScroll(p, scrollMode, msgScrollRef.current)
+        const updatedAnchor = captureVisibleMessageAnchor(scrollMode, msgScrollRef.current)
+        if (updatedAnchor) visibleAnchorRef.current = { threadId: curThreadId, anchor: updatedAnchor }
+        latestMessagesMetaRef.current = curMeta
+        return
       }
-      latestMessagesMetaRef.current = curMeta
-      return
-    }
-
-    const scrollToBottom = () => {
-      if (isMobile) {
-        const docEl = getDocumentScroller()
-        if (docEl) docEl.scrollTop = docEl.scrollHeight
-      } else {
-        const el = msgScrollRef.current
-        if (el) el.scrollTop = el.scrollHeight
+      // Earlier-page request is still in flight; preserve snapshot across
+      // intervening silent refreshes without disturbing the reader.
+      if (!viewportModeChanged) {
+        latestMessagesMetaRef.current = curMeta
+        return
       }
     }
 
@@ -704,28 +982,45 @@ export function WorkbenchView({
         return
       }
       if (loadedMessagesThreadId !== curThreadId) return
-      if (!isMobile && !msgScrollRef.current) return
+      if (scrollMode === 'el' && !msgScrollRef.current) return
       pendingBottomScrollRef.current = null
-      if (messages.length > 0 || !isMobile) {
-        scrollToBottom()
-      } else if (pendingBottom.emptyToTop) {
+      if (messages.length > 0 || scrollMode === 'el') {
+        scrollConversationToBottom(scrollMode, msgScrollRef.current)
+      } else if (pendingBottom.emptyToTop || scrollMode === 'doc') {
         setDocumentScrollTop(0)
       }
       stickToBottomRef.current = true
+      const updatedAnchor = captureVisibleMessageAnchor(scrollMode, msgScrollRef.current)
+      if (updatedAnchor) visibleAnchorRef.current = { threadId: curThreadId, anchor: updatedAnchor }
       latestMessagesMetaRef.current = curMeta
       return
     }
 
     if (loadedMessagesThreadId !== curThreadId) return
+    if (viewportModeChanged) {
+      if (stickToBottomRef.current && (messages.length > 0 || scrollMode === 'el')) {
+        scrollConversationToBottom(scrollMode, msgScrollRef.current)
+      } else if (visibleAnchorRef.current?.threadId === curThreadId) {
+        // Keep the same visible message anchored across orientation and
+        // scroll-container switches (even if the browser reset scrollY to 0).
+        restoreVisibleMessageAnchor(visibleAnchorRef.current.anchor, scrollMode, msgScrollRef.current)
+      }
+      const updatedAnchor = captureVisibleMessageAnchor(scrollMode, msgScrollRef.current)
+      if (updatedAnchor) visibleAnchorRef.current = { threadId: curThreadId, anchor: updatedAnchor }
+      latestMessagesMetaRef.current = curMeta
+      return
+    }
     const prevMeta = latestMessagesMetaRef.current
     const hasNewTail =
       prevMeta.threadId === curThreadId &&
       (curMeta.lastId > prevMeta.lastId || curMeta.lastContent !== prevMeta.lastContent || curMeta.count > prevMeta.count)
     latestMessagesMetaRef.current = curMeta
     if (hasNewTail && stickToBottomRef.current) {
-      scrollToBottom()
+      scrollConversationToBottom(scrollMode, msgScrollRef.current)
+      const updatedAnchor = captureVisibleMessageAnchor(scrollMode, msgScrollRef.current)
+      if (updatedAnchor) visibleAnchorRef.current = { threadId: curThreadId, anchor: updatedAnchor }
     }
-  }, [messages, loadedMessagesThreadId, curThreadId, isConversationVisible, isMobile, msgScrollEl])
+  }, [messages, loadedMessagesThreadId, curThreadId, isConversationVisible, scrollMode, isMobile, isShortLandscape, msgScrollEl])
 
   const loadEarlierMessages = useCallback(async () => {
     const tid = activeThreadRef.current
@@ -733,22 +1028,10 @@ export function WorkbenchView({
     if (!tid || !beforeId || msgsPage.loadingMore) return
     stickToBottomRef.current = false
     pendingBottomScrollRef.current = null
-    if (isMobile) {
-      const docEl = getDocumentScroller()
-      if (docEl) {
-        pendingScrollRestore.current = {
-          mode: 'doc',
-          height: docEl.scrollHeight,
-          top: getDocumentScrollTop(),
-          threadId: tid,
-        }
-      }
-    } else {
-      const el = msgScrollRef.current
-      if (el) pendingScrollRestore.current = { mode: 'el', height: el.scrollHeight, top: el.scrollTop, threadId: tid }
-    }
-    await loadThreadMessages(tid, { beforeId })
-  }, [msgsPage.nextCursor, msgsPage.loadingMore, loadThreadMessages, isMobile])
+    const requestId = ++scrollRestoreSeqRef.current
+    pendingScrollRestore.current = captureConversationScroll(scrollModeRef.current, msgScrollRef.current, tid, requestId)
+    await loadThreadMessages(tid, { beforeId, restoreRequestId: requestId })
+  }, [msgsPage.nextCursor, msgsPage.loadingMore, loadThreadMessages])
 
   const loadThreadBatches = useCallback(
     async (tid: string) => {
@@ -1094,11 +1377,10 @@ export function WorkbenchView({
         loadThreadRuns(sentThreadId, { silent: true }),
         onRefresh(),
       ])
-      if (activeThreadRef.current === sentThreadId) {
+      if (activeThreadRef.current === sentThreadId && isConversationVisibleRef.current) {
         stickToBottomRef.current = true
-        if (isMobile) {
-          const docEl = getDocumentScroller()
-          if (docEl) docEl.scrollTop = docEl.scrollHeight
+        if (scrollModeRef.current === 'doc') {
+          scrollConversationToBottom('doc', msgScrollRef.current)
         } else {
           msgEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' })
         }
@@ -1289,7 +1571,10 @@ export function WorkbenchView({
         data-testid="workbench-list-pane"
         className={`wb-list-pane ${showMobileDetail ? 'hidden md:flex' : 'flex'} w-full md:w-76 lg:w-80 shrink-0 md:border-r border-[#E3E8EE] dark:border-[#262B34] flex-col md:min-h-0 bg-white/80 dark:bg-[#14171C]/80`}
       >
-        <div className="p-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] space-y-2.5">
+        <div
+          data-testid="workbench-list-header"
+          className="wb-list-header app-sticky-bar md:static md:shrink-0 md:z-auto p-2.5 sm:p-3.5 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C] space-y-2 sm:space-y-2.5"
+        >
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[#697386] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -1325,7 +1610,7 @@ export function WorkbenchView({
           </div>
         </div>
 
-        <div className={`p-2 ${cleanups.length === 0 ? 'pb-[calc(1rem+env(safe-area-inset-bottom,0px))]' : ''} md:pb-2 space-y-1 md:flex-1 md:overflow-y-auto`}>
+        <div className={`p-2 ${cleanups.length === 0 ? 'pb-[calc(1rem+env(safe-area-inset-bottom,0px))]' : ''} md:pb-2 space-y-1 md:flex-1 md:min-h-0 md:overflow-y-auto`}>
           {filteredThreads.length === 0 ? (
             <div className="p-8 text-center text-xs text-[#697386] dark:text-[#A3ADB9] space-y-2">
               <div>{threads.length === 0 ? '暂无 Thread，在 Discord 频道发消息后将自动创建' : '当前筛选条件下无匹配任务'}</div>
@@ -1416,7 +1701,7 @@ export function WorkbenchView({
         </div>
 
         {cleanups.length > 0 && (
-          <div className="border-t border-[#E3E8EE] dark:border-[#262B34] p-2 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] md:pb-2 space-y-1.5 md:max-h-56 md:overflow-y-auto">
+          <div className="wb-cleanups shrink-0 border-t border-[#E3E8EE] dark:border-[#262B34] p-2 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] md:pb-2 space-y-1.5 md:max-h-56 md:overflow-y-auto">
             <div className="px-2 pt-1.5 pb-1 flex items-center justify-between">
               <span className="text-[11px] font-medium text-[#697386] dark:text-[#768191] inline-flex items-center gap-1">
                 <HardDriveDownload className="w-3 h-3" />
@@ -1496,6 +1781,7 @@ export function WorkbenchView({
 
       {/* Right pane: Selected thread detail */}
       <section
+        ref={detailPaneRef}
         data-testid="workbench-detail-pane"
         className={`wb-detail-pane ${showMobileDetail ? 'flex' : 'hidden md:flex'} min-w-0 flex-col md:flex-1 md:min-h-0 bg-[#F7F8FA] dark:bg-[#0D0F12]`}
       >
@@ -1509,12 +1795,15 @@ export function WorkbenchView({
             onValueChange={(v) => onChangeSubTab(v as WorkbenchSubTab)}
             className="min-w-0 flex flex-col md:flex-1 md:min-h-0"
           >
-            {/* Thread Header */}
-            <div className="px-3.5 py-3 md:px-6 md:py-4 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C]">
-              <div className="max-w-5xl mx-auto w-full min-w-0 space-y-2 md:space-y-0">
-                {/* Mobile top bar: back + compact actions */}
-                {isMobile && (
-                  <div className="flex items-center justify-between gap-2 md:hidden">
+            {/* Mobile / short-landscape sticky action bar (compact, excludes wrapping metadata) */}
+            {showStickyActionBar && (
+              <div
+                ref={setMobileActionBarEl}
+                data-testid="workbench-detail-action-bar"
+                className={`wb-detail-action-bar app-sticky-bar ${isMobile ? 'md:hidden' : '[@media(min-width:1024px)]:hidden [@media(min-height:501px)]:hidden'} px-3.5 py-2 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C]`}
+              >
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  {isMobile ? (
                     <button
                       type="button"
                       onClick={handleBackToList}
@@ -1523,49 +1812,78 @@ export function WorkbenchView({
                       <ArrowLeft className="w-3.5 h-3.5" />
                       返回
                     </button>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                  ) : (
+                    <span className="text-xs font-semibold text-[#1A1F36] dark:text-white truncate min-w-0">
+                      {selectedThread.title || selectedThread.discord_thread_id}
+                    </span>
+                  )}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {isMobile ? (
                       <button
                         type="button"
                         aria-expanded={metaExpanded}
-                        onClick={() => setMetaExpanded((v) => !v)}
+                        onClick={() => {
+                          const next = !metaExpanded
+                          setMetaExpanded(next)
+                          if (next && getDocumentScrollTop() > 0) {
+                            setDocumentScrollTop(0)
+                          }
+                        }}
                         className="h-8 px-2.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center gap-1 cursor-pointer transition-colors"
                       >
                         详情
                         <ChevronDown className={`w-3.5 h-3.5 transition-transform ${metaExpanded ? 'rotate-180' : ''}`} />
                       </button>
-                      <button
-                        type="button"
-                        disabled={busyAction}
-                        onClick={handleStopThread}
-                        className="h-8 px-2.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
-                      >
-                        <Square className="w-3 h-3" />
-                        停止
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyAction}
-                        onClick={() => setResetConfirmOpen(true)}
-                        aria-label="重置"
-                        title="重置会话"
-                        className="h-8 w-8 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyAction}
-                        onClick={() => setDeleteConfirmOpen(true)}
-                        aria-label="删除"
-                        title="归档删除并清理 Worktree"
-                        className="h-8 w-8 rounded-lg border border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                    ) : (
+                      diffData?.compare_url && activeSubTab === 'diff' && (
+                        <a
+                          href={diffData.compare_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="h-8 px-2.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center gap-1 transition-colors"
+                        >
+                          Compare
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )
+                    )}
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={handleStopThread}
+                      className="h-8 px-2.5 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
+                    >
+                      <Square className="w-3 h-3" />
+                      停止
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => setResetConfirmOpen(true)}
+                      aria-label="重置"
+                      title="重置会话"
+                      className="h-8 w-8 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-[#4F5B76] dark:text-[#F1F3F6] inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => setDeleteConfirmOpen(true)}
+                      aria-label="删除"
+                      title="归档删除并清理 Worktree"
+                      className="h-8 w-8 rounded-lg border border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-                )}
+                </div>
+              </div>
+            )}
 
+            {/* Thread Header (scrolls with document on mobile & short landscape) */}
+            <div className="px-3.5 py-3 md:px-6 md:py-4 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C]">
+              <div className="max-w-5xl mx-auto w-full min-w-0">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap md:flex-nowrap items-center gap-2 md:gap-2.5 min-w-0">
@@ -1619,8 +1937,8 @@ export function WorkbenchView({
                     </div>
                   </div>
 
-                  {/* Desktop actions */}
-                  {!isMobile && (
+                  {/* Desktop actions (hidden when sticky action bar owns core actions) */}
+                  {!showStickyActionBar && (
                     <div className="hidden md:flex items-center gap-2 shrink-0">
                       {diffData?.compare_url && activeSubTab === 'diff' && (
                         <a
@@ -1767,7 +2085,11 @@ export function WorkbenchView({
             )}
 
             {/* Sub-navigation tabs */}
-            <div className="px-3 py-2 md:px-6 md:py-2.5 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white/80 dark:bg-[#14171C]/80">
+            <div
+              data-testid="workbench-subtabs-bar"
+              style={{ top: 'calc(var(--app-sticky-top, 0px) + var(--wb-action-bar-h, 0px))' }}
+              className="wb-subtabs-bar sticky z-[var(--app-z-sticky-bar)] md:static md:z-auto [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:sticky [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:z-[var(--app-z-sticky-bar)] px-3 py-2 md:px-6 md:py-2.5 [@media(min-width:768px)_and_(max-width:1023px)_and_(max-height:500px)]:py-1.5 border-b border-[#E3E8EE] dark:border-[#262B34] bg-white dark:bg-[#14171C]"
+            >
               <div className="max-w-5xl mx-auto w-full min-w-0 flex items-center justify-between gap-3">
                 <Tabs.List className="flex w-full md:w-auto md:inline-flex items-center gap-0.5 md:gap-1 p-1 rounded-xl bg-[#F7F8FA] dark:bg-[#0D0F12] border border-[#E3E8EE] dark:border-[#262B34] overflow-x-auto max-w-full">
                   <Tabs.Trigger
@@ -1846,6 +2168,7 @@ export function WorkbenchView({
                       return (
                         <div
                           key={m.id}
+                          data-msg-id={m.id}
                           className={`rounded-2xl border p-3.5 md:p-4 min-w-0 ${
                             isHuman
                               ? 'border-[#5469D4]/20 bg-[#5469D4]/[0.04] dark:bg-[#5469D4]/10'
@@ -1888,7 +2211,7 @@ export function WorkbenchView({
                 data-testid="workbench-composer"
                 onSubmit={handleSendMessage}
                 style={keyboardInset > 0 ? { bottom: `${keyboardInset}px` } : undefined}
-                className={`sticky bottom-0 z-10 md:static shrink-0 border-t border-[#E3E8EE] dark:border-[#262B34] bg-white/95 dark:bg-[#14171C]/95 backdrop-blur md:bg-white md:dark:bg-[#14171C] px-3.5 pt-2.5 md:px-6 md:py-3.5 md:pb-3.5 ${
+                className={`wb-composer sticky bottom-0 z-[var(--app-z-in-page-sticky)] md:static shrink-0 border-t border-[#E3E8EE] dark:border-[#262B34] bg-white/95 dark:bg-[#14171C]/95 backdrop-blur md:bg-white md:dark:bg-[#14171C] px-3.5 pt-2.5 md:px-6 md:py-3.5 md:pb-3.5 ${
                   keyboardInset > 0 ? 'pb-2.5' : 'pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))]'
                 }`}
               >
@@ -1899,7 +2222,7 @@ export function WorkbenchView({
                     value={composerText}
                     onChange={(e) => setComposerText(e.target.value)}
                     onFocus={() => {
-                      if (isMobile) {
+                      if (usesDocumentScroll) {
                         composerFormRef.current?.scrollIntoView?.({ block: 'nearest' })
                       }
                     }}
@@ -1919,7 +2242,7 @@ export function WorkbenchView({
             </Tabs.Content>
 
             {/* Runs tab */}
-            <Tabs.Content value="runs" className="min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
+            <Tabs.Content value="runs" className="wb-tab-scroll min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
               <div className="max-w-5xl mx-auto w-full min-w-0 space-y-3.5">
                 <ExecutionViz
                   runs={threadRuns}
@@ -2081,7 +2404,7 @@ export function WorkbenchView({
             </Tabs.Content>
 
             {/* Diff tab */}
-            <Tabs.Content value="diff" className="min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
+            <Tabs.Content value="diff" className="wb-tab-scroll min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
               <div className="max-w-5xl mx-auto w-full min-w-0 space-y-3.5 md:space-y-4">
                 {isMobile && (
                   <div className="flex md:hidden items-center justify-end gap-2">
@@ -2155,7 +2478,7 @@ export function WorkbenchView({
             </Tabs.Content>
 
             {/* Approvals tab */}
-            <Tabs.Content value="approvals" className="min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
+            <Tabs.Content value="approvals" className="wb-tab-scroll min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
               <div className="max-w-5xl mx-auto w-full min-w-0 space-y-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs text-[#697386] dark:text-[#A3ADB9]">

@@ -614,7 +614,7 @@ func crossThreadResumeMain(dir string) int {
 	_, _, _, localTurns := localRT.snapshot()
 	out.LocalTurns = len(localTurns)
 	out.AutoResumeNotices = fm.countSystem("已自动解除")
-	out.FreezeNotices = fm.countSystem("outcome_unknown")
+	out.FreezeNotices = fm.countSystemExcept("outcome_unknown", "已恢复连接")
 
 	raw, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {

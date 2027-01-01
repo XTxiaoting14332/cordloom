@@ -54,6 +54,37 @@ func (g *gateRuntime) RunTurn(_ context.Context, _, _ string, _ func(runtime.Eve
 
 func (g *gateRuntime) Cancel(_ string) error { return nil }
 
+// ctxGateRuntime gates RunTurn like gateRuntime but honours context
+// cancellation, returning the explicit stop proof — a cooperative remote
+// turn whose stop can actually be confirmed by the worker.
+type ctxGateRuntime struct {
+	release chan struct{}
+	once    sync.Once
+}
+
+func newCtxGateRuntime() *ctxGateRuntime {
+	return &ctxGateRuntime{release: make(chan struct{})}
+}
+
+func (g *ctxGateRuntime) unblock() {
+	g.once.Do(func() { close(g.release) })
+}
+
+func (g *ctxGateRuntime) EnsureSession(_ context.Context, _ store.Agent, _ store.Thread, _ string) (string, error) {
+	return "ctx-gate-sess", nil
+}
+
+func (g *ctxGateRuntime) RunTurn(ctx context.Context, _, _ string, _ func(runtime.Event)) (string, error) {
+	select {
+	case <-g.release:
+		return "late", nil
+	case <-ctx.Done():
+		return "", runtime.ErrTurnStoppedByCancel
+	}
+}
+
+func (g *ctxGateRuntime) Cancel(_ string) error { return nil }
+
 type fastRuntime struct{ reply string }
 
 func (f *fastRuntime) EnsureSession(_ context.Context, _ store.Agent, _ store.Thread, _ string) (string, error) {
@@ -346,34 +377,31 @@ func TestFlushPendingCleanupsOnWorkerOnline(t *testing.T) {
 	}
 }
 
-// blockingCancelRuntime gates RunTurn like gateRuntime but also blocks
-// Cancel, keeping the hub's cancel request in flight until released.
+// blockingCancelRuntime gates RunTurn like gateRuntime — ignoring the turn
+// context so the turn keeps running — but signals cancelHit the moment the
+// worker delivers the cancel to the turn's context. That proves the
+// runtime.cancel reached the live turn while its stop stays unconfirmed.
 type blockingCancelRuntime struct {
 	*gateRuntime
-	cancelHit   chan struct{}
-	cancelBlock chan struct{}
-	once        sync.Once
+	cancelHit chan struct{}
 }
 
 func newBlockingCancelRuntime(reply string) *blockingCancelRuntime {
 	return &blockingCancelRuntime{
 		gateRuntime: newGateRuntime(reply),
 		cancelHit:   make(chan struct{}, 1),
-		cancelBlock: make(chan struct{}),
 	}
 }
 
-func (b *blockingCancelRuntime) Cancel(string) error {
-	select {
-	case b.cancelHit <- struct{}{}:
-	default:
-	}
-	<-b.cancelBlock
-	return nil
-}
-
-func (b *blockingCancelRuntime) unblockCancel() {
-	b.once.Do(func() { close(b.cancelBlock) })
+func (b *blockingCancelRuntime) RunTurn(ctx context.Context, sessionID, prompt string, onEvent func(runtime.Event)) (string, error) {
+	go func() {
+		<-ctx.Done()
+		select {
+		case b.cancelHit <- struct{}{}:
+		default:
+		}
+	}()
+	return b.gateRuntime.RunTurn(ctx, sessionID, prompt, onEvent)
 }
 
 func startBlockingCancelWorker(t *testing.T, mgr *Manager, wsURL string, rt runtime.Runtime) func() {
@@ -408,7 +436,7 @@ func TestRunTurnTimeoutWithLiveWorkerIsNotUnknown(t *testing.T) {
 	mgr, wsURL, cleanup := startTestHub(t, "tok", nil)
 	defer cleanup()
 
-	gate := newGateRuntime("late")
+	gate := newCtxGateRuntime()
 	stop := startBlockingCancelWorker(t, mgr, wsURL, gate)
 	defer func() { stop(); gate.unblock() }()
 
@@ -450,7 +478,7 @@ func TestRunTurnTimeoutThenDisconnectIsOutcomeUnknown(t *testing.T) {
 
 	rt := newBlockingCancelRuntime("late")
 	stop := startBlockingCancelWorker(t, mgr, wsURL, rt)
-	defer func() { stop(); rt.unblockCancel(); rt.gateRuntime.unblock() }()
+	defer func() { stop(); rt.gateRuntime.unblock() }()
 
 	rn := waitNodeOnline(t, mgr, "node-y", nil)
 	exec, err := mgr.Get("node-y")
@@ -478,7 +506,9 @@ func TestRunTurnTimeoutThenDisconnectIsOutcomeUnknown(t *testing.T) {
 		resCh <- turnResult{reply, err}
 	}()
 
-	// Turn is in flight on the worker; local ctx times out, hub fires cancel.
+	// Turn is in flight on the worker; local ctx times out, the hub's
+	// cancel reaches the worker and is applied to the turn's context —
+	// but the runtime keeps running, so the stop stays unconfirmed.
 	select {
 	case <-rt.gateRuntime.started:
 	case <-time.After(5 * time.Second):
@@ -487,7 +517,7 @@ func TestRunTurnTimeoutThenDisconnectIsOutcomeUnknown(t *testing.T) {
 	select {
 	case <-rt.cancelHit:
 	case <-time.After(5 * time.Second):
-		t.Fatal("hub never sent the cancel request")
+		t.Fatal("worker never applied the cancel to the turn")
 	}
 
 	// Worker drops while the cancel is still unconfirmed.
@@ -708,25 +738,25 @@ func TestCallCancelDuringWriteLockWaitSkipsWrite(t *testing.T) {
 	}
 }
 
-// ctxGateRuntime parks RunTurn until the turn context ends, then reports
+// teardownGateRuntime parks RunTurn until the turn context ends, then reports
 // the context error — the same shape real runtimes produce when the
 // worker's connection context is torn down mid-turn.
-type ctxGateRuntime struct {
+type teardownGateRuntime struct {
 	started chan struct{}
 	once    sync.Once
 }
 
-func (g *ctxGateRuntime) EnsureSession(_ context.Context, _ store.Agent, _ store.Thread, _ string) (string, error) {
+func (g *teardownGateRuntime) EnsureSession(_ context.Context, _ store.Agent, _ store.Thread, _ string) (string, error) {
 	return "ctxgate-sess", nil
 }
 
-func (g *ctxGateRuntime) RunTurn(ctx context.Context, _, _ string, _ func(runtime.Event)) (string, error) {
+func (g *teardownGateRuntime) RunTurn(ctx context.Context, _, _ string, _ func(runtime.Event)) (string, error) {
 	g.once.Do(func() { close(g.started) })
 	<-ctx.Done()
 	return "", ctx.Err()
 }
 
-func (g *ctxGateRuntime) Cancel(_ string) error { return nil }
+func (g *teardownGateRuntime) Cancel(_ string) error { return nil }
 
 // TestWorkerTeardownTurnReplyStaysDisconnect: when the worker's run
 // context is cancelled mid-turn (planned restart, process exit), the
@@ -741,7 +771,7 @@ func TestWorkerTeardownTurnReplyStaysDisconnect(t *testing.T) {
 	defer cleanup()
 
 	dir := t.TempDir()
-	gate := &ctxGateRuntime{started: make(chan struct{})}
+	gate := &teardownGateRuntime{started: make(chan struct{})}
 	w, err := NewWorker(WorkerConfig{
 		HubURL:        wsURL,
 		Token:         "tok",
@@ -811,5 +841,71 @@ func TestWorkerTeardownTurnReplyStaysDisconnect(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("RunTurn did not return after worker teardown")
+	}
+}
+
+// A delivered turn whose caller context dies is settled by the worker's
+// cancel verdict: the runtime ignores the cancel and still completes
+// successfully, so the worker answers cancelled:false and the Hub must
+// keep ErrTurnOutcomeUnknown — the cancel provably did not stop the turn.
+func TestRunTurnCancelIgnoredByRuntimeIsOutcomeUnknown(t *testing.T) {
+	ctx := context.Background()
+	mgr, wsURL, cleanup := startTestHub(t, "tok", nil)
+	defer cleanup()
+
+	gate := newGateRuntime("late")
+	stop := startBlockingCancelWorker(t, mgr, wsURL, gate)
+	defer func() { stop(); gate.unblock() }()
+
+	waitNodeOnline(t, mgr, "node-y", nil)
+	exec, err := mgr.Get("node-y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, ok := exec.Runtime("mock")
+	if !ok {
+		t.Fatal("mock runtime not advertised")
+	}
+	sid, err := rt.EnsureSession(ctx, store.Agent{ID: "a"}, store.Thread{ID: "th"}, "sys")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type turnResult struct {
+		reply string
+		err   error
+	}
+	resCh := make(chan turnResult, 1)
+	turnCtx, cancel := context.WithCancel(runtime.WithTurnMeta(ctx, runtime.TurnMeta{RunID: "run-unconfirmed"}))
+	go func() {
+		reply, err := rt.RunTurn(turnCtx, sid, "slow", nil)
+		resCh <- turnResult{reply, err}
+	}()
+
+	// The turn is registered and running on the worker before the caller
+	// context dies — the cancel must find a live turn, not a miss.
+	select {
+	case <-gate.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never started the gated turn")
+	}
+
+	cancel()
+
+	// Release the turn so it completes successfully despite the cancel:
+	// whichever side of the cancel/finishTurn race the worker observes,
+	// the stop is unconfirmed — never a bare cancelled:true.
+	gate.unblock()
+
+	select {
+	case res := <-resCh:
+		if !errors.Is(res.err, ErrTurnOutcomeUnknown) {
+			t.Fatalf("expected ErrTurnOutcomeUnknown for delivered turn + unconfirmed cancel, got reply=%q err=%v", res.reply, res.err)
+		}
+		if errors.Is(res.err, ErrTurnNotSent) {
+			t.Fatalf("a delivered turn must never be not-sent, got %v", res.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunTurn did not return after unconfirmed cancel")
 	}
 }
