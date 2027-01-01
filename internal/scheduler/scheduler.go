@@ -784,7 +784,12 @@ func (s *Scheduler) autoResumeUnknownThread(ctx context.Context, ft store.Frozen
 			bound, wakeName)
 	}
 
-	if _, err := s.store.AutoResumeUnknownOutcome(ctx, th.ID, note, wakeAgentID, notice, isDag); err != nil {
+	// The identity pins the resolve to THIS scanned freeze: every check
+	// above (cause, node availability, freeze work) describes ft as it
+	// was listed, so the transaction re-verifies the live marker still
+	// matches before lifting the guard — a freeze resolved and re-frozen
+	// during the scan→commit gap keeps its own protection.
+	if _, err := s.store.AutoResumeUnknownOutcome(ctx, th.ID, ft.FreezeIdentity(), note, wakeAgentID, notice, isDag); err != nil {
 		if !errors.Is(err, store.ErrNoUnknownOutcome) && !errors.Is(err, store.ErrNotFound) {
 			s.logger.Warn("auto-resume outcome_unknown failed",
 				"component", "scheduler", "thread_id", th.ID, "err", logging.Redact(err.Error()))

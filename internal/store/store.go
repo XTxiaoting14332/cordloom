@@ -2139,6 +2139,51 @@ type FrozenOutcomeThread struct {
 	CauseRef        string
 }
 
+// OutcomeFreezeIdentity pins an automatic resume to the exact freeze
+// marker the caller scanned: head/frozen_at bound the freeze instant,
+// cause/cause_node/lost_conn carry its disconnect attribution and
+// cause_kind/cause_ref identify the interrupted work. The resolve
+// transaction re-reads the live marker and refuses when ANY field
+// moved — a stale scan can never lift a newer freeze's protection.
+type OutcomeFreezeIdentity struct {
+	Head      int64
+	FrozenAt  int64
+	Cause     string
+	CauseNode string
+	LostConn  string
+	CauseKind string
+	CauseRef  string
+}
+
+// FreezeIdentity projects the marker fields into the identity an
+// auto-resume resolve must re-verify inside its transaction.
+func (ft FrozenOutcomeThread) FreezeIdentity() OutcomeFreezeIdentity {
+	return OutcomeFreezeIdentity{
+		Head:      ft.OutcomeHead,
+		FrozenAt:  ft.OutcomeFrozenAt,
+		Cause:     ft.Cause,
+		CauseNode: ft.CauseNode,
+		LostConn:  ft.LostConn,
+		CauseKind: ft.CauseKind,
+		CauseRef:  ft.CauseRef,
+	}
+}
+
+// FreezeIdentity returns the thread's current freeze-marker identity,
+// or the zero value when no marker row exists.
+func (s *Store) FreezeIdentity(ctx context.Context, threadID string) (OutcomeFreezeIdentity, error) {
+	var idn OutcomeFreezeIdentity
+	err := s.db.QueryRowContext(ctx, `
+		SELECT head, frozen_at, cause, cause_node, lost_conn, cause_kind, cause_ref
+		FROM thread_outcomes WHERE thread_id = ?
+	`, threadID).Scan(&idn.Head, &idn.FrozenAt, &idn.Cause, &idn.CauseNode,
+		&idn.LostConn, &idn.CauseKind, &idn.CauseRef)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutcomeFreezeIdentity{}, nil
+	}
+	return idn, err
+}
+
 // ListOutcomeUnknownThreads returns every thread currently guarded by
 // outcome_unknown, each with its freeze marker (zero values when the
 // marker row is absent).
@@ -2505,17 +2550,22 @@ func (s *Store) OutcomeFreezeCause(ctx context.Context, threadID string) (string
 // never 'confirmed_done' which would fake a human confirmation) and the
 // thread reopens — but the transition additionally requires the freeze
 // marker and yields to any human boundary: it refuses when no marker
-// exists (legacy/unattributed freeze), when reset_seq/cancel_seq reached
-// the freeze head (a human !reset/!stop intervened), or — for
-// DAG-attributed freezes (refuseIfGraphPaused) — when a task graph on the
-// thread is explicitly paused. The recovery note and the pending-wake
-// intent are written in the SAME transaction, so unlock can never leave
-// a thread open with its recovery brief missing or its wake forgotten;
-// the scheduler claims the wake via ClaimOutcomeWake once it re-verifies
-// stop/reset/drain state. Returns ErrNoUnknownOutcome for every guard
-// failure so callers can treat races with !confirm/!retry/!reset
-// uniformly.
-func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID, noteContent, wakeAgentID, wakeNotice string, refuseIfGraphPaused bool) (AutoResumeResult, error) {
+// exists (legacy/unattributed freeze), when the live marker no longer
+// matches expected (a NEWER freeze replaced the one the caller scanned
+// — the stale scan must never lift it), when reset_seq/cancel_seq
+// reached the freeze head (a human !reset/!stop intervened), when any
+// 'outcome_unknown' run on the thread falls outside the freeze's
+// recorded scope (an online anomaly that landed while the thread was
+// already frozen keeps its own human-confirmation protection), or —
+// for DAG-attributed freezes (refuseIfGraphPaused) — when a task graph
+// on the thread is explicitly paused. The recovery note and the
+// pending-wake intent are written in the SAME transaction, so unlock
+// can never leave a thread open with its recovery brief missing or its
+// wake forgotten; the scheduler claims the wake via ClaimOutcomeWake
+// once it re-verifies stop/reset/drain state. Returns
+// ErrNoUnknownOutcome for every guard failure so callers can treat
+// races with !confirm/!retry/!reset uniformly.
+func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, expected OutcomeFreezeIdentity, noteContent, wakeAgentID, wakeNotice string, refuseIfGraphPaused bool) (AutoResumeResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return AutoResumeResult{}, err
@@ -2535,15 +2585,26 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID, noteCont
 	if status != "outcome_unknown" {
 		return AutoResumeResult{}, ErrNoUnknownOutcome
 	}
-	var head int64
-	if err := tx.QueryRowContext(ctx,
-		`SELECT head FROM thread_outcomes WHERE thread_id = ?`, threadID,
-	).Scan(&head); err != nil {
+	var marker OutcomeFreezeIdentity
+	if err := tx.QueryRowContext(ctx, `
+		SELECT head, frozen_at, cause, cause_node, lost_conn, cause_kind, cause_ref
+		FROM thread_outcomes WHERE thread_id = ?
+	`, threadID).Scan(&marker.Head, &marker.FrozenAt, &marker.Cause,
+		&marker.CauseNode, &marker.LostConn, &marker.CauseKind, &marker.CauseRef); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return AutoResumeResult{}, ErrNoUnknownOutcome
 		}
 		return AutoResumeResult{}, err
 	}
+	// The scan→commit gap is where a resolved-then-refrozen thread
+	// slips through: the caller's checks (cause, node availability,
+	// freeze work) all describe the marker AS SCANNED, so the live
+	// marker must still be exactly that freeze — every field, not just
+	// the head the boundary guards need.
+	if marker != expected {
+		return AutoResumeResult{}, ErrNoUnknownOutcome
+	}
+	head := marker.Head
 	if head <= 0 || resetSeq >= head || cancelSeq >= head {
 		return AutoResumeResult{}, ErrNoUnknownOutcome
 	}
@@ -2557,6 +2618,24 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID, noteCont
 		if paused > 0 {
 			return AutoResumeResult{}, ErrNoUnknownOutcome
 		}
+	}
+
+	// Scope guard: every 'outcome_unknown' run on the thread must
+	// belong to THIS freeze. A second unknown turn that landed while
+	// the thread was already frozen — an online anomaly on a healthy
+	// node, say — is not the disconnect/startup work being resumed;
+	// marking it auto_resumed (or opening the thread over it) would
+	// lift a protection that still needs human confirmation, so the
+	// whole resume refuses and stays on the manual path. Precise
+	// markers scope the covered runs ('run'+id, 'graphs'+ids);
+	// kind='' markers recorded no scope and keep the historical
+	// blanket semantics.
+	covered, err := outcomeRunsCoveredByFreeze(ctx, tx, threadID, marker)
+	if err != nil {
+		return AutoResumeResult{}, err
+	}
+	if !covered {
+		return AutoResumeResult{}, ErrNoUnknownOutcome
 	}
 
 	var latest Run
@@ -2623,6 +2702,129 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID, noteCont
 		return AutoResumeResult{}, err
 	}
 	return AutoResumeResult{Run: latest, NoteMsgID: noteMsgID, WakeAgentID: wakeAgentID}, nil
+}
+
+// outcomeRunsCoveredByFreeze reports whether every 'outcome_unknown'
+// run on the thread belongs to the freeze described by marker.
+// Precise markers scope the covered runs: 'run'+ref covers that single
+// run (an empty ref means the serial freeze recorded no id — then every
+// unknown run NOT referenced by a DAG task counts as the freeze's own
+// serial work), 'graphs'+ids covers every run referenced by a task of
+// the listed graphs. kind=” markers recorded no scope and cover
+// everything — the historical blanket semantics for legacy freezes.
+// Any unknown run outside the scope belongs to different work —
+// typically an online anomaly that landed while the thread was already
+// frozen — and vetoes the automatic resume so its protection survives.
+func outcomeRunsCoveredByFreeze(ctx context.Context, tx sqlTx, threadID string, marker OutcomeFreezeIdentity) (bool, error) {
+	kind := marker.CauseKind
+	if kind != "run" && kind != "graphs" {
+		return true, nil
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id FROM runs WHERE thread_id = ? AND status = 'outcome_unknown'`, threadID)
+	if err != nil {
+		return false, err
+	}
+	var unknown []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		unknown = append(unknown, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	_ = rows.Close()
+	if len(unknown) == 0 {
+		return true, nil
+	}
+
+	covered := make(map[string]bool)
+	switch kind {
+	case "run":
+		if marker.CauseRef != "" {
+			covered[marker.CauseRef] = true
+		} else {
+			// Serial freeze without a recorded run id: the freeze's own
+			// work is the unknown run no DAG task references — but only
+			// when exactly one exists. Two or more serial unknown runs
+			// cannot be told apart, so the scope stays ambiguous and
+			// the resume refuses rather than guessing.
+			dagRuns, err := dagReferencedRunIDs(ctx, tx, threadID, nil)
+			if err != nil {
+				return false, err
+			}
+			var serial []string
+			for _, id := range unknown {
+				if !dagRuns[id] {
+					serial = append(serial, id)
+				}
+			}
+			if len(serial) != 1 {
+				return false, nil
+			}
+			covered[serial[0]] = true
+		}
+	case "graphs":
+		var gids []string
+		for _, gid := range strings.Split(marker.CauseRef, ",") {
+			if gid = strings.TrimSpace(gid); gid != "" {
+				gids = append(gids, gid)
+			}
+		}
+		if len(gids) == 0 {
+			// A 'graphs' marker with no graph ids covers nothing:
+			// any unknown run is foreign work.
+			return false, nil
+		}
+		dagRuns, err := dagReferencedRunIDs(ctx, tx, threadID, gids)
+		if err != nil {
+			return false, err
+		}
+		for id := range dagRuns {
+			covered[id] = true
+		}
+	}
+	for _, id := range unknown {
+		if !covered[id] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// dagReferencedRunIDs returns the set of run ids referenced by the
+// thread's DAG tasks — restricted to the given graph ids when gids is
+// non-empty, otherwise across every graph on the thread.
+func dagReferencedRunIDs(ctx context.Context, tx sqlTx, threadID string, gids []string) (map[string]bool, error) {
+	query := `SELECT DISTINCT run_id FROM dag_tasks WHERE thread_id = ? AND run_id != ''`
+	args := []any{threadID}
+	if len(gids) > 0 {
+		marks := make([]string, len(gids))
+		for i, gid := range gids {
+			marks[i] = "?"
+			args = append(args, gid)
+		}
+		query += ` AND graph_id IN (` + strings.Join(marks, ",") + `)`
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
 }
 
 // BackfillLegacyThreadNodes conservatively backfills threads with node_id == ”

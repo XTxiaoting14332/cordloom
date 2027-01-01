@@ -1488,6 +1488,18 @@ func TestThreadPushRetryCleanedOnResetAndDelete(t *testing.T) {
 	}
 }
 
+// autoResumeOutcome resolves the thread's CURRENT freeze — the same
+// scan→commit path the scheduler's auto-resume takes: the live marker
+// identity is read first and pinned into the transaction.
+func autoResumeOutcome(t *testing.T, ctx context.Context, st *Store, id, note, agent, notice string, refusePaused bool) (AutoResumeResult, error) {
+	t.Helper()
+	idn, err := st.FreezeIdentity(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.AutoResumeUnknownOutcome(ctx, id, idn, note, agent, notice, refusePaused)
+}
+
 func seedOutcomeThread(t *testing.T, ctx context.Context, st *Store, id string) (triggerMsg Message) {
 	t.Helper()
 	createBatchTestThread(t, ctx, st, id)
@@ -1543,7 +1555,7 @@ func TestOutcomeFreezeMarkerAndAutoResume(t *testing.T) {
 			frozen[0].OutcomeHead, frozen[0].OutcomeFrozenAt, trigger.ID)
 	}
 
-	res, err := st.AutoResumeUnknownOutcome(ctx, "th-ou", "note", "executor", "notice", false)
+	res, err := autoResumeOutcome(t, ctx, st, "th-ou", "note", "executor", "notice", false)
 	if err != nil {
 		t.Fatalf("auto resume: %v", err)
 	}
@@ -1585,7 +1597,7 @@ func TestOutcomeFreezeMarkerAndAutoResume(t *testing.T) {
 	}
 
 	// Second resolve is a no-op guard failure, not a double transition.
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-ou", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
+	if _, err := autoResumeOutcome(t, ctx, st, "th-ou", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
 		t.Fatalf("second auto resume = %v, want ErrNoUnknownOutcome", err)
 	}
 }
@@ -1599,7 +1611,7 @@ func TestAutoResumeRefusesWithoutMarkerAndBoundaries(t *testing.T) {
 	if err := st.UpdateThreadStatus(ctx, "th-legacy", "outcome_unknown"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-legacy", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
+	if _, err := autoResumeOutcome(t, ctx, st, "th-legacy", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
 		t.Fatalf("markerless freeze = %v, want ErrNoUnknownOutcome", err)
 	}
 
@@ -1611,7 +1623,7 @@ func TestAutoResumeRefusesWithoutMarkerAndBoundaries(t *testing.T) {
 	if err := st.MarkThreadStopBoundary(ctx, "th-stop"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-stop", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
+	if _, err := autoResumeOutcome(t, ctx, st, "th-stop", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
 		t.Fatalf("post-freeze !stop = %v, want ErrNoUnknownOutcome", err)
 	}
 
@@ -1627,7 +1639,7 @@ func TestAutoResumeRefusesWithoutMarkerAndBoundaries(t *testing.T) {
 	if th.Status != "outcome_unknown" {
 		t.Fatalf("reset must preserve outcome_unknown, got %s", th.Status)
 	}
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-reset", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
+	if _, err := autoResumeOutcome(t, ctx, st, "th-reset", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
 		t.Fatalf("post-freeze !reset = %v, want ErrNoUnknownOutcome", err)
 	}
 
@@ -1645,8 +1657,290 @@ func TestAutoResumeRefusesWithoutMarkerAndBoundaries(t *testing.T) {
 	if err := st.MarkThreadOutcomeUnknown(ctx, "th-pre", "node", "node-a", "conn-1", "run", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-pre", "note", "executor", "notice", false); err != nil {
+	if _, err := autoResumeOutcome(t, ctx, st, "th-pre", "note", "executor", "notice", false); err != nil {
 		t.Fatalf("pre-freeze boundary must not veto: %v", err)
+	}
+}
+
+// TestAutoResumeRefusesStaleFreezeIdentity reproduces the stale-scan
+// timing the review caught: a sweep scans disconnect freeze A, the
+// resolve commits, the recovery turn then hits an ONLINE anomaly and
+// re-freezes the thread — and a SECOND scan snapshot of A still reaches
+// the resolve transaction. The live marker no longer matches the
+// scanned identity, so the commit must refuse: freeze B keeps its
+// outcome_unknown protection instead of being auto_resumed.
+func TestAutoResumeRefusesStaleFreezeIdentity(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	seedOutcomeThread(t, ctx, st, "th-stale")
+
+	// Freeze A: disconnect-attributed serial freeze.
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-stale", "node", "node-a", "conn-1", "run", "run-th-stale"); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := st.FreezeIdentity(ctx, "th-stale")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The first sweep's commit is legitimate — freeze A resolves.
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-stale", stale, "note-A", "executor", "notice-A", false); err != nil {
+		t.Fatalf("first auto resume: %v", err)
+	}
+
+	// Before a second (stale) scan commits, the thread re-froze: an
+	// online anomaly on a live connection — unattributed, different run,
+	// new freeze instant.
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-online-b", ThreadID: "th-stale", AgentID: "executor",
+		Status: "outcome_unknown", StartedAt: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-stale", "", "", "", "run", "run-online-b"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The stale identity must be refused — every marker field moved.
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-stale", stale, "note-stale", "executor", "notice-stale", false); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("stale auto resume = %v, want ErrNoUnknownOutcome", err)
+	}
+	th, _ := st.GetThread(ctx, "th-stale")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("stale resume lifted freeze B: status=%s", th.Status)
+	}
+	if r, _ := st.GetRun(ctx, "run-online-b"); r.Status != "outcome_unknown" {
+		t.Fatalf("online anomaly run = %s, want outcome_unknown", r.Status)
+	}
+	// The refused commit wrote nothing: freeze B's marker reset the
+	// wake bookkeeping and no new note or wake appeared.
+	if w, _ := st.GetOutcomeWake(ctx, "th-stale"); w.WakePending || w.WakeNoteMsgID != 0 {
+		t.Fatalf("stale resume wrote wake state: %+v", w)
+	}
+
+	// Sanity: B's OWN freshly scanned identity resolves normally — the
+	// refusal was staleness, not a blanket block. (The scheduler never
+	// reaches this call for unattributed freezes; its cause gate keeps
+	// online anomalies on the manual path.)
+	fresh, err := st.FreezeIdentity(ctx, "th-stale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-stale", fresh, "note-B", "executor", "notice-B", false); err != nil {
+		t.Fatalf("fresh auto resume of freeze B: %v", err)
+	}
+}
+
+// TestAutoResumeRefusesForeignUnknownRun covers mixed freeze reasons on
+// one thread: freeze A (disconnect) covers only its own run, while a
+// second turn on a healthy node reported an ambiguous ONLINE outcome
+// while the thread was already frozen. Auto-resume of A must refuse —
+// the online anomaly is not A's work and keeps its human-confirmation
+// protection: it is neither marked auto_resumed nor left behind on an
+// opened thread.
+func TestAutoResumeRefusesForeignUnknownRun(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	seedOutcomeThread(t, ctx, st, "th-mix")
+
+	// Freeze A covers ONLY run-th-mix.
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-mix", "node", "node-a", "conn-1", "run", "run-th-mix"); err != nil {
+		t.Fatal(err)
+	}
+	// A second unknown turn lands while the thread sits frozen: the
+	// first marker correctly stays, but the run row still freezes.
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-online-x", ThreadID: "th-mix", AgentID: "executor",
+		Status: "outcome_unknown", StartedAt: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := autoResumeOutcome(t, ctx, st, "th-mix", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("mixed auto resume = %v, want ErrNoUnknownOutcome", err)
+	}
+	th, _ := st.GetThread(ctx, "th-mix")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread = %s, want outcome_unknown", th.Status)
+	}
+	for _, id := range []string{"run-th-mix", "run-online-x"} {
+		if r, _ := st.GetRun(ctx, id); r.Status != "outcome_unknown" {
+			t.Fatalf("run %s = %s, want outcome_unknown", id, r.Status)
+		}
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-mix"); w.WakePending {
+		t.Fatal("refused resume left a pending wake")
+	}
+
+	// The human path still resolves the whole freeze together.
+	if _, err := st.ConfirmUnknownOutcome(ctx, "th-mix", "open"); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	if r, _ := st.GetRun(ctx, "run-online-x"); r.Status != "confirmed_done" {
+		t.Fatalf("run-online-x = %s, want confirmed_done", r.Status)
+	}
+}
+
+// TestAutoResumeRefusesAmbiguousSerialScope covers the imprecise
+// 'run'+” marker: with no recorded run id the freeze's own work is the
+// single serial unknown run — two or more cannot be told apart, so the
+// resume refuses rather than guessing which anomaly to forgive.
+func TestAutoResumeRefusesAmbiguousSerialScope(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Unambiguous: exactly one serial unknown run under a ref-less
+	// serial freeze resumes normally.
+	seedOutcomeThread(t, ctx, st, "th-one")
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-one", "node", "node-a", "conn-1", "run", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := autoResumeOutcome(t, ctx, st, "th-one", "note", "executor", "notice", false); err != nil {
+		t.Fatalf("single serial unknown auto resume: %v", err)
+	}
+
+	// Ambiguous: two serial unknown runs — the freeze's and a foreign
+	// online anomaly's — cannot be scoped, so the resume refuses.
+	seedOutcomeThread(t, ctx, st, "th-two")
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-online-y", ThreadID: "th-two", AgentID: "executor",
+		Status: "outcome_unknown", StartedAt: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-two", "node", "node-a", "conn-1", "run", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := autoResumeOutcome(t, ctx, st, "th-two", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("ambiguous serial auto resume = %v, want ErrNoUnknownOutcome", err)
+	}
+	th, _ := st.GetThread(ctx, "th-two")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread = %s, want outcome_unknown", th.Status)
+	}
+	for _, id := range []string{"run-th-two", "run-online-y"} {
+		if r, _ := st.GetRun(ctx, id); r.Status != "outcome_unknown" {
+			t.Fatalf("run %s = %s, want outcome_unknown", id, r.Status)
+		}
+	}
+}
+
+// TestAutoResumeGraphsFreezeScopesUnknownRuns proves the 'graphs'
+// freeze scope: unknown runs referenced by the frozen graphs' tasks are
+// the freeze's own work and auto-resume flips them together, while an
+// unknown run outside those graphs vetoes the resume entirely.
+func TestAutoResumeGraphsFreezeScopesUnknownRuns(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	seedGraphFreeze := func(id string, extraRun bool) {
+		t.Helper()
+		createBatchTestThread(t, ctx, st, id)
+		if _, _, err := st.InsertMessage(ctx, Message{
+			ThreadID: id, AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "TASK-GRAPH",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		g, tasks := dagTestGraph("g-loss-"+id, id,
+			DagTask{ID: "t1", Goal: "g", AgentID: "executor", AgentName: "执行者", Access: "write", Deps: "[]", Status: "outcome_unknown", RunID: "run-" + id + "-g1"},
+			DagTask{ID: "t2", Goal: "g", AgentID: "executor", AgentName: "执行者", Access: "read", Deps: `["t1"]`, Status: "outcome_unknown", RunID: "run-" + id + "-g2"},
+		)
+		if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+			t.Fatal(err)
+		}
+		for _, rid := range []string{"run-" + id + "-g1", "run-" + id + "-g2"} {
+			if err := st.CreateRun(ctx, Run{
+				ID: rid, ThreadID: id, AgentID: "executor", Status: "outcome_unknown", StartedAt: 1,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if extraRun {
+			// A serial turn's ambiguous online outcome landed while the
+			// thread was frozen — foreign to the graphs freeze.
+			if err := st.CreateRun(ctx, Run{
+				ID: "run-" + id + "-foreign", ThreadID: id, AgentID: "executor",
+				Status: "outcome_unknown", StartedAt: 2,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := st.MarkThreadOutcomeUnknown(ctx, id, "node", "node-a", "conn-1", "graphs", "g-loss-"+id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Clean graphs freeze: every unknown run belongs to g-loss — the
+	// resume commits and flips exactly those runs.
+	seedGraphFreeze("th-gok", false)
+	if _, err := autoResumeOutcome(t, ctx, st, "th-gok", "note", "executor", "notice", true); err != nil {
+		t.Fatalf("graphs auto resume: %v", err)
+	}
+	for _, rid := range []string{"run-th-gok-g1", "run-th-gok-g2"} {
+		if r, _ := st.GetRun(ctx, rid); r.Status != "auto_resumed" {
+			t.Fatalf("run %s = %s, want auto_resumed", rid, r.Status)
+		}
+	}
+
+	// Same freeze plus a foreign unknown run: refuse, nothing flips.
+	seedGraphFreeze("th-gbad", true)
+	if _, err := autoResumeOutcome(t, ctx, st, "th-gbad", "note", "executor", "notice", true); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("graphs+foreign auto resume = %v, want ErrNoUnknownOutcome", err)
+	}
+	th, _ := st.GetThread(ctx, "th-gbad")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread = %s, want outcome_unknown", th.Status)
+	}
+	for _, rid := range []string{"run-th-gbad-g1", "run-th-gbad-g2", "run-th-gbad-foreign"} {
+		if r, _ := st.GetRun(ctx, rid); r.Status != "outcome_unknown" {
+			t.Fatalf("run %s = %s, want outcome_unknown", rid, r.Status)
+		}
+	}
+}
+
+// TestAutoResumeFreezeIdentitySurvivesReopen proves the freeze identity
+// an auto-resume pins is fully persisted: after a close/reopen cycle
+// (a hub restart) the post-restart scan's identity still matches the
+// live marker and the resume commits exactly once.
+func TestAutoResumeFreezeIdentitySurvivesReopen(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db", "test.db")
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	seedOutcomeThread(t, ctx, st, "th-reopen")
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-reopen", "node", "node-a", "conn-1", "run", "run-th-reopen"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.CheckpointAndClose() })
+
+	frozen, err := st2.ListOutcomeUnknownThreads(ctx)
+	if err != nil || len(frozen) != 1 {
+		t.Fatalf("frozen list after reopen = %+v err=%v", frozen, err)
+	}
+	res, err := st2.AutoResumeUnknownOutcome(ctx, "th-reopen", frozen[0].FreezeIdentity(), "note", "executor", "notice", false)
+	if err != nil {
+		t.Fatalf("auto resume after reopen: %v", err)
+	}
+	if res.NoteMsgID <= 0 {
+		t.Fatal("resolve did not persist note")
+	}
+	if r, _ := st2.GetRun(ctx, "run-th-reopen"); r.Status != "auto_resumed" {
+		t.Fatalf("run = %s, want auto_resumed", r.Status)
+	}
+	if w, _ := st2.GetOutcomeWake(ctx, "th-reopen"); !w.WakePending {
+		t.Fatal("wake not pending after reopen auto-resume")
 	}
 }
 
@@ -1703,7 +1997,7 @@ func TestClaimOutcomeWakeHonorsBoundaries(t *testing.T) {
 		if err := st.MarkThreadOutcomeUnknown(ctx, id, "node", "node-a", "conn-1", "run", ""); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.AutoResumeUnknownOutcome(ctx, id, "note", "executor", "notice", false); err != nil {
+		if _, err := autoResumeOutcome(t, ctx, st, id, "note", "executor", "notice", false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1781,7 +2075,7 @@ func TestRearmOutcomeWakeHonorsBoundaries(t *testing.T) {
 		if err := st.MarkThreadOutcomeUnknown(ctx, id, "node", "node-a", "conn-1", "run", ""); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.AutoResumeUnknownOutcome(ctx, id, "note", "executor", "notice", false); err != nil {
+		if _, err := autoResumeOutcome(t, ctx, st, id, "note", "executor", "notice", false); err != nil {
 			t.Fatal(err)
 		}
 		if ok, err := st.ClaimOutcomeWake(ctx, id); err != nil || !ok {
@@ -1853,7 +2147,7 @@ func TestClaimOutcomeWakeAndCreateRunAtomicity(t *testing.T) {
 		if err := st.MarkThreadOutcomeUnknown(ctx, id, "node", "node-a", "conn-1", "run", ""); err != nil {
 			t.Fatal(err)
 		}
-		res, err := st.AutoResumeUnknownOutcome(ctx, id, "note", "executor", "notice", false)
+		res, err := autoResumeOutcome(t, ctx, st, id, "note", "executor", "notice", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1940,7 +2234,7 @@ func TestClaimOutcomeWakeBindsNoteAndRun(t *testing.T) {
 	if err := st.MarkThreadOutcomeUnknown(ctx, "th-bind", "node", "node-a", "conn-1", "run", ""); err != nil {
 		t.Fatal(err)
 	}
-	res, err := st.AutoResumeUnknownOutcome(ctx, "th-bind", "note", "executor", "notice", false)
+	res, err := autoResumeOutcome(t, ctx, st, "th-bind", "note", "executor", "notice", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2032,7 +2326,7 @@ func TestRecoverOnStartupWakeClaimRecovery(t *testing.T) {
 		if err := st.MarkThreadOutcomeUnknown(ctx, id, "node", "node-a", "conn-1", "run", ""); err != nil {
 			t.Fatal(err)
 		}
-		res, err := st.AutoResumeUnknownOutcome(ctx, id, "note-"+id, "executor", "notice-"+id, false)
+		res, err := autoResumeOutcome(t, ctx, st, id, "note-"+id, "executor", "notice-"+id, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2283,7 +2577,7 @@ func TestOutcomeWakeColumnsMigrateLegacyDB(t *testing.T) {
 	if err := st.MarkThreadOutcomeUnknown(ctx, "th-legacy-wake", "node", "node-a", "conn-1", "run", ""); err != nil {
 		t.Fatal(err)
 	}
-	res, err := st.AutoResumeUnknownOutcome(ctx, "th-legacy-wake", "note", "executor", "notice", false)
+	res, err := autoResumeOutcome(t, ctx, st, "th-legacy-wake", "note", "executor", "notice", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2313,7 +2607,7 @@ func claimWakeForFinalize(t *testing.T, ctx context.Context, st *Store, id, runI
 	if err := st.MarkThreadOutcomeUnknown(ctx, id, "node", "node-a", "conn-1", "run", ""); err != nil {
 		t.Fatal(err)
 	}
-	res, err := st.AutoResumeUnknownOutcome(ctx, id, "note-"+id, "executor", "notice-"+id, false)
+	res, err := autoResumeOutcome(t, ctx, st, id, "note-"+id, "executor", "notice-"+id, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2621,7 +2915,7 @@ func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
 	finalizeClaim("th-uk", "run-uk", RunCompletion{
 		Status: "outcome_unknown", ErrMsg: "turn outcome unknown after disconnect",
 		DispatchPhase: RunDispatchSent,
-		OutcomeCause: "node", OutcomeNode: "node-a", OutcomeLostConn: "conn-3",
+		OutcomeCause:  "node", OutcomeNode: "node-a", OutcomeLostConn: "conn-3",
 	})
 	// Undispatched claim finalized 'outcome_unknown': contradictory but
 	// freezing is always the safe side — never replays.
@@ -2706,7 +3000,7 @@ func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
 	}
 	if err := st.CompleteRunDetailed(ctx, RunCompletion{
 		ID: "run-ou-dag", ThreadID: "th-ou-dag", Status: "outcome_unknown",
-		ErrMsg: "outcome_unknown: node node-c disconnected while runtime.run_turn was in flight",
+		ErrMsg:  "outcome_unknown: node node-c disconnected while runtime.run_turn was in flight",
 		EndedAt: 2, DurationMs: 1,
 		OutcomeCause: "node", OutcomeNode: "node-c", OutcomeLostConn: "conn-5",
 	}); err != nil {
@@ -2958,7 +3252,7 @@ func TestRecoverOnStartupFreezeAttributionConflict(t *testing.T) {
 	}
 	if err := st.CompleteRunDetailed(ctx, RunCompletion{
 		ID: "run-anomaly", ThreadID: "th-stale-node", Status: "outcome_unknown",
-		ErrMsg: "turn outcome unknown after disconnect: node node-z disconnected while runtime.run_turn was in flight",
+		ErrMsg:  "turn outcome unknown after disconnect: node node-z disconnected while runtime.run_turn was in flight",
 		EndedAt: 3, DurationMs: 1,
 	}); err != nil {
 		t.Fatal(err)
@@ -3152,7 +3446,7 @@ func TestRecoverOnStartupLegacyRunsColumns(t *testing.T) {
 	if err := st.CreateRun(ctx, Run{
 		ID: "run-leg-unk", ThreadID: "th-leg-unk", AgentID: "executor",
 		TriggerMsgID: lmsg.ID, Status: "outcome_unknown",
-		ErrorMsg: "node node-q disconnected while runtime.run_turn was in flight",
+		ErrorMsg:  "node node-q disconnected while runtime.run_turn was in flight",
 		StartedAt: 1,
 	}); err != nil {
 		t.Fatal(err)

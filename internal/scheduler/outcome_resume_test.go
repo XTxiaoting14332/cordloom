@@ -120,6 +120,50 @@ func freezeSerialUnknown(t *testing.T, st *store.Store, threadID, agentID, conte
 	return msg
 }
 
+// freezeGraphUnknown puts a thread into the state a DAG node-loss
+// freeze leaves behind: a persisted human trigger, the graph's task
+// runs frozen outcome_unknown (runIDs, via the same store call the
+// node-loss path uses), and a 'graphs'-attributed freeze marker —
+// WITHOUT the serial unknown run freezeSerialUnknown adds, which would
+// be foreign work a graphs freeze does not cover.
+func freezeGraphUnknown(t *testing.T, st *store.Store, threadID, agentID, content, cause, causeNode, lostConn, ref string, runIDs ...string) store.Message {
+	t.Helper()
+	ctx := context.Background()
+	msg, _, err := st.InsertMessage(ctx, store.Message{
+		ThreadID: threadID, AuthorType: "human", AuthorID: "human", Kind: "speech", Content: content,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rid := range runIDs {
+		if err := st.MarkDagRunOutcomeUnknown(ctx, rid, "node lost"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.MarkThreadOutcomeUnknown(ctx, threadID, cause, causeNode, lostConn, "graphs", ref); err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+// autoResumeStore resolves the thread's CURRENT freeze at the store
+// layer — the same scan→commit path the scheduler's auto-resume takes:
+// the live marker identity is read first and pinned into the
+// transaction.
+func autoResumeStore(t *testing.T, st *store.Store, threadID, note, agent, notice string) store.AutoResumeResult {
+	t.Helper()
+	ctx := context.Background()
+	idn, err := st.FreezeIdentity(ctx, threadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.AutoResumeUnknownOutcome(ctx, threadID, idn, note, agent, notice, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
 // waitThreadDone polls until the auto-resumed chain finishes the thread
 // (status 'done'), absorbing the async gap between the node-online
 // callback and the woken turn.
@@ -291,7 +335,7 @@ func TestAutoResumeUnknownOutcomeDagCoordinator(t *testing.T) {
 	// Both workers down: nothing may resume.
 	stopDagWorker(t, workers[0])
 	stopDagWorker(t, workers[1])
-	freezeSerialUnknown(t, st, "th-1", "planner", "TASK-DAG-ORIGIN", "node", "node-a", connA, "graphs", "g-resume")
+	freezeGraphUnknown(t, st, "th-1", "planner", "TASK-DAG-ORIGIN", "node", "node-a", connA, "g-resume", "run-ta", "run-tb")
 	sched.ResumeOutcomeUnknownThreads(ctx)
 	if th, _ := st.GetThread(ctx, "th-1"); th.Status != "outcome_unknown" {
 		t.Fatalf("resumed with workers offline: %s", th.Status)
@@ -556,7 +600,7 @@ func TestAutoResumeSkipsPausedDag(t *testing.T) {
 	}
 	deadConn := workerConnID(t, workers[0])
 	stopDagWorker(t, workers[0])
-	freezeSerialUnknown(t, st, "th-1", "planner", "TASK-PAUSED", "node", "node-a", deadConn, "graphs", "g-paused")
+	freezeGraphUnknown(t, st, "th-1", "planner", "TASK-PAUSED", "node", "node-a", deadConn, "g-paused", "run-ta")
 
 	// Human pauses the graph, then the node returns: the pause must win.
 	if _, err := sched.PauseTaskGraph(ctx, "th-1", "test pause"); err != nil {
@@ -572,6 +616,86 @@ func TestAutoResumeSkipsPausedDag(t *testing.T) {
 	}
 }
 
+// TestAutoResumeStaleScanSkipsNewFreeze reproduces the review timing at
+// the scheduler layer: a sweep scans disconnect freeze A and its
+// resolve commits; the recovery turn then hits an ONLINE anomaly and
+// re-freezes the thread — while a SECOND scan snapshot of A is still in
+// flight. autoResumeUnknownThread must hand the stale identity to the
+// transaction, which refuses it: freeze B keeps its outcome_unknown
+// protection and no wake is written for it.
+func TestAutoResumeStaleScanSkipsNewFreeze(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Freeze A: disconnect-attributed, wildcard lost conn — the node
+	// stays online throughout, so any live connection proves the
+	// reconnect and no online callback fires a sweep on its own; every
+	// resume below is driven explicitly.
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-A", "node", "node-a", "", "run", "")
+
+	// Snapshot freeze A exactly as a sweep's ListOutcomeUnknownThreads
+	// hands it to autoResumeUnknownThread.
+	frozen, err := st.ListOutcomeUnknownThreads(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ftA store.FrozenOutcomeThread
+	for _, ft := range frozen {
+		if ft.ID == "th-1" {
+			ftA = ft
+		}
+	}
+	if ftA.ID == "" {
+		t.Fatal("freeze A not listed")
+	}
+
+	// The first sweep commits A legitimately.
+	autoResumeStore(t, st, "th-1", "note-A", "remoter", "notice-A")
+
+	// Before a second stale scan commits, the woken turn hit an online
+	// anomaly: freeze B is unattributed and covers a different run.
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-ONLINE-B", "", "", "", "run", "")
+
+	// The stale snapshot reaches the resolve path with every readiness
+	// check passing — only the in-transaction identity re-verify can
+	// stop it from lifting freeze B.
+	sched.autoResumeUnknownThread(ctx, ftA)
+
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("stale scan lifted freeze B: status=%s", th.Status)
+	}
+	if r, _ := st.GetRun(ctx, "run-lost-TASK-ONLINE-B"); r.Status != "outcome_unknown" {
+		t.Fatalf("online anomaly run = %s, want outcome_unknown", r.Status)
+	}
+	// Freeze B's marker reset the wake bookkeeping; the refused stale
+	// commit must not resurrect it.
+	if w, _ := st.GetOutcomeWake(ctx, "th-1"); w.WakePending {
+		t.Fatal("stale scan wrote a wake for freeze B")
+	}
+
+	// A fresh sweep sees only freeze B — unattributed, so it stays on
+	// the manual path rather than auto-resuming.
+	sched.ResumeOutcomeUnknownThreads(ctx)
+	th, _ = st.GetThread(ctx, "th-1")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("fresh sweep auto-resumed unattributed freeze: %s", th.Status)
+	}
+}
+
 // TestOutcomeWakeHonorsPostResolveStop proves the unlock→wake gap is
 // closed: a !stop landing after AutoResumeUnknownOutcome committed but
 // before the wake fired vetoes the wake — the thread stays stopped and
@@ -584,11 +708,8 @@ func TestOutcomeWakeHonorsPostResolveStop(t *testing.T) {
 	// Freeze then resolve directly at the store layer — simulating the
 	// exact committed state a crash between resolve and wake leaves.
 	freezeSerialUnknown(t, st, "th-1", "executor", "TASK-RESOLVED", "startup", "", "", "run", "")
-	res, err := st.AutoResumeUnknownOutcome(ctx, "th-1",
-		"（系统提示）恢复简报", "executor", "🔁 已自动解除保护", false)
-	if err != nil {
-		t.Fatalf("resolve: %v", err)
-	}
+	res := autoResumeStore(t, st, "th-1",
+		"（系统提示）恢复简报", "executor", "🔁 已自动解除保护")
 	if res.NoteMsgID <= 0 {
 		t.Fatal("resolve did not persist note")
 	}
@@ -872,9 +993,7 @@ func TestOutcomeWakeDefersRegistrationDuringStop(t *testing.T) {
 	deadConn := workerConnID(t, workers[0])
 	stopDagWorker(t, workers[0])
 	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-DEFER", "node", "node-a", deadConn, "run", "")
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-1", "note", "remoter", "notice", false); err != nil {
-		t.Fatal(err)
-	}
+	autoResumeStore(t, st, "th-1", "note", "remoter", "notice")
 	if w, _ := st.GetOutcomeWake(ctx, "th-1"); !w.WakePending {
 		t.Fatal("wake not pending after resolve")
 	}
@@ -1111,12 +1230,15 @@ func (g *gateRuntime) Cancel(string) error { return nil }
 
 // failEnsureRuntime always fails session preparation — a persistent
 // runtime-side problem (e.g. expired auth) on an otherwise healthy,
-// online node. RunTurn counts prove the wake never reaches dispatch.
+// online node. ensures counts the bounded attempts; turns proves the
+// wake never reaches dispatch.
 type failEnsureRuntime struct {
-	turns atomic.Int32
+	ensures atomic.Int32
+	turns   atomic.Int32
 }
 
 func (f *failEnsureRuntime) EnsureSession(context.Context, store.Agent, store.Thread, string) (string, error) {
+	f.ensures.Add(1)
 	return "", runtime.ErrAuthRequired
 }
 
@@ -1284,10 +1406,13 @@ func TestOutcomeWakePersistentPrepFailureStopsRetrying(t *testing.T) {
 
 	// Each failed chain re-arms the sweep, which refires the wake —
 	// poll until the bounded retries exhaust and the wake is dropped.
+	// The node-online callback fires asynchronously and a claimed wake
+	// reads !pending mid-cycle, so terminal means the full attempt
+	// budget was spent.
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		wk, _ := st.GetOutcomeWake(ctx, "th-1")
-		if !wk.WakePending {
+		if !wk.WakePending && failRT.ensures.Load() >= outcomeWakeMaxPreClaimAborts {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -1469,11 +1594,15 @@ func TestOutcomeWakeRunInsertFailureBounded(t *testing.T) {
 	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
 
 	// Each failed claim rolls back, leaving the wake pending for the
-	// next sweep — poll until the bounded retries exhaust it.
+	// next sweep — poll until the bounded retries exhaust it. The
+	// node-online callback fires asynchronously, so the wake may not be
+	// armed on the first read; and a claimed wake reads !pending
+	// mid-cycle, so terminal means the full attempt budget was spent.
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		wk, _ := st.GetOutcomeWake(ctx, "th-1")
-		if !wk.WakePending {
+		ensured, _, _, _ := remoteRT.snapshot()
+		if !wk.WakePending && ensured >= outcomeWakeMaxPreClaimAborts {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -1599,11 +1728,14 @@ func TestOutcomeWakeDispatchMarkFailureBounded(t *testing.T) {
 	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
 
 	// Each attempt commits claim+run then vetoes at the mark — poll
-	// until the bounded retries exhaust the wake.
+	// until the bounded retries exhaust the wake. Same async-arm /
+	// mid-cycle !pending caveat as the insert-failure test: terminal
+	// means the full attempt budget was spent.
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		w, _ := st.GetOutcomeWake(ctx, "th-1")
-		if !w.WakePending {
+		ensured, _, _, _ := remoteRT.snapshot()
+		if !w.WakePending && ensured >= outcomeWakeMaxPreClaimAborts {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -2255,9 +2387,7 @@ func TestOutcomeWakeInvalidRecordStandaloneHint(t *testing.T) {
 	// by dropping its recovery-note reference — the state a torn write
 	// would leave behind.
 	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-BAD-WAKE", "startup", "", "", "run", "")
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-1", "note", "remoter", "🔁 notice", false); err != nil {
-		t.Fatal(err)
-	}
+	autoResumeStore(t, st, "th-1", "note", "remoter", "🔁 notice")
 	rawDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatal(err)
