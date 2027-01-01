@@ -707,8 +707,11 @@ func (s *Store) RequeueDagTaskNode(ctx context.Context, graphID, taskID string) 
 // attribution the serial finalize path records — they are what the
 // startup audit and the auto-resume scope guard read back to prove the
 // interruption was a disconnect, not an online anomaly. Existing
-// non-empty attribution is preserved. Guarded: only in-flight statuses
-// transition; terminal rows untouched.
+// non-empty attribution is preserved — including the explicit
+// 'online' anomaly verdict (OutcomeCauseOnline): the status still
+// transitions, but the verdict keeps its ('online', '', '') triple so
+// a disconnect stamp can never attach node proof to an online anomaly.
+// Guarded: only in-flight statuses transition; terminal rows untouched.
 func (s *Store) MarkDagRunOutcomeUnknown(ctx context.Context, runID, errMsg, outcomeCause, outcomeNode, outcomeLostConn string) error {
 	if strings.TrimSpace(runID) == "" {
 		return nil
@@ -720,8 +723,8 @@ func (s *Store) MarkDagRunOutcomeUnknown(ctx context.Context, runID, errMsg, out
 		    error_msg = CASE WHEN error_msg = '' THEN ? ELSE error_msg END,
 		    ended_at = CASE WHEN ended_at = 0 THEN ? ELSE ended_at END,
 		    outcome_cause = CASE WHEN outcome_cause != '' THEN outcome_cause ELSE ? END,
-		    outcome_node = CASE WHEN outcome_node != '' THEN outcome_node ELSE ? END,
-		    outcome_lost_conn = CASE WHEN outcome_lost_conn != '' THEN outcome_lost_conn ELSE ? END
+		    outcome_node = CASE WHEN outcome_cause = 'online' THEN '' WHEN outcome_node != '' THEN outcome_node ELSE ? END,
+		    outcome_lost_conn = CASE WHEN outcome_cause = 'online' THEN '' WHEN outcome_lost_conn != '' THEN outcome_lost_conn ELSE ? END
 		WHERE id = ? AND status IN ('queued','running','waiting_approval')
 	`, errMsg, now, outcomeCause, outcomeNode, outcomeLostConn, runID)
 	return err

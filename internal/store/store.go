@@ -714,6 +714,29 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	`, now); err != nil {
 		return res, err
 	}
+	// Runs carrying the explicit online-anomaly verdict
+	// (outcome_cause = 'online', written by MarkRunOutcomeOnline while
+	// the turn was still in flight) were interrupted by the same
+	// restart, but they were never disconnect/startup work: a
+	// worker-side ambiguous outcome on a live connection still needs
+	// human confirmation. Upgrade them to 'outcome_unknown'
+	// regardless of DAG membership — the DAG upgrade above cannot see
+	// serial turns — so the claim and orphan audits below freeze their
+	// threads with the 'online' attribution. Without this the verdict
+	// would be flattened into 'startup' proof (or lost entirely on a
+	// serial run) and AutoResumeUnknownOutcome could wake a
+	// possibly-executed turn. started_at > 0 keeps never-dispatched
+	// rows out: they cannot carry a received anomaly.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE runs
+		SET status = 'outcome_unknown',
+		    error_msg = CASE WHEN error_msg = '' THEN 'daemon restarted while running' ELSE error_msg END
+		WHERE status = 'interrupted'
+		  AND outcome_cause = 'online'
+		  AND started_at > 0
+	`); err != nil {
+		return res, err
+	}
 	// A daemon restart resets every connection generation (connSeq is
 	// in-memory): 'node' markers recorded against pre-restart conn ids
 	// could never prove a strictly-newer reconnect, so re-attribute them
@@ -2051,8 +2074,10 @@ func (s *Store) resolveUnknownOutcome(ctx context.Context, threadID, newThreadSt
 // message id visible at freeze time, frozen_at the freeze timestamp, and
 // cause/causeNode/lostConn the disconnect attribution automatic recovery
 // needs — cause is 'node' (a specific node's connection was lost),
-// 'startup' (daemon restart froze in-flight work) or ” (unattributed:
-// online runtime ambiguity, legacy rows — manual recovery only).
+// 'startup' (daemon restart froze in-flight work), 'online' (an explicit
+// online-anomaly verdict carried over from a run — manual recovery
+// only), or ” (unattributed: online runtime ambiguity, legacy rows —
+// manual recovery only).
 // causeKind/causeRef pin the freeze to the exact work that was lost:
 // 'run' + run_id for a serial turn, 'graphs' + comma-joined graph ids
 // for DAG freezes — recovery never has to guess attribution from a
@@ -2092,9 +2117,11 @@ func recordThreadOutcomeFreezeTx(ctx context.Context, tx sqlTx, threadID, cause,
 // node-reconnect recovery. cause/causeNode/lostConn attribute the freeze
 // to a disconnect: pass ("node", nodeID, deadConnID) when a specific
 // connection generation was lost, ("startup", "", "") for crash-recovery
-// freezes, or ("", "", "") when the cause is not a node disconnect (e.g.
-// an online worker reporting an ambiguous turn) — unattributed freezes
-// never auto-resume. causeKind/causeRef identify the interrupted work
+// freezes, ("online", "", "") when the freeze carries an explicit
+// online-anomaly verdict, or ("", "", "") when the cause is not a node
+// disconnect (e.g. an online worker reporting an ambiguous turn) —
+// unattributed freezes never auto-resume. causeKind/causeRef identify
+// the interrupted work
 // ('run'+run_id, 'graphs'+comma-joined ids, or ” when unknown). It is
 // a no-op when the thread is already frozen or missing, preserving the
 // FIRST freeze's marker; like the previous unconditional
@@ -2127,7 +2154,8 @@ func (s *Store) MarkThreadOutcomeUnknown(ctx context.Context, threadID, cause, c
 // freeze bookkeeping captured when protection engaged. OutcomeHead is the
 // highest message id visible at freeze time; OutcomeFrozenAt is the unix
 // freeze timestamp. Cause attributes the freeze: 'node' (CauseNode lost
-// connection LostConn), 'startup' (daemon restart), or ” (unattributed —
+// connection LostConn), 'startup' (daemon restart), 'online' (an explicit
+// online-anomaly verdict — never auto-resumes), or ” (unattributed —
 // online runtime ambiguity or a legacy freeze, which never auto-resumes).
 // CauseKind/CauseRef pin the interrupted work: 'run'+run id for serial
 // turns, 'graphs'+comma-joined graph ids for DAG freezes, ” when the
@@ -3832,6 +3860,70 @@ func (s *Store) RunOutcomeAttribution(ctx context.Context, runID string) (cause,
 	return cause, node, lostConn, err
 }
 
+// OutcomeCauseOnline is the runs.outcome_cause value carrying the
+// explicit ONLINE-anomaly verdict: the turn's ambiguous outcome was
+// received on a LIVE connection (a worker-side uncertain result, not a
+// disconnect and not a startup interruption), so the run requires
+// human confirmation and must never auto-resume. It is deliberately
+// distinct from "" (unattributed/legacy): 'online' is written BEFORE
+// the run finalizes — while the turn is still in flight — so a crash
+// in the verdict→finalize window still lets startup recovery classify
+// the interruption correctly instead of flattening it to 'startup' or
+// preserving a racing 'node' stamp. Every auto-resume guard already
+// admits only 'node'/'startup', so 'online' stays on the manual path
+// everywhere it is read back.
+const OutcomeCauseOnline = "online"
+
+// MarkRunOutcomeOnline records the explicit verdict that a run's
+// ambiguous outcome is an ONLINE anomaly — the worker reported an
+// uncertain result on a live connection — requiring human
+// confirmation, and persists it while the run is still in flight. It
+// is the pre-finalize counterpart of the attribution the CompleteRun*
+// paths write at terminal status: persisting it early is what lets
+// startup recovery recognize the anomaly even when the daemon dies
+// before the finalize commit.
+//
+// The write is idempotent — repeating it lands the same
+// ('online', '', '') outcome triple — and it deliberately OVERWRITES
+// earlier disconnect attribution: a 'node'/'startup' stamp (or stale
+// outcome_node/outcome_lost_conn pair) recorded before the anomaly
+// response arrived is exactly the mis-attribution this verdict exists
+// to correct. Once written, the verdict is sticky: every finalize
+// write preserves it (see completeRunTx), disconnect stamps can no
+// longer attach node proof to it (see MarkDagRunOutcomeUnknown), and
+// startup recovery upgrades the interrupted run to outcome_unknown
+// with this cause so the orphan/wake audits freeze the thread for
+// human review instead of auto-resuming possibly-executed work.
+//
+// The write is refused — reported as applied=false — for every status
+// that is not still in flight or unresolved: terminal and
+// human/system-resolved rows ('done', 'failed', 'cancelled',
+// 'interrupted', 'confirmed_done', 'auto_resumed', 'retried', ...)
+// are never touched, so a verdict arriving after the outcome was
+// already resolved cannot rewrite history. 'outcome_unknown' IS
+// admitted: an unresolved unknown may still carry a wrong 'node'
+// stamp the verdict must correct. A missing run or empty id yields
+// (false, nil).
+func (s *Store) MarkRunOutcomeOnline(ctx context.Context, runID, errMsg string) (bool, error) {
+	if strings.TrimSpace(runID) == "" {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE runs
+		SET outcome_cause = ?,
+		    outcome_node = '',
+		    outcome_lost_conn = '',
+		    error_msg = CASE WHEN error_msg = '' THEN ? ELSE error_msg END
+		WHERE id = ?
+		  AND status IN ('queued', 'running', 'waiting_approval', 'outcome_unknown')
+	`, OutcomeCauseOnline, errMsg, runID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // RunCursor is an exclusive keyset position in the runs list ordering
 // (started_at DESC, id DESC).
 type RunCursor struct {
@@ -4013,19 +4105,27 @@ func completeRunTx(ctx context.Context, tx sqlTx, c RunCompletion) (bool, error)
 		// verbatim so empty (unattributed) overwrites any proof a
 		// racing callback stamped while the run was still in-flight.
 		// dispatch_phase keeps preserve-on-empty — it attests delivery,
-		// not the outcome classification.
+		// not the outcome classification. The ONE exception is the
+		// explicit online-anomaly verdict: once outcome_cause='online'
+		// is persisted (MarkRunOutcomeOnline, possibly before this
+		// finalize), no finalize write may convert it into
+		// auto-resumable 'node'/'startup' proof or resurrect a cleared
+		// node/lost_conn pair — the online anomaly keeps its
+		// human-confirmation protection.
 		q = `UPDATE runs SET status=?, action=?, error_msg=?, token_usage=?, ended_at=?, duration_ms=?,
 			dispatch_phase = COALESCE(NULLIF(?, ''), dispatch_phase),
-			outcome_cause = ?, outcome_node = ?, outcome_lost_conn = ?
+			outcome_cause = CASE WHEN outcome_cause = 'online' THEN 'online' ELSE ? END,
+			outcome_node = CASE WHEN outcome_cause = 'online' THEN '' ELSE ? END,
+			outcome_lost_conn = CASE WHEN outcome_cause = 'online' THEN '' ELSE ? END
 			WHERE id=? AND thread_id=?`
 		args = []any{c.Status, c.Action, c.ErrMsg, c.TokenUsage, c.EndedAt, c.DurationMs,
 			c.DispatchPhase, c.OutcomeCause, c.OutcomeNode, c.OutcomeLostConn, c.ID, c.ThreadID}
 	} else {
 		q = `UPDATE runs SET status=?, action=?, error_msg=?, token_usage=?, ended_at=?, duration_ms=?,
 			dispatch_phase    = COALESCE(NULLIF(?, ''), dispatch_phase),
-			outcome_cause     = COALESCE(NULLIF(?, ''), outcome_cause),
-			outcome_node      = COALESCE(NULLIF(?, ''), outcome_node),
-			outcome_lost_conn = COALESCE(NULLIF(?, ''), outcome_lost_conn)
+			outcome_cause     = CASE WHEN outcome_cause = 'online' THEN 'online' ELSE COALESCE(NULLIF(?, ''), outcome_cause) END,
+			outcome_node      = CASE WHEN outcome_cause = 'online' THEN '' ELSE COALESCE(NULLIF(?, ''), outcome_node) END,
+			outcome_lost_conn = CASE WHEN outcome_cause = 'online' THEN '' ELSE COALESCE(NULLIF(?, ''), outcome_lost_conn) END
 			WHERE id=? AND thread_id=?`
 		args = []any{c.Status, c.Action, c.ErrMsg, c.TokenUsage, c.EndedAt, c.DurationMs,
 			c.DispatchPhase, c.OutcomeCause, c.OutcomeNode, c.OutcomeLostConn, c.ID, c.ThreadID}
@@ -4129,7 +4229,9 @@ func (s *Store) CompleteRunAndRearmWake(ctx context.Context, c RunCompletion) (b
 // on a thread's freeze marker when it enters 'outcome_unknown' — the
 // same fields MarkThreadOutcomeUnknown persists: cause is 'node' (a
 // specific node's connection was lost, with CauseNode/LostConn
-// identifying it), 'startup' (daemon restart) or ” (unattributed:
+// identifying it), 'startup' (daemon restart), 'online' (an explicit
+// online-anomaly verdict — sticky on the run row, mirrored here so the
+// marker admits no auto-resume either), or ” (unattributed:
 // online runtime ambiguity or legacy rows — manual recovery only).
 // CauseKind/CauseRef pin the interrupted work ('run'+run id for a
 // serial turn, 'graphs'+comma-joined graph ids for DAG freezes).
@@ -4196,6 +4298,20 @@ func (s *Store) CompleteRunAndFreezeOutcome(ctx context.Context, c RunCompletion
 		return err
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
+		// The run row's outcome verdict is final even when a racing
+		// stamp wrote 'node' earlier: completeRunTx keeps an explicit
+		// 'online' anomaly verdict sticky, so the freeze marker must
+		// carry the SAME attribution — a 'node'/'startup' marker over
+		// an online-anomaly run would let AutoResumeUnknownOutcome
+		// treat manual work as disconnect recovery.
+		var runCause string
+		if err := tx.QueryRowContext(ctx,
+			`SELECT outcome_cause FROM runs WHERE id = ?`, c.ID).Scan(&runCause); err != nil {
+			return err
+		}
+		if runCause == OutcomeCauseOnline {
+			fr.Cause, fr.CauseNode, fr.LostConn = OutcomeCauseOnline, "", ""
+		}
 		if err := recordThreadOutcomeFreezeTx(ctx, tx, c.ThreadID,
 			fr.Cause, fr.CauseNode, fr.LostConn, fr.CauseKind, fr.CauseRef, now); err != nil {
 			return err
