@@ -338,9 +338,13 @@ type RecoveryResult struct {
 	RearmedOutcomeWakes int
 	// FrozenWakeRuns counts possibly-dispatched claim runs upgraded to
 	// outcome_unknown with their thread re-frozen (never replayed).
-	FrozenWakeRuns     int
-	CancelledApprovals []Approval
-	UnconsumedThreads  []Thread
+	FrozenWakeRuns int
+	// MergedOnlineVerdicts counts durable online-anomaly verdict records
+	// (the <db>.online-verdicts side log) merged onto run rows before the
+	// interrupted/startup attribution sweeps ran.
+	MergedOnlineVerdicts int
+	CancelledApprovals   []Approval
+	UnconsumedThreads    []Thread
 }
 
 type PendingCleanup struct {
