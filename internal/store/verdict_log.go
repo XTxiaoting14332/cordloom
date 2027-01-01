@@ -530,33 +530,6 @@ func (s *Store) cleanupOnlineVerdicts(ctx context.Context, records []pendingOnli
 	return nil
 }
 
-// outcomeUnknownRunIDs lists every run an auto-resume transition would
-// flip: all 'outcome_unknown' runs on the thread, read inside the
-// caller's transaction so the set matches the guarded UPDATE's
-// snapshot exactly.
-func outcomeUnknownRunIDs(ctx context.Context, tx sqlTx, threadID string) ([]string, error) {
-	rows, err := tx.QueryContext(ctx,
-		`SELECT id FROM runs WHERE thread_id = ? AND status = 'outcome_unknown'`, threadID)
-	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	_ = rows.Close()
-	return ids, nil
-}
-
 // runsHavePendingOnlineVerdict reports whether any run in runIDs still
 // has durable verdict evidence on disk. Existence is the test, not
 // validity: a live record proves a verdict was recorded whose SQLite
