@@ -739,9 +739,10 @@ func TestAutoResumeStaleScanSkipsNewFreeze(t *testing.T) {
 // but the turn's terminal row has not committed when the node-offline
 // callback's store effect lands — MarkDagRunOutcomeUnknown sees the
 // run still 'running' and stamps 'node' disconnect proof on it. The
-// finalize that follows carries the anomaly's unattributed verdict
+// finalize that follows carries the anomaly's 'online' verdict
 // explicitly, so the stale stamp must be overwritten: the run keeps
-// NO freeze proof, the thread stays protected, and no wake arms.
+// ONLY the online-anomaly proof, the thread stays protected, and no
+// wake arms.
 func TestDagOutcomeUnknownFinalizeClearsRacingOfflineStamp(t *testing.T) {
 	ctx := context.Background()
 	var st *store.Store
@@ -776,8 +777,10 @@ func TestDagOutcomeUnknownFinalizeClearsRacingOfflineStamp(t *testing.T) {
 		t.Fatalf("thread = %s, want outcome_unknown", th.Status)
 	}
 
-	// The run's persisted attribution is the finalize's verdict —
-	// empty — NOT the 'node' stamp the racing callback wrote first.
+	// The run's persisted attribution is the finalize's verdict — the
+	// trusted 'online' anomaly — NOT the 'node' stamp the racing
+	// callback wrote first: the local runtime's own ErrOutcomeUnknown
+	// is adopted into the durable online verdict and overwrites it.
 	task, err := st.GetDagTask(ctx, "g-race", "ta")
 	if err != nil {
 		t.Fatal(err)
@@ -796,8 +799,8 @@ func TestDagOutcomeUnknownFinalizeClearsRacingOfflineStamp(t *testing.T) {
 	if aerr != nil {
 		t.Fatal(aerr)
 	}
-	if cause != "" || nodeID != "" || lostConn != "" {
-		t.Fatalf("run attribution = (%q,%q,%q), want all empty — the anomaly must not inherit the racing 'node' stamp", cause, nodeID, lostConn)
+	if cause != store.OutcomeCauseOnline || nodeID != "" || lostConn != "" {
+		t.Fatalf("run attribution = (%q,%q,%q), want (%q,\"\",\"\") — the anomaly must not inherit the racing 'node' stamp", cause, nodeID, lostConn, store.OutcomeCauseOnline)
 	}
 
 	// The freeze stays protected: even a perfectly scanned identity is
