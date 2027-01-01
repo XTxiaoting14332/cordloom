@@ -2011,8 +2011,9 @@ func TestClaimOutcomeWakeBindsNoteAndRun(t *testing.T) {
 // at shutdown:
 //   - claimed but never dispatched  -> the ORIGINAL wake is re-armed
 //   - claimed and dispatch began    -> run + thread become
-//     outcome_unknown with the original freeze marker and wake context
-//     preserved; the wake is never replayed
+//     outcome_unknown; the wake bookkeeping is preserved while the
+//     freeze marker is re-bound to this run's persisted proof; the
+//     wake is never replayed
 //   - a !stop boundary landed       -> nothing is re-armed or frozen
 //   - the claiming run already done -> untouched
 //   - a newer wake is pending       -> the stale claim is ignored
@@ -2145,9 +2146,11 @@ func TestRecoverOnStartupWakeClaimRecovery(t *testing.T) {
 		w.WakeNotice != "notice-th-wd" || w.WakeDispatchAt <= 0 {
 		t.Fatalf("dispatched wake lost its recovery context: %+v", w)
 	}
-	// The ORIGINAL freeze marker survives: head/frozen_at still bound
-	// the first freeze so boundary checks and node attribution remain
-	// valid for the resolution paths.
+	// The freeze marker is re-bound to THIS freeze: head/frozen_at are
+	// refreshed and the run was flipped to 'interrupted' by the startup
+	// sweep itself, so attribution is 'startup' — the restart is the
+	// proven cause — pinned to the claiming run. The stale pre-restart
+	// 'node' marker attribution must not leak through.
 	frozen, err := st.ListOutcomeUnknownThreads(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -2162,7 +2165,10 @@ func TestRecoverOnStartupWakeClaimRecovery(t *testing.T) {
 		t.Fatal("dispatched thread missing from outcome_unknown list")
 	}
 	if wd.OutcomeHead <= 0 || wd.OutcomeFrozenAt <= 0 {
-		t.Fatalf("original freeze marker not preserved: %+v", wd)
+		t.Fatalf("freeze marker not re-bound: %+v", wd)
+	}
+	if wd.Cause != "startup" || wd.CauseNode != "" || wd.CauseRef != runDispatched {
+		t.Fatalf("interrupted claim freeze attribution = %+v, want startup bound to %s", wd, runDispatched)
 	}
 
 	// --- !stop boundary: nothing re-armed, nothing frozen -------------
@@ -2565,44 +2571,72 @@ func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 
-	// finalizeClaim completes the claiming run with the given terminal
-	// status/error — simulating a crash after CompleteRun but before
-	// the wake re-arm or thread freeze committed.
-	finalizeClaim := func(id, runID, status, errMsg string) {
+	// finalizeClaim completes the claiming run through the structured
+	// finalize interface — simulating a crash after the run completion
+	// committed but before the paired wake re-arm or thread freeze
+	// did. Startup recovery audits ONLY the persisted dispatch phase
+	// and outcome attribution; ErrMsg is along for the ride and must
+	// never drive the classification.
+	finalizeClaim := func(id, runID string, c RunCompletion) {
 		t.Helper()
-		if err := st.CompleteRun(ctx, runID, status, "", errMsg, "", 2, 1); err != nil {
+		c.ID, c.ThreadID = runID, id
+		c.EndedAt, c.DurationMs = 2, 1
+		if err := st.CompleteRunDetailed(ctx, c); err != nil {
 			t.Fatal(err)
 		}
 	}
 	nodeOfflineMsg := "execution node is offline: send runtime.run_turn to node node-a: write failed"
 
-	// Dispatched claim finalized 'failed' with the pre-wire node-offline
-	// error: provably undelivered → wake re-arms.
+	// Dispatched claim finalized 'failed' with persisted 'pre_wire'
+	// proof: provably undelivered → wake re-arms. The error text is a
+	// plain business error on purpose — the phase, not the message,
+	// carries the proof.
 	claimWakeForFinalize(t, ctx, st, "th-fw", "run-fw", true)
-	finalizeClaim("th-fw", "run-fw", "failed", nodeOfflineMsg)
-	// Dispatched claim finalized 'failed' with an ordinary business
-	// error: determinate outcome → wake stays consumed, nothing frozen.
+	finalizeClaim("th-fw", "run-fw", RunCompletion{
+		Status: "failed", ErrMsg: "vetoed before send", DispatchPhase: RunDispatchPreWire,
+	})
+	// Dispatched claim finalized 'failed' with 'sent' proof and an
+	// ordinary business error: determinate outcome → wake stays
+	// consumed, nothing frozen.
 	claimWakeForFinalize(t, ctx, st, "th-fb", "run-fb", true)
-	finalizeClaim("th-fb", "run-fb", "failed", "agent reported error")
+	finalizeClaim("th-fb", "run-fb", RunCompletion{
+		Status: "failed", ErrMsg: "agent reported error", DispatchPhase: RunDispatchSent,
+	})
+	// Dispatched claim finalized 'failed' whose error text LOOKS like
+	// the pre-wire node-offline failure but whose persisted phase says
+	// the request went out ('sent'): a worker-side failure echoing the
+	// offline wording must never be replayed. This is the case the old
+	// error-string audit got wrong.
+	claimWakeForFinalize(t, ctx, st, "th-fx", "run-fx", true)
+	finalizeClaim("th-fx", "run-fx", RunCompletion{
+		Status: "failed", ErrMsg: nodeOfflineMsg, DispatchPhase: RunDispatchSent,
+	})
 	// Undispatched claim finalized 'failed': provably undispatched →
-	// re-arms regardless of the error text.
+	// re-arms regardless of the recorded phase.
 	claimWakeForFinalize(t, ctx, st, "th-fu", "run-fu", false)
-	finalizeClaim("th-fu", "run-fu", "failed", "vetoed")
+	finalizeClaim("th-fu", "run-fu", RunCompletion{Status: "failed", ErrMsg: "vetoed"})
 	// Dispatched claim finalized 'outcome_unknown': possibly executed →
 	// thread freezes, original marker preserved, wake never replays.
 	claimWakeForFinalize(t, ctx, st, "th-uk", "run-uk", true)
-	finalizeClaim("th-uk", "run-uk", "outcome_unknown", "turn outcome unknown after disconnect")
+	finalizeClaim("th-uk", "run-uk", RunCompletion{
+		Status: "outcome_unknown", ErrMsg: "turn outcome unknown after disconnect",
+		DispatchPhase: RunDispatchSent,
+		OutcomeCause: "node", OutcomeNode: "node-a", OutcomeLostConn: "conn-3",
+	})
 	// Undispatched claim finalized 'outcome_unknown': contradictory but
 	// freezing is always the safe side — never replays.
 	claimWakeForFinalize(t, ctx, st, "th-uk0", "run-uk0", false)
-	finalizeClaim("th-uk0", "run-uk0", "outcome_unknown", "turn outcome unknown")
+	finalizeClaim("th-uk0", "run-uk0", RunCompletion{Status: "outcome_unknown", ErrMsg: "turn outcome unknown"})
 
 	// Non-claimed outcome_unknown runs on still-open threads: the
-	// CompleteRun→MarkThreadOutcomeUnknown gap. Serial run with a
-	// node-disconnect error recovers 'node' attribution; a !stop
-	// boundary at the trigger vetoes; a DAG task run freezes with
-	// 'graphs' attribution; an ordinary 'failed' run is untouched.
-	seedPlainUnknownRun := func(id, runID, errMsg string) int64 {
+	// completion→freeze gap. Attribution comes from the run's persisted
+	// outcome_* fields — th-ou-node carries trusted node-disconnect
+	// proof (with a stale pre-restart conn generation that must be
+	// dropped), th-ou-plain has none and stays unattributed even though
+	// its error text mimics a disconnect, a !stop boundary at the
+	// trigger vetoes, a DAG task run freezes with 'graphs' attribution,
+	// and an ordinary 'failed' run is untouched.
+	seedPlainUnknownRun := func(id, runID, errMsg string, oc, on, ol string) int64 {
 		t.Helper()
 		createBatchTestThread(t, ctx, st, id)
 		msg, _, err := st.InsertMessage(ctx, Message{
@@ -2613,15 +2647,26 @@ func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
 		}
 		if err := st.CreateRun(ctx, Run{
 			ID: runID, ThreadID: id, AgentID: "executor",
-			TriggerMsgID: msg.ID, Status: "outcome_unknown", ErrorMsg: errMsg, StartedAt: 1,
+			TriggerMsgID: msg.ID, Status: "running", StartedAt: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CompleteRunDetailed(ctx, RunCompletion{
+			ID: runID, ThreadID: id, Status: "outcome_unknown", ErrMsg: errMsg,
+			EndedAt: 2, DurationMs: 1,
+			OutcomeCause: oc, OutcomeNode: on, OutcomeLostConn: ol,
 		}); err != nil {
 			t.Fatal(err)
 		}
 		return msg.ID
 	}
 	seedPlainUnknownRun("th-ou-node", "run-ou-node",
-		"turn outcome unknown after disconnect: node node-b disconnected while runtime.run_turn was in flight: execution node is offline")
-	seedPlainUnknownRun("th-ou-stop", "run-ou-stop", "turn outcome unknown")
+		"turn outcome unknown after disconnect: node node-b disconnected while runtime.run_turn was in flight: execution node is offline",
+		"node", "node-b", "conn-3")
+	seedPlainUnknownRun("th-ou-plain", "run-ou-plain",
+		"turn outcome unknown after disconnect: node node-b disconnected while runtime.run_turn was in flight: execution node is offline",
+		"", "", "")
+	seedPlainUnknownRun("th-ou-stop", "run-ou-stop", "turn outcome unknown", "", "", "")
 	if err := st.MarkThreadStopBoundary(ctx, "th-ou-stop"); err != nil {
 		t.Fatal(err)
 	}
@@ -2655,19 +2700,27 @@ func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
 	}
 	if err := st.CreateRun(ctx, Run{
 		ID: "run-ou-dag", ThreadID: "th-ou-dag", AgentID: "executor",
-		Status: "outcome_unknown", ErrorMsg: "outcome_unknown: node node-c disconnected while runtime.run_turn was in flight", StartedAt: 1,
+		Status: "running", StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteRunDetailed(ctx, RunCompletion{
+		ID: "run-ou-dag", ThreadID: "th-ou-dag", Status: "outcome_unknown",
+		ErrMsg: "outcome_unknown: node node-c disconnected while runtime.run_turn was in flight",
+		EndedAt: 2, DurationMs: 1,
+		OutcomeCause: "node", OutcomeNode: "node-c", OutcomeLostConn: "conn-5",
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Capture th-uk's freeze marker before shutdown: the audit must not
-	// rewrite it — head/frozen_at stay pinned to the original freeze.
-	var ukHead, ukFrozenAt int64
-	if err := st.db.QueryRowContext(ctx,
-		`SELECT head, frozen_at FROM thread_outcomes WHERE thread_id = 'th-uk'`,
-	).Scan(&ukHead, &ukFrozenAt); err != nil {
+	// Capture th-uk's wake bookkeeping before shutdown: the claimed
+	// audit must preserve the consumed claim, its note snapshot and the
+	// dispatch mark verbatim — only the freeze fields are re-bound.
+	ukWakeBefore, err := st.GetOutcomeWake(ctx, "th-uk")
+	if err != nil {
 		t.Fatal(err)
 	}
+	ukNote := ukWakeBefore.WakeNoteMsgID
 
 	if err := st.CheckpointAndClose(); err != nil {
 		t.Fatal(err)
@@ -2682,18 +2735,19 @@ func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecoverOnStartup: %v", err)
 	}
-	// Rearmed: th-fw (failed+prewire), th-fu (failed+undispatched).
+	// Rearmed: th-fw (failed+pre_wire proof), th-fu (undispatched).
 	// Frozen: th-uk, th-uk0 (claimed outcome_unknown), th-ou-node,
-	// th-ou-dag (orphan outcome_unknown). th-fb skipped, th-ou-stop
-	// vetoed, th-plain-fail untouched.
+	// th-ou-plain, th-ou-dag (orphan outcome_unknown). th-fb and th-fx
+	// skipped (determinate 'failed'), th-ou-stop vetoed, th-plain-fail
+	// untouched.
 	if rec.RearmedOutcomeWakes != 2 {
 		t.Fatalf("RearmedOutcomeWakes = %d, want 2", rec.RearmedOutcomeWakes)
 	}
-	if rec.FrozenWakeRuns != 4 {
-		t.Fatalf("FrozenWakeRuns = %d, want 4", rec.FrozenWakeRuns)
+	if rec.FrozenWakeRuns != 5 {
+		t.Fatalf("FrozenWakeRuns = %d, want 5", rec.FrozenWakeRuns)
 	}
 
-	// --- dispatched failed+prewire: re-armed verbatim ---------------
+	// --- dispatched failed+pre_wire: re-armed verbatim ---------------
 	w, _ := st.GetOutcomeWake(ctx, "th-fw")
 	if !w.WakePending || w.WakeNoteMsgID == 0 || w.WakeDispatchAt != 0 {
 		t.Fatalf("prewire-failed wake not re-armed: %+v", w)
@@ -2712,6 +2766,19 @@ func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
 	if run, _ := st.GetRun(ctx, "run-fb"); run.Status != "failed" {
 		t.Fatalf("business-failed run status = %s, want failed", run.Status)
 	}
+	// --- offline-looking text but 'sent' proof: untouched -------------
+	// Identical error wording to th-fw's old shape must not matter —
+	// the persisted phase is the only delivery evidence.
+	w, _ = st.GetOutcomeWake(ctx, "th-fx")
+	if w.WakePending {
+		t.Fatal("sent-phase failure re-armed on error text alone — would replay executed work")
+	}
+	if th, _ := st.GetThread(ctx, "th-fx"); th.Status != "open" {
+		t.Fatalf("sent-failed thread status = %s, want open", th.Status)
+	}
+	if run, _ := st.GetRun(ctx, "run-fx"); run.Status != "failed" {
+		t.Fatalf("sent-failed run status = %s, want failed", run.Status)
+	}
 	// --- undispatched failed claim: re-armed --------------------------
 	w, _ = st.GetOutcomeWake(ctx, "th-fu")
 	if !w.WakePending {
@@ -2727,12 +2794,12 @@ func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
 			t.Fatalf("%s outcome_unknown wake re-armed — would replay", id)
 		}
 	}
-	// The dispatched claim keeps its ORIGINAL freeze marker: the claimed
-	// audit froze the thread without touching thread_outcomes, so
-	// head/frozen_at still pin the pre-shutdown freeze. (The pre-existing
-	// startup sweep legitimately re-attributes every pre-restart 'node'
-	// cause to 'startup' since connection generations reset — that is not
-	// the audit overwriting the marker.)
+	// th-uk's freeze is re-bound to THIS run: attribution comes from the
+	// run's persisted outcome_* proof ('node'/'node-a', stale conn
+	// generation dropped), cause_ref pins run-uk, and the consumed
+	// claim bookkeeping survives untouched. The pre-restart 'node'
+	// marker the startup sweep downgraded to 'startup' is overwritten —
+	// the fresh proof is newer evidence, not a stale reuse.
 	frozen, _ := st.ListOutcomeUnknownThreads(ctx)
 	var uk *FrozenOutcomeThread
 	for i := range frozen {
@@ -2740,12 +2807,38 @@ func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
 			uk = &frozen[i]
 		}
 	}
-	if uk == nil || uk.OutcomeHead != ukHead || uk.OutcomeFrozenAt != ukFrozenAt ||
-		uk.Cause != "startup" {
-		t.Fatalf("claimed freeze marker not preserved: %+v (want head=%d frozen_at=%d cause=startup)",
-			uk, ukHead, ukFrozenAt)
+	if uk == nil || uk.Cause != "node" || uk.CauseNode != "node-a" ||
+		uk.LostConn != "" || uk.CauseKind != "run" || uk.CauseRef != "run-uk" {
+		t.Fatalf("claimed freeze not bound to run proof: %+v", uk)
 	}
-	// --- orphan serial run: frozen with node attribution --------------
+	if uk.OutcomeHead <= 0 || uk.OutcomeFrozenAt <= 0 {
+		t.Fatalf("claimed freeze marker lost head/frozen_at: %+v", uk)
+	}
+	w, _ = st.GetOutcomeWake(ctx, "th-uk")
+	if w.WakePending || w.WakeNoteMsgID != ukNote ||
+		w.WakeClaimRunID != ukWakeBefore.WakeClaimRunID ||
+		w.WakeClaimNoteID != ukWakeBefore.WakeClaimNoteID ||
+		w.WakeDispatchAt != ukWakeBefore.WakeDispatchAt {
+		t.Fatalf("claimed wake bookkeeping not preserved: before=%+v after=%+v",
+			ukWakeBefore, w)
+	}
+	// th-uk0's run carries NO outcome proof: the freeze stays
+	// unattributed (manual path) and is still bound to its run — the
+	// stale 'startup' marker attribution must not leak through.
+	var uk0 *FrozenOutcomeThread
+	for i := range frozen {
+		if frozen[i].ID == "th-uk0" {
+			uk0 = &frozen[i]
+		}
+	}
+	if uk0 == nil || uk0.Cause != "" || uk0.CauseNode != "" ||
+		uk0.CauseKind != "run" || uk0.CauseRef != "run-uk0" {
+		t.Fatalf("unproven claimed freeze invented attribution: %+v", uk0)
+	}
+	// --- orphan serial run: frozen with persisted node attribution ----
+	// outcome_cause/outcome_node come from the run row verbatim;
+	// outcome_lost_conn ('conn-3') is a pre-restart generation and is
+	// deliberately dropped so any live connection qualifies.
 	th, _ := st.GetThread(ctx, "th-ou-node")
 	if th.Status != "outcome_unknown" {
 		t.Fatalf("orphan thread status = %s, want outcome_unknown", th.Status)
@@ -2757,8 +2850,26 @@ func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
 		}
 	}
 	if ouNode == nil || ouNode.Cause != "node" || ouNode.CauseNode != "node-b" ||
+		ouNode.LostConn != "" ||
 		ouNode.CauseKind != "run" || ouNode.CauseRef != "run-ou-node" {
 		t.Fatalf("orphan freeze attribution = %+v", ouNode)
+	}
+	// --- orphan with IDENTICAL disconnect text but no persisted
+	// attribution: frozen yet unattributed — error text is never
+	// evidence, so this online-anomaly-shaped row keeps the manual path.
+	th, _ = st.GetThread(ctx, "th-ou-plain")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("unattributed orphan thread status = %s, want outcome_unknown", th.Status)
+	}
+	var ouPlain *FrozenOutcomeThread
+	for i := range frozen {
+		if frozen[i].ID == "th-ou-plain" {
+			ouPlain = &frozen[i]
+		}
+	}
+	if ouPlain == nil || ouPlain.Cause != "" || ouPlain.CauseNode != "" ||
+		ouPlain.CauseKind != "run" || ouPlain.CauseRef != "run-ou-plain" {
+		t.Fatalf("unattributed orphan freeze = %+v", ouPlain)
 	}
 	// --- orphan behind a !stop boundary: not frozen -------------------
 	if th, _ := st.GetThread(ctx, "th-ou-stop"); th.Status == "outcome_unknown" {
@@ -2776,7 +2887,8 @@ func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
 			ouDag = &frozen[i]
 		}
 	}
-	if ouDag == nil || ouDag.CauseKind != "graphs" || ouDag.CauseRef != "g-ou" {
+	if ouDag == nil || ouDag.Cause != "node" || ouDag.CauseNode != "node-c" ||
+		ouDag.CauseKind != "graphs" || ouDag.CauseRef != "g-ou" {
 		t.Fatalf("dag orphan freeze attribution = %+v", ouDag)
 	}
 	// --- ordinary failure: untouched ----------------------------------
@@ -2794,5 +2906,296 @@ func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
 	if rec2.RearmedOutcomeWakes != 0 || rec2.FrozenWakeRuns != 0 {
 		t.Fatalf("second audit not idempotent: rearmed=%d frozen=%d",
 			rec2.RearmedOutcomeWakes, rec2.FrozenWakeRuns)
+	}
+}
+
+// TestRecoverOnStartupFreezeAttributionConflict proves a fresh
+// outcome_unknown freeze never inherits a STALE marker's disconnect
+// attribution: a thread frozen and resolved with cause='node' that
+// later suffers an online anomaly (no persisted outcome_* proof)
+// re-freezes unattributed — the old 'node' marker must not let the
+// new exception auto-resume on reconnect. The mirror case (stale
+// unattributed marker + trusted 'node' proof on the new run) records
+// the new attribution. Every step runs against a real closed/reopened
+// database.
+func TestRecoverOnStartupFreezeAttributionConflict(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db", "test.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	// th-stale-node: first freeze attributed to a node disconnect,
+	// resolved by !confirm — the marker row survives resolution.
+	seedOutcomeThread(t, ctx, st, "th-stale-node")
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-stale-node", "node", "node-a", "conn-1", "run", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConfirmUnknownOutcome(ctx, "th-stale-node", "open"); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	th, _ := st.GetThread(ctx, "th-stale-node")
+	if th.Status != "open" {
+		t.Fatalf("resolved thread status = %s, want open", th.Status)
+	}
+	// A NEW turn hits an online anomaly: outcome_unknown with NO
+	// persisted attribution (worker-side ambiguous result on a live
+	// connection). Its error text even mimics the in-flight disconnect
+	// wording — text is never evidence.
+	msg, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-stale-node", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "again",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-anomaly", ThreadID: "th-stale-node", AgentID: "executor",
+		TriggerMsgID: msg.ID, Status: "running", StartedAt: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteRunDetailed(ctx, RunCompletion{
+		ID: "run-anomaly", ThreadID: "th-stale-node", Status: "outcome_unknown",
+		ErrMsg: "turn outcome unknown after disconnect: node node-z disconnected while runtime.run_turn was in flight",
+		EndedAt: 3, DurationMs: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// th-stale-none: first freeze unattributed, resolved; the new run
+	// DOES carry trusted 'node' proof → the fresh freeze must record
+	// it, proving the marker tracks the latest freeze's evidence.
+	seedOutcomeThread(t, ctx, st, "th-stale-none")
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-stale-none", "", "", "", "run", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConfirmUnknownOutcome(ctx, "th-stale-none", "open"); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	msg2, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-stale-none", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "again",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-real-disc", ThreadID: "th-stale-none", AgentID: "executor",
+		TriggerMsgID: msg2.ID, Status: "running", StartedAt: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteRunDetailed(ctx, RunCompletion{
+		ID: "run-real-disc", ThreadID: "th-stale-none", Status: "outcome_unknown",
+		ErrMsg: "turn outcome unknown", EndedAt: 3, DurationMs: 1,
+		OutcomeCause: "node", OutcomeNode: "node-b", OutcomeLostConn: "conn-8",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	rec, err := st.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+	if rec.FrozenWakeRuns != 2 {
+		t.Fatalf("FrozenWakeRuns = %d, want 2", rec.FrozenWakeRuns)
+	}
+
+	frozen, err := st.ListOutcomeUnknownThreads(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]FrozenOutcomeThread, len(frozen))
+	for _, ft := range frozen {
+		byID[ft.ID] = ft
+	}
+	// The stale 'node' attribution must NOT leak into the new freeze:
+	// the online anomaly stays unattributed → manual path only.
+	stale, ok := byID["th-stale-node"]
+	if !ok {
+		t.Fatal("th-stale-node not frozen")
+	}
+	if stale.Cause != "" || stale.CauseNode != "" || stale.LostConn != "" {
+		t.Fatalf("stale node attribution leaked into new freeze: %+v", stale)
+	}
+	if stale.CauseKind != "run" || stale.CauseRef != "run-anomaly" {
+		t.Fatalf("new freeze not bound to its run: %+v", stale)
+	}
+	// The mirror case records the NEW run's trusted attribution.
+	fresh, ok := byID["th-stale-none"]
+	if !ok {
+		t.Fatal("th-stale-none not frozen")
+	}
+	if fresh.Cause != "node" || fresh.CauseNode != "node-b" || fresh.LostConn != "" {
+		t.Fatalf("trusted attribution not recorded: %+v", fresh)
+	}
+	if fresh.CauseKind != "run" || fresh.CauseRef != "run-real-disc" {
+		t.Fatalf("new freeze not bound to its run: %+v", fresh)
+	}
+}
+
+// TestRecoverOnStartupLegacyRunsColumns proves databases written before
+// the structured runs columns existed upgrade cleanly: migrateColumns
+// adds them, every pre-existing row reads as "no proof" (empty
+// defaults), and the audit stays conservative — a 'failed' claim whose
+// error text mimics the pre-wire node-offline failure is NOT re-armed
+// (nothing proves non-delivery), while a genuinely undispatched claim
+// still re-arms and an unattributed outcome_unknown still freezes.
+func TestRecoverOnStartupLegacyRunsColumns(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "db", "legacy.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	// Pre-change runs schema: every column except dispatch_phase,
+	// outcome_cause, outcome_node and outcome_lost_conn.
+	if _, err := raw.Exec(`
+		CREATE TABLE runs (
+			id             TEXT PRIMARY KEY,
+			thread_id      TEXT NOT NULL,
+			agent_id       TEXT NOT NULL,
+			trigger_msg_id INTEGER NOT NULL DEFAULT 0,
+			is_repair      INTEGER NOT NULL DEFAULT 0,
+			status         TEXT NOT NULL,
+			action         TEXT NOT NULL DEFAULT '',
+			error_msg      TEXT NOT NULL DEFAULT '',
+			started_at     INTEGER NOT NULL DEFAULT 0,
+			ended_at       INTEGER NOT NULL DEFAULT 0,
+			duration_ms    INTEGER NOT NULL DEFAULT 0,
+			token_usage    TEXT NOT NULL DEFAULT '',
+			log_path       TEXT NOT NULL DEFAULT '',
+			batch_id       TEXT NOT NULL DEFAULT '',
+			metrics_json   TEXT NOT NULL DEFAULT ''
+		);
+	`); err != nil {
+		t.Fatalf("seed legacy db: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open migrated: %v", err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	// Columns must exist after migration.
+	var cols []string
+	rows, err := st.db.QueryContext(ctx, `PRAGMA table_info(runs)`)
+	if err != nil {
+		t.Fatalf("pragma: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			t.Fatal(err)
+		}
+		cols = append(cols, name)
+	}
+	for _, want := range []string{"dispatch_phase", "outcome_cause", "outcome_node", "outcome_lost_conn"} {
+		found := false
+		for _, c := range cols {
+			if c == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("runs column %q missing after migration (have %v)", want, cols)
+		}
+	}
+
+	// Legacy-style finalize: plain CompleteRun leaves every structured
+	// field at its empty default — exactly what pre-change binaries
+	// wrote. Dispatched claim + offline-looking 'failed' text must NOT
+	// re-arm: no persisted proof exists.
+	claimWakeForFinalize(t, ctx, st, "th-leg-fail", "run-leg-fail", true)
+	if err := st.CompleteRun(ctx, "run-leg-fail", "failed",
+		"", "execution node is offline: send runtime.run_turn to node node-a: write failed",
+		"", 2, 1); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy undispatched claim still re-arms on the dispatch mark
+	// alone — that proof never needed the new columns.
+	claimWakeForFinalize(t, ctx, st, "th-leg-und", "run-leg-und", false)
+	if err := st.CompleteRun(ctx, "run-leg-und", "failed", "", "vetoed", "", 2, 1); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy outcome_unknown run with disconnect-shaped text but no
+	// persisted attribution: freezes unattributed (manual path).
+	createBatchTestThread(t, ctx, st, "th-leg-unk")
+	lmsg, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-leg-unk", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "TASK-LEG",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-leg-unk", ThreadID: "th-leg-unk", AgentID: "executor",
+		TriggerMsgID: lmsg.ID, Status: "outcome_unknown",
+		ErrorMsg: "node node-q disconnected while runtime.run_turn was in flight",
+		StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	rec, err := st.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+	if rec.RearmedOutcomeWakes != 1 {
+		t.Fatalf("RearmedOutcomeWakes = %d, want 1 (undispatched only)", rec.RearmedOutcomeWakes)
+	}
+	if rec.FrozenWakeRuns != 1 {
+		t.Fatalf("FrozenWakeRuns = %d, want 1", rec.FrozenWakeRuns)
+	}
+
+	// The offline-text 'failed' claim is left consumed: no re-arm, no
+	// freeze — insufficient evidence stays conservative.
+	if w, _ := st.GetOutcomeWake(ctx, "th-leg-fail"); w.WakePending {
+		t.Fatal("legacy failed claim re-armed on error text alone")
+	}
+	if th, _ := st.GetThread(ctx, "th-leg-fail"); th.Status != "open" {
+		t.Fatalf("legacy failed thread status = %s, want open", th.Status)
+	}
+	// The undispatched claim re-armed verbatim.
+	if w, _ := st.GetOutcomeWake(ctx, "th-leg-und"); !w.WakePending {
+		t.Fatal("legacy undispatched claim not re-armed")
+	}
+	// The unattributed unknown froze with empty cause — never 'node'.
+	frozen, err := st.ListOutcomeUnknownThreads(ctx)
+	if err != nil || len(frozen) != 1 || frozen[0].ID != "th-leg-unk" {
+		t.Fatalf("frozen = %+v err=%v", frozen, err)
+	}
+	if frozen[0].Cause != "" || frozen[0].CauseNode != "" {
+		t.Fatalf("legacy freeze invented attribution: %+v", frozen[0])
 	}
 }
