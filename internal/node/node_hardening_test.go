@@ -15,6 +15,7 @@ import (
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
 	"cordloom/internal/workspace"
+	"github.com/gorilla/websocket"
 )
 
 // gateRuntime blocks RunTurn until released, ignoring context cancellation to
@@ -499,5 +500,210 @@ func TestRunTurnTimeoutThenDisconnectIsOutcomeUnknown(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("RunTurn did not return after disconnect")
+	}
+}
+
+// fakeWorkerPeer is a minimal worker-side WebSocket peer for hub protocol
+// tests: it completes the hello handshake, records every request envelope
+// the hub writes, and answers each with an empty successful response so
+// rn.call round-trips complete.
+type fakeWorkerPeer struct {
+	conn   *websocket.Conn
+	connID string
+	done   chan struct{}
+
+	mu   sync.Mutex
+	reqs []Envelope
+}
+
+func dialFakeWorker(t *testing.T, wsURL, token, nodeID string) *fakeWorkerPeer {
+	t.Helper()
+	header := http.Header{}
+	header.Set("Authorization", "Bearer "+token)
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, header)
+	if err != nil {
+		if resp != nil {
+			t.Fatalf("dial worker websocket: http %d: %v", resp.StatusCode, err)
+		}
+		t.Fatalf("dial worker websocket: %v", err)
+	}
+	conn.SetReadLimit(wsMaxMessageSize)
+
+	info := NodeInfo{ID: nodeID, Name: nodeID, Runtimes: []string{"mock"}, Online: true}
+	if err := conn.WriteJSON(Envelope{Type: msgTypeHello, Payload: mustMarshal(info)}); err != nil {
+		t.Fatalf("send hello: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var ack Envelope
+	if err := conn.ReadJSON(&ack); err != nil {
+		t.Fatalf("read hello_ack: %v", err)
+	}
+	if ack.Type != msgTypeHelloAck || ack.Error != "" {
+		t.Fatalf("hello rejected: type=%q error=%q", ack.Type, ack.Error)
+	}
+	if ack.ConnID == "" {
+		t.Fatal("hello_ack missing conn_id")
+	}
+
+	p := &fakeWorkerPeer{conn: conn, connID: ack.ConnID, done: make(chan struct{})}
+	go p.readLoop()
+	return p
+}
+
+func (p *fakeWorkerPeer) send(env Envelope) {
+	env.ConnID = p.connID
+	_ = p.conn.WriteJSON(env)
+}
+
+func (p *fakeWorkerPeer) readLoop() {
+	defer close(p.done)
+	for {
+		_ = p.conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
+		var env Envelope
+		if err := p.conn.ReadJSON(&env); err != nil {
+			return
+		}
+		switch env.Type {
+		case msgTypePing:
+			p.send(Envelope{Type: msgTypePong})
+		case msgTypeReq:
+			p.mu.Lock()
+			p.reqs = append(p.reqs, env)
+			p.mu.Unlock()
+			p.send(Envelope{Type: msgTypeResp, ID: env.ID})
+		}
+	}
+}
+
+// received returns a snapshot of every request envelope the hub wrote.
+func (p *fakeWorkerPeer) received() []Envelope {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]Envelope(nil), p.reqs...)
+}
+
+func (p *fakeWorkerPeer) close() {
+	_ = p.conn.Close()
+	<-p.done
+}
+
+// A request whose context is already cancelled must never reach the wire:
+// call() checks ctx before queueing for the write lock and again after
+// acquiring it, ahead of the actual WriteJSON, and cleans up pending.
+func TestCallPreCancelledContextSkipsWrite(t *testing.T) {
+	mgr, wsURL, cleanup := startTestHub(t, "tok", nil)
+	defer cleanup()
+
+	peer := dialFakeWorker(t, wsURL, "tok", "node-rc")
+	defer peer.close()
+	rn := waitNodeOnline(t, mgr, "node-rc", nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out runTurnResp
+	err := rn.call(ctx, methodRuntimeRunTurn, runTurnReq{
+		Runtime: "mock", SessionID: "sess-1", RunID: "run-pre-cancelled",
+	}, &out)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	rn.mu.Lock()
+	pending := len(rn.pending)
+	rn.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pending leak after cancelled call: %d entries", pending)
+	}
+	if n := rn.inFlight(); n != 0 {
+		t.Fatalf("in-flight leak after cancelled call: %d", n)
+	}
+
+	// Control: an uncancelled request must still round-trip. Frames are
+	// ordered, so a stray earlier write of the cancelled request would
+	// appear in the peer's log ahead of this one.
+	var ctrl runTurnResp
+	if err := rn.call(context.Background(), methodRuntimeRunTurn, runTurnReq{
+		Runtime: "mock", SessionID: "sess-1", RunID: "run-control",
+	}, &ctrl); err != nil {
+		t.Fatalf("control call failed: %v", err)
+	}
+	reqs := peer.received()
+	if len(reqs) != 1 || !strings.Contains(string(reqs[0].Payload), "run-control") {
+		t.Fatalf("peer received %d requests, want exactly the control run_turn: %+v", len(reqs), reqs)
+	}
+}
+
+// Cancelling while the request is queued behind the connection write lock
+// must still prevent the write: the ctx is re-checked after writeMu is
+// acquired, immediately before WriteJSON.
+func TestCallCancelDuringWriteLockWaitSkipsWrite(t *testing.T) {
+	mgr, wsURL, cleanup := startTestHub(t, "tok", nil)
+	defer cleanup()
+
+	peer := dialFakeWorker(t, wsURL, "tok", "node-rc")
+	defer peer.close()
+	rn := waitNodeOnline(t, mgr, "node-rc", nil)
+
+	// Hold the write lock so the request queues behind it.
+	rn.writeMu.Lock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		var out runTurnResp
+		errCh <- rn.call(ctx, methodRuntimeRunTurn, runTurnReq{
+			Runtime: "mock", SessionID: "sess-1", RunID: "run-held",
+		}, &out)
+	}()
+
+	// Wait until the call registered its pending entry — it is now blocked
+	// acquiring writeMu (or has not reached the first ctx check yet; either
+	// way the cancel below lands before any WriteJSON can run).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rn.mu.Lock()
+		n := len(rn.pending)
+		rn.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("call never registered its pending entry")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	cancel()
+	rn.writeMu.Unlock()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("call did not return after cancel")
+	}
+
+	rn.mu.Lock()
+	pending := len(rn.pending)
+	rn.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pending leak after cancelled call: %d entries", pending)
+	}
+	if n := rn.inFlight(); n != 0 {
+		t.Fatalf("in-flight leak after cancelled call: %d", n)
+	}
+
+	// Control round-trip proves the wire is live and the cancelled request
+	// was genuinely never written.
+	var ctrl runTurnResp
+	if err := rn.call(context.Background(), methodRuntimeRunTurn, runTurnReq{
+		Runtime: "mock", SessionID: "sess-1", RunID: "run-control",
+	}, &ctrl); err != nil {
+		t.Fatalf("control call failed: %v", err)
+	}
+	reqs := peer.received()
+	if len(reqs) != 1 || !strings.Contains(string(reqs[0].Payload), "run-control") {
+		t.Fatalf("peer received %d requests, want exactly the control run_turn: %+v", len(reqs), reqs)
 	}
 }

@@ -591,9 +591,25 @@ func (rn *RemoteNode) touch() {
 }
 
 func (rn *RemoteNode) writeEnvelope(env Envelope) error {
+	return rn.writeEnvelopeCtx(context.Background(), env)
+}
+
+// writeEnvelopeCtx writes one envelope on behalf of a caller-held context.
+// The context is checked before queueing for the write lock and again
+// after acquiring it, immediately before WriteJSON — a request whose
+// context was cancelled while it waited behind another write must never
+// reach the wire. Non-request frames keep using writeEnvelope so pings,
+// syncs and responses are never suppressed by a dead caller context.
+func (rn *RemoteNode) writeEnvelopeCtx(ctx context.Context, env Envelope) error {
 	env.ConnID = rn.connID
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	rn.writeMu.Lock()
 	defer rn.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_ = rn.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	return rn.conn.WriteJSON(env)
 }
@@ -783,7 +799,7 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 	rn.pending[id] = ch
 	rn.mu.Unlock()
 
-	if err := rn.writeEnvelope(Envelope{
+	if err := rn.writeEnvelopeCtx(ctx, Envelope{
 		Type:    msgTypeReq,
 		ID:      id,
 		Method:  method,
@@ -792,6 +808,9 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 		rn.mu.Lock()
 		delete(rn.pending, id)
 		rn.mu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("%w: send %s to node %s: %v", ErrNodeOffline, method, rn.info.ID, err)
 	}
 
