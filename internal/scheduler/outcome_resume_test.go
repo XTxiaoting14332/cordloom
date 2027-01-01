@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -2084,5 +2085,218 @@ func TestOutcomeWakeDispatchedRestartFreshHub(t *testing.T) {
 	// never re-run; only the new wake turn completes.
 	if run, _ := st2.GetRun(ctx, claimRunID); run.Status == "done" {
 		t.Fatal("frozen claim run marked done — it was replayed instead of resolved")
+	}
+}
+
+// TestOutcomeWakeErrorResponseStillNotifies proves a genuine worker
+// RESPONSE counts as delivery evidence even with zero runtime events
+// and an error outcome: the response-receipt hook fires the recovery
+// notice exactly once, while the determinate failure consumes the wake
+// without re-arming — replaying it would re-execute remote side
+// effects the worker already ran.
+func TestOutcomeWakeErrorResponseStillNotifies(t *testing.T) {
+	ctx := context.Background()
+	// The handler emits NO events and returns a plain error: the worker
+	// still answers run_turn with a real response frame — the only
+	// delivery proof this turn will ever produce.
+	errHandler := func(context.Context, store.Agent, store.Thread, string, string, func(runtime.Event)) (string, error) {
+		return "", errors.New("executor exploded before emitting events")
+	}
+	remoteRT := newRecRuntime(errHandler)
+	st, sched, w, _ := outcomeWakeTestRig(t, remoteRT)
+	fm := &fakeMessenger{}
+	sched.SetMessenger(fm)
+
+	restartDagWorker(t, ctx, w, map[string]runtime.Runtime{"remote-mock": remoteRT})
+	waitIdle(t, sched, "th-1")
+
+	// The turn reached the executor and got a real (error) reply: the
+	// recovery notice fired exactly once.
+	deadline := time.Now().Add(3 * time.Second)
+	for fm.countSystem("已自动解除") != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("recovery notices = %d, want exactly 1 (a real error response must count as delivery)", fm.countSystem("已自动解除"))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := fm.countSystem("已自动解除"); got != 1 {
+		t.Fatalf("recovery notices = %d, want exactly 1", got)
+	}
+
+	// The turn ran and reported a determinate failure: run 'failed',
+	// thread stays open, wake consumed — never re-armed for replay.
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("list runs: %v", err)
+	}
+	if runs[0].Status != "failed" {
+		t.Fatalf("wake turn run status = %s, want failed", runs[0].Status)
+	}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "open" {
+		t.Fatalf("thread status = %s, want open (determinate failure does not freeze)", th.Status)
+	}
+	wk, err := st.GetOutcomeWake(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wk.WakePending {
+		t.Fatal("wake re-armed after a determinate error response — would replay executed side effects")
+	}
+	_, _, _, turns := remoteRT.snapshot()
+	if len(turns) != 1 {
+		t.Fatalf("remote turns = %d, want exactly 1", len(turns))
+	}
+}
+
+// TestOutcomeWakeNoAgentStandaloneHint proves the no-schedulable-agent
+// drop tells the REAL reason as a standalone system message — never
+// concatenated onto the "已唤醒" notice that would falsely claim a
+// recovery — and fires exactly once however often sweeps repeat.
+func TestOutcomeWakeNoAgentStandaloneHint(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	fm := &fakeMessenger{}
+	sched.SetMessenger(fm)
+	// node-a advertises ONLY remote-mock and NO agent uses that runtime:
+	// the frozen run's agent cannot be dispatched there.
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	deadConn := workerConnID(t, workers[0])
+	stopDagWorker(t, workers[0])
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-NO-AGENT", "node", "node-a", deadConn, "run", "")
+
+	// Reconnect: resolve commits the wake, fireOutcomeWake finds no
+	// dispatchable agent on node-a and must drop it with the real reason.
+	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for fm.countSystem("没有可调度的 Agent") != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("no-agent hint count = %d, want exactly 1", fm.countSystem("没有可调度的 Agent"))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The hint is standalone: it must NOT carry the recovery wording —
+	// no wake ever happened.
+	if n := fm.countSystem("已自动解除"); n != 0 {
+		t.Fatalf("no-agent drop emitted %d recovery notices, want 0", n)
+	}
+	if n := fm.countSystem("核对进度继续"); n != 0 {
+		t.Fatalf("no-agent drop emitted %d wake claims, want 0", n)
+	}
+	wk, err := st.GetOutcomeWake(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wk.WakePending {
+		t.Fatal("undeliverable wake stayed pending — would refire forever")
+	}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "open" {
+		t.Fatalf("thread status = %s, want open", th.Status)
+	}
+	// Repeated sweeps must not re-notify: the wake is gone for good.
+	for i := 0; i < 3; i++ {
+		sched.ResumeOutcomeUnknownThreads(ctx)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := fm.countSystem("没有可调度的 Agent"); got != 1 {
+		t.Fatalf("no-agent hint count after repeat sweeps = %d, want exactly 1", got)
+	}
+	_, _, _, turns := remoteRT.snapshot()
+	if len(turns) != 0 {
+		t.Fatalf("worker executed %d turns with no schedulable agent", len(turns))
+	}
+}
+
+// TestOutcomeWakeInvalidRecordStandaloneHint proves a wake whose
+// persisted recovery record is incomplete (no recovery note message)
+// is dropped with a standalone explanation of the REAL defect — never
+// the "已唤醒" notice — exactly once across repeated sweeps.
+func TestOutcomeWakeInvalidRecordStandaloneHint(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, dbPath := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	fm := &fakeMessenger{}
+	sched.SetMessenger(fm)
+	_, _ = startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A startup-attributed freeze on an ONLINE node resolves without
+	// any reconnect: commit the wake directly, then corrupt the record
+	// by dropping its recovery-note reference — the state a torn write
+	// would leave behind.
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-BAD-WAKE", "startup", "", "", "run", "")
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-1", "note", "remoter", "🔁 notice", false); err != nil {
+		t.Fatal(err)
+	}
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.ExecContext(ctx,
+		`UPDATE thread_outcomes SET wake_note_msg_id = 0 WHERE thread_id = 'th-1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	sched.ResumeOutcomeUnknownThreads(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for fm.countSystem("恢复记录不完整") != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("invalid-record hint count = %d, want exactly 1", fm.countSystem("恢复记录不完整"))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := fm.countSystem("已自动解除"); n != 0 {
+		t.Fatalf("invalid-record drop emitted %d recovery notices, want 0", n)
+	}
+	wk, err := st.GetOutcomeWake(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wk.WakePending {
+		t.Fatal("invalid wake stayed pending — would refire forever")
+	}
+	// Repeat sweeps stay silent.
+	for i := 0; i < 3; i++ {
+		sched.ResumeOutcomeUnknownThreads(ctx)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := fm.countSystem("恢复记录不完整"); got != 1 {
+		t.Fatalf("invalid-record hint count after repeat sweeps = %d, want exactly 1", got)
+	}
+	_, _, _, turns := remoteRT.snapshot()
+	if len(turns) != 0 {
+		t.Fatalf("worker executed %d turns from an invalid wake record", len(turns))
 	}
 }
