@@ -689,28 +689,62 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	res.InterruptedWorkflowRuns = int(wfAffected)
 
 	// Orphaned DAG task graphs: their engine goroutines died with the
-	// daemon. Tasks that never started are cancelled; RUNNING tasks may
-	// have produced remote side effects whose outcome is unknowable, so
-	// they land on 'outcome_unknown' for human verification — never
-	// blindly replayed (same conservative rule as outcome_unknown turns).
-	// Threads that lose in-flight tasks are frozen the same way a live
-	// node disconnect freezes them.
+	// daemon. Tasks that never started are cancelled; RUNNING/IN_REVIEW
+	// tasks may have produced remote side effects whose outcome is
+	// unknowable, so they land on 'outcome_unknown' for human
+	// verification — never blindly replayed (same conservative rule as
+	// outcome_unknown turns). Threads that lose in-flight tasks are
+	// frozen the same way a live node disconnect freezes them.
+	//
+	// The SAME human-boundary veto the orphan audit applies decides each
+	// lost task on its own recorded run — never per thread or per graph:
+	// a task whose run a !stop/!reset already covers (explicit
+	// boundary_covered mark, or the legacy trigger evidence for
+	// pre-marking rows) is work the operator resolved before the
+	// restart, so it is finalized 'cancelled' with its lease released
+	// instead of gaining a fresh unknown outcome, freeze or wake. A
+	// missing or unreliable run link (empty run_id, dangling or
+	// cross-thread reference) carries no coverage proof and stays
+	// conservatively protected.
+	type lostDagTask struct {
+		graphID string
+		taskID  string
+	}
+	var coveredLost, unknownLost []lostDagTask
 	lostThreads := make(map[string]bool)
 	lostGraphs := make(map[string]map[string]bool)
 	ltRows, err := tx.QueryContext(ctx, `
-		SELECT DISTINCT thread_id, graph_id FROM dag_tasks
-		WHERE status IN ('running','in_review')
-		  AND graph_id IN (SELECT id FROM task_graphs WHERE status IN ('active','paused'))
+		SELECT d.thread_id, d.graph_id, d.id,
+		       r.trigger_msg_id, r.boundary_covered,
+		       COALESCE(t.reset_seq, 0), COALESCE(t.cancel_seq, 0)
+		FROM dag_tasks d
+		JOIN task_graphs g ON g.id = d.graph_id
+		LEFT JOIN runs r ON r.id = d.run_id AND r.thread_id = d.thread_id
+		LEFT JOIN threads t ON t.id = d.thread_id
+		WHERE d.status IN ('running','in_review')
+		  AND g.status IN ('active','paused')
 	`)
 	if err != nil {
 		return res, err
 	}
 	for ltRows.Next() {
-		var tid, gid string
-		if err := ltRows.Scan(&tid, &gid); err != nil {
+		var tid, gid, taskID string
+		var triggerID, boundaryCov sql.NullInt64
+		var resetSeq, cancelSeq int64
+		if err := ltRows.Scan(&tid, &gid, &taskID,
+			&triggerID, &boundaryCov, &resetSeq, &cancelSeq); err != nil {
 			_ = ltRows.Close()
 			return res, err
 		}
+		cov := int64(boundaryCoveredLegacy)
+		if boundaryCov.Valid {
+			cov = boundaryCov.Int64
+		}
+		if triggerID.Valid && humanBoundaryCoveredRun(triggerID.Int64, resetSeq, cancelSeq, cov) {
+			coveredLost = append(coveredLost, lostDagTask{graphID: gid, taskID: taskID})
+			continue
+		}
+		unknownLost = append(unknownLost, lostDagTask{graphID: gid, taskID: taskID})
 		lostThreads[tid] = true
 		if lostGraphs[tid] == nil {
 			lostGraphs[tid] = make(map[string]bool)
@@ -718,6 +752,9 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		lostGraphs[tid][gid] = true
 	}
 	_ = ltRows.Close()
+	if err := ltRows.Err(); err != nil {
+		return res, err
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE dag_tasks
 		SET status = 'cancelled',
@@ -730,8 +767,9 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	}
 	// Paused graphs survive daemon restart intact. Any task caught in
 	// ready/assigned while pausing never started a turn and returns cleanly
-	// to pending; any task caught in running/in_review upgrades to
-	// outcome_unknown below and freezes the thread for human confirmation.
+	// to pending; any task caught in running/in_review resolves per its
+	// run's human-boundary coverage below — uncovered work upgrades to
+	// outcome_unknown and freezes the thread for human confirmation.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE dag_tasks
 		SET status = 'pending',
@@ -742,31 +780,86 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	`); err != nil {
 		return res, err
 	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE dag_tasks
-		SET status = 'outcome_unknown',
-		    finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END,
-		    lease_owner = '', lease_expires_at = 0,
-		    error = CASE WHEN error = '' THEN 'daemon restarted while running' ELSE error END
-		WHERE status IN ('running','in_review')
-		  AND graph_id IN (SELECT id FROM task_graphs WHERE status IN ('active','paused'))
-	`, now); err != nil {
-		return res, err
+	// Human-covered lost work is finalized as a human cancel — the
+	// operator already chose its fate before the restart — with the
+	// lease released. It produces no outcome_unknown task, no thread
+	// freeze and no wake; the covered run keeps 'interrupted' and its
+	// existing attribution below.
+	for _, tk := range coveredLost {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE dag_tasks
+			SET status = 'cancelled',
+			    finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END,
+			    lease_owner = '', lease_expires_at = 0,
+			    error = CASE WHEN error = '' THEN 'cancelled by human boundary' ELSE error END
+			WHERE graph_id = ? AND id = ? AND status IN ('running','in_review')
+		`, now, tk.graphID, tk.taskID); err != nil {
+			return res, err
+		}
+	}
+	for _, tk := range unknownLost {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE dag_tasks
+			SET status = 'outcome_unknown',
+			    finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END,
+			    lease_owner = '', lease_expires_at = 0,
+			    error = CASE WHEN error = '' THEN 'daemon restarted while running' ELSE error END
+			WHERE graph_id = ? AND id = ? AND status IN ('running','in_review')
+		`, now, tk.graphID, tk.taskID); err != nil {
+			return res, err
+		}
 	}
 	// The generic run sweep above already marked every in-flight run
 	// 'interrupted'; DAG task runs whose outcome is unknowable upgrade to
 	// 'outcome_unknown' so !confirm/!retry can resolve them like any
-	// other unknown turn.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE runs
-		SET status = 'outcome_unknown',
-		    error_msg = CASE WHEN error_msg = '' THEN 'daemon restarted while running' ELSE error_msg END,
-		    outcome_cause = CASE WHEN outcome_cause != '' THEN outcome_cause ELSE 'startup' END
-		WHERE status = 'interrupted'
-		  AND id IN (SELECT run_id FROM dag_tasks
-		             WHERE status = 'outcome_unknown' AND run_id != '')
-	`, now); err != nil {
+	// other unknown turn. The candidate set is every interrupted run an
+	// outcome_unknown task references — including HISTORICAL frozen
+	// tasks whose runs were still in flight at the crash — but each run
+	// is judged on its own human-boundary coverage: a covered run keeps
+	// 'interrupted' and its existing attribution (an 'online' verdict
+	// stays 'online') instead of gaining a fresh unknown outcome no
+	// freeze ever claimed, which would veto every later freeze's
+	// auto-resume on this thread.
+	dagRunRows, err := tx.QueryContext(ctx, `
+		SELECT r.id, r.trigger_msg_id,
+		       COALESCE(t.reset_seq, 0), COALESCE(t.cancel_seq, 0),
+		       COALESCE(r.boundary_covered, -1)
+		FROM runs r
+		LEFT JOIN threads t ON t.id = r.thread_id
+		WHERE r.status = 'interrupted'
+		  AND r.id IN (SELECT run_id FROM dag_tasks
+		               WHERE status = 'outcome_unknown' AND run_id != '')
+	`)
+	if err != nil {
 		return res, err
+	}
+	var dagUpgrades []string
+	for dagRunRows.Next() {
+		var id string
+		var triggerID, resetSeq, cancelSeq, covered int64
+		if err := dagRunRows.Scan(&id, &triggerID, &resetSeq, &cancelSeq, &covered); err != nil {
+			_ = dagRunRows.Close()
+			return res, err
+		}
+		if humanBoundaryCoveredRun(triggerID, resetSeq, cancelSeq, covered) {
+			continue
+		}
+		dagUpgrades = append(dagUpgrades, id)
+	}
+	_ = dagRunRows.Close()
+	if err := dagRunRows.Err(); err != nil {
+		return res, err
+	}
+	for _, id := range dagUpgrades {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE runs
+			SET status = 'outcome_unknown',
+			    error_msg = CASE WHEN error_msg = '' THEN 'daemon restarted while running' ELSE error_msg END,
+			    outcome_cause = CASE WHEN outcome_cause != '' THEN outcome_cause ELSE 'startup' END
+			WHERE id = ? AND status = 'interrupted'
+		`, id); err != nil {
+			return res, err
+		}
 	}
 	// Runs carrying the explicit online-anomaly verdict
 	// (outcome_cause = 'online', written by MarkRunOutcomeOnline while
