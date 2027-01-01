@@ -594,8 +594,11 @@ func TestRunTurnResponseHookCancelThenLateReplySilent(t *testing.T) {
 
 // The read loop pops the hook under rn.mu before invoking it, so a
 // response dequeued before the cancellation cleanup is genuine receipt
-// evidence even though the call has already returned ctx.Err(): the hook
-// still fires exactly once, and a duplicate reply cannot fire it again.
+// evidence AND is owed to the caller: the matched reply is delivered
+// even though the caller cancelled while the hook was still running.
+// The call keeps waiting for the in-flight delivery — it does NOT
+// return ctx.Err() — then surfaces the decoded response once the hooks
+// finish, and a duplicate reply cannot fire the hook again.
 func TestRunTurnResponseHookInFlightCallbackSurvivesCancel(t *testing.T) {
 	mgr, wsURL, cleanup := startTestHub(t, "tok", nil)
 	defer cleanup()
@@ -635,19 +638,29 @@ func TestRunTurnResponseHookInFlightCallbackSurvivesCancel(t *testing.T) {
 	}
 
 	cancel()
+	// The response was already matched, so the call must keep waiting
+	// for the in-flight delivery rather than reporting the cancel.
 	select {
 	case err := <-resCh:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("call did not return after cancel")
+		t.Fatalf("call returned %v while the matched response was still mid-delivery", err)
+	case <-time.After(300 * time.Millisecond):
 	}
 
-	// Releasing the hook lets the already-dequeued receipt fire once —
-	// the response beat the cancellation, so it still counts.
+	// Releasing the hook lets the already-dequeued receipt fire once and
+	// the matched reply — an empty success envelope here — is delivered
+	// to the caller as the decoded response, not ctx.Err().
 	close(releaseHook)
-	waitForHook(t, "in-flight hook to finish", func() bool { return fired.Load() == 1 })
+	select {
+	case err := <-resCh:
+		if err != nil {
+			t.Fatalf("expected matched response delivery, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("call did not return after the hook completed")
+	}
+	if fired.Load() != 1 {
+		t.Fatalf("receipt hook fired %d times, want exactly 1", fired.Load())
+	}
 
 	// A duplicate reply for the same id cannot fire it again, and both
 	// maps stay clean.
