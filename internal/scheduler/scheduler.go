@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cordloom/internal/activity"
@@ -1010,20 +1011,22 @@ func (s *Scheduler) fireOutcomeWake(ctx context.Context, threadID string) {
 }
 
 // recordWakePreClaimAbort counts a wake chain that ended without ever
-// reaching the claim/dispatch point. Persistent prep failures (auth
-// expiry, broken session state, or a failing run INSERT inside the
-// claim transaction) would otherwise refire the wake on every sweep
-// forever; once the cap is hit the wake is dropped and the human gets
-// explicit recovery guidance instead of a silent retry loop. The
-// budget is scoped to the wake's note identity: a re-resolved wake
-// (new note message) starts fresh, while re-arms and rescans of the
-// SAME wake keep accumulating.
-func (s *Scheduler) recordWakePreClaimAbort(threadID string, noteID int64) {
+// reaching RunTurn — prep failures before the claim (auth expiry,
+// broken session state), a failing claim transaction, or a dispatch
+// mark that keeps failing to commit. Any of these would otherwise
+// refire the wake on every sweep forever; once the cap is hit the wake
+// is dropped and the human gets explicit recovery guidance instead of
+// a silent retry loop. The budget is scoped to the wake's note identity:
+// a re-resolved wake (new note message) starts fresh, while re-arms and
+// rescans of the SAME wake keep accumulating. reason names the actual
+// failure domain in the guidance note. It reports whether the cap was
+// hit — callers must NOT re-arm an exhausted wake.
+func (s *Scheduler) recordWakePreClaimAbort(threadID string, noteID int64, reason string) bool {
 	s.mu.Lock()
 	tc := s.threads[threadID]
 	if tc == nil {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	if tc.wakeAbortNoteID != noteID {
 		tc.wakeAbortNoteID = noteID
@@ -1034,7 +1037,7 @@ func (s *Scheduler) recordWakePreClaimAbort(threadID string, noteID int64) {
 	exhausted := n >= outcomeWakeMaxPreClaimAborts
 	s.mu.Unlock()
 	if !exhausted {
-		return
+		return false
 	}
 	s.logger.Warn("outcome wake dropped after repeated pre-dispatch failures",
 		"component", "scheduler", "thread_id", threadID, "attempts", n)
@@ -1053,14 +1056,17 @@ func (s *Scheduler) recordWakePreClaimAbort(threadID string, noteID int64) {
 		hint = "请人工处理：核实远端状态后发送 `!confirm` 标记已生效并继续，或发送 `!reset` 后重新发起，或在 WebUI 处理。"
 	}
 	s.noteSystemEvent(context.Background(), threadID, fmt.Sprintf(
-		"（系统提示）节点重连自动恢复已连续 %d 次在回合派发前失败（通常为执行节点运行时登录/配置问题，而非断线）。已停止自动重试；%s", n, hint))
+		"（系统提示）节点重连自动恢复已连续 %d 次在回合派发前失败（%s）。已停止自动重试；%s", n, reason, hint))
+	return true
 }
 
 // sendOutcomeWakeNotice announces a committed auto-resume wake. It runs
-// only after MarkOutcomeWakeDispatching has committed the point of no
-// return, so the message can never claim a recovery that was refused or
-// vetoed before dispatch — and it is sent best-effort in the
-// background so messenger latency can neither delay nor lose the turn.
+// only after the wake turn has proven it actually reached the executor —
+// the first runtime event or a clean RunTurn return — so the message can
+// never claim a recovery whose request never went out (a pre-wire drop
+// re-arms the wake and the NEXT attempt notifies instead). It is sent
+// best-effort in the background so messenger latency can neither delay
+// nor lose the turn.
 func (s *Scheduler) sendOutcomeWakeNotice(th store.Thread) {
 	w, err := s.store.GetOutcomeWake(context.Background(), th.ID)
 	if err != nil || w.WakeNotice == "" {
@@ -1736,6 +1742,13 @@ var (
 	// reached the executor, so the run finalizes as cancelled/
 	// interrupted and a still-owned wake claim is re-armed by the caller.
 	errDispatchVetoed = errors.New("turn dispatch vetoed before RunTurn")
+	// errWakeDispatchMark marks the subset of dispatch vetoes caused by
+	// the wake_dispatch_at write itself failing — a local persistence
+	// fault, not a node or human boundary. It is bounded by the same
+	// per-wake abort budget as pre-claim failures: an unbounded
+	// claim→mark-fail→re-arm loop would otherwise spin forever while
+	// the wake record stays pending.
+	errWakeDispatchMark = errors.New("outcome wake dispatch mark failed")
 )
 
 // outcomeWakeMaxPreClaimAborts bounds how many consecutive wake chains
@@ -2545,7 +2558,7 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 		}
 		s.mu.Unlock()
 		if ctx.Err() == nil && unclaimedWake {
-			s.recordWakePreClaimAbort(threadID, triggerMsgID)
+			s.recordWakePreClaimAbort(threadID, triggerMsgID, "通常为执行节点运行时登录/配置问题，而非断线")
 		}
 		// A turn may have frozen a thread as outcome_unknown while its
 		// node was already back online — the online callback raced ahead
@@ -3192,8 +3205,8 @@ func (s *Scheduler) executeSingleTurn(
 	// before dispatch — a crash or insert failure can never strand the
 	// wake, and a !stop landing anywhere still wins via the boundary
 	// guards plus the in-progress stop check at the claim point. The
-	// dispatch mark and the Discord notice run only once the turn is
-	// committed to RunTurn, off the critical path.
+	// dispatch mark commits at the point of no return; the Discord
+	// notice waits for proof the request actually reached the executor.
 	rawReply, resolvedSID, usageJSON, runID, wakeClaimed, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false, batchID, mainMT)
 	lastRuntimeEnd = time.Now()
 	if err != nil {
@@ -3206,10 +3219,21 @@ func (s *Scheduler) executeSingleTurn(
 			// executed keep the outcome_unknown freeze path instead.
 			// The store's boundary guards refuse the re-arm when a
 			// human !stop/!reset already landed.
-			if rerr := s.store.RearmOutcomeWake(context.Background(), th.ID); rerr != nil {
-				s.logger.Warn("rearm outcome wake failed",
-					"component", "scheduler", "thread_id", th.ID,
-					"err", logging.Redact(rerr.Error()))
+			rearm := true
+			if errors.Is(err, errWakeDispatchMark) {
+				// A persistently failing dispatch-mark write would
+				// otherwise claim→fail→re-arm→refire forever. It shares
+				// the wake's bounded abort budget; at the cap the wake
+				// is dropped with guidance and must stay dropped.
+				rearm = !s.recordWakePreClaimAbort(th.ID, triggerMsgID,
+					"派发状态写入失败（本地存储故障，远端请求未发出）")
+			}
+			if rearm {
+				if rerr := s.store.RearmOutcomeWake(context.Background(), th.ID); rerr != nil {
+					s.logger.Warn("rearm outcome wake failed",
+						"component", "scheduler", "thread_id", th.ID,
+						"err", logging.Redact(rerr.Error()))
+				}
 			}
 		}
 		if errors.Is(err, errOutcomeWakeRefused) || errors.Is(err, errOutcomeWakeDeferred) || errors.Is(err, errDispatchVetoed) {
@@ -3949,13 +3973,10 @@ func (s *Scheduler) runRuntimeWithProgress(
 			return "", "", "", runID, false, errOutcomeWakeRefused
 		}
 		wakeClaimed = true
-		// Successful takeover resets the pre-claim abort budget for
-		// this wake identity — post-claim failures have their own
-		// recovery semantics (re-arm / outcome_unknown freeze).
-		s.mu.Lock()
-		tc.wakePreClaimAborts = 0
-		tc.wakeAbortNoteID = 0
-		s.mu.Unlock()
+		// The abort budget is deliberately NOT reset at claim commit:
+		// a claim whose dispatch mark then keeps failing must keep
+		// accumulating against the same wake. The reset happens at the
+		// dispatch point of no return instead — the true takeover.
 	} else if err := s.store.CreateRun(ctx, run); err != nil {
 		s.logger.Error("failed to record run before starting runtime",
 			"component", "scheduler",
@@ -4084,9 +4105,23 @@ func (s *Scheduler) runRuntimeWithProgress(
 	})
 
 	pg := newTurnProgress(s, tc, th, agent, runID)
+	// wakeNoticeArm is set only when a claimed wake's dispatch mark
+	// commits; from then on the first runtime event (proof the worker
+	// actually received the turn) or a clean RunTurn return emits the
+	// recovery notice exactly once. A pre-wire drop re-arms the wake
+	// and stays silent — the attempt that truly takes over notifies.
+	var wakeNoticeArm atomic.Bool
+	var wakeNoticeOnce sync.Once
+	emitWakeNotice := func() {
+		if !wakeNoticeArm.Load() {
+			return
+		}
+		wakeNoticeOnce.Do(func() { s.sendOutcomeWakeNotice(th) })
+	}
 	var runStart time.Time
 	sawToolEvent := false
 	onEvent := func(ev runtime.Event) {
+		emitWakeNotice()
 		logw.event(ev)
 		if ev.Kind == "text" {
 			mt.markFirstEvent(time.Now(), runStart)
@@ -4136,25 +4171,45 @@ func (s *Scheduler) runRuntimeWithProgress(
 		// committed BEFORE RunTurn — a crash afterwards can then never
 		// be mistaken for a provably-undispatched claim. A failed mark
 		// or a superseded claim vetoes the turn: running on a stale
-		// note could double-apply remote side effects.
+		// note could double-apply remote side effects. The recovery
+		// notice is NOT sent here — dispatch commitment only means the
+		// request MAY reach the wire; it fires once the turn proves it
+		// actually did (first event or clean return).
 		marked, merr := s.store.MarkOutcomeWakeDispatching(ctx, th.ID, runID)
 		switch {
 		case merr != nil:
 			s.logger.Warn("mark outcome wake dispatching failed",
 				"component", "scheduler", "thread_id", th.ID, "run_id", runID,
 				"err", logging.Redact(merr.Error()))
-			vetoErr = fmt.Errorf("%w: %v", errDispatchVetoed, merr)
+			if ctx.Err() != nil {
+				// The turn context died alongside the write — a cancel,
+				// not a store fault. Keep the veto shape so the wake is
+				// still re-armed when no human boundary forbids it, but
+				// skip the abort budget: it bounds persistent write
+				// failures, not cancellations.
+				vetoErr = fmt.Errorf("%w: %w", errDispatchVetoed, ctx.Err())
+			} else {
+				vetoErr = fmt.Errorf("%w: %w: %v", errDispatchVetoed, errWakeDispatchMark, merr)
+			}
 		case !marked:
 			vetoErr = errOutcomeWakeRefused
 		default:
-			// Dispatch committed — the recovery notice may now
-			// truthfully say the wake turn is running. It is sent
-			// best-effort in the background off the critical path.
-			s.sendOutcomeWakeNotice(th)
+			// Dispatch committed — the wake actually took over, so the
+			// pre-dispatch abort budget for this wake identity resets.
+			s.mu.Lock()
+			tc.wakePreClaimAborts = 0
+			tc.wakeAbortNoteID = 0
+			s.mu.Unlock()
+			wakeNoticeArm.Store(true)
 		}
 	}
 	if vetoErr == nil {
 		reply, err = rt.RunTurn(turnCtx, sessionID, turnPrompt, onEvent)
+		if err == nil {
+			// A clean return proves end-to-end execution even when the
+			// runtime emitted no events — the notice is still owed once.
+			emitWakeNotice()
+		}
 	} else {
 		err = vetoErr
 	}

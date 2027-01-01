@@ -764,8 +764,10 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	// Claimed outcome-wake recovery. ClaimOutcomeWakeAndCreateRun commits
 	// the wake consumption and its run row atomically, so every consumed
 	// wake has a run to audit — and the run sweep above already flipped
-	// in-flight claims to 'interrupted'. For each still-consumed wake
-	// whose claiming run was interrupted:
+	// in-flight claims to 'interrupted'. 'cancelled' claims are audited
+	// too: a vetoed turn (stop boundary, dispatch-mark failure) is
+	// finalized before its wake re-arm runs, so a crash in that gap would
+	// otherwise strand the consumed wake forever. For each audited claim:
 	//   - wake_dispatch_at = 0: dispatch never began, so nothing reached
 	//     the executor — re-arm the ORIGINAL wake verbatim (same note,
 	//     agent and notice) under the same boundary guards as
@@ -790,7 +792,7 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		JOIN runs r ON r.id = o.wake_claim_run_id AND r.thread_id = o.thread_id
 		WHERE o.wake_claim_run_id != ''
 		  AND o.wake_pending = 0
-		  AND r.status = 'interrupted'
+		  AND r.status IN ('interrupted', 'cancelled')
 	`)
 	if err != nil {
 		return res, err
@@ -890,7 +892,7 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		}
 		ures, err := tx.ExecContext(ctx, `
 			UPDATE runs SET status = 'outcome_unknown'
-			WHERE id = ? AND status = 'interrupted'
+			WHERE id = ? AND status IN ('interrupted', 'cancelled')
 		`, w.runID)
 		if err != nil {
 			return res, err

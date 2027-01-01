@@ -2077,6 +2077,18 @@ func TestRecoverOnStartupWakeClaimRecovery(t *testing.T) {
 	`); err != nil {
 		t.Fatal(err)
 	}
+	// Undispatched claim finalized 'cancelled' in the claim→re-arm gap —
+	// a crash there must still re-arm the wake, not strand it consumed.
+	noteCancelledUndispatched, runCancelledUndispatched := resolveAndClaim("th-wcu", false)
+	if err := st.CompleteRun(ctx, runCancelledUndispatched, "cancelled", "", "vetoed", "", 2, 1); err != nil {
+		t.Fatal(err)
+	}
+	// Dispatched claim cancelled in the same gap: possibly-executed, so
+	// it freezes as outcome_unknown like an interrupted claim.
+	_, runCancelledDispatched := resolveAndClaim("th-wcd", true)
+	if err := st.CompleteRun(ctx, runCancelledDispatched, "cancelled", "", "vetoed", "", 2, 1); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := st.CheckpointAndClose(); err != nil {
 		t.Fatal(err)
@@ -2094,8 +2106,8 @@ func TestRecoverOnStartupWakeClaimRecovery(t *testing.T) {
 	if rec.InterruptedRuns < 4 {
 		t.Fatalf("expected the in-flight claim runs to be interrupted, got %d", rec.InterruptedRuns)
 	}
-	if rec.RearmedOutcomeWakes != 1 || rec.FrozenWakeRuns != 1 {
-		t.Fatalf("wake recovery counts = rearmed %d frozen %d, want 1/1",
+	if rec.RearmedOutcomeWakes != 2 || rec.FrozenWakeRuns != 2 {
+		t.Fatalf("wake recovery counts = rearmed %d frozen %d, want 2/2",
 			rec.RearmedOutcomeWakes, rec.FrozenWakeRuns)
 	}
 
@@ -2175,6 +2187,30 @@ func TestRecoverOnStartupWakeClaimRecovery(t *testing.T) {
 	}
 	if w, _ := st.GetOutcomeWake(ctx, "th-wdone"); w.WakePending {
 		t.Fatal("wake resurrected for an already-completed run")
+	}
+
+	// --- cancelled undispatched claim: re-armed verbatim ---------------
+	w, err = st.GetOutcomeWake(ctx, "th-wcu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !w.WakePending || w.WakeNoteMsgID != noteCancelledUndispatched {
+		t.Fatalf("cancelled-undispatched wake not re-armed: %+v", w)
+	}
+	if run, _ := st.GetRun(ctx, runCancelledUndispatched); run.Status != "cancelled" {
+		t.Fatalf("cancelled-undispatched claim run status = %s, want cancelled", run.Status)
+	}
+
+	// --- cancelled dispatched claim: frozen, never replayed ------------
+	th, _ = st.GetThread(ctx, "th-wcd")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("cancelled-dispatched thread status = %s, want outcome_unknown", th.Status)
+	}
+	if run, _ := st.GetRun(ctx, runCancelledDispatched); run.Status != "outcome_unknown" {
+		t.Fatalf("cancelled-dispatched claim run status = %s, want outcome_unknown", run.Status)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-wcd"); w.WakePending {
+		t.Fatal("cancelled-dispatched wake re-armed — would replay possibly-executed work")
 	}
 
 	// --- superseded by a newer wake: stale claim ignored ---------------
