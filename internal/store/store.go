@@ -617,6 +617,22 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	}
 	res.MergedOnlineVerdicts = merged
 
+	// Quarantined verdict remnants: an earlier pass already moved a
+	// corrupt record aside, so the scan above no longer sees it — but
+	// its canonical file name is still durable proof an online-anomaly
+	// verdict existed for that run. Match the evidence to started,
+	// still-pending run ids by name only (the corrupt payload is never
+	// read or trusted) and stamp the same 'online' protection BEFORE
+	// the interrupted sweep: the turn then upgrades to outcome_unknown
+	// and freezes its thread for human confirmation in this same
+	// transaction, instead of surviving as plain 'interrupted' work a
+	// startup/node proof could auto-resume.
+	quarMerged, err := s.mergeQuarantinedVerdictsTx(ctx, tx)
+	if err != nil {
+		return res, err
+	}
+	res.MergedQuarantinedVerdicts = quarMerged
+
 	rRes, err := tx.ExecContext(ctx, `
 		UPDATE runs
 		SET status = 'interrupted',

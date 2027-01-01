@@ -343,6 +343,11 @@ type RecoveryResult struct {
 	// (the <db>.online-verdicts side log) merged onto run rows before the
 	// interrupted/startup attribution sweeps ran.
 	MergedOnlineVerdicts int
+	// MergedQuarantinedVerdicts counts started, still-pending runs
+	// stamped with the 'online' outcome triple from QUARANTINED
+	// (.corrupt-*) verdict record evidence: the corrupt payload is
+	// never read — the canonical record file name alone binds the run.
+	MergedQuarantinedVerdicts int
 	CancelledApprovals   []Approval
 	UnconsumedThreads    []Thread
 }
