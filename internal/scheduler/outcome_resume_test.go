@@ -2300,3 +2300,555 @@ func TestOutcomeWakeInvalidRecordStandaloneHint(t *testing.T) {
 		t.Fatalf("worker executed %d turns from an invalid wake record", len(turns))
 	}
 }
+
+// outcomeWakeTestRigDB is outcomeWakeTestRig plus the node manager,
+// workspace manager and store db path, for tests that reopen the
+// database to simulate a hub restart.
+func outcomeWakeTestRigDB(t *testing.T, workerRT runtime.Runtime) (*store.Store, *Scheduler, *dagNodeWorker, *node.Manager, *workspace.Manager, string) {
+	t.Helper()
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, dbPath := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	mgr, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": workerRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	deadConn := workerConnID(t, workers[0])
+	stopDagWorker(t, workers[0])
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-WAKE", "node", "node-a", deadConn, "run", "")
+	return st, sched, workers[0], mgr, wsMgr, dbPath
+}
+
+// runDispatchPhase reads the structured dispatch proof persisted on a
+// run row — the field startup recovery classifies by, never error text.
+func runDispatchPhase(t *testing.T, dbPath, runID string) string {
+	t.Helper()
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	var phase string
+	if err := rawDB.QueryRow(`SELECT dispatch_phase FROM runs WHERE id = ?`, runID).Scan(&phase); err != nil {
+		t.Fatalf("read dispatch_phase for %s: %v", runID, err)
+	}
+	return phase
+}
+
+// TestOutcomeWakeBusinessFailureOfflineTextNoReplay proves a worker
+// business failure whose error TEXT is identical to the node-offline
+// message is still a determinate 'failed' outcome: recovery classifies
+// the run from persisted structure (status + dispatch_phase), never from
+// spoofable error text, so a hub restart must not replay the consumed
+// wake.
+func TestOutcomeWakeBusinessFailureOfflineTextNoReplay(t *testing.T) {
+	ctx := context.Background()
+	// The worker returns an ordinary business error carrying the exact
+	// text of node.ErrNodeOffline — over the wire it is a plain error
+	// reply, not a typed non-delivery.
+	offlineText := node.ErrNodeOffline.Error()
+	errHandler := func(context.Context, store.Agent, store.Thread, string, string, func(runtime.Event)) (string, error) {
+		return "", errors.New(offlineText)
+	}
+	remoteRT := newRecRuntime(errHandler)
+	st, sched, w, mgr, wsMgr, dbPath := outcomeWakeTestRigDB(t, remoteRT)
+	fm := &fakeMessenger{}
+	sched.SetMessenger(fm)
+
+	restartDagWorker(t, ctx, w, map[string]runtime.Runtime{"remote-mock": remoteRT})
+	waitIdle(t, sched, "th-1")
+
+	// The turn genuinely reached the executor and got a real (error)
+	// reply: the notice fired once, the run is 'failed', the wake is
+	// consumed — and the persisted dispatch proof is 'sent', not
+	// 'pre_wire', despite the offline-looking error text.
+	deadline := time.Now().Add(3 * time.Second)
+	for fm.countSystem("已自动解除") != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("recovery notices = %d, want exactly 1", fm.countSystem("已自动解除"))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The notice fires on response receipt, before the run row is
+	// finalized — wait for the chain to fully unwind first.
+	waitIdle(t, sched, "th-1")
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("list runs: %v", err)
+	}
+	claimRun := runs[0]
+	if claimRun.Status != "failed" {
+		t.Fatalf("wake turn run status = %s, want failed", claimRun.Status)
+	}
+	if !strings.Contains(claimRun.ErrorMsg, offlineText) {
+		t.Fatalf("run error should carry the worker's business error, got %q", claimRun.ErrorMsg)
+	}
+	if phase := runDispatchPhase(t, dbPath, claimRun.ID); phase != store.RunDispatchSent {
+		t.Fatalf("dispatch_phase = %q, want %q — offline-looking text must not prove non-delivery",
+			phase, store.RunDispatchSent)
+	}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "open" {
+		t.Fatalf("thread status = %s, want open (determinate failure does not freeze)", th.Status)
+	}
+	wk, err := st.GetOutcomeWake(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wk.WakePending {
+		t.Fatal("wake re-armed after a determinate error response")
+	}
+
+	// Hub restart: startup recovery must leave the consumed wake alone
+	// — a 'failed' run with 'sent' proof is a known outcome whose wake
+	// was legitimately consumed.
+	_ = st.CheckpointAndClose()
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.CheckpointAndClose() })
+	res, err := st2.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RearmedOutcomeWakes != 0 {
+		t.Fatalf("RearmedOutcomeWakes = %d, want 0 — offline-looking error text must not replay the wake", res.RearmedOutcomeWakes)
+	}
+	if res.FrozenWakeRuns != 0 {
+		t.Fatalf("FrozenWakeRuns = %d, want 0 — determinate failure is not outcome-unknown", res.FrozenWakeRuns)
+	}
+
+	// A resumed scheduler on the reopened store finds no pending wake
+	// and no frozen thread: the worker sees no second turn.
+	fm2 := &fakeMessenger{}
+	coord2 := approval.NewCoordinator(st2, nil)
+	sched2 := New(st2, map[string]runtime.Runtime{"mock": newRecRuntime(reportHandler)}, coord2, fm2, t.TempDir())
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sched2.Shutdown(c)
+	})
+	sched2.SetWorkspaceManager(wsMgr)
+	sched2.SetNodeManager(mgr)
+	sched2.ResumeOutcomeUnknownThreads(ctx)
+	time.Sleep(300 * time.Millisecond)
+	waitIdle(t, sched2, "th-1")
+
+	th2, err := st2.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th2.Status != "open" {
+		t.Fatalf("post-restart thread status = %s, want open", th2.Status)
+	}
+	if wk2, _ := st2.GetOutcomeWake(ctx, "th-1"); wk2.WakePending {
+		t.Fatal("wake resurrected after restart — determinate failure was replayed")
+	}
+	_, _, _, turns := remoteRT.snapshot()
+	if len(turns) != 1 {
+		t.Fatalf("remote turns = %d, want exactly 1 (no replay after restart)", len(turns))
+	}
+}
+
+// TestOutcomeWakeOnlineUnknownManualConfirmAfterRestart proves an
+// ONLINE outcome_unknown — a worker reporting ambiguous results on a
+// live connection — stays unattributed through a hub restart and node
+// reconnect: automatic recovery must never unlock it, and only the
+// manual !confirm path resolves the guard.
+func TestOutcomeWakeOnlineUnknownManualConfirmAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	// The worker answers run_turn with the outcome_unknown error code
+	// while the connection stays perfectly healthy — an online runtime
+	// anomaly, not a disconnect.
+	errHandler := func(context.Context, store.Agent, store.Thread, string, string, func(runtime.Event)) (string, error) {
+		return "", fmt.Errorf("%w: executor lost track of the turn", runtime.ErrOutcomeUnknown)
+	}
+	remoteRT := newRecRuntime(errHandler)
+	st, sched, w, mgr, wsMgr, dbPath := outcomeWakeTestRigDB(t, remoteRT)
+	fm := &fakeMessenger{}
+	sched.SetMessenger(fm)
+
+	restartDagWorker(t, ctx, w, map[string]runtime.Runtime{"remote-mock": remoteRT})
+
+	// The wake turn reaches the executor, gets a genuine outcome_unknown
+	// reply, and the thread freezes — unattributed, because no in-flight
+	// disconnect exists to blame.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		th, _ := st.GetThread(ctx, "th-1")
+		if th.Status == "outcome_unknown" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("thread never froze, status=%s", th.Status)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	waitIdle(t, sched, "th-1")
+	frozen, err := st.ListOutcomeUnknownThreads(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ft *store.FrozenOutcomeThread
+	for i := range frozen {
+		if frozen[i].ID == "th-1" {
+			ft = &frozen[i]
+		}
+	}
+	if ft == nil {
+		t.Fatal("th-1 missing from frozen list")
+	}
+	if ft.Cause != "" {
+		t.Fatalf("online anomaly freeze cause = %q, want unattributed", ft.Cause)
+	}
+	// The consumed wake's bookkeeping was reset by the freeze — nothing
+	// may resurrect it.
+	if wk, _ := st.GetOutcomeWake(ctx, "th-1"); wk.WakePending {
+		t.Fatal("wake still pending after outcome freeze")
+	}
+
+	// Hub restart + worker reconnect on a NEW connection generation:
+	// neither may unlock the unattributed freeze.
+	_ = st.CheckpointAndClose()
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.CheckpointAndClose() })
+	res, err := st2.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RearmedOutcomeWakes != 0 || res.FrozenWakeRuns != 0 {
+		t.Fatalf("startup audit touched the already-frozen thread: rearmed=%d frozen=%d",
+			res.RearmedOutcomeWakes, res.FrozenWakeRuns)
+	}
+
+	fm2 := &fakeMessenger{}
+	coord2 := approval.NewCoordinator(st2, nil)
+	sched2 := New(st2, map[string]runtime.Runtime{"mock": newRecRuntime(reportHandler)}, coord2, fm2, t.TempDir())
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sched2.Shutdown(c)
+	})
+	sched2.SetWorkspaceManager(wsMgr)
+	sched2.SetNodeManager(mgr)
+
+	// Retire the still-connected pre-restart worker generation before
+	// dialing the new one: restartDagWorker only swaps the handle, it
+	// does not stop the previous worker, whose reconnect loop would
+	// otherwise leak past the test.
+	stopDagWorker(t, w)
+	restartDagWorker(t, ctx, w, map[string]runtime.Runtime{"remote-mock": remoteRT})
+	sched2.ResumeOutcomeUnknownThreads(ctx)
+	time.Sleep(400 * time.Millisecond)
+
+	th2, err := st2.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th2.Status != "outcome_unknown" {
+		t.Fatalf("online anomaly auto-resumed after restart+reconnect: %s", th2.Status)
+	}
+	_, _, _, turns := remoteRT.snapshot()
+	if len(turns) != 1 {
+		t.Fatalf("remote turns = %d, want exactly 1 (no replay of the unknown turn)", len(turns))
+	}
+
+	// Only the manual path resolves it.
+	if err := sched2.ResolveUnknownThread(ctx, "th-1"); err != nil {
+		t.Fatalf("manual confirm failed: %v", err)
+	}
+	th2, _ = st2.GetThread(ctx, "th-1")
+	if th2.Status != "open" {
+		t.Fatalf("post-confirm status = %s, want open", th2.Status)
+	}
+}
+
+// TestOutcomeWakeCancelLateReplyNoNotice proves a REAL !stop landing
+// while the wake turn is in flight suppresses the recovery notice
+// completely: the cancelled call drops its receipt hook, the worker's
+// late success reply finds nothing registered, and even a stray event
+// could not emit — the turn context is already done.
+func TestOutcomeWakeCancelLateReplyNoNotice(t *testing.T) {
+	ctx := context.Background()
+	// The worker-side turn blocks past cancellation and then reports
+	// SUCCESS — modelling remote work that finishes after the hub gave
+	// up on it. Its late reply must never count as a recovery notice.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce, releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	blockHandler := func(ctx context.Context, a store.Agent, th store.Thread, init, prompt string, onEvent func(runtime.Event)) (string, error) {
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+		return reportHandler(ctx, a, th, init, prompt, onEvent)
+	}
+	remoteRT := newRecRuntime(blockHandler)
+	st, sched, w, _ := outcomeWakeTestRig(t, remoteRT)
+	fm := &fakeMessenger{}
+	sched.SetMessenger(fm)
+
+	restartDagWorker(t, ctx, w, map[string]runtime.Runtime{"remote-mock": remoteRT})
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wake turn never reached the worker")
+	}
+
+	// Real !stop while the request is genuinely in flight.
+	if !sched.StopThread(ctx, "th-1") {
+		t.Fatal("!stop found nothing to stop — in-flight wake turn not counted")
+	}
+	waitIdle(t, sched, "th-1")
+
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "stopped" {
+		t.Fatalf("thread status = %s, want stopped", th.Status)
+	}
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("list runs: %v", err)
+	}
+	if runs[0].Status != "cancelled" {
+		t.Fatalf("in-flight wake run status = %s, want cancelled", runs[0].Status)
+	}
+	if wk, _ := st.GetOutcomeWake(ctx, "th-1"); wk.WakePending {
+		t.Fatal("wake re-armed after !stop — recovery would resurrect the thread")
+	}
+
+	// Only NOW does the worker's late success reply go out — the hub
+	// already dropped the pending entry and receipt hook, so nothing
+	// can fire the notice.
+	releaseOnce.Do(func() { close(release) })
+	time.Sleep(400 * time.Millisecond)
+	if got := fm.countSystem("已自动解除"); got != 0 {
+		t.Fatalf("recovery notices = %d after cancel + late reply, want 0", got)
+	}
+	if got := fm.countSystem("核对进度继续"); got != 0 {
+		t.Fatalf("wake-claim notices = %d after cancel + late reply, want 0", got)
+	}
+	_, _, _, turns := remoteRT.snapshot()
+	if len(turns) != 1 {
+		t.Fatalf("remote turns = %d, want exactly 1", len(turns))
+	}
+}
+
+// TestOutcomeWakeFinalizeFallbackKeepsAuditableState injects a failure
+// on the paired wake re-arm write itself: the atomic completion rolls
+// back, the fallback must still persist the run's terminal status and
+// 'pre_wire' proof atomically, leave a guidance note, and — crucially —
+// NOT blindly re-arm the wake. Startup recovery then re-drives the
+// consumed wake from the persisted proof exactly once.
+func TestOutcomeWakeFinalizeFallbackKeepsAuditableState(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, dbPath := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	fm := &fakeMessenger{}
+	sched.SetMessenger(fm)
+	mgr, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	deadConn := workerConnID(t, workers[0])
+	stopDagWorker(t, workers[0])
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-FALLBACK", "node", "node-a", deadConn, "run", "")
+
+	// Fail ONLY the wake re-arm transition: it is the single write that
+	// resets wake_dispatch_at from >0 back to 0 — claim and mark never
+	// produce that transition in this window.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`CREATE TRIGGER test_fail_wake_rearm
+		BEFORE UPDATE ON thread_outcomes
+		WHEN OLD.wake_dispatch_at > 0 AND NEW.wake_dispatch_at = 0
+		BEGIN SELECT RAISE(ABORT, 'injected wake rearm failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = rawDB.Exec(`DROP TRIGGER IF EXISTS test_fail_wake_rearm`) }()
+
+	// Kill the worker inside preRunTurnHook so RunTurn returns a bare
+	// ErrNodeOffline — provable non-delivery that takes the re-arm path.
+	var hooked atomic.Bool
+	sched.preRunTurnHook = func() {
+		if hooked.CompareAndSwap(false, true) {
+			stopDagWorker(t, workers[0])
+		}
+	}
+	// conn-2 registers whenever it dials — the armed hook can kill it
+	// within milliseconds, so don't wait for an online observation.
+	w2, err := node.NewWorker(node.WorkerConfig{
+		HubURL:          "ws" + strings.TrimPrefix(workers[0].server.URL, "http"),
+		Token:           "tok",
+		NodeID:          workers[0].id,
+		WorkspaceRoot:   filepath.Join(t.TempDir(), "ws-"+workers[0].id+"-re"),
+		Runtimes:        map[string]runtime.Runtime{"remote-mock": remoteRT},
+		MaxConcurrent:   0,
+		ApprovalTimeout: time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("worker %s restart: %v", workers[0].id, err)
+	}
+	wctx, wcancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- w2.Run(wctx) }()
+	workers[0].cancel, workers[0].done, workers[0].worker = wcancel, done, w2
+
+	// Wait for the wake turn to reach dispatch: the run row is created
+	// immediately before the hook fires, so its appearance proves the
+	// claim was consumed.
+	runsBefore := runCount(t, st, "th-1")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if runCount(t, st, "th-1") > runsBefore {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("wake turn never reached dispatch")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	waitIdle(t, sched, "th-1")
+
+	// The paired write failed, but the run still finalized with its
+	// terminal status AND the 'pre_wire' proof — auditable state, not a
+	// stranded 'running' row.
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil || len(runs) == 0 {
+		t.Fatalf("list runs: %v", err)
+	}
+	claimRun := runs[0]
+	if claimRun.Status != "failed" {
+		t.Fatalf("fallback run status = %s, want failed", claimRun.Status)
+	}
+	if phase := runDispatchPhase(t, dbPath, claimRun.ID); phase != store.RunDispatchPreWire {
+		t.Fatalf("dispatch_phase = %q, want %q — non-delivery proof must survive the paired-write failure",
+			phase, store.RunDispatchPreWire)
+	}
+	// The wake was NOT blindly re-armed: it stays consumed with its
+	// claim audit intact, waiting for startup recovery.
+	wk, err := st.GetOutcomeWake(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wk.WakePending {
+		t.Fatal("wake re-armed despite the paired-write failure — blind replay")
+	}
+	if wk.WakeClaimRunID != claimRun.ID || wk.WakeDispatchAt <= 0 {
+		t.Fatalf("claim audit lost: %+v", wk)
+	}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "open" {
+		t.Fatalf("thread status = %s, want open", th.Status)
+	}
+	// Guidance: without a restart nothing refires the wake, so the human
+	// gets a concrete way forward.
+	msgs, err := st.ListThreadMessages(ctx, "th-1", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundGuidance := false
+	for _, m := range msgs {
+		if strings.Contains(m.Content, "Hub 重启后将自动继续") {
+			foundGuidance = true
+			break
+		}
+	}
+	if !foundGuidance {
+		t.Fatal("no guidance note after paired-write failure")
+	}
+	// No notice: the request never reached the executor.
+	if got := fm.countSystem("已自动解除"); got != 0 {
+		t.Fatalf("recovery notices = %d for a non-delivered turn, want 0", got)
+	}
+
+	// Drop the fault and simulate the hub restart: startup recovery
+	// re-arms the consumed wake from the persisted 'pre_wire' proof —
+	// exactly once — and the resumed scheduler takes it over.
+	if _, err := rawDB.Exec(`DROP TRIGGER test_fail_wake_rearm`); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.CheckpointAndClose()
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.CheckpointAndClose() })
+	res, err := st2.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RearmedOutcomeWakes != 1 {
+		t.Fatalf("RearmedOutcomeWakes = %d, want exactly 1 (pre_wire claim re-arms from persisted proof)", res.RearmedOutcomeWakes)
+	}
+	if res.FrozenWakeRuns != 0 {
+		t.Fatalf("FrozenWakeRuns = %d, want 0 — provable non-delivery must not freeze", res.FrozenWakeRuns)
+	}
+
+	fm2 := &fakeMessenger{}
+	coord2 := approval.NewCoordinator(st2, nil)
+	sched2 := New(st2, map[string]runtime.Runtime{"mock": localRT}, coord2, fm2, t.TempDir())
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sched2.Shutdown(c)
+	})
+	sched2.SetWorkspaceManager(wsMgr)
+	sched2.SetNodeManager(mgr)
+
+	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
+	sched2.ResumeOutcomeUnknownThreads(ctx)
+	waitThreadDone(t, st2, "th-1")
+	waitIdle(t, sched2, "th-1")
+
+	th2, err := st2.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th2.Status != "done" {
+		t.Fatalf("post-restart takeover did not finish, status=%s", th2.Status)
+	}
+	_, _, _, turns := remoteRT.snapshot()
+	if len(turns) != 1 {
+		t.Fatalf("remote turns = %d, want exactly 1 (single post-restart dispatch)", len(turns))
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for fm2.countSystem("已自动解除") != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("post-restart recovery notices = %d, want exactly 1", fm2.countSystem("已自动解除"))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

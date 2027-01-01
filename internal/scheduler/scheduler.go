@@ -4096,10 +4096,14 @@ func (s *Scheduler) runRuntimeWithProgress(
 	// actually received the turn) or a clean RunTurn return emits the
 	// recovery notice exactly once. A pre-wire drop re-arms the wake
 	// and stays silent — the attempt that truly takes over notifies.
+	// The notice is additionally gated on THIS turn still being live:
+	// a !stop/!reset/shutdown cancel or a turn timeout cancels turnCtx,
+	// and a late event or post-cancel response must never emit a
+	// "recovery succeeded" claim for a turn the human already stopped.
 	var wakeNoticeArm atomic.Bool
 	var wakeNoticeOnce sync.Once
 	emitWakeNotice := func() {
-		if !wakeNoticeArm.Load() {
+		if !wakeNoticeArm.Load() || turnCtx.Err() != nil {
 			return
 		}
 		wakeNoticeOnce.Do(func() { s.sendOutcomeWakeNotice(th) })
@@ -4189,6 +4193,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 			wakeNoticeArm.Store(true)
 		}
 	}
+	runTurnInvoked := false
 	if vetoErr == nil {
 		// A claimed wake installs the response-receipt hook: any genuine
 		// worker reply — clean result, plain error, auth_required or
@@ -4201,6 +4206,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 		if wakeClaimed {
 			runCtx = node.WithRunTurnResponse(turnCtx, emitWakeNotice)
 		}
+		runTurnInvoked = true
 		reply, err = rt.RunTurn(runCtx, sessionID, turnPrompt, onEvent)
 		if err == nil {
 			// A clean return proves end-to-end execution even when the
@@ -4210,6 +4216,21 @@ func (s *Scheduler) runRuntimeWithProgress(
 	} else {
 		err = vetoErr
 	}
+
+	// dispatchPhase is the structured, error-text-free record of how far
+	// this turn's request provably progressed toward the executor,
+	// persisted on the run row so startup recovery never has to infer
+	// delivery from error_msg. 'pre_wire' requires positive proof —
+	// RunTurn was never invoked (a dispatch veto) or the error is a
+	// typed non-delivery (node offline / send failure). An in-flight
+	// disconnect or outcome_unknown chain proves the request WAS
+	// written, and everything else stays 'sent': unknown delivery must
+	// freeze on recovery, never replay.
+	dispatchPhase := store.RunDispatchSent
+	if !runTurnInvoked || provableNonDelivery(err) {
+		dispatchPhase = store.RunDispatchPreWire
+	}
+
 	// Single end timestamp for duration_ms, runtime_ms and the approval-wait
 	// close so the three can never disagree by a millisecond boundary.
 	runEnd := time.Now()
@@ -4249,13 +4270,14 @@ func (s *Scheduler) runRuntimeWithProgress(
 		}
 		s.completeTurnRun(context.Background(), th, triggerMsgID, wakeClaimed,
 			store.RunCompletion{
-				ID:         runID,
-				ThreadID:   th.ID,
-				Status:     status,
-				ErrMsg:     errMsg,
-				TokenUsage: usageJSON,
-				EndedAt:    time.Now().Unix(),
-				DurationMs: durMs,
+				ID:            runID,
+				ThreadID:      th.ID,
+				Status:        status,
+				ErrMsg:        errMsg,
+				TokenUsage:    usageJSON,
+				EndedAt:       time.Now().Unix(),
+				DurationMs:    durMs,
+				DispatchPhase: dispatchPhase,
 			}, err)
 		_ = s.store.SetRunMetrics(context.Background(), runID, mt.snapshot())
 		logw.finish(status, errMsg, durMs)
@@ -4277,7 +4299,16 @@ func (s *Scheduler) runRuntimeWithProgress(
 	}
 
 	if isRepair {
-		_ = s.store.CompleteRun(context.Background(), runID, "done", "repair", "", usageJSON, time.Now().Unix(), durMs)
+		_ = s.store.CompleteRunDetailed(context.Background(), store.RunCompletion{
+			ID:            runID,
+			ThreadID:      th.ID,
+			Status:        "done",
+			Action:        "repair",
+			TokenUsage:    usageJSON,
+			EndedAt:       time.Now().Unix(),
+			DurationMs:    durMs,
+			DispatchPhase: dispatchPhase,
+		})
 		_ = s.store.SetRunMetrics(context.Background(), runID, mt.snapshot())
 	}
 	logw.finish("done", "", durMs)
@@ -4308,14 +4339,47 @@ func (s *Scheduler) runRuntimeWithProgress(
 //     via CompleteRunAndRearmWake — the old split could strand the
 //     consumed wake forever or double-process it.
 //
-// Every other outcome keeps the plain CompleteRun. If an atomic call
-// fails, the historical split writes run as a fallback so a transient
-// store error degrades exactly like before instead of leaving the run
-// 'running' with its wake bookkeeping untouched.
+// Every other outcome persists through CompleteRunDetailed, which writes
+// the terminal status TOGETHER with the run's dispatch phase and outcome
+// attribution — the structured proof startup recovery classifies crash-
+// left runs by, never error text.
+//
+// When a paired write fails there is deliberately NO fallback to split
+// writes: retrying CompleteRun + RearmOutcomeWake / MarkThreadOutcomeUnknown
+// as separate transactions is exactly the crash window the atomic APIs
+// closed, and a blind re-arm could replay a request that did reach the
+// executor. Instead the run's terminal state — status, dispatch_phase and
+// outcome_* attribution — is persisted atomically on its own, leaving the
+// consumed wake for startup recovery to re-drive ONLY from that persisted
+// proof (a 'pre_wire' claim re-arms, an 'outcome_unknown' run freezes with
+// its recorded attribution), while human boundaries keep vetoing inside
+// the audit's own guards. The re-arm failure additionally leaves a
+// persisted guidance note: without a restart nothing refires the wake, so
+// the human needs a concrete way forward.
 func (s *Scheduler) completeTurnRun(ctx context.Context, th store.Thread, triggerMsgID int64, wakeClaimed bool, c store.RunCompletion, turnErr error) {
-	completePlain := func() {
-		if err := s.store.CompleteRun(ctx, c.ID, c.Status, c.Action, c.ErrMsg, c.TokenUsage, c.EndedAt, c.DurationMs); err != nil {
-			s.logger.Warn("complete run failed",
+	// Mirror this turn's trusted freeze attribution onto the run
+	// completion up front, so EVERY persistence path below — the paired
+	// freeze and the auditable fallback alike — carries the same
+	// outcome_* proof startup recovery reads.
+	if isOutcomeUnknown(turnErr) {
+		causeNode, lostConn := s.outcomeFreezeCause(turnErr, th.NodeID)
+		c.OutcomeNode, c.OutcomeLostConn = causeNode, lostConn
+		if causeNode != "" {
+			c.OutcomeCause = "node"
+		}
+	}
+
+	// finalizeRun is the auditable fallback: it persists the run's
+	// terminal fields in ONE transaction and touches NO wake bookkeeping.
+	// A consumed wake stays consumed — startup recovery re-drives it only
+	// from the persisted structured proof, never from a blind replay
+	// attempted here.
+	finalizeRun := func(cause error) {
+		s.logger.Warn("atomic run completion failed; persisting terminal run state without paired wake bookkeeping",
+			"component", "scheduler", "thread_id", th.ID, "run_id", c.ID,
+			"err", logging.Redact(cause.Error()))
+		if err := s.store.CompleteRunDetailed(ctx, c); err != nil {
+			s.logger.Error("run completion persistence failed; startup audit will classify the run",
 				"component", "scheduler", "thread_id", th.ID, "run_id", c.ID,
 				"err", logging.Redact(err.Error()))
 		}
@@ -4323,31 +4387,27 @@ func (s *Scheduler) completeTurnRun(ctx context.Context, th store.Thread, trigge
 
 	switch {
 	case c.Status == "outcome_unknown":
-		causeNode, lostConn := s.outcomeFreezeCause(turnErr, th.NodeID)
-		cause := ""
-		if causeNode != "" {
-			cause = "node"
-		}
 		if err := s.store.CompleteRunAndFreezeOutcome(ctx, c, store.OutcomeFreezeAttribution{
-			Cause:     cause,
-			CauseNode: causeNode,
-			LostConn:  lostConn,
+			Cause:     c.OutcomeCause,
+			CauseNode: c.OutcomeNode,
+			LostConn:  c.OutcomeLostConn,
 			CauseKind: "run",
 			CauseRef:  c.ID,
 		}); err != nil {
-			s.logger.Warn("atomic run completion + outcome freeze failed; falling back to split writes",
-				"component", "scheduler", "thread_id", th.ID, "run_id", c.ID,
-				"err", logging.Redact(err.Error()))
-			completePlain()
+			finalizeRun(err)
 			// The freeze itself is retried by handleTurnError's
-			// MarkThreadOutcomeUnknown, same as before the atomic path.
+			// MarkThreadOutcomeUnknown, same as before the atomic path;
+			// if that fails too the run row's outcome_* proof lets the
+			// startup orphan audit freeze with correct attribution.
 		}
 
-	case wakeClaimed && !isOutcomeUnknown(turnErr) &&
-		(errors.Is(turnErr, node.ErrNodeOffline) || errors.Is(turnErr, errDispatchVetoed)):
-		// Provable non-delivery: only these two error shapes prove the
-		// request never reached the executor — a plain failure or an
-		// ambiguous outcome must NOT resurrect the wake.
+	case wakeClaimed && provableNonDelivery(turnErr):
+		// Provable non-delivery only: a dispatch veto or a typed
+		// node-offline/send failure — a plain failure or an ambiguous
+		// outcome must NOT resurrect the wake. The caller recorded
+		// dispatch_phase='pre_wire' from the trusted dispatch result and
+		// the paired transaction re-asserts it, so the same proof
+		// survives a failed paired write for startup recovery.
 		rearm := true
 		if errors.Is(turnErr, errWakeDispatchMark) {
 			// A persistently failing dispatch-mark write would otherwise
@@ -4357,23 +4417,29 @@ func (s *Scheduler) completeTurnRun(ctx context.Context, th store.Thread, trigge
 				"派发状态写入失败（本地存储故障，远端请求未发出）")
 		}
 		if !rearm {
-			completePlain()
+			if err := s.store.CompleteRunDetailed(ctx, c); err != nil {
+				s.logger.Warn("complete run failed",
+					"component", "scheduler", "thread_id", th.ID, "run_id", c.ID,
+					"err", logging.Redact(err.Error()))
+			}
 			return
 		}
 		if _, err := s.store.CompleteRunAndRearmWake(ctx, c); err != nil {
-			s.logger.Warn("atomic run completion + wake re-arm failed; falling back to split writes",
-				"component", "scheduler", "thread_id", th.ID, "run_id", c.ID,
-				"err", logging.Redact(err.Error()))
-			completePlain()
-			if rerr := s.store.RearmOutcomeWake(ctx, th.ID); rerr != nil {
-				s.logger.Warn("rearm outcome wake failed",
-					"component", "scheduler", "thread_id", th.ID,
-					"err", logging.Redact(rerr.Error()))
-			}
+			finalizeRun(err)
+			// The wake stays consumed with its claim audit intact: the
+			// persisted 'pre_wire' phase lets startup recovery re-arm it,
+			// but only after a restart — until then nothing refires it,
+			// so leave the human a concrete way forward.
+			s.noteSystemEvent(context.Background(), th.ID,
+				"（系统提示）自动恢复回合的原子收尾写入失败（本地存储故障），远端请求未发出、未产生副作用；恢复所需状态已持久化，Hub 重启后将自动继续，也可直接发送新指令。")
 		}
 
 	default:
-		completePlain()
+		if err := s.store.CompleteRunDetailed(ctx, c); err != nil {
+			s.logger.Warn("complete run failed",
+				"component", "scheduler", "thread_id", th.ID, "run_id", c.ID,
+				"err", logging.Redact(err.Error()))
+		}
 	}
 }
 
@@ -4499,6 +4565,24 @@ func (s *Scheduler) collectRebuildWorkspaceContext(ctx context.Context, th store
 // directly. Neither may be auto-retried.
 func isOutcomeUnknown(err error) bool {
 	return errors.Is(err, node.ErrTurnOutcomeUnknown) || errors.Is(err, runtime.ErrOutcomeUnknown)
+}
+
+// provableNonDelivery reports whether turnErr is trusted typed evidence
+// that the turn request never reached the executor: a dispatch veto
+// recorded before RunTurn, or a node-offline/send failure. It deliberately
+// excludes outcome_unknown chains and in-flight disconnects — both prove
+// the request WAS written to the wire — and never consults error text, so
+// a worker returning the offline message as an ordinary business failure
+// can never masquerade as non-delivery.
+func provableNonDelivery(err error) bool {
+	if err == nil || isOutcomeUnknown(err) {
+		return false
+	}
+	var inFlight *node.InFlightDisconnectError
+	if errors.As(err, &inFlight) {
+		return false
+	}
+	return errors.Is(err, node.ErrNodeOffline) || errors.Is(err, errDispatchVetoed)
 }
 
 func (s *Scheduler) handleTurnError(ctx context.Context, th store.Thread, agent store.Agent, _ int64, _ bool, runID string, err error) turnOutcome {
