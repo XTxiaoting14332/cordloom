@@ -780,15 +780,52 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	// serial run) and AutoResumeUnknownOutcome could wake a
 	// possibly-executed turn. started_at > 0 keeps never-dispatched
 	// rows out: they cannot carry a received anomaly.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE runs
-		SET status = 'outcome_unknown',
-		    error_msg = CASE WHEN error_msg = '' THEN 'daemon restarted while running' ELSE error_msg END
-		WHERE status = 'interrupted'
-		  AND outcome_cause = 'online'
-		  AND started_at > 0
-	`); err != nil {
+	//
+	// The SAME human-boundary veto the orphan audit applies also gates
+	// the upgrade: a run whose trigger a !stop/!reset already covers
+	// (or a triggerless run on a boundary-touched thread) was decided
+	// by the operator — upgrading it would leave an outcome_unknown
+	// row no freeze ever claims, which then vetoes every LATER freeze's
+	// auto-resume on this thread. Such runs keep the plain
+	// 'interrupted' attribution instead.
+	ouRows, err := tx.QueryContext(ctx, `
+		SELECT r.id, r.trigger_msg_id,
+		       COALESCE(t.reset_seq, 0), COALESCE(t.cancel_seq, 0)
+		FROM runs r
+		LEFT JOIN threads t ON t.id = r.thread_id
+		WHERE r.status = 'interrupted'
+		  AND r.outcome_cause = 'online'
+		  AND r.started_at > 0
+	`)
+	if err != nil {
 		return res, err
+	}
+	var onlineUpgrades []string
+	for ouRows.Next() {
+		var id string
+		var triggerID, resetSeq, cancelSeq int64
+		if err := ouRows.Scan(&id, &triggerID, &resetSeq, &cancelSeq); err != nil {
+			_ = ouRows.Close()
+			return res, err
+		}
+		if humanBoundaryCoveredRun(triggerID, resetSeq, cancelSeq) {
+			continue
+		}
+		onlineUpgrades = append(onlineUpgrades, id)
+	}
+	_ = ouRows.Close()
+	if err := ouRows.Err(); err != nil {
+		return res, err
+	}
+	for _, id := range onlineUpgrades {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE runs
+			SET status = 'outcome_unknown',
+			    error_msg = CASE WHEN error_msg = '' THEN 'daemon restarted while running' ELSE error_msg END
+			WHERE id = ? AND status = 'interrupted'
+		`, id); err != nil {
+			return res, err
+		}
 	}
 	// A daemon restart resets every connection generation (connSeq is
 	// in-memory): 'node' markers recorded against pre-restart conn ids
@@ -1159,11 +1196,7 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		// re-freezing would override that decision. Triggerless runs
 		// (internal/scheduled turns) freeze only when no boundary
 		// ever landed on the thread.
-		if o.triggerID > 0 {
-			if o.resetSeq >= o.triggerID || o.cancelSeq >= o.triggerID {
-				continue
-			}
-		} else if o.resetSeq != 0 || o.cancelSeq != 0 {
+		if humanBoundaryCoveredRun(o.triggerID, o.resetSeq, o.cancelSeq) {
 			continue
 		}
 		// DAG task runs freeze with 'graphs' attribution — the same
@@ -2132,6 +2165,21 @@ func (s *Store) resolveUnknownOutcome(ctx context.Context, threadID, newThreadSt
 	return latest, nil
 }
 
+// humanBoundaryCoveredRun reports whether a human !stop/!reset boundary
+// already covers this run's trigger — the single per-run veto every
+// audit shares: a triggered run is covered when reset_seq or cancel_seq
+// reached its trigger message (the operator saw this work and chose a
+// resolution); a triggerless run (internal/scheduled turns) is covered
+// once ANY boundary ever landed on the thread. Frozen threads keep
+// their protection regardless — this only decides whether NEW freeze
+// or upgrade work may treat the run as already decided.
+func humanBoundaryCoveredRun(triggerMsgID, resetSeq, cancelSeq int64) bool {
+	if triggerMsgID > 0 {
+		return resetSeq >= triggerMsgID || cancelSeq >= triggerMsgID
+	}
+	return resetSeq != 0 || cancelSeq != 0
+}
+
 // recordThreadOutcomeFreezeTx writes the freeze marker for a thread that
 // just transitioned into 'outcome_unknown' inside tx: head is the highest
 // message id visible at freeze time, frozen_at the freeze timestamp, and
@@ -2737,16 +2785,23 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, e
 	}
 
 	// Scope guard: every 'outcome_unknown' run on the thread must
-	// belong to THIS freeze. A second unknown turn that landed while
-	// the thread was already frozen — an online anomaly on a healthy
-	// node, say — is not the disconnect/startup work being resumed;
-	// marking it auto_resumed (or opening the thread over it) would
-	// lift a protection that still needs human confirmation, so the
-	// whole resume refuses and stays on the manual path. Precise
-	// markers scope the covered runs ('run'+id, 'graphs'+ids);
-	// kind='' markers recorded no scope and keep the historical
-	// blanket semantics.
-	covered, err := outcomeRunsCoveredByFreeze(ctx, tx, threadID, marker)
+	// belong to THIS freeze — with ONE exemption: a run a human
+	// !stop/!reset boundary already covers is decided work the operator
+	// resolved before this freeze existed (the same veto the startup
+	// orphan audit applies). Such foreign runs neither need the
+	// freeze's scope nor block it, and this transition never flips
+	// them. A second unknown turn that landed while the thread was
+	// already frozen — an online anomaly on a healthy node, say — is
+	// not the disconnect/startup work being resumed and is not
+	// human-decided either, so it still vetoes the whole resume and
+	// stays on the manual path. Precise markers scope the covered runs
+	// ('run'+id, 'graphs'+ids); kind='' markers recorded no scope and
+	// keep the historical blanket semantics.
+	unknown, err := outcomeUnknownRunsTx(ctx, tx, threadID)
+	if err != nil {
+		return AutoResumeResult{}, err
+	}
+	flippable, covered, err := outcomeRunsCoveredByFreeze(ctx, tx, threadID, marker, unknown, resetSeq, cancelSeq)
 	if err != nil {
 		return AutoResumeResult{}, err
 	}
@@ -2762,7 +2817,8 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, e
 	// resolved, silently dropping a possibly-executed turn's
 	// human-confirmation protection. Any pending record for a run this
 	// transition would flip refuses the whole resume; records belonging
-	// to other threads or non-unknown runs never block it.
+	// to other threads, non-unknown runs, or human-decided foreign runs
+	// this transition leaves untouched never block it.
 	//
 	// The check and the commit are serialized per run: holding every
 	// flipped run's verdict stripe from here through tx.Commit makes a
@@ -2772,13 +2828,9 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, e
 	// runs' stripes are held, so an auto-resume waiting on the SQLite
 	// connection or write lock never blocks verdicts for unrelated
 	// turns.
-	unknownIDs, err := outcomeUnknownRunIDs(ctx, tx, threadID)
-	if err != nil {
-		return AutoResumeResult{}, err
-	}
-	unlockVerdicts := s.lockOnlineVerdictStripes(unknownIDs)
+	unlockVerdicts := s.lockOnlineVerdictStripes(flippable)
 	defer unlockVerdicts()
-	pending, err := s.runsHavePendingOnlineVerdict(unknownIDs)
+	pending, err := s.runsHavePendingOnlineVerdict(flippable)
 	if err != nil {
 		return AutoResumeResult{}, err
 	}
@@ -2798,10 +2850,24 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, e
 		return AutoResumeResult{}, err
 	}
 
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE runs SET status = 'auto_resumed' WHERE thread_id = ? AND status = 'outcome_unknown'
-	`, threadID); err != nil {
-		return AutoResumeResult{}, err
+	// Flip exactly the runs the scope guard admitted — the freeze's own
+	// work. Human-decided foreign runs keep their outcome_unknown
+	// status: they were never this freeze's to resolve, and stamping
+	// them 'auto_resumed' would fake a safe recovery of possibly-
+	// executed work the operator already chose to set aside.
+	if len(flippable) > 0 {
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(flippable)), ",")
+		args := make([]any, 0, len(flippable)+1)
+		args = append(args, threadID)
+		for _, id := range flippable {
+			args = append(args, id)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE runs SET status = 'auto_resumed'
+			WHERE thread_id = ? AND status = 'outcome_unknown' AND id IN (`+marks+`)
+		`, args...); err != nil {
+			return AutoResumeResult{}, err
+		}
 	}
 
 	// Persist the recovery brief and the wake intent atomically with the
@@ -2852,18 +2918,59 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, e
 	return AutoResumeResult{Run: latest, NoteMsgID: noteMsgID, WakeAgentID: wakeAgentID}, nil
 }
 
-// outcomeRunsCoveredByFreeze reports whether every 'outcome_unknown'
-// run on the thread belongs to the freeze described by marker AND
-// carries its own auto-resumable freeze proof. Precise markers scope
-// the covered runs: 'run'+ref covers that single run (an empty ref
-// means the serial freeze recorded no id — then every unknown run NOT
-// referenced by a DAG task counts as the freeze's own serial work),
-// 'graphs'+ids covers every run referenced by a task of the listed
-// graphs. kind=” markers recorded no scope and cover everything — the
-// historical blanket semantics for legacy freezes. Any unknown run
-// outside the scope belongs to different work — typically an online
-// anomaly that landed while the thread was already frozen — and vetoes
-// the automatic resume so its protection survives.
+// outcomeUnknownRun is one 'outcome_unknown' run row plus the trigger
+// message and persisted attribution the freeze-scope guard needs.
+type outcomeUnknownRun struct {
+	id      string
+	cause   string
+	trigger int64
+}
+
+// outcomeUnknownRunsTx lists every 'outcome_unknown' run on the thread
+// inside the caller's transaction, so the set matches the guarded
+// UPDATE's snapshot exactly.
+func outcomeUnknownRunsTx(ctx context.Context, tx sqlTx, threadID string) ([]outcomeUnknownRun, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, outcome_cause, trigger_msg_id FROM runs WHERE thread_id = ? AND status = 'outcome_unknown'`, threadID)
+	if err != nil {
+		return nil, err
+	}
+	var unknown []outcomeUnknownRun
+	for rows.Next() {
+		var u outcomeUnknownRun
+		if err := rows.Scan(&u.id, &u.cause, &u.trigger); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		unknown = append(unknown, u)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	return unknown, nil
+}
+
+// outcomeRunsCoveredByFreeze verifies every 'outcome_unknown' run on
+// the thread is accounted for by the freeze described by marker, and
+// returns the ids this resume may flip to 'auto_resumed'. Precise
+// markers scope the covered runs: 'run'+ref covers that single run (an
+// empty ref means the serial freeze recorded no id — then the freeze's
+// own work is the unknown run no DAG task references, provided exactly
+// one unambiguous candidate survives), 'graphs'+ids covers every run
+// referenced by a task of the listed graphs. Markers recorded with an
+// empty kind cover everything — the historical blanket semantics for
+// legacy freezes, under which EVERY unknown run is this freeze's work.
+//
+// One exemption keeps old decided work from wedging new freezes: a run
+// whose trigger a human !stop/!reset boundary already covers
+// (humanBoundaryCoveredRun — the same veto the startup orphan audit
+// applies) is work the operator resolved BEFORE this freeze existed.
+// It is exempt ONLY while it sits outside the freeze's scope: foreign
+// decided runs neither need coverage nor block the resume and are
+// never flipped. Inside the scope — including blanket legacy markers —
+// every run still needs its own auto-resumable proof.
 //
 // Coverage alone is not sufficient: a same-graph task whose unknown
 // outcome was an ONLINE anomaly (worker-side ambiguous result on a
@@ -2875,38 +2982,34 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, e
 // attribution (empty or anything unrecognized) lack trustworthy evidence
 // of WHY they are unknown and keep their human-confirmation
 // protection: the whole resume refuses rather than guessing per run.
-func outcomeRunsCoveredByFreeze(ctx context.Context, tx sqlTx, threadID string, marker OutcomeFreezeIdentity) (bool, error) {
+func outcomeRunsCoveredByFreeze(ctx context.Context, tx sqlTx, threadID string, marker OutcomeFreezeIdentity, unknown []outcomeUnknownRun, resetSeq, cancelSeq int64) ([]string, bool, error) {
 	kind := marker.CauseKind
 	if kind != "run" && kind != "graphs" {
 		// Legacy unscoped markers still get per-run cause admission:
-		// blanket coverage never meant blanket forgiveness.
-		return outcomeUnknownRunsAdmissible(ctx, tx, threadID)
-	}
-	rows, err := tx.QueryContext(ctx,
-		`SELECT id, outcome_cause FROM runs WHERE thread_id = ? AND status = 'outcome_unknown'`, threadID)
-	if err != nil {
-		return false, err
-	}
-	type unknownRun struct {
-		id    string
-		cause string
-	}
-	var unknown []unknownRun
-	for rows.Next() {
-		var u unknownRun
-		if err := rows.Scan(&u.id, &u.cause); err != nil {
-			_ = rows.Close()
-			return false, err
+		// blanket coverage never meant blanket forgiveness — and every
+		// unknown run is this freeze's transition.
+		ids := make([]string, 0, len(unknown))
+		for _, u := range unknown {
+			if !outcomeRunAutoResumable(u.cause) {
+				return nil, false, nil
+			}
+			ids = append(ids, u.id)
 		}
-		unknown = append(unknown, u)
+		return ids, true, nil
 	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return false, err
-	}
-	_ = rows.Close()
 	if len(unknown) == 0 {
-		return true, nil
+		return nil, true, nil
+	}
+
+	// Partition human-decided runs: a boundary-covered trigger means
+	// the operator already chose this work's fate, so it is exempt
+	// from the scope requirement — but only OUTSIDE the freeze's
+	// covered set (enforced below).
+	decided := make(map[string]bool)
+	for _, u := range unknown {
+		if humanBoundaryCoveredRun(u.trigger, resetSeq, cancelSeq) {
+			decided[u.id] = true
+		}
 	}
 
 	covered := make(map[string]bool)
@@ -2916,24 +3019,38 @@ func outcomeRunsCoveredByFreeze(ctx context.Context, tx sqlTx, threadID string, 
 			covered[marker.CauseRef] = true
 		} else {
 			// Serial freeze without a recorded run id: the freeze's own
-			// work is the unknown run no DAG task references — but only
-			// when exactly one exists. Two or more serial unknown runs
-			// cannot be told apart, so the scope stays ambiguous and
-			// the resume refuses rather than guessing.
+			// work is the unknown run no DAG task references. Live
+			// (not human-decided) candidates identify it
+			// unambiguously; when none survive, a single remaining
+			// serial run — even a decided one — is still the only work
+			// this freeze can mean (a boundary that predates the freeze
+			// head does not veto it). Anything else stays ambiguous
+			// and the resume refuses rather than guessing.
 			dagRuns, err := dagReferencedRunIDs(ctx, tx, threadID, nil)
 			if err != nil {
-				return false, err
+				return nil, false, err
 			}
-			var serial []string
+			var serialLive, serialAll []string
 			for _, u := range unknown {
-				if !dagRuns[u.id] {
-					serial = append(serial, u.id)
+				if dagRuns[u.id] {
+					continue
+				}
+				serialAll = append(serialAll, u.id)
+				if !decided[u.id] {
+					serialLive = append(serialLive, u.id)
 				}
 			}
-			if len(serial) != 1 {
-				return false, nil
+			pick := ""
+			switch {
+			case len(serialLive) == 1:
+				pick = serialLive[0]
+			case len(serialLive) == 0 && len(serialAll) == 1:
+				pick = serialAll[0]
 			}
-			covered[serial[0]] = true
+			if pick == "" {
+				return nil, false, nil
+			}
+			covered[pick] = true
 		}
 	case "graphs":
 		var gids []string
@@ -2945,22 +3062,32 @@ func outcomeRunsCoveredByFreeze(ctx context.Context, tx sqlTx, threadID string, 
 		if len(gids) == 0 {
 			// A 'graphs' marker with no graph ids covers nothing:
 			// any unknown run is foreign work.
-			return false, nil
+			return nil, false, nil
 		}
 		dagRuns, err := dagReferencedRunIDs(ctx, tx, threadID, gids)
 		if err != nil {
-			return false, err
+			return nil, false, err
 		}
 		for id := range dagRuns {
 			covered[id] = true
 		}
 	}
+
+	var flippable []string
 	for _, u := range unknown {
-		if !covered[u.id] || !outcomeRunAutoResumable(u.cause) {
-			return false, nil
+		if covered[u.id] {
+			if !outcomeRunAutoResumable(u.cause) {
+				return nil, false, nil
+			}
+			flippable = append(flippable, u.id)
+		} else if !decided[u.id] {
+			// Foreign LIVE work outside this freeze's scope —
+			// typically an online anomaly that landed while the
+			// thread was already frozen — keeps its own protection.
+			return nil, false, nil
 		}
 	}
-	return true, nil
+	return flippable, true, nil
 }
 
 // outcomeRunAutoResumable reports whether a run's persisted freeze
@@ -2969,29 +3096,6 @@ func outcomeRunsCoveredByFreeze(ctx context.Context, tx sqlTx, threadID string, 
 // unattributed) and unrecognized values keep the manual !confirm/!retry path.
 func outcomeRunAutoResumable(cause string) bool {
 	return cause == "node" || cause == "startup"
-}
-
-// outcomeUnknownRunsAdmissible is the scope-less variant of the
-// coverage guard for legacy markers that recorded no work scope: every
-// 'outcome_unknown' run on the thread must still carry auto-resumable
-// freeze proof, or the resume refuses.
-func outcomeUnknownRunsAdmissible(ctx context.Context, tx sqlTx, threadID string) (bool, error) {
-	rows, err := tx.QueryContext(ctx,
-		`SELECT outcome_cause FROM runs WHERE thread_id = ? AND status = 'outcome_unknown'`, threadID)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var cause string
-		if err := rows.Scan(&cause); err != nil {
-			return false, err
-		}
-		if !outcomeRunAutoResumable(cause) {
-			return false, nil
-		}
-	}
-	return true, rows.Err()
 }
 
 // dagReferencedRunIDs returns the set of run ids referenced by the
