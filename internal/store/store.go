@@ -347,6 +347,7 @@ CREATE TABLE IF NOT EXISTS thread_outcomes (
 type Store struct {
 	db                *touchDB
 	dbPath            string
+	verdictDir        string
 	addedThreadNodeID bool
 }
 
@@ -410,7 +411,12 @@ func Open(dbPath string) (*Store, error) {
 		_ = os.Chmod(dbPath, 0o600)
 	}
 
-	return &Store{db: &touchDB{DB: db}, dbPath: dbPath, addedThreadNodeID: addedNodeID}, nil
+	verdictDir := ""
+	if !isMemory {
+		verdictDir = dbPath + onlineVerdictDirSuffix
+	}
+
+	return &Store{db: &touchDB{DB: db}, dbPath: dbPath, verdictDir: verdictDir, addedThreadNodeID: addedNodeID}, nil
 }
 
 // QuickCheck runs PRAGMA quick_check — a fast integrity scan used by the
@@ -574,11 +580,29 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	var res RecoveryResult
 	now := time.Now().Unix()
 
+	// Durable online-anomaly verdicts are merged BEFORE the
+	// interrupted/startup attribution below: a verdict received on a
+	// live connection whose SQLite write never committed must already
+	// sit on the run row as 'online' when the sweeps classify the
+	// interruption, so it can never be flattened into auto-resumable
+	// 'node'/'startup' proof. Corrupt records fail the recovery loudly
+	// (quarantined aside for forensics) instead of being skipped.
+	verdicts, err := s.readOnlineVerdictRecords()
+	if err != nil {
+		return res, err
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return res, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	merged, err := mergeOnlineVerdictsTx(ctx, tx, verdicts)
+	if err != nil {
+		return res, err
+	}
+	res.MergedOnlineVerdicts = merged
 
 	rRes, err := tx.ExecContext(ctx, `
 		UPDATE runs
@@ -1174,6 +1198,16 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	}
 
 	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+
+	// Verdict records are deleted only now — after the merge commit is
+	// durable — and only when the run row verifiably carries the
+	// protection (or the run was resolved and the record is obsolete).
+	// A record whose protection did not commit keeps its file and fails
+	// the recovery instead of being silently dropped; one rewritten
+	// while recovery ran is left for the next pass.
+	if err := s.cleanupOnlineVerdicts(ctx, verdicts); err != nil {
 		return res, err
 	}
 
@@ -3904,10 +3938,22 @@ const OutcomeCauseOnline = "online"
 // admitted: an unresolved unknown may still carry a wrong 'node'
 // stamp the verdict must correct. A missing run or empty id yields
 // (false, nil).
+//
+// Before the SQLite write the verdict is persisted to the per-run
+// durable record under <dbPath>.online-verdicts/ (see verdict_log.go),
+// which shares the database's filesystem but never its write lock: a
+// held write transaction or a crash before this UPDATE commits can no
+// longer lose the anomaly. RecoverOnStartup merges trusted records
+// ahead of its interrupted/startup attribution and deletes each only
+// after the protection verifiably commits; ApplyOnlineVerdicts is the
+// live-process retry for records whose SQLite write failed. The record
+// carries no response body. A record-write failure is returned alongside
+// the database outcome — never silently dropped.
 func (s *Store) MarkRunOutcomeOnline(ctx context.Context, runID, errMsg string) (bool, error) {
 	if strings.TrimSpace(runID) == "" {
 		return false, nil
 	}
+	recErr := s.recordOnlineVerdict(runID)
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE runs
 		SET outcome_cause = ?,
@@ -3918,10 +3964,10 @@ func (s *Store) MarkRunOutcomeOnline(ctx context.Context, runID, errMsg string) 
 		  AND status IN ('queued', 'running', 'waiting_approval', 'outcome_unknown')
 	`, OutcomeCauseOnline, errMsg, runID)
 	if err != nil {
-		return false, err
+		return false, errors.Join(recErr, err)
 	}
 	n, _ := res.RowsAffected()
-	return n > 0, nil
+	return n > 0, recErr
 }
 
 // RunCursor is an exclusive keyset position in the runs list ordering
