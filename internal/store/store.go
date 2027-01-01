@@ -307,7 +307,12 @@ CREATE INDEX IF NOT EXISTS idx_update_events_ts ON update_events(ts DESC, id DES
 -- freeze was actually caused by a node disconnect (vs an online runtime
 -- ambiguity that must stay manual); wake_* persist the resolved
 -- recovery note and pending wake so unlock and wake are atomic and
--- recoverable across restarts.
+-- recoverable across restarts. wake_claim_* bind the consumed wake to
+-- the exact run and note message that claimed it (a stale turn can
+-- never consume a newer wake), and wake_dispatch_at marks the point of
+-- no return after which a crash means the recovery turn may have
+-- executed — startup recovery re-arms only claims that never reached
+-- it and treats later ones as outcome-unknown instead of replaying.
 CREATE TABLE IF NOT EXISTS thread_outcomes (
     thread_id        TEXT PRIMARY KEY,
     head             INTEGER NOT NULL DEFAULT 0,
@@ -321,6 +326,9 @@ CREATE TABLE IF NOT EXISTS thread_outcomes (
     wake_agent_id    TEXT NOT NULL DEFAULT '',
     wake_note_msg_id INTEGER NOT NULL DEFAULT 0,
     wake_notice      TEXT NOT NULL DEFAULT '',
+    wake_claim_run_id   TEXT NOT NULL DEFAULT '',
+    wake_claim_note_id  INTEGER NOT NULL DEFAULT 0,
+    wake_dispatch_at    INTEGER NOT NULL DEFAULT 0,
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL
 );
@@ -752,6 +760,145 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	}
 	gAffected, _ := gRes.RowsAffected()
 	res.InterruptedTaskGraphs = int(gAffected)
+
+	// Claimed outcome-wake recovery. ClaimOutcomeWakeAndCreateRun commits
+	// the wake consumption and its run row atomically, so every consumed
+	// wake has a run to audit — and the run sweep above already flipped
+	// in-flight claims to 'interrupted'. For each still-consumed wake
+	// whose claiming run was interrupted:
+	//   - wake_dispatch_at = 0: dispatch never began, so nothing reached
+	//     the executor — re-arm the ORIGINAL wake verbatim (same note,
+	//     agent and notice) under the same boundary guards as
+	//     RearmOutcomeWake. A refused re-arm simply leaves the wake
+	//     consumed, exactly like the live pre-wire abort path.
+	//   - wake_dispatch_at > 0: the request may have executed — upgrade
+	//     the run to 'outcome_unknown' and re-freeze the thread while
+	//     PRESERVING the original freeze marker and wake context. The
+	//     wake is never re-armed: replaying it unconditionally could
+	//     double-apply remote side effects, so resolution goes through
+	//     the normal !confirm/!retry/auto-resume paths instead.
+	// Wakes still pending (re-armed, or replaced by a newer resolve),
+	// claims whose note snapshot no longer matches the live wake, runs
+	// that already reached a terminal status, and threads a human
+	// stopped/reset/paused are all left untouched.
+	wRows, err := tx.QueryContext(ctx, `
+		SELECT o.thread_id, o.wake_claim_run_id, o.wake_claim_note_id,
+		       o.wake_note_msg_id, o.wake_dispatch_at,
+		       t.reset_seq, t.cancel_seq, COALESCE(o.head, 0)
+		FROM thread_outcomes o
+		JOIN threads t ON t.id = o.thread_id
+		JOIN runs r ON r.id = o.wake_claim_run_id AND r.thread_id = o.thread_id
+		WHERE o.wake_claim_run_id != ''
+		  AND o.wake_pending = 0
+		  AND r.status = 'interrupted'
+	`)
+	if err != nil {
+		return res, err
+	}
+	type claimedWake struct {
+		threadID    string
+		runID       string
+		claimNoteID int64
+		noteMsgID   int64
+		dispatchAt  int64
+		resetSeq    int64
+		cancelSeq   int64
+		head        int64
+	}
+	var claimed []claimedWake
+	for wRows.Next() {
+		var w claimedWake
+		if err := wRows.Scan(&w.threadID, &w.runID, &w.claimNoteID,
+			&w.noteMsgID, &w.dispatchAt,
+			&w.resetSeq, &w.cancelSeq, &w.head); err != nil {
+			_ = wRows.Close()
+			return res, err
+		}
+		claimed = append(claimed, w)
+	}
+	_ = wRows.Close()
+	if err := wRows.Err(); err != nil {
+		return res, err
+	}
+	for _, w := range claimed {
+		// A wake re-resolved to a different note supersedes the claim:
+		// the newer pending record owns recovery, so the stale claim is
+		// left exactly as it is.
+		if w.claimNoteID != w.noteMsgID {
+			continue
+		}
+		// Human !stop/!reset boundaries at or past the freeze head veto
+		// both recovery shapes — same guard the claim and re-arm apply.
+		if w.head <= 0 || w.resetSeq >= w.head || w.cancelSeq >= w.head {
+			continue
+		}
+		var pausedGraph int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM task_graphs
+			WHERE thread_id = ? AND status = 'paused'
+		`, w.threadID).Scan(&pausedGraph); err != nil {
+			return res, err
+		}
+		if pausedGraph > 0 {
+			continue
+		}
+		if w.dispatchAt == 0 {
+			// Provably undispatched: nothing reached the executor, so
+			// re-hanging the original wake cannot replay executed work.
+			// The guarded UPDATE re-checks every boundary atomically.
+			rres, err := tx.ExecContext(ctx, `
+				UPDATE thread_outcomes
+				SET wake_pending = 1, updated_at = ?
+				WHERE thread_id = ?
+				  AND wake_pending = 0
+				  AND wake_claim_run_id = ?
+				  AND wake_claim_note_id = wake_note_msg_id
+				  AND wake_note_msg_id > 0
+				  AND wake_dispatch_at = 0
+				  AND (SELECT status FROM threads t WHERE t.id = thread_outcomes.thread_id) = 'open'
+				  AND (SELECT cancel_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
+				  AND (SELECT reset_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
+				  AND NOT EXISTS (
+				      SELECT 1 FROM task_graphs g
+				      WHERE g.thread_id = thread_outcomes.thread_id AND g.status = 'paused'
+				  )
+			`, now, w.threadID, w.runID)
+			if err != nil {
+				return res, err
+			}
+			if n, _ := rres.RowsAffected(); n > 0 {
+				res.RearmedOutcomeWakes++
+			}
+			continue
+		}
+		// Possibly dispatched: the turn may have executed before the
+		// daemon died, so it is outcome-unknown — never blindly replayed.
+		// Only threads still in an active state freeze; stopped, paused,
+		// done or already-frozen threads keep their human/system-set
+		// status. The marker row and wake fields stay untouched, which
+		// preserves the original freeze attribution and recovery context
+		// for the normal resolution paths.
+		fres, err := tx.ExecContext(ctx, `
+			UPDATE threads SET status = 'outcome_unknown', updated_at = ?
+			WHERE id = ? AND status IN ('open', 'waiting_human')
+		`, now, w.threadID)
+		if err != nil {
+			return res, err
+		}
+		if n, _ := fres.RowsAffected(); n == 0 {
+			continue
+		}
+		ures, err := tx.ExecContext(ctx, `
+			UPDATE runs SET status = 'outcome_unknown'
+			WHERE id = ? AND status = 'interrupted'
+		`, w.runID)
+		if err != nil {
+			return res, err
+		}
+		if n, _ := ures.RowsAffected(); n > 0 {
+			res.FrozenWakeRuns++
+		}
+	}
 
 	if err := tx.Commit(); err != nil {
 		return res, err
@@ -1682,6 +1829,9 @@ func recordThreadOutcomeFreezeTx(ctx context.Context, tx sqlTx, threadID, cause,
 			wake_agent_id = '',
 			wake_note_msg_id = 0,
 			wake_notice = '',
+			wake_claim_run_id = '',
+			wake_claim_note_id = 0,
+			wake_dispatch_at = 0,
 			updated_at = excluded.updated_at
 	`, threadID, head, now, cause, causeNode, lostConn, causeKind, causeRef, now, now)
 	return err
@@ -1834,6 +1984,15 @@ type OutcomeWake struct {
 	WakeAgentID     string
 	WakeNoteMsgID   int64
 	WakeNotice      string
+	// WakeClaimRunID/WakeClaimNoteID/WakeDispatchAt describe the run
+	// that consumed this wake, if any: the claiming run id, the note
+	// message it was bound to, and the unix time dispatch began (0 =
+	// claimed but never reached the point of no return). They are what
+	// startup recovery uses to re-arm provably-undispatched claims and
+	// freeze possibly-executed ones instead of replaying them.
+	WakeClaimRunID  string
+	WakeClaimNoteID int64
+	WakeDispatchAt  int64
 }
 
 // outcomeWakeCols scans the thread + marker columns GetOutcomeWake and
@@ -1847,7 +2006,9 @@ const outcomeWakeCols = `
 	       COALESCE(o.cause_kind, ''), COALESCE(o.cause_ref, ''),
 	       COALESCE(o.wake_pending, 0),
 	       COALESCE(o.wake_agent_id, ''), COALESCE(o.wake_note_msg_id, 0),
-	       COALESCE(o.wake_notice, '')
+	       COALESCE(o.wake_notice, ''),
+	       COALESCE(o.wake_claim_run_id, ''), COALESCE(o.wake_claim_note_id, 0),
+	       COALESCE(o.wake_dispatch_at, 0)
 	FROM thread_outcomes o JOIN threads t ON t.id = o.thread_id`
 
 func scanOutcomeWake(row rowScanner) (OutcomeWake, error) {
@@ -1856,7 +2017,8 @@ func scanOutcomeWake(row rowScanner) (OutcomeWake, error) {
 	err := row.Scan(&w.ThreadID, &w.Status, &w.ResetSeq, &w.CancelSeq,
 		&w.ChannelID, &w.NodeID, &w.OutcomeHead, &w.OutcomeFrozenAt,
 		&w.Cause, &w.CauseNode, &w.LostConn, &w.CauseKind, &w.CauseRef, &pending,
-		&w.WakeAgentID, &w.WakeNoteMsgID, &w.WakeNotice)
+		&w.WakeAgentID, &w.WakeNoteMsgID, &w.WakeNotice,
+		&w.WakeClaimRunID, &w.WakeClaimNoteID, &w.WakeDispatchAt)
 	w.WakePending = pending != 0
 	return w, err
 }
@@ -1903,7 +2065,9 @@ func (s *Store) ListOutcomeWakes(ctx context.Context) ([]OutcomeWake, error) {
 func (s *Store) ClaimOutcomeWake(ctx context.Context, threadID string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE thread_outcomes
-		SET wake_pending = 0, updated_at = ?
+		SET wake_pending = 0,
+		    wake_claim_run_id = '', wake_claim_note_id = 0, wake_dispatch_at = 0,
+		    updated_at = ?
 		WHERE thread_id = ? AND wake_pending != 0 AND wake_note_msg_id > 0
 		  AND (SELECT status FROM threads t WHERE t.id = thread_outcomes.thread_id) = 'open'
 		  AND (SELECT cancel_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
@@ -1927,6 +2091,17 @@ func (s *Store) ClaimOutcomeWake(ctx context.Context, threadID string) (bool, er
 // insert failure between the two can never leave the wake consumed
 // with no run to show for it (or vice versa). Returns claimed=false
 // when a boundary refused the claim; in that case nothing was written.
+//
+// The claim is bound to the exact recovery note the turn was built for:
+// r.TriggerMsgID must equal the wake's wake_note_msg_id (the scheduler
+// passes the note id it read at fire time as the chain's trigger), so a
+// wake re-resolved to a NEW note between fire-time read and claim can
+// never be consumed by a stale turn — the claim refuses, the newer wake
+// stays pending, and the next sweep fires a fresh turn for it. On
+// success the claim persists its identity — claiming run id, the note
+// snapshot and a zero dispatch mark — so startup recovery can tell a
+// provably-undispatched claim (safe to re-arm) from a possibly-executed
+// one (outcome-unknown, never replayed).
 func (s *Store) ClaimOutcomeWakeAndCreateRun(ctx context.Context, threadID string, r Run) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1936,8 +2111,12 @@ func (s *Store) ClaimOutcomeWakeAndCreateRun(ctx context.Context, threadID strin
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE thread_outcomes
-		SET wake_pending = 0, updated_at = ?
+		SET wake_pending = 0,
+		    wake_claim_run_id = ?, wake_claim_note_id = wake_note_msg_id,
+		    wake_dispatch_at = 0,
+		    updated_at = ?
 		WHERE thread_id = ? AND wake_pending != 0 AND wake_note_msg_id > 0
+		  AND wake_note_msg_id = ?
 		  AND (SELECT status FROM threads t WHERE t.id = thread_outcomes.thread_id) = 'open'
 		  AND (SELECT cancel_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
 		  AND (SELECT reset_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
@@ -1945,7 +2124,7 @@ func (s *Store) ClaimOutcomeWakeAndCreateRun(ctx context.Context, threadID strin
 		      SELECT 1 FROM task_graphs g
 		      WHERE g.thread_id = thread_outcomes.thread_id AND g.status = 'paused'
 		  )
-	`, time.Now().Unix(), threadID)
+	`, r.ID, time.Now().Unix(), threadID, r.TriggerMsgID)
 	if err != nil {
 		return false, err
 	}
@@ -1963,10 +2142,16 @@ func (s *Store) ClaimOutcomeWakeAndCreateRun(ctx context.Context, threadID strin
 }
 
 // ClearOutcomeWake drops a pending wake that must never fire (a human
-// !stop/!reset or graph pause landed between resolve and dispatch).
+// !stop/!reset or graph pause landed between resolve and dispatch). It
+// also erases any claim bookkeeping: a cleared wake must never be
+// resurrected by startup recovery as if it were still armed.
 func (s *Store) ClearOutcomeWake(ctx context.Context, threadID string) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE thread_outcomes SET wake_pending = 0, updated_at = ? WHERE thread_id = ?`,
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE thread_outcomes
+		SET wake_pending = 0,
+		    wake_claim_run_id = '', wake_claim_note_id = 0, wake_dispatch_at = 0,
+		    updated_at = ?
+		WHERE thread_id = ?`,
 		time.Now().Unix(), threadID)
 	return err
 }
@@ -1977,11 +2162,16 @@ func (s *Store) ClearOutcomeWake(ctx context.Context, threadID string) error {
 // as ClaimOutcomeWake apply in reverse: a !stop/!reset or graph pause
 // that landed after the claim still vetoes the re-arm, and
 // fireOutcomeWake re-verifies node availability and drain state before
-// refiring — the recovery simply waits for the next reconnect.
+// refiring — the recovery simply waits for the next reconnect. The
+// dispatch mark is reset: the pre-wire error proves the turn never
+// reached the point of no return, so the re-armed wake is again
+// provably undispatched. The claim identity stays as audit until the
+// next claim overwrites it; wake_pending=1 already excludes the row
+// from startup claim recovery.
 func (s *Store) RearmOutcomeWake(ctx context.Context, threadID string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE thread_outcomes
-		SET wake_pending = 1, updated_at = ?
+		SET wake_pending = 1, wake_dispatch_at = 0, updated_at = ?
 		WHERE thread_id = ? AND wake_pending = 0 AND wake_note_msg_id > 0
 		  AND (SELECT status FROM threads t WHERE t.id = thread_outcomes.thread_id) = 'open'
 		  AND (SELECT cancel_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
@@ -1992,6 +2182,37 @@ func (s *Store) RearmOutcomeWake(ctx context.Context, threadID string) error {
 		  )
 	`, time.Now().Unix(), threadID)
 	return err
+}
+
+// MarkOutcomeWakeDispatching records that the run which claimed the
+// thread's outcome wake has reached the dispatch point of no return:
+// from here on the request may reach the executor, so a crash can no
+// longer prove the recovery turn never ran. It binds to the exact
+// claiming run via wake_claim_run_id — a stale turn can never mark a
+// newer wake — and requires the claim's note snapshot to still match
+// the live wake_note_msg_id, so a wake superseded between claim and
+// dispatch refuses the mark. First mark wins (wake_dispatch_at = 0 in
+// the guard), making repeat calls harmless; the bool reports whether
+// THIS call performed the transition. Returns false when no matching
+// consumed claim exists — already dispatched, re-armed, cleared,
+// superseded, or never claimed.
+func (s *Store) MarkOutcomeWakeDispatching(ctx context.Context, threadID, runID string) (bool, error) {
+	now := time.Now().Unix()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE thread_outcomes
+		SET wake_dispatch_at = ?, updated_at = ?
+		WHERE thread_id = ?
+		  AND wake_pending = 0
+		  AND wake_claim_run_id != ''
+		  AND wake_claim_run_id = ?
+		  AND wake_claim_note_id = wake_note_msg_id
+		  AND wake_dispatch_at = 0
+	`, now, now, threadID, runID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // AutoResumeResult reports what AutoResumeUnknownOutcome committed: the
@@ -3544,6 +3765,9 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"dag_tasks", "verify_tasks", "ALTER TABLE dag_tasks ADD COLUMN verify_tasks TEXT NOT NULL DEFAULT '[]'"},
 		{"thread_outcomes", "cause_kind", "ALTER TABLE thread_outcomes ADD COLUMN cause_kind TEXT NOT NULL DEFAULT ''"},
 		{"thread_outcomes", "cause_ref", "ALTER TABLE thread_outcomes ADD COLUMN cause_ref TEXT NOT NULL DEFAULT ''"},
+		{"thread_outcomes", "wake_claim_run_id", "ALTER TABLE thread_outcomes ADD COLUMN wake_claim_run_id TEXT NOT NULL DEFAULT ''"},
+		{"thread_outcomes", "wake_claim_note_id", "ALTER TABLE thread_outcomes ADD COLUMN wake_claim_note_id INTEGER NOT NULL DEFAULT 0"},
+		{"thread_outcomes", "wake_dispatch_at", "ALTER TABLE thread_outcomes ADD COLUMN wake_dispatch_at INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))

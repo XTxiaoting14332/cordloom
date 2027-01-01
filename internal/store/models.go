@@ -333,8 +333,14 @@ type RecoveryResult struct {
 	InterruptedRuns         int
 	InterruptedWorkflowRuns int
 	InterruptedTaskGraphs   int
-	CancelledApprovals      []Approval
-	UnconsumedThreads       []Thread
+	// RearmedOutcomeWakes counts consumed outcome wakes re-hung verbatim
+	// because their claiming run provably never reached dispatch.
+	RearmedOutcomeWakes int
+	// FrozenWakeRuns counts possibly-dispatched claim runs upgraded to
+	// outcome_unknown with their thread re-frozen (never replayed).
+	FrozenWakeRuns     int
+	CancelledApprovals []Approval
+	UnconsumedThreads  []Thread
 }
 
 type PendingCleanup struct {
