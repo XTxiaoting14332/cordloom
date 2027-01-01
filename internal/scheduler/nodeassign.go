@@ -300,7 +300,7 @@ func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
 		}
 	}
 	for threadID := range frozenThreads {
-		s.freezeThreadForUnknownOutcome(threadID, nodeID)
+		s.freezeThreadForUnknownOutcome(threadID, nodeID, connID)
 	}
 	s.wakeDagEngines()
 }
@@ -312,7 +312,7 @@ func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
 // marker lets automatic node-reconnect recovery resume it once every
 // implicated node is back (a human !confirm/!retry/!reset or WebUI
 // action still works and takes precedence).
-func (s *Scheduler) freezeThreadForUnknownOutcome(threadID, nodeID string) {
+func (s *Scheduler) freezeThreadForUnknownOutcome(threadID, nodeID, connID string) {
 	ctx := context.Background()
 	th, err := s.store.GetThread(ctx, threadID)
 	if err != nil {
@@ -323,7 +323,9 @@ func (s *Scheduler) freezeThreadForUnknownOutcome(threadID, nodeID string) {
 	default:
 		return // done/stopped/already-frozen threads need no transition
 	}
-	if err := s.store.MarkThreadOutcomeUnknown(ctx, threadID); err != nil {
+	// The dead connection id is the lost generation: automatic recovery
+	// only fires once the node is back on a NEWER connection.
+	if err := s.store.MarkThreadOutcomeUnknown(ctx, threadID, "node", nodeID, connID); err != nil {
 		s.logger.Warn("dag node-loss thread freeze failed",
 			"component", "scheduler", "thread_id", threadID, "err", err)
 		return

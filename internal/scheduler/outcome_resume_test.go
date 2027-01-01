@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -70,11 +71,22 @@ func stopDagWorker(t *testing.T, w *dagNodeWorker) {
 	}
 }
 
+// workerConnID returns the live connection generation the hub assigned
+// to a worker — the value freeze markers compare against on reconnect.
+func workerConnID(t *testing.T, w *dagNodeWorker) string {
+	t.Helper()
+	exec, err := w.manager.Get(w.id)
+	if err != nil {
+		t.Fatalf("node %s not online: %v", w.id, err)
+	}
+	return exec.Info().ConnID
+}
+
 // freezeSerialUnknown puts a thread into the exact state a remote
 // disconnect leaves behind: a persisted human trigger, an outcome_unknown
 // run and a freeze marker — via the same store call the live freeze
-// paths use.
-func freezeSerialUnknown(t *testing.T, st *store.Store, threadID, agentID, content string) store.Message {
+// paths use. cause/causeNode/lostConn mirror MarkThreadOutcomeUnknown.
+func freezeSerialUnknown(t *testing.T, st *store.Store, threadID, agentID, content, cause, causeNode, lostConn string) store.Message {
 	t.Helper()
 	ctx := context.Background()
 	msg, _, err := st.InsertMessage(ctx, store.Message{
@@ -89,7 +101,7 @@ func freezeSerialUnknown(t *testing.T, st *store.Store, threadID, agentID, conte
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.MarkThreadOutcomeUnknown(ctx, threadID); err != nil {
+	if err := st.MarkThreadOutcomeUnknown(ctx, threadID, cause, causeNode, lostConn); err != nil {
 		t.Fatal(err)
 	}
 	return msg
@@ -136,9 +148,11 @@ func TestAutoResumeUnknownOutcomeSerialRemoteNode(t *testing.T) {
 	}
 
 	// Node drops, THEN the disconnect outcome is persisted — the order a
-	// real crash produces.
+	// real crash produces. The marker records the dead connection
+	// generation so recovery can prove a NEWER conn took over.
+	deadConn := workerConnID(t, workers[0])
 	stopDagWorker(t, workers[0])
-	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-REMOTE-LOST")
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-REMOTE-LOST", "node", "node-a", deadConn)
 
 	// Scan while the node is still down: must not unlock anything.
 	sched.ResumeOutcomeUnknownThreads(ctx)
@@ -258,11 +272,13 @@ func TestAutoResumeUnknownOutcomeDagCoordinator(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	freezeSerialUnknown(t, st, "th-1", "planner", "TASK-DAG-ORIGIN")
-
+	connA := workerConnID(t, workers[0])
+	connB := workerConnID(t, workers[1])
+	_ = connB // node-b is implicated via its tasks; the marker names node-a
 	// Both workers down: nothing may resume.
 	stopDagWorker(t, workers[0])
 	stopDagWorker(t, workers[1])
+	freezeSerialUnknown(t, st, "th-1", "planner", "TASK-DAG-ORIGIN", "node", "node-a", connA)
 	sched.ResumeOutcomeUnknownThreads(ctx)
 	if th, _ := st.GetThread(ctx, "th-1"); th.Status != "outcome_unknown" {
 		t.Fatalf("resumed with workers offline: %s", th.Status)
@@ -327,8 +343,9 @@ func TestAutoResumeUnknownOutcomeHonorsStopBoundary(t *testing.T) {
 	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
 		t.Fatal(err)
 	}
+	deadConn := workerConnID(t, workers[0])
 	stopDagWorker(t, workers[0])
-	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-STOPPED")
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-STOPPED", "node", "node-a", deadConn)
 
 	// Human hits !stop while frozen: the boundary covers the freeze head.
 	if err := sched.HandleHumanMessage(ctx, "th-1", "!stop", "dm-stop"); err != nil {
@@ -368,8 +385,9 @@ func TestAutoResumeUnknownOutcomeHumanPriority(t *testing.T) {
 	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
 		t.Fatal(err)
 	}
+	deadConn := workerConnID(t, workers[0])
 	stopDagWorker(t, workers[0])
-	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-ORIG")
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-ORIG", "node", "node-a", deadConn)
 
 	// Human talks while the guard is up: recorded, blocked, unconsumed.
 	if err := sched.HandleHumanMessage(ctx, "th-1", "HUMAN-WINS", "dm-h"); err != nil {
@@ -407,5 +425,222 @@ func TestAutoResumeUnknownOutcomeHumanPriority(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("no run triggered by the queued human message; runs=%+v", runs)
+	}
+}
+
+// TestAutoResumeSkipsOnlineRuntimeError proves the loop guard: a freeze
+// NOT caused by a disconnect — an online worker reporting an ambiguous
+// turn outcome — never auto-resumes, no matter how often the node
+// reports online. Only a real reconnect (newer connection generation)
+// can unlock it.
+func TestAutoResumeSkipsOnlineRuntimeError(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Worker stays ONLINE the whole time; the freeze is unattributed —
+	// exactly what an online runtime.ErrOutcomeUnknown produces.
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-ONLINE-ERR", "", "", "")
+
+	before := runCount(t, st, "th-1")
+	for i := 0; i < 3; i++ {
+		sched.ResumeOutcomeUnknownThreads(ctx)
+	}
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("online runtime error auto-resumed: %s", th.Status)
+	}
+	if run, _ := st.GetRun(ctx, "run-lost-TASK-ONLINE-ERR"); run.Status != "outcome_unknown" {
+		t.Fatalf("run mutated without disconnect: %s", run.Status)
+	}
+	if n := runCount(t, st, "th-1"); n != before {
+		t.Fatalf("online error spawned runs: %d -> %d — resume loop", before, n)
+	}
+}
+
+// TestAutoResumeRequiresNewerConnectionGeneration proves the marker's
+// lost_conn actually gates recovery: a freeze attributed to the CURRENT
+// live connection (work lost on this very generation) does not resume —
+// only a strictly newer conn does.
+func TestAutoResumeRequiresNewerConnectionGeneration(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	liveConn := workerConnID(t, workers[0])
+	// Freeze claims the work was lost on the LIVE connection — no newer
+	// generation exists, so recovery must refuse.
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-SAME-GEN", "node", "node-a", liveConn)
+	sched.ResumeOutcomeUnknownThreads(ctx)
+	if th, _ := st.GetThread(ctx, "th-1"); th.Status != "outcome_unknown" {
+		t.Fatalf("resumed without a newer connection: %s", th.Status)
+	}
+
+	// A real reconnect produces conn-N+1: now the same marker qualifies.
+	stopDagWorker(t, workers[0])
+	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
+	waitThreadDone(t, st, "th-1")
+	waitIdle(t, sched, "th-1")
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "done" {
+		t.Fatalf("expected resume after genuine reconnect, got %s", th.Status)
+	}
+}
+
+// TestAutoResumeSkipsPausedDag proves an explicit !pause outranks
+// automatic recovery: the graph stays paused for a human even though
+// every implicated node is back online.
+func TestAutoResumeSkipsPausedDag(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := runtime.NewMockRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "plan")
+	seedDagGraph(t, st, "th-1", "g-paused", "planner",
+		dagTask("ta", "remoter", "remoter", "read", "分析 A"))
+	if err := st.MarkDagTaskReady(ctx, "g-paused", "ta"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ClaimDagTaskNode(ctx, "g-paused", "ta", "node-a", "test", "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.StartDagTask(ctx, "g-paused", "ta", "run-ta"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetDagTaskNodeOutcome(ctx, "g-paused", "ta", "outcome_unknown", "node lost"); err != nil {
+		t.Fatal(err)
+	}
+	deadConn := workerConnID(t, workers[0])
+	stopDagWorker(t, workers[0])
+	freezeSerialUnknown(t, st, "th-1", "planner", "TASK-PAUSED", "node", "node-a", deadConn)
+
+	// Human pauses the graph, then the node returns: the pause must win.
+	if _, err := sched.PauseTaskGraph(ctx, "th-1", "test pause"); err != nil {
+		t.Fatal(err)
+	}
+	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
+	time.Sleep(300 * time.Millisecond)
+	sched.ResumeOutcomeUnknownThreads(ctx)
+
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("auto-resume overrode explicit pause: %s", th.Status)
+	}
+}
+
+// TestOutcomeWakeHonorsPostResolveStop proves the unlock→wake gap is
+// closed: a !stop landing after AutoResumeUnknownOutcome committed but
+// before the wake fired vetoes the wake — the thread stays stopped and
+// no recovery turn ever runs.
+func TestOutcomeWakeHonorsPostResolveStop(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	st, sched, _, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+
+	// Freeze then resolve directly at the store layer — simulating the
+	// exact committed state a crash between resolve and wake leaves.
+	freezeSerialUnknown(t, st, "th-1", "executor", "TASK-RESOLVED", "startup", "", "")
+	res, err := st.AutoResumeUnknownOutcome(ctx, "th-1",
+		"（系统提示）恢复简报", "executor", "🔁 已自动解除保护", false)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if res.NoteMsgID <= 0 {
+		t.Fatal("resolve did not persist note")
+	}
+	w, _ := st.GetOutcomeWake(ctx, "th-1")
+	if !w.WakePending {
+		t.Fatal("wake not pending after resolve")
+	}
+
+	// Human stops in the gap: pending wake counts as stoppable work, so
+	// the boundary and 'stopped' status both land.
+	if err := sched.HandleHumanMessage(ctx, "th-1", "!stop", "dm-x"); err != nil {
+		t.Fatal(err)
+	}
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "stopped" {
+		t.Fatalf("expected stopped after !stop, got %s", th.Status)
+	}
+
+	// The sweep must clear the stale wake without firing a turn (the
+	// frozen run row itself already exists — compare counts).
+	before := runCount(t, st, "th-1")
+	sched.ResumeOutcomeUnknownThreads(ctx)
+	w, _ = st.GetOutcomeWake(ctx, "th-1")
+	if w.WakePending {
+		t.Fatal("wake still pending after !stop veto")
+	}
+	if n := runCount(t, st, "th-1"); n != before {
+		t.Fatalf("stale wake spawned runs: %d -> %d", before, n)
+	}
+}
+
+// TestOutcomeFreezeCauseAttribution proves only an in-flight disconnect
+// attributes a freeze to a node: the hub-side wrapper chain
+// (ErrTurnOutcomeUnknown over InFlightDisconnectError) yields the cause
+// node and consumes the recorded dead connection, while a bare
+// ErrTurnOutcomeUnknown — a worker-side ambiguous outcome on a live
+// connection — stays unattributed.
+func TestOutcomeFreezeCauseAttribution(t *testing.T) {
+	localRT := newRecRuntime(reportHandler)
+	_, sched, _, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+
+	// Simulate the recorded disconnect the OnNodeOffline callback writes.
+	sched.mu.Lock()
+	sched.nodeLostConn["node-a"] = nodeLostConnInfo{connID: "conn-7", at: time.Now()}
+	sched.mu.Unlock()
+
+	discErr := fmt.Errorf("%w: %w", node.ErrTurnOutcomeUnknown,
+		&node.InFlightDisconnectError{NodeID: "node-a", Method: "runtime.run_turn", Cause: node.ErrNodeOffline})
+	cn, lc := sched.outcomeFreezeCause(discErr, "")
+	if cn != "node-a" || lc != "conn-7" {
+		t.Fatalf("in-flight disconnect attribution = (%q,%q), want (node-a,conn-7)", cn, lc)
+	}
+	// Consumed: a second freeze for the same node gets the wildcard.
+	cn, lc = sched.outcomeFreezeCause(discErr, "")
+	if cn != "node-a" || lc != "" {
+		t.Fatalf("second attribution = (%q,%q), want (node-a,\"\")", cn, lc)
+	}
+
+	// Worker-side ambiguity on a live connection: no InFlightDisconnectError.
+	cn, lc = sched.outcomeFreezeCause(node.ErrTurnOutcomeUnknown, "node-a")
+	if cn != "" || lc != "" {
+		t.Fatalf("online ambiguity attributed = (%q,%q), want (\"\",\"\")", cn, lc)
+	}
+	cn, lc = sched.outcomeFreezeCause(runtime.ErrOutcomeUnknown, "node-a")
+	if cn != "" || lc != "" {
+		t.Fatalf("local ambiguity attributed = (%q,%q), want (\"\",\"\")", cn, lc)
 	}
 }

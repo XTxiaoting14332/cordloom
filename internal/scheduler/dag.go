@@ -1651,7 +1651,16 @@ func (e *dagEngine) handleDagOutcomeUnknown(runErr error) {
 	if cur, err := s.store.GetThread(ctx, e.threadID); err == nil && cur.Status == "outcome_unknown" {
 		alreadyFrozen = true
 	}
-	_ = s.store.MarkThreadOutcomeUnknown(ctx, e.threadID)
+	// Attribute the freeze like the serial path: only an in-flight
+	// disconnect (request written, conn dropped before the response)
+	// makes it auto-resumable; a worker-side ambiguous outcome on a live
+	// connection stays unattributed and keeps the manual path.
+	causeNode, lostConn := s.outcomeFreezeCause(runErr, "")
+	cause := ""
+	if causeNode != "" {
+		cause = "node"
+	}
+	_ = s.store.MarkThreadOutcomeUnknown(ctx, e.threadID, cause, causeNode, lostConn)
 	if th, err := s.store.GetThread(ctx, e.threadID); err == nil && !alreadyFrozen {
 		if m := s.getMessenger(); m != nil {
 			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 任务图执行期间执行节点断线，任务结果未知（`outcome_unknown`），已暂停自动调度；执行节点恢复连接后将自动解除保护并唤醒派发者核对进度继续。也可发送 `!confirm`（标记已生效并继续）或 `!reset` 后重新派发，或在 WebUI 处理。错误：%v", runErr))

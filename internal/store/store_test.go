@@ -1524,12 +1524,12 @@ func TestOutcomeFreezeMarkerAndAutoResume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := st.MarkThreadOutcomeUnknown(ctx, "th-ou"); err != nil {
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-ou", "node", "node-a", "conn-1"); err != nil {
 		t.Fatal(err)
 	}
 	// Re-freezing an already-frozen thread is a no-op: the FIRST marker
 	// (head/frozen_at) must survive.
-	if err := st.MarkThreadOutcomeUnknown(ctx, "th-ou"); err != nil {
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-ou", "node", "node-a", "conn-1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1542,12 +1542,12 @@ func TestOutcomeFreezeMarkerAndAutoResume(t *testing.T) {
 			frozen[0].OutcomeHead, frozen[0].OutcomeFrozenAt, trigger.ID)
 	}
 
-	run, err := st.AutoResumeUnknownOutcome(ctx, "th-ou")
+	res, err := st.AutoResumeUnknownOutcome(ctx, "th-ou", "note", "executor", "notice", false)
 	if err != nil {
 		t.Fatalf("auto resume: %v", err)
 	}
-	if run.Status != "outcome_unknown" {
-		t.Fatalf("returned run status = %s", run.Status)
+	if res.Run.Status != "outcome_unknown" {
+		t.Fatalf("returned run status = %s", res.Run.Status)
 	}
 	th, _ := st.GetThread(ctx, "th-ou")
 	if th.Status != "open" {
@@ -1561,9 +1561,30 @@ func TestOutcomeFreezeMarkerAndAutoResume(t *testing.T) {
 	if err != nil || sess.LastSeenMsgID < trigger.ID {
 		t.Fatalf("session watermark = %+v err=%v, want >= %d", sess, err, trigger.ID)
 	}
+	// The note and the pending wake committed atomically with the unlock.
+	if res.NoteMsgID <= 0 {
+		t.Fatal("resolve did not return note message id")
+	}
+	msgs, err := st.ListMessagesSince(ctx, "th-ou", res.NoteMsgID-1, "")
+	if err != nil || len(msgs) == 0 || msgs[0].ID != res.NoteMsgID ||
+		msgs[0].Content != "note" || msgs[0].AuthorType != "system" {
+		t.Fatalf("recovery note lookup = %+v err=%v", msgs, err)
+	}
+	w, err := st.GetOutcomeWake(ctx, "th-ou")
+	if err != nil || !w.WakePending || w.WakeAgentID != "executor" ||
+		w.WakeNoteMsgID != res.NoteMsgID || w.WakeNotice != "notice" {
+		t.Fatalf("outcome wake = %+v err=%v", w, err)
+	}
+	claimed, err := st.ClaimOutcomeWake(ctx, "th-ou")
+	if err != nil || !claimed {
+		t.Fatalf("claim = %v err=%v", claimed, err)
+	}
+	if claimed2, _ := st.ClaimOutcomeWake(ctx, "th-ou"); claimed2 {
+		t.Fatal("second claim must fail — wake fires exactly once")
+	}
 
 	// Second resolve is a no-op guard failure, not a double transition.
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-ou"); !errors.Is(err, ErrNoUnknownOutcome) {
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-ou", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
 		t.Fatalf("second auto resume = %v, want ErrNoUnknownOutcome", err)
 	}
 }
@@ -1577,25 +1598,25 @@ func TestAutoResumeRefusesWithoutMarkerAndBoundaries(t *testing.T) {
 	if err := st.UpdateThreadStatus(ctx, "th-legacy", "outcome_unknown"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-legacy"); !errors.Is(err, ErrNoUnknownOutcome) {
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-legacy", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
 		t.Fatalf("markerless freeze = %v, want ErrNoUnknownOutcome", err)
 	}
 
 	// !stop boundary at/after the freeze head vetoes auto recovery.
 	seedOutcomeThread(t, ctx, st, "th-stop")
-	if err := st.MarkThreadOutcomeUnknown(ctx, "th-stop"); err != nil {
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-stop", "node", "node-a", "conn-1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.MarkThreadStopBoundary(ctx, "th-stop"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-stop"); !errors.Is(err, ErrNoUnknownOutcome) {
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-stop", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
 		t.Fatalf("post-freeze !stop = %v, want ErrNoUnknownOutcome", err)
 	}
 
 	// !reset boundary likewise vetoes (reset keeps outcome_unknown status).
 	seedOutcomeThread(t, ctx, st, "th-reset")
-	if err := st.MarkThreadOutcomeUnknown(ctx, "th-reset"); err != nil {
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-reset", "node", "node-a", "conn-1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ResetThreadSeq(ctx, "th-reset"); err != nil {
@@ -1605,7 +1626,7 @@ func TestAutoResumeRefusesWithoutMarkerAndBoundaries(t *testing.T) {
 	if th.Status != "outcome_unknown" {
 		t.Fatalf("reset must preserve outcome_unknown, got %s", th.Status)
 	}
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-reset"); !errors.Is(err, ErrNoUnknownOutcome) {
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-reset", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
 		t.Fatalf("post-freeze !reset = %v, want ErrNoUnknownOutcome", err)
 	}
 
@@ -1620,10 +1641,10 @@ func TestAutoResumeRefusesWithoutMarkerAndBoundaries(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.MarkThreadOutcomeUnknown(ctx, "th-pre"); err != nil {
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-pre", "node", "node-a", "conn-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-pre"); err != nil {
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-pre", "note", "executor", "notice", false); err != nil {
 		t.Fatalf("pre-freeze boundary must not veto: %v", err)
 	}
 }
