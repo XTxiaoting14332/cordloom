@@ -276,7 +276,7 @@ func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
 					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
 				continue
 			}
-			if err := s.store.MarkDagRunOutcomeUnknown(ctx, t.RunID, reason); err != nil {
+			if err := s.store.MarkDagRunOutcomeUnknown(ctx, t.RunID, reason, "node", nodeID, connID); err != nil {
 				s.logger.Warn("dag node-loss run freeze failed",
 					"component", "scheduler", "graph_id", t.GraphID, "task_id", t.ID, "err", err)
 			}

@@ -1521,6 +1521,16 @@ func seedOutcomeThread(t *testing.T, ctx context.Context, st *Store, id string) 
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Persist the same freeze proof a real disconnect finalize writes:
+	// the auto-resume scope guard admits only runs carrying
+	// 'node'/'startup' outcome attribution.
+	if err := st.CompleteRunDetailed(ctx, RunCompletion{
+		ID: "run-" + id, ThreadID: id, Status: "outcome_unknown",
+		OutcomeCause: "node", OutcomeNode: "node-a", OutcomeLostConn: "conn-1",
+		EndedAt: 1, DurationMs: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	return triggerMsg
 }
 
@@ -1718,16 +1728,24 @@ func TestAutoResumeRefusesStaleFreezeIdentity(t *testing.T) {
 		t.Fatalf("stale resume wrote wake state: %+v", w)
 	}
 
-	// Sanity: B's OWN freshly scanned identity resolves normally — the
-	// refusal was staleness, not a blanket block. (The scheduler never
-	// reaches this call for unattributed freezes; its cause gate keeps
-	// online anomalies on the manual path.)
+	// Freeze B's OWN freshly scanned identity is refused too: the
+	// resolve transaction enforces cause admission, not just identity —
+	// an unattributed freeze (online anomaly, legacy row) always needs
+	// human confirmation regardless of how valid the scanned identity
+	// is. The scheduler's cause gate is a pre-check, never the only
+	// line of defense.
 	fresh, err := st.FreezeIdentity(ctx, "th-stale")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-stale", fresh, "note-B", "executor", "notice-B", false); err != nil {
-		t.Fatalf("fresh auto resume of freeze B: %v", err)
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-stale", fresh, "note-B", "executor", "notice-B", false); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("fresh auto resume of unattributed freeze B = %v, want ErrNoUnknownOutcome", err)
+	}
+	if th, _ := st.GetThread(ctx, "th-stale"); th.Status != "outcome_unknown" {
+		t.Fatalf("unattributed freeze lifted: status=%s", th.Status)
+	}
+	if r, _ := st.GetRun(ctx, "run-online-b"); r.Status != "outcome_unknown" {
+		t.Fatalf("anomaly run = %s, want outcome_unknown", r.Status)
 	}
 }
 
@@ -1854,6 +1872,15 @@ func TestAutoResumeGraphsFreezeScopesUnknownRuns(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			// Graph task runs interrupted by the disconnect carry the
+			// same persisted freeze proof the live finalize writes.
+			if err := st.CompleteRunDetailed(ctx, RunCompletion{
+				ID: rid, ThreadID: id, Status: "outcome_unknown",
+				OutcomeCause: "node", OutcomeNode: "node-a", OutcomeLostConn: "conn-1",
+				EndedAt: 1, DurationMs: 1,
+			}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if extraRun {
 			// A serial turn's ambiguous online outcome landed while the
@@ -1896,6 +1923,149 @@ func TestAutoResumeGraphsFreezeScopesUnknownRuns(t *testing.T) {
 			t.Fatalf("run %s = %s, want outcome_unknown", rid, r.Status)
 		}
 	}
+}
+
+// TestAutoResumeRefusesMixedCauseSameGraph reproduces the reviewer's
+// restart scenario end to end: task A's run finalized outcome_unknown
+// as an ONLINE anomaly (worker-side ambiguous result on a live
+// connection — its turn and task rows persisted, but the hub died
+// before writing the thread freeze), while task B of the SAME graph was
+// still running. The startup audit freezes the whole graph as a
+// 'startup' interruption — yet A's run carries no persisted freeze
+// proof, so the scope guard must refuse the auto-resume: A keeps its
+// human-confirmation protection, the thread stays outcome_unknown, no
+// wake arms. A second thread freezes DIRECTLY with the anomaly's own
+// attribution: even its fresh freeze identity is refused by the
+// transaction's cause admission.
+func TestAutoResumeRefusesMixedCauseSameGraph(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// th-mixed: A already outcome_unknown (anomaly, no attribution),
+	// B genuinely in-flight when the daemon died.
+	createBatchTestThread(t, ctx, st, "th-mixed")
+	g, tasks := dagTestGraph("g-mix", "th-mixed",
+		DagTask{ID: "tA", Goal: "g", AgentID: "executor", AgentName: "执行者", Access: "write", Deps: "[]", Status: "outcome_unknown", RunID: "run-mix-a"},
+		DagTask{ID: "tB", Goal: "g", AgentID: "executor", AgentName: "执行者", Access: "read", Deps: `["tA"]`, Status: "running", RunID: "run-mix-b"},
+	)
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-mix-a", ThreadID: "th-mixed", AgentID: "executor",
+		Status: "outcome_unknown", StartedAt: 1, EndedAt: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-mix-b", ThreadID: "th-mixed", AgentID: "executor",
+		Status: "running", StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// th-anom: the anomaly freeze itself already committed before the
+	// restart — unattributed 'graphs' marker over its own graph.
+	createBatchTestThread(t, ctx, st, "th-anom")
+	g2, tasks2 := dagTestGraph("g-anom", "th-anom",
+		DagTask{ID: "tA", Goal: "g", AgentID: "executor", AgentName: "执行者", Access: "write", Deps: "[]", Status: "outcome_unknown", RunID: "run-anom-a"},
+	)
+	if err := st.CreateTaskGraph(ctx, g2, tasks2); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-anom-a", ThreadID: "th-anom", AgentID: "executor",
+		Status: "outcome_unknown", StartedAt: 1, EndedAt: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-anom", "", "", "", "graphs", "g-anom"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.RecoverOnStartup(ctx); err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+
+	// The startup audit stamped B's run 'startup' (this restart is what
+	// interrupted it) and froze the graph — while A's anomaly run kept
+	// its empty attribution.
+	b, _ := st.GetRun(ctx, "run-mix-b")
+	if b.Status != "outcome_unknown" {
+		t.Fatalf("run-mix-b = %s, want outcome_unknown", b.Status)
+	}
+	if outcomeCauseOf(t, st, "run-mix-b") != "startup" {
+		t.Fatalf("run-mix-b outcome_cause = %q, want startup", outcomeCauseOf(t, st, "run-mix-b"))
+	}
+	if outcomeCauseOf(t, st, "run-mix-a") != "" {
+		t.Fatalf("run-mix-a outcome_cause = %q, want empty (anomaly)", outcomeCauseOf(t, st, "run-mix-a"))
+	}
+	th, _ := st.GetThread(ctx, "th-mixed")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread = %s, want outcome_unknown", th.Status)
+	}
+	idn, err := st.FreezeIdentity(ctx, "th-mixed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idn.Cause != "startup" || idn.CauseKind != "graphs" || idn.CauseRef != "g-mix" {
+		t.Fatalf("freeze identity = %+v, want startup/graphs/g-mix", idn)
+	}
+
+	// Reconnect auto-resume must refuse: A sits inside the freeze's
+	// graph scope but has no disconnect/startup proof — coverage is
+	// necessary, never sufficient.
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-mixed", idn, "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("mixed-cause auto resume = %v, want ErrNoUnknownOutcome", err)
+	}
+	if th, _ := st.GetThread(ctx, "th-mixed"); th.Status != "outcome_unknown" {
+		t.Fatalf("thread = %s, want outcome_unknown", th.Status)
+	}
+	for _, rid := range []string{"run-mix-a", "run-mix-b"} {
+		if r, _ := st.GetRun(ctx, rid); r.Status != "outcome_unknown" {
+			t.Fatalf("run %s = %s, want outcome_unknown", rid, r.Status)
+		}
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-mixed"); w.WakePending {
+		t.Fatal("refused resume left a pending wake")
+	}
+
+	// The anomaly's own freeze identity is refused by cause admission
+	// even though every scanned field matches the live marker.
+	idn2, err := st.FreezeIdentity(ctx, "th-anom")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-anom", idn2, "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("anomaly-identity auto resume = %v, want ErrNoUnknownOutcome", err)
+	}
+	if th, _ := st.GetThread(ctx, "th-anom"); th.Status != "outcome_unknown" {
+		t.Fatalf("anomaly thread = %s, want outcome_unknown", th.Status)
+	}
+	if r, _ := st.GetRun(ctx, "run-anom-a"); r.Status != "outcome_unknown" {
+		t.Fatalf("anomaly run = %s, want outcome_unknown", r.Status)
+	}
+
+	// The human path still resolves both freezes — protection is
+	// preserved, not removed.
+	if _, err := st.ConfirmUnknownOutcome(ctx, "th-mixed", "open"); err != nil {
+		t.Fatalf("confirm th-mixed: %v", err)
+	}
+	if _, err := st.ConfirmUnknownOutcome(ctx, "th-anom", "open"); err != nil {
+		t.Fatalf("confirm th-anom: %v", err)
+	}
+}
+
+// outcomeCauseOf reads a run's persisted freeze attribution — the
+// outcome_cause column the finalize/startup paths stamp.
+func outcomeCauseOf(t *testing.T, st *Store, runID string) string {
+	t.Helper()
+	var cause string
+	if err := st.db.QueryRowContext(context.Background(),
+		`SELECT outcome_cause FROM runs WHERE id = ?`, runID).Scan(&cause); err != nil {
+		t.Fatalf("outcome_cause %s: %v", runID, err)
+	}
+	return cause
 }
 
 // TestAutoResumeFreezeIdentitySurvivesReopen proves the freeze identity

@@ -111,6 +111,26 @@ func freezeSerialUnknown(t *testing.T, st *store.Store, threadID, agentID, conte
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Persist the same freeze proof a real finalize writes atomically
+	// with the terminal status: the auto-resume scope guard admits only
+	// runs carrying 'node'/'startup' outcome attribution, so an
+	// unattributed freeze (cause="") leaves the run unattributed too.
+	oc, on, ol := "", "", ""
+	switch cause {
+	case "node":
+		oc, on, ol = "node", causeNode, lostConn
+	case "startup":
+		oc = "startup"
+	}
+	if oc != "" {
+		if err := st.CompleteRunDetailed(ctx, store.RunCompletion{
+			ID: "run-lost-" + content, ThreadID: threadID, Status: "outcome_unknown",
+			OutcomeCause: oc, OutcomeNode: on, OutcomeLostConn: ol,
+			EndedAt: 1, DurationMs: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if kind == "run" && ref == "" {
 		ref = "run-lost-" + content
 	}
@@ -135,8 +155,25 @@ func freezeGraphUnknown(t *testing.T, st *store.Store, threadID, agentID, conten
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Mirror the node-loss path: each task run exists in-flight, then
+	// MarkDagRunOutcomeUnknown flips it outcome_unknown WITH the same
+	// persisted freeze proof the live path records — the auto-resume
+	// scope guard admits only 'node'/'startup' run attribution.
+	oc, on, ol := "", "", ""
+	switch cause {
+	case "node":
+		oc, on, ol = "node", causeNode, lostConn
+	case "startup":
+		oc = "startup"
+	}
 	for _, rid := range runIDs {
-		if err := st.MarkDagRunOutcomeUnknown(ctx, rid, "node lost"); err != nil {
+		if err := st.CreateRun(ctx, store.Run{
+			ID: rid, ThreadID: threadID, AgentID: agentID,
+			Status: "running", StartedAt: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.MarkDagRunOutcomeUnknown(ctx, rid, "node lost", oc, on, ol); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -1930,7 +1930,24 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	finalizeRun := func(runStatus, errMsg string) {
 		logw.finish(runStatus, errMsg, durationMs)
 		logw.close()
-		_ = s.store.CompleteRun(sctx, runID, runStatus, "dag_task", errMsg, "", runEnd.Unix(), durationMs)
+		rc := store.RunCompletion{
+			ID: runID, ThreadID: th.ID, Status: runStatus, Action: "dag_task",
+			ErrMsg: errMsg, EndedAt: runEnd.Unix(), DurationMs: durationMs,
+		}
+		if runStatus == "outcome_unknown" {
+			// Persist the same freeze proof the serial path records
+			// atomically with the terminal status: an in-flight
+			// disconnect is auto-resumable, a worker-side ambiguous
+			// outcome stays unattributed for the manual path. The
+			// startup audit and the auto-resume scope guard read
+			// these columns back after a crash.
+			causeNode, lostConn := s.outcomeFreezeCause(runErr, taskNode)
+			rc.OutcomeNode, rc.OutcomeLostConn = causeNode, lostConn
+			if causeNode != "" {
+				rc.OutcomeCause = "node"
+			}
+		}
+		_ = s.store.CompleteRunDetailed(sctx, rc)
 		snap := mt.snapshot()
 		_ = s.store.SetRunMetrics(sctx, runID, snap)
 		s.logDagRunFinished("dag_task", th.ID, e.graphID, t.ID, runID, agent, taskNode,
@@ -2134,7 +2151,21 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 	finalizeRun := func(runStatus, errMsg string) {
 		logw.finish(runStatus, errMsg, durationMs)
 		logw.close()
-		_ = s.store.CompleteRun(sctx, runID, runStatus, "dag_review", errMsg, "", runEnd.Unix(), durationMs)
+		rc := store.RunCompletion{
+			ID: runID, ThreadID: th.ID, Status: runStatus, Action: "dag_review",
+			ErrMsg: errMsg, EndedAt: runEnd.Unix(), DurationMs: durationMs,
+		}
+		if runStatus == "outcome_unknown" {
+			// Same freeze proof as the task turn: the startup audit
+			// and auto-resume scope guard distinguish disconnect
+			// interruptions from online anomalies by these columns.
+			causeNode, lostConn := s.outcomeFreezeCause(runErr, taskNode)
+			rc.OutcomeNode, rc.OutcomeLostConn = causeNode, lostConn
+			if causeNode != "" {
+				rc.OutcomeCause = "node"
+			}
+		}
+		_ = s.store.CompleteRunDetailed(sctx, rc)
 		snap := mt.snapshot()
 		_ = s.store.SetRunMetrics(sctx, runID, snap)
 		s.logDagRunFinished("dag_review", th.ID, e.graphID, t.ID, runID, reviewer, taskNode,

@@ -706,7 +706,8 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE runs
 		SET status = 'outcome_unknown',
-		    error_msg = CASE WHEN error_msg = '' THEN 'daemon restarted while running' ELSE error_msg END
+		    error_msg = CASE WHEN error_msg = '' THEN 'daemon restarted while running' ELSE error_msg END,
+		    outcome_cause = CASE WHEN outcome_cause != '' THEN outcome_cause ELSE 'startup' END
 		WHERE status = 'interrupted'
 		  AND id IN (SELECT run_id FROM dag_tasks
 		             WHERE status = 'outcome_unknown' AND run_id != '')
@@ -992,10 +993,15 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		`, now, cause, causeNode, w.runID, now, w.threadID); err != nil {
 			return res, err
 		}
+		// Stamp the run with the same attribution the marker just
+		// recorded: the scope guard admits auto-resume only for runs
+		// carrying persisted 'node'/'startup' proof, and this flip is
+		// precisely the startup interruption that proof attests.
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE runs SET status = 'outcome_unknown'
+			UPDATE runs SET status = 'outcome_unknown',
+			    outcome_cause = ?, outcome_node = ?, outcome_lost_conn = ''
 			WHERE id = ? AND status IN ('interrupted', 'cancelled')
-		`, w.runID); err != nil {
+		`, cause, causeNode, w.runID); err != nil {
 			return res, err
 		}
 		res.FrozenWakeRuns++
@@ -2604,6 +2610,15 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, e
 	if marker != expected {
 		return AutoResumeResult{}, ErrNoUnknownOutcome
 	}
+	// Cause admission inside the transaction, not only in the caller's
+	// pre-checks: only disconnect/startup-attributed freezes may
+	// auto-resolve. An unattributed marker is an online anomaly or a
+	// legacy freeze whose unknown outcome still needs human
+	// confirmation — a caller holding a perfectly valid identity for it
+	// must be refused here too.
+	if marker.Cause != "node" && marker.Cause != "startup" {
+		return AutoResumeResult{}, ErrNoUnknownOutcome
+	}
 	head := marker.Head
 	if head <= 0 || resetSeq >= head || cancelSeq >= head {
 		return AutoResumeResult{}, ErrNoUnknownOutcome
@@ -2705,34 +2720,52 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, e
 }
 
 // outcomeRunsCoveredByFreeze reports whether every 'outcome_unknown'
-// run on the thread belongs to the freeze described by marker.
-// Precise markers scope the covered runs: 'run'+ref covers that single
-// run (an empty ref means the serial freeze recorded no id — then every
-// unknown run NOT referenced by a DAG task counts as the freeze's own
-// serial work), 'graphs'+ids covers every run referenced by a task of
-// the listed graphs. kind=” markers recorded no scope and cover
-// everything — the historical blanket semantics for legacy freezes.
-// Any unknown run outside the scope belongs to different work —
-// typically an online anomaly that landed while the thread was already
-// frozen — and vetoes the automatic resume so its protection survives.
+// run on the thread belongs to the freeze described by marker AND
+// carries its own auto-resumable freeze proof. Precise markers scope
+// the covered runs: 'run'+ref covers that single run (an empty ref
+// means the serial freeze recorded no id — then every unknown run NOT
+// referenced by a DAG task counts as the freeze's own serial work),
+// 'graphs'+ids covers every run referenced by a task of the listed
+// graphs. kind=” markers recorded no scope and cover everything — the
+// historical blanket semantics for legacy freezes. Any unknown run
+// outside the scope belongs to different work — typically an online
+// anomaly that landed while the thread was already frozen — and vetoes
+// the automatic resume so its protection survives.
+//
+// Coverage alone is not sufficient: a same-graph task whose unknown
+// outcome was an ONLINE anomaly (worker-side ambiguous result on a
+// live connection) is inside a 'graphs' freeze's scope yet was never
+// interrupted by the disconnect/startup the freeze attests. Each
+// covered run must therefore carry its own persisted outcome_cause of
+// 'node' or 'startup' — the proof the finalize/startup paths record
+// atomically with the terminal status. Runs with no persisted
+// attribution (empty or anything unrecognized) lack trustworthy evidence
+// of WHY they are unknown and keep their human-confirmation
+// protection: the whole resume refuses rather than guessing per run.
 func outcomeRunsCoveredByFreeze(ctx context.Context, tx sqlTx, threadID string, marker OutcomeFreezeIdentity) (bool, error) {
 	kind := marker.CauseKind
 	if kind != "run" && kind != "graphs" {
-		return true, nil
+		// Legacy unscoped markers still get per-run cause admission:
+		// blanket coverage never meant blanket forgiveness.
+		return outcomeUnknownRunsAdmissible(ctx, tx, threadID)
 	}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id FROM runs WHERE thread_id = ? AND status = 'outcome_unknown'`, threadID)
+		`SELECT id, outcome_cause FROM runs WHERE thread_id = ? AND status = 'outcome_unknown'`, threadID)
 	if err != nil {
 		return false, err
 	}
-	var unknown []string
+	type unknownRun struct {
+		id    string
+		cause string
+	}
+	var unknown []unknownRun
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var u unknownRun
+		if err := rows.Scan(&u.id, &u.cause); err != nil {
 			_ = rows.Close()
 			return false, err
 		}
-		unknown = append(unknown, id)
+		unknown = append(unknown, u)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -2759,9 +2792,9 @@ func outcomeRunsCoveredByFreeze(ctx context.Context, tx sqlTx, threadID string, 
 				return false, err
 			}
 			var serial []string
-			for _, id := range unknown {
-				if !dagRuns[id] {
-					serial = append(serial, id)
+			for _, u := range unknown {
+				if !dagRuns[u.id] {
+					serial = append(serial, u.id)
 				}
 			}
 			if len(serial) != 1 {
@@ -2789,12 +2822,43 @@ func outcomeRunsCoveredByFreeze(ctx context.Context, tx sqlTx, threadID string, 
 			covered[id] = true
 		}
 	}
-	for _, id := range unknown {
-		if !covered[id] {
+	for _, u := range unknown {
+		if !covered[u.id] || !outcomeRunAutoResumable(u.cause) {
 			return false, nil
 		}
 	}
 	return true, nil
+}
+
+// outcomeRunAutoResumable reports whether a run's persisted freeze
+// cause proves disconnect/startup interruption — the only evidence an
+// automatic resume may act on. An empty cause (online anomaly,
+// unattributed) and unrecognized values keep the manual !confirm/!retry path.
+func outcomeRunAutoResumable(cause string) bool {
+	return cause == "node" || cause == "startup"
+}
+
+// outcomeUnknownRunsAdmissible is the scope-less variant of the
+// coverage guard for legacy markers that recorded no work scope: every
+// 'outcome_unknown' run on the thread must still carry auto-resumable
+// freeze proof, or the resume refuses.
+func outcomeUnknownRunsAdmissible(ctx context.Context, tx sqlTx, threadID string) (bool, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT outcome_cause FROM runs WHERE thread_id = ? AND status = 'outcome_unknown'`, threadID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cause string
+		if err := rows.Scan(&cause); err != nil {
+			return false, err
+		}
+		if !outcomeRunAutoResumable(cause) {
+			return false, nil
+		}
+	}
+	return true, rows.Err()
 }
 
 // dagReferencedRunIDs returns the set of run ids referenced by the
