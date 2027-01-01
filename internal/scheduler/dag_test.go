@@ -2023,7 +2023,12 @@ func TestDagEngineReadTaskNeverCommitsArtifacts(t *testing.T) {
 func TestDagEngineDrainGate(t *testing.T) {
 	ctx := context.Background()
 	release := make(chan struct{})
+	started := make(chan struct{}, 1)
 	handler := func(hctx context.Context, agent store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
 		// Ignore cancellation briefly: simulates a task still finishing
 		// artifact/worktree cleanup after the engine was cancelled.
 		select {
@@ -2047,12 +2052,14 @@ func TestDagEngineDrainGate(t *testing.T) {
 		dagTask("a", "planner", "规划者", "read", "慢任务"),
 	)
 	sched.launchTaskGraph(ctx, "th-1", "g-old")
-	for i := 0; i < 200; i++ {
-		task, _ := st.GetDagTask(ctx, "g-old", "a")
-		if task.Status == "running" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	// Wait until the handler is actually inside its hold: task status
+	// 'running' is persisted before the turn is invoked, so under -race
+	// the superseding dispatch could otherwise land in the gap where the
+	// engine cancels a not-yet-started turn and drains instantly.
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("task handler never started")
 	}
 
 	// Shrink the drain bound so the test doesn't wait minutes.
