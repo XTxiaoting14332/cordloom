@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -397,4 +398,259 @@ func TestCallWithResponseHookMatchedDeliveryIsBounded(t *testing.T) {
 	// fell back to ctx.Err().
 	release()
 	waitForHook(t, "stuck verdict to finish", func() bool { return fired.Load() == 1 })
+}
+
+// The ctx.Done branch must decide "matched vs cancel" and unregister
+// the request in ONE critical section: the read loop dequeues under the
+// same lock, so a reply whose dequeue is in flight when the caller's
+// context ends is either observed as matched — hooks fire once and the
+// structured reply is returned — or finds the entries already gone and
+// stays silent behind ctx.Err(). Checking "not matched" first and
+// deleting under a second lock would let the dequeue slip into the gap:
+// the reply would be genuinely matched (hooks firing, verdict
+// persisting) yet the caller would still report ctx.Err(), silently
+// downgrading a structured response to a plain cancel.
+//
+// The test replays the race two ways and asserts the linearization
+// contract on every round:
+//
+//   - held: rn.mu is held while the reply goes on the wire and ctx is
+//     cancelled, so the read loop parks inside touch()'s rn.mu.Lock()
+//     and the cancel cleanup queues on the same mutex — a dequeue is
+//     genuinely pending when the check-and-remove runs;
+//   - free: the reply and the cancel are issued back to back so the
+//     dequeue and the cancel cleanup race without any artificial
+//     ordering.
+//
+// Either way exactly one legal outcome holds per round:
+//
+//   - cancel wins: the call returns context.Canceled and the reply
+//     stays silent — the verdict hook can never fire for an
+//     unregistered request;
+//   - dequeue wins: the verdict hook is entered, the call keeps
+//     waiting for the in-flight delivery, and once released it surfaces
+//     the structured outcome_unknown — never ctx.Err() or a disconnect.
+//
+// The inconsistent middle — hook fired AND ctx.Err() returned — is the
+// regression this guards.
+func TestCallWithResponseHookCancelNeverDowngradesMatchedReply(t *testing.T) {
+	mgr, wsURL, cleanup := startTestHub(t, "tok", nil)
+	defer cleanup()
+
+	peer := dialManualWorker(t, wsURL, "tok", "node-rh")
+	defer peer.close()
+	rn := waitNodeOnline(t, mgr, "node-rh", nil)
+
+	pings := 0
+	matchedWins, cancelWins := 0, 0
+
+	runRound := func(i int, hold bool) {
+		var enterOnce, releaseOnce sync.Once
+		verdictEntered := make(chan struct{})
+		releaseVerdict := make(chan struct{})
+		release := func() { releaseOnce.Do(func() { close(releaseVerdict) }) }
+
+		var fired atomic.Int32
+		var gotVerdict atomic.Value
+		hook := func(v RunTurnVerdict) {
+			gotVerdict.Store(v)
+			enterOnce.Do(func() { close(verdictEntered) })
+			<-releaseVerdict
+			fired.Add(1)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		resCh := make(chan error, 1)
+		var out runTurnResp
+		go func() {
+			resCh <- rn.callWithResponseHook(ctx, methodRuntimeRunTurn, runTurnReq{
+				Runtime: "mock", SessionID: "sess-1", RunID: fmt.Sprintf("run-atomic-%d", i),
+			}, &out, responseHooks{verdict: hook})
+		}()
+
+		req := peer.waitRequest(t, methodRuntimeRunTurn, i)
+
+		if hold {
+			// Park the read loop inside touch() and the caller inside
+			// its cancel cleanup on the same mutex: reply on the wire,
+			// ctx done, both sides queued before the lock is released.
+			rn.mu.Lock()
+			peer.send(Envelope{Type: msgTypeResp, ID: req.ID,
+				ErrorCode: errCodeOutcomeUnknown, Error: "proc died mid-turn"})
+			cancel()
+			time.Sleep(30 * time.Millisecond)
+			rn.mu.Unlock()
+		} else {
+			peer.send(Envelope{Type: msgTypeResp, ID: req.ID,
+				ErrorCode: errCodeOutcomeUnknown, Error: "proc died mid-turn"})
+			cancel()
+		}
+
+		select {
+		case err := <-resCh:
+			// The call returned before the verdict hook was entered:
+			// the cancel cleanup must have won the linearization, so the
+			// only legal result is ctx.Err() — a matched reply can never
+			// surface as a bare cancel, and vice versa.
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("iter %d: cancel-side outcome returned %v, want context.Canceled", i, err)
+			}
+			cancelWins++
+			// Release the hook defensively: on a regression where the
+			// dequeue slipped between the check and the delete the hook
+			// would be parked on this channel — releasing lets it finish
+			// so the fired assertion below catches it instead of
+			// stalling the read loop behind the control ping.
+			release()
+
+			// Flush the read loop past the late reply with a control
+			// round-trip on the same ordered connection, then prove the
+			// hook stayed silent for the unregistered request.
+			ctrlErrCh := make(chan error, 1)
+			go func() {
+				ctrlErrCh <- rn.call(context.Background(), "node.test_ping", struct{}{}, nil)
+			}()
+			ctrlReq := peer.waitRequest(t, "node.test_ping", pings)
+			pings++
+			peer.send(Envelope{Type: msgTypeResp, ID: ctrlReq.ID})
+			select {
+			case err := <-ctrlErrCh:
+				if err != nil {
+					t.Fatalf("iter %d: control call failed: %v", i, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("iter %d: control call did not return", i)
+			}
+			if got := fired.Load(); got != 0 {
+				t.Fatalf("iter %d: verdict fired %d times for a post-cancel reply, want 0", i, got)
+			}
+		case <-verdictEntered:
+			// The dequeue won: the reply is matched and owed to the
+			// caller. Release the parked hook — the call must surface
+			// the structured outcome_unknown, never ctx.Err().
+			matchedWins++
+			release()
+			select {
+			case err := <-resCh:
+				var disc *InFlightDisconnectError
+				if errors.As(err, &disc) {
+					t.Fatalf("iter %d: matched response misreported as a disconnect: %v", i, err)
+				}
+				if !errors.Is(err, ErrTurnOutcomeUnknown) {
+					t.Fatalf("iter %d: expected ErrTurnOutcomeUnknown chain, got %v", i, err)
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("iter %d: matched reply downgraded to a ctx error: %v", i, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("iter %d: call did not return after the matched delivery completed", i)
+			}
+			waitForHook(t, "verdict to finish", func() bool { return fired.Load() == 1 })
+			v, ok := gotVerdict.Load().(RunTurnVerdict)
+			if !ok || v.RequestID != req.ID || !v.OutcomeUnknown() || v.ErrorCode != errCodeOutcomeUnknown {
+				t.Fatalf("iter %d: verdict lost the matched attestation: %+v", i, v)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iter %d: neither the cancel cleanup nor the matched delivery resolved", i)
+		}
+	}
+
+	// runMatchedRound parks the verdict hook mid-delivery and only then
+	// cancels: the reply was dequeued first, so it is owed to the caller
+	// and the structured outcome_unknown must surface — never ctx.Err().
+	runMatchedRound := func(i int) {
+		var enterOnce, releaseOnce sync.Once
+		verdictEntered := make(chan struct{})
+		releaseVerdict := make(chan struct{})
+		release := func() { releaseOnce.Do(func() { close(releaseVerdict) }) }
+		defer release()
+
+		var fired atomic.Int32
+		var gotVerdict atomic.Value
+		hook := func(v RunTurnVerdict) {
+			gotVerdict.Store(v)
+			enterOnce.Do(func() { close(verdictEntered) })
+			<-releaseVerdict
+			fired.Add(1)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		resCh := make(chan error, 1)
+		var out runTurnResp
+		go func() {
+			resCh <- rn.callWithResponseHook(ctx, methodRuntimeRunTurn, runTurnReq{
+				Runtime: "mock", SessionID: "sess-1", RunID: fmt.Sprintf("run-matched-%d", i),
+			}, &out, responseHooks{verdict: hook})
+		}()
+
+		req := peer.waitRequest(t, methodRuntimeRunTurn, i)
+		peer.send(Envelope{Type: msgTypeResp, ID: req.ID,
+			ErrorCode: errCodeOutcomeUnknown, Error: "proc died mid-turn"})
+
+		select {
+		case <-verdictEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iter %d: verdict hook was not invoked for the matching response", i)
+		}
+
+		// The dequeue already won: cancel lands while the delivery is
+		// mid-flight. The call must keep waiting, not report ctx.Err().
+		cancel()
+		select {
+		case err := <-resCh:
+			t.Fatalf("iter %d: call returned %v while the matched response was still mid-delivery", i, err)
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		release()
+		select {
+		case err := <-resCh:
+			var disc *InFlightDisconnectError
+			if errors.As(err, &disc) {
+				t.Fatalf("iter %d: matched response misreported as a disconnect: %v", i, err)
+			}
+			if !errors.Is(err, ErrTurnOutcomeUnknown) {
+				t.Fatalf("iter %d: expected ErrTurnOutcomeUnknown chain, got %v", i, err)
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("iter %d: matched reply downgraded to a ctx error: %v", i, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iter %d: call did not return after the matched delivery completed", i)
+		}
+		waitForHook(t, "verdict to finish", func() bool { return fired.Load() == 1 })
+		v, ok := gotVerdict.Load().(RunTurnVerdict)
+		if !ok || v.RequestID != req.ID || !v.OutcomeUnknown() || v.ErrorCode != errCodeOutcomeUnknown {
+			t.Fatalf("iter %d: verdict lost the matched attestation: %+v", i, v)
+		}
+		matchedWins++
+	}
+
+	// Held-lock rounds: a dequeue is genuinely pending on rn.mu when the
+	// cancel cleanup runs.
+	for i := 0; i < 6; i++ {
+		runRound(i, true)
+	}
+	// Free-race rounds: reply and cancel issued back to back.
+	for i := 6; i < 26; i++ {
+		runRound(i, false)
+	}
+	// Matched rounds: the reply is dequeued and its verdict hook is
+	// parked BEFORE the cancel lands — the caller must keep waiting for
+	// the in-flight delivery and surface the structured reply.
+	for i := 26; i < 30; i++ {
+		runMatchedRound(i)
+	}
+	t.Logf("cancel wins: %d, matched wins: %d", cancelWins, matchedWins)
+
+	rn.mu.Lock()
+	pendingN := len(rn.pending)
+	hooksN := len(rn.respHooks)
+	deliveringN := len(rn.delivering)
+	rn.mu.Unlock()
+	if pendingN != 0 || hooksN != 0 || deliveringN != 0 {
+		t.Fatalf("maps not clean after iterations: pending=%d respHooks=%d delivering=%d",
+			pendingN, hooksN, deliveringN)
+	}
 }

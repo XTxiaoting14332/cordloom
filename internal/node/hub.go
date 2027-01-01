@@ -914,10 +914,14 @@ func SetMatchedDeliveryTimeoutForTest(d time.Duration) func() {
 // The hooks are bound to the call's lifetime and the read loop's map
 // dequeue under rn.mu is the linearization point against cancellation:
 // whichever side removes the pending/hook entries first decides the
-// outcome. If the ctx.Done branch wins, the entries are deleted and a
-// response arriving afterwards finds nothing registered and cannot fire
-// the callbacks. If the read loop dequeued first, the response is owed
-// to the caller: both the rn.done and ctx.Done branches then wait —
+// outcome. The ctx.Done branch performs its delivering check and that
+// removal in a single critical section, so a dequeue can never slip
+// between them — a reply is either observed mid-delivery or finds the
+// entries already gone. If the ctx.Done branch wins, the entries are
+// deleted and a response arriving afterwards finds nothing registered
+// and cannot fire the callbacks. If the read loop dequeued first, the
+// response is owed to the caller: both the rn.done and ctx.Done
+// branches then wait —
 // bounded by matchedDeliveryTimeout — for the in-flight delivery and
 // return the decoded response, so a matched reply is never replaced by
 // a plain deadline/cancel error and the verdict the hooks persisted
@@ -1078,33 +1082,41 @@ func (rn *RemoteNode) callWithResponseHook(ctx context.Context, method string, p
 			return decodeResp(resp)
 		default:
 		}
-		if matched() {
+		// The delivery check and the cancellation cleanup must share
+		// ONE critical section: the read loop dequeues under the same
+		// lock, so a reply dequeued before this point is always seen
+		// through delivering and a reply arriving after finds nothing
+		// registered. Checking first and deleting under a second lock
+		// would let a dequeue slip into the gap — the reply would be
+		// genuinely matched (hooks firing, verdict persisting) yet this
+		// call would still report ctx.Err(), silently downgrading a
+		// structured response to a plain cancel.
+		rn.mu.Lock()
+		_, inDelivery := rn.delivering[id]
+		if !inDelivery {
+			delete(rn.pending, id)
+			delete(rn.respHooks, id)
+		}
+		rn.mu.Unlock()
+		if inDelivery {
 			// The read loop dequeued this request's response before the
 			// cancel cleanup ran: the reply was genuinely received, so
 			// it is owed to the caller even though ctx is done. Wait —
-			// bounded — for the in-flight delivery so the structured
-			// response (and the verdict the hooks are persisting for it)
-			// is not replaced by a plain deadline/cancel error.
+			// bounded, outside the lock — for the in-flight delivery so
+			// the structured response (and the verdict the hooks are
+			// persisting for it) is not replaced by a plain
+			// deadline/cancel error.
 			if resp, ok := awaitDelivery(); ok {
 				return decodeResp(resp)
 			}
 			return ctx.Err()
 		}
-		// No response is matched or in delivery: this call loses the
+		// No response is matched or in delivery: this call won the
 		// linearization against the read loop's dequeue, so the request
-		// id is still registered. Remove the pending channel and the
-		// receipt/verdict hooks atomically under rn.mu — the read loop
-		// takes the same lock to dequeue, so whichever side wins decides
-		// whether a late response may still fire the callbacks. A reply
-		// arriving after this point finds nothing registered and stays
-		// silent.
-		rn.mu.Lock()
-		delete(rn.pending, id)
-		delete(rn.respHooks, id)
-		rn.mu.Unlock()
-		// The response may have completed delivery in the window between
-		// the drain above and the lock (dequeue, hooks and send can all
-		// fit there): prefer the delivered reply over ctx.Err().
+		// id is already unregistered and a late reply stays silent. The
+		// response may still have completed delivery in the window
+		// before the lock (dequeue, hooks and send can all fit there):
+		// prefer the delivered reply over ctx.Err().
 		select {
 		case resp := <-ch:
 			return decodeResp(resp)
