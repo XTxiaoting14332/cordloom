@@ -558,6 +558,46 @@ func (s *Store) SeedIfEmpty(ctx context.Context, cfg *config.Config, defaultRunt
 	return nil
 }
 
+// preWireUndelivered reports whether a persisted 'failed' run error
+// proves the turn request never reached the executor. The hub's send
+// path wraps node.ErrNodeOffline ("execution node is offline") only
+// when the request envelope could not be written; an in-flight drop
+// surfaces as outcome_unknown instead, and determinate business
+// failures, timeouts and auth errors never carry this marker. The
+// store package cannot import internal/node (it would cycle), so the
+// sentinel text is mirrored here — keep it in sync with
+// node.ErrNodeOffline.
+func preWireUndelivered(errMsg string) bool {
+	return strings.Contains(errMsg, "execution node is offline")
+}
+
+// auditOutcomeCause recovers freeze attribution from a persisted run
+// error message. Only the in-flight disconnect shape —
+// "node <id> disconnected while <method> was in flight" emitted by
+// node.InFlightDisconnectError — proves a node disconnect; the lost
+// connection generation is not persisted in the message, so lostConn
+// stays empty (any live connection then qualifies as a reconnect,
+// which a hub restart guarantees anyway). Everything else —
+// worker-side ambiguous outcomes on a live connection, local runtime
+// failures — returns the unattributed triple so the freeze keeps the
+// manual path and can never auto-resume in a loop.
+func auditOutcomeCause(errMsg string) (cause, causeNode, lostConn string) {
+	const marker = " disconnected while "
+	i := strings.Index(errMsg, marker)
+	if i <= 0 {
+		return "", "", ""
+	}
+	fields := strings.Fields(errMsg[:i])
+	if len(fields) < 2 || fields[len(fields)-2] != "node" {
+		return "", "", ""
+	}
+	id := fields[len(fields)-1]
+	if id == "" || id == DefaultNodeID {
+		return "", "", ""
+	}
+	return "node", id, ""
+}
+
 // RecoverOnStartup marks unfinished runs as interrupted, pending approvals as cancelled,
 // and finds open threads with unconsumed human messages.
 func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
@@ -764,21 +804,38 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	// Claimed outcome-wake recovery. ClaimOutcomeWakeAndCreateRun commits
 	// the wake consumption and its run row atomically, so every consumed
 	// wake has a run to audit — and the run sweep above already flipped
-	// in-flight claims to 'interrupted'. 'cancelled' claims are audited
-	// too: a vetoed turn (stop boundary, dispatch-mark failure) is
-	// finalized before its wake re-arm runs, so a crash in that gap would
-	// otherwise strand the consumed wake forever. For each audited claim:
+	// in-flight claims to 'interrupted'. Claims are audited in every
+	// status a crashed run finalization can leave behind:
+	// 'interrupted'/'cancelled' (turn aborted before or during
+	// completion), 'failed' (CompleteRun committed a determinate
+	// failure — e.g. the pre-wire node-offline abort — but the paired
+	// re-arm never ran) and 'outcome_unknown' (CompleteRun committed
+	// the ambiguous result but the paired thread freeze never ran).
+	// 'cancelled' claims are audited too: a vetoed turn (stop boundary,
+	// dispatch-mark failure) is finalized before its wake re-arm runs,
+	// so a crash in that gap would otherwise strand the consumed wake
+	// forever. For each audited claim:
 	//   - wake_dispatch_at = 0: dispatch never began, so nothing reached
 	//     the executor — re-arm the ORIGINAL wake verbatim (same note,
 	//     agent and notice) under the same boundary guards as
 	//     RearmOutcomeWake. A refused re-arm simply leaves the wake
 	//     consumed, exactly like the live pre-wire abort path.
-	//   - wake_dispatch_at > 0: the request may have executed — upgrade
-	//     the run to 'outcome_unknown' and re-freeze the thread while
-	//     PRESERVING the original freeze marker and wake context. The
-	//     wake is never re-armed: replaying it unconditionally could
-	//     double-apply remote side effects, so resolution goes through
-	//     the normal !confirm/!retry/auto-resume paths instead.
+	//   - wake_dispatch_at > 0 with 'interrupted'/'cancelled': the
+	//     request may have executed — upgrade the run to
+	//     'outcome_unknown' and re-freeze the thread while PRESERVING
+	//     the original freeze marker and wake context.
+	//   - 'outcome_unknown' runs freeze the same way regardless of the
+	//     dispatch mark: the status itself proves possible execution.
+	//   - 'failed' runs need delivery proof the status alone cannot
+	//     give: only a persisted node-offline send failure (the hub
+	//     wraps node.ErrNodeOffline solely when the request envelope
+	//     could not be written) re-arms; every other 'failed' claim —
+	//     ordinary business failures, timeouts, auth errors, online
+	//     runtime anomalies — is a determinate outcome whose wake was
+	//     legitimately consumed and is left untouched. This is why the
+	//     audit classifies instead of just extending the SQL status
+	//     list: blanket-freezing or blanket-rearming 'failed' claims
+	//     would both replay executed work and block known failures.
 	// Wakes still pending (re-armed, or replaced by a newer resolve),
 	// claims whose note snapshot no longer matches the live wake, runs
 	// that already reached a terminal status, and threads a human
@@ -786,13 +843,14 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	wRows, err := tx.QueryContext(ctx, `
 		SELECT o.thread_id, o.wake_claim_run_id, o.wake_claim_note_id,
 		       o.wake_note_msg_id, o.wake_dispatch_at,
-		       t.reset_seq, t.cancel_seq, COALESCE(o.head, 0)
+		       t.reset_seq, t.cancel_seq, COALESCE(o.head, 0),
+		       r.status, r.error_msg
 		FROM thread_outcomes o
 		JOIN threads t ON t.id = o.thread_id
 		JOIN runs r ON r.id = o.wake_claim_run_id AND r.thread_id = o.thread_id
 		WHERE o.wake_claim_run_id != ''
 		  AND o.wake_pending = 0
-		  AND r.status IN ('interrupted', 'cancelled')
+		  AND r.status IN ('interrupted', 'cancelled', 'failed', 'outcome_unknown')
 	`)
 	if err != nil {
 		return res, err
@@ -806,13 +864,16 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		resetSeq    int64
 		cancelSeq   int64
 		head        int64
+		runStatus   string
+		errMsg      string
 	}
 	var claimed []claimedWake
 	for wRows.Next() {
 		var w claimedWake
 		if err := wRows.Scan(&w.threadID, &w.runID, &w.claimNoteID,
 			&w.noteMsgID, &w.dispatchAt,
-			&w.resetSeq, &w.cancelSeq, &w.head); err != nil {
+			&w.resetSeq, &w.cancelSeq, &w.head,
+			&w.runStatus, &w.errMsg); err != nil {
 			_ = wRows.Close()
 			return res, err
 		}
@@ -844,19 +905,22 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		if pausedGraph > 0 {
 			continue
 		}
-		if w.dispatchAt == 0 {
-			// Provably undispatched: nothing reached the executor, so
-			// re-hanging the original wake cannot replay executed work.
-			// The guarded UPDATE re-checks every boundary atomically.
+		// rearmClaim restores the consumed wake verbatim under the same
+		// boundary guards as RearmOutcomeWake plus the claim/note
+		// identity checks. dispatchCond additionally pins the dispatch
+		// phase the classification was made under, so a claim whose
+		// mark moved between the audit read and this write can never be
+		// re-armed on stale proof.
+		rearmClaim := func(dispatchCond string) (bool, error) {
 			rres, err := tx.ExecContext(ctx, `
 				UPDATE thread_outcomes
-				SET wake_pending = 1, updated_at = ?
+				SET wake_pending = 1, wake_dispatch_at = 0, updated_at = ?
 				WHERE thread_id = ?
 				  AND wake_pending = 0
 				  AND wake_claim_run_id = ?
 				  AND wake_claim_note_id = wake_note_msg_id
 				  AND wake_note_msg_id > 0
-				  AND wake_dispatch_at = 0
+				  `+dispatchCond+`
 				  AND (SELECT status FROM threads t WHERE t.id = thread_outcomes.thread_id) = 'open'
 				  AND (SELECT cancel_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
 				  AND (SELECT reset_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
@@ -866,20 +930,52 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 				  )
 			`, now, w.threadID, w.runID)
 			if err != nil {
-				return res, err
+				return false, err
 			}
-			if n, _ := rres.RowsAffected(); n > 0 {
+			n, _ := rres.RowsAffected()
+			return n > 0, nil
+		}
+		switch {
+		case w.runStatus == "outcome_unknown":
+			// Possibly executed — the status itself proves the request
+			// may have reached the executor, so freeze below regardless
+			// of the dispatch mark.
+		case w.dispatchAt == 0:
+			// Provably undispatched: nothing reached the executor, so
+			// re-hanging the original wake cannot replay executed
+			// work. The guarded UPDATE re-checks every boundary
+			// atomically.
+			if ok, err := rearmClaim("AND wake_dispatch_at = 0"); err != nil {
+				return res, err
+			} else if ok {
 				res.RearmedOutcomeWakes++
 			}
 			continue
+		case w.runStatus == "failed" && preWireUndelivered(w.errMsg):
+			// The dispatch mark committed but the request provably
+			// never hit the wire (node-offline send failure): safe to
+			// re-arm exactly like an undispatched claim.
+			if ok, err := rearmClaim("AND wake_dispatch_at > 0"); err != nil {
+				return res, err
+			} else if ok {
+				res.RearmedOutcomeWakes++
+			}
+			continue
+		case w.runStatus == "failed":
+			// Determinate failure after dispatch — the turn ran and
+			// reported a known outcome, so the consumed wake stays
+			// consumed: re-arming would replay executed work and
+			// freezing would block a thread whose result is known.
+			continue
 		}
-		// Possibly dispatched: the turn may have executed before the
-		// daemon died, so it is outcome-unknown — never blindly replayed.
-		// Only threads still in an active state freeze; stopped, paused,
-		// done or already-frozen threads keep their human/system-set
-		// status. The marker row and wake fields stay untouched, which
-		// preserves the original freeze attribution and recovery context
-		// for the normal resolution paths.
+		// Possibly dispatched (or already outcome_unknown): the turn
+		// may have executed before the daemon died, so it is
+		// outcome-unknown — never blindly replayed. Only threads
+		// still in an active state freeze; stopped, paused, done or
+		// already-frozen threads keep their human/system-set status.
+		// The marker row and wake fields stay untouched, which
+		// preserves the original freeze attribution and recovery
+		// context for the normal resolution paths.
 		fres, err := tx.ExecContext(ctx, `
 			UPDATE threads SET status = 'outcome_unknown', updated_at = ?
 			WHERE id = ? AND status IN ('open', 'waiting_human')
@@ -890,16 +986,136 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		if n, _ := fres.RowsAffected(); n == 0 {
 			continue
 		}
-		ures, err := tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			UPDATE runs SET status = 'outcome_unknown'
 			WHERE id = ? AND status IN ('interrupted', 'cancelled')
-		`, w.runID)
+		`, w.runID); err != nil {
+			return res, err
+		}
+		res.FrozenWakeRuns++
+	}
+
+	// Unclaimed 'outcome_unknown' runs: the run row reached its terminal
+	// status but the paired thread freeze never committed — the crash
+	// window between CompleteRun and MarkThreadOutcomeUnknown (serial
+	// turn or DAG task alike). The thread is still schedulable, so the
+	// possibly-executed turn must be frozen now rather than letting a
+	// later turn race unverified remote side effects. Runs that claimed
+	// a wake are excluded: the claim audit above already resolved them
+	// (and preserved the original freeze marker, which a fresh marker
+	// write here would wrongly overwrite). Human !stop/!reset
+	// boundaries at or past the run's trigger veto the freeze — the
+	// human already decided the turn's fate; runs without a message
+	// trigger freeze only on threads no boundary ever touched.
+	// Attribution is recovered from the persisted error when it proves
+	// a node disconnect ('node' + node id, lost conn unknown so any
+	// live generation qualifies); anything else stays unattributed and
+	// keeps the manual !confirm/!retry path — an online runtime anomaly
+	// must never auto-resume in a loop. cause_ref pins the freeze to
+	// the exact run (or graph set for DAG task runs) so recovery never
+	// has to guess.
+	orRows, err := tx.QueryContext(ctx, `
+		SELECT r.id, r.thread_id, r.trigger_msg_id, r.error_msg,
+		       t.reset_seq, t.cancel_seq
+		FROM runs r
+		JOIN threads t ON t.id = r.thread_id
+		WHERE r.status = 'outcome_unknown'
+		  AND t.status IN ('open', 'waiting_human')
+		  AND r.id NOT IN (
+		      SELECT wake_claim_run_id FROM thread_outcomes
+		      WHERE wake_claim_run_id != ''
+		  )
+		ORDER BY r.started_at DESC, r.id DESC
+	`)
+	if err != nil {
+		return res, err
+	}
+	type orphanUnknownRun struct {
+		runID     string
+		threadID  string
+		triggerID int64
+		errMsg    string
+		resetSeq  int64
+		cancelSeq int64
+	}
+	var orphans []orphanUnknownRun
+	for orRows.Next() {
+		var o orphanUnknownRun
+		if err := orRows.Scan(&o.runID, &o.threadID, &o.triggerID,
+			&o.errMsg, &o.resetSeq, &o.cancelSeq); err != nil {
+			_ = orRows.Close()
+			return res, err
+		}
+		orphans = append(orphans, o)
+	}
+	_ = orRows.Close()
+	if err := orRows.Err(); err != nil {
+		return res, err
+	}
+	for _, o := range orphans {
+		// A human boundary at or past the turn's trigger means the
+		// operator already saw this work and chose a resolution —
+		// re-freezing would override that decision. Triggerless runs
+		// (internal/scheduled turns) freeze only when no boundary
+		// ever landed on the thread.
+		if o.triggerID > 0 {
+			if o.resetSeq >= o.triggerID || o.cancelSeq >= o.triggerID {
+				continue
+			}
+		} else if o.resetSeq != 0 || o.cancelSeq != 0 {
+			continue
+		}
+		// DAG task runs freeze with 'graphs' attribution — the same
+		// shape the live node-disconnect path writes — but only while
+		// a referencing task is still unresolved ('outcome_unknown'):
+		// a resolved task means the graph already absorbed the unknown
+		// outcome. The task status, not the parent graph's, is the
+		// liveness signal because the graph sweep above has already
+		// cancelled every 'active' graph by the time this audit runs —
+		// a crash-left graph is 'cancelled' yet its unknown task still
+		// needs the thread frozen for !confirm/!retry. Serial runs pin
+		// 'run'+run id.
+		var gids []string
+		gRows, err := tx.QueryContext(ctx, `
+			SELECT DISTINCT graph_id FROM dag_tasks
+			WHERE run_id = ? AND status = 'outcome_unknown' AND graph_id != ''
+		`, o.runID)
 		if err != nil {
 			return res, err
 		}
-		if n, _ := ures.RowsAffected(); n > 0 {
-			res.FrozenWakeRuns++
+		for gRows.Next() {
+			var gid string
+			if err := gRows.Scan(&gid); err != nil {
+				_ = gRows.Close()
+				return res, err
+			}
+			gids = append(gids, gid)
 		}
+		_ = gRows.Close()
+		if err := gRows.Err(); err != nil {
+			return res, err
+		}
+		kind, ref := "run", o.runID
+		if len(gids) > 0 {
+			sort.Strings(gids)
+			kind, ref = "graphs", strings.Join(gids, ",")
+		}
+		cause, causeNode, lostConn := auditOutcomeCause(o.errMsg)
+		fres, err := tx.ExecContext(ctx, `
+			UPDATE threads SET status = 'outcome_unknown', updated_at = ?
+			WHERE id = ? AND status IN ('open', 'waiting_human')
+		`, now, o.threadID)
+		if err != nil {
+			return res, err
+		}
+		if n, _ := fres.RowsAffected(); n == 0 {
+			continue
+		}
+		if err := recordThreadOutcomeFreezeTx(ctx, tx, o.threadID,
+			cause, causeNode, lostConn, kind, ref, now); err != nil {
+			return res, err
+		}
+		res.FrozenWakeRuns++
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -3390,6 +3606,190 @@ func (s *Store) CompleteRun(ctx context.Context, id, status, action, errMsg, tok
 		WHERE id=?
 	`, status, action, errMsg, tokenUsage, endedAt, durationMs, id)
 	return err
+}
+
+// RunCompletion carries the terminal fields a finished run persists.
+// ThreadID binds the write to the run's owning thread so a stale or
+// mismatched caller can never finalize another thread's run — the
+// update matches on (id, thread_id) and reports ErrNotFound otherwise.
+type RunCompletion struct {
+	ID         string
+	ThreadID   string
+	Status     string
+	Action     string
+	ErrMsg     string
+	TokenUsage string
+	EndedAt    int64
+	DurationMs int64
+}
+
+// completeRunTx writes the terminal run fields inside tx, reporting
+// whether a run row on the given thread was actually updated.
+func completeRunTx(ctx context.Context, tx sqlTx, c RunCompletion) (bool, error) {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE runs SET status=?, action=?, error_msg=?, token_usage=?, ended_at=?, duration_ms=?
+		WHERE id=? AND thread_id=?
+	`, c.Status, c.Action, c.ErrMsg, c.TokenUsage, c.EndedAt, c.DurationMs, c.ID, c.ThreadID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// CompleteRunAndRearmWake atomically completes a run AND re-hangs the
+// outcome wake that run claimed — the transactional form of
+// CompleteRun + RearmOutcomeWake, closing the crash window between the
+// two writes: a daemon dying after the run row commits but before the
+// re-arm used to strand the consumed wake forever (startup recovery
+// only audited 'interrupted'/'cancelled' claims, missing the 'failed'
+// status a pre-wire node-offline abort persists).
+//
+// Call ONLY when the turn provably never reached the executor — a
+// pre-dispatch veto or a send failure, never an ambiguous outcome:
+// re-hanging a possibly-executed wake would replay remote side
+// effects, so 'outcome_unknown' completions must use
+// CompleteRunAndFreezeOutcome instead. The store cannot verify
+// delivery itself; it re-verifies everything it can: the completing
+// run must be the recorded claiming run (wake_claim_run_id), the
+// claim's note snapshot must still match the live wake_note_msg_id
+// (a wake re-resolved to a newer note refuses, so an old claim can
+// never overwrite a new wake), the wake must still be consumed, and
+// every boundary that guarded the original claim — thread 'open', no
+// !stop/!reset at or past the freeze head, no paused task graph —
+// must still hold. The dispatch mark resets to 0: the caller's
+// non-delivery proof makes the re-armed wake provably undispatched
+// again. Claim identity stays as audit until the next claim
+// overwrites it, exactly like RearmOutcomeWake.
+//
+// The run completion always commits; the re-arm is conditional and
+// reported via the bool. Non-failure statuses ('done',
+// 'outcome_unknown', resolutions) never re-arm — a succeeded turn
+// consumed its wake legitimately. Returns ErrNotFound when no run
+// with (ID, ThreadID) exists, rolling everything back.
+func (s *Store) CompleteRunAndRearmWake(ctx context.Context, c RunCompletion) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	ok, err := completeRunTx(ctx, tx, c)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, ErrNotFound
+	}
+
+	rearmed := false
+	switch c.Status {
+	case "failed", "cancelled", "interrupted":
+		res, err := tx.ExecContext(ctx, `
+			UPDATE thread_outcomes
+			SET wake_pending = 1, wake_dispatch_at = 0, updated_at = ?
+			WHERE thread_id = ?
+			  AND wake_pending = 0
+			  AND wake_note_msg_id > 0
+			  AND wake_claim_run_id = ?
+			  AND wake_claim_note_id = wake_note_msg_id
+			  AND (SELECT status FROM threads t WHERE t.id = thread_outcomes.thread_id) = 'open'
+			  AND (SELECT cancel_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
+			  AND (SELECT reset_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
+			  AND NOT EXISTS (
+			      SELECT 1 FROM task_graphs g
+			      WHERE g.thread_id = thread_outcomes.thread_id AND g.status = 'paused'
+			  )
+		`, time.Now().Unix(), c.ThreadID, c.ID)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		rearmed = n > 0
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return rearmed, nil
+}
+
+// OutcomeFreezeAttribution carries the disconnect attribution recorded
+// on a thread's freeze marker when it enters 'outcome_unknown' — the
+// same fields MarkThreadOutcomeUnknown persists: cause is 'node' (a
+// specific node's connection was lost, with CauseNode/LostConn
+// identifying it), 'startup' (daemon restart) or ” (unattributed:
+// online runtime ambiguity or legacy rows — manual recovery only).
+// CauseKind/CauseRef pin the interrupted work ('run'+run id for a
+// serial turn, 'graphs'+comma-joined graph ids for DAG freezes).
+type OutcomeFreezeAttribution struct {
+	Cause     string
+	CauseNode string
+	LostConn  string
+	CauseKind string
+	CauseRef  string
+}
+
+// CompleteRunAndFreezeOutcome atomically completes a run AND freezes
+// its thread into 'outcome_unknown' — the transactional form of
+// CompleteRun + MarkThreadOutcomeUnknown, closing the crash window
+// between the two writes: a daemon dying after the run row committed
+// 'outcome_unknown' but before the thread freeze used to leave the
+// thread schedulable while a possibly-executed turn stayed
+// unverified.
+//
+// Call ONLY for the possibly-executed case (the scheduler's
+// isOutcomeUnknown path): freezing a determinate failure would block
+// the thread on work whose outcome is already known. The freeze
+// itself mirrors MarkThreadOutcomeUnknown exactly — any non-frozen
+// status transitions, an already-frozen thread keeps its FIRST
+// marker, and the wake bookkeeping is reset so a consumed wake can
+// never be resurrected by startup recovery. Pass the run's own id as
+// CauseRef ('run' kind) so recovery attributes the freeze to THIS
+// turn. Returns ErrNotFound when the run or its thread is missing,
+// rolling the completion back with it.
+func (s *Store) CompleteRunAndFreezeOutcome(ctx context.Context, c RunCompletion, fr OutcomeFreezeAttribution) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	ok, err := completeRunTx(ctx, tx, c)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrNotFound
+	}
+
+	now := time.Now().Unix()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE threads SET status = 'outcome_unknown', updated_at = ?
+		WHERE id = ? AND status != 'outcome_unknown'
+	`, now, c.ThreadID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		if err := recordThreadOutcomeFreezeTx(ctx, tx, c.ThreadID,
+			fr.Cause, fr.CauseNode, fr.LostConn, fr.CauseKind, fr.CauseRef, now); err != nil {
+			return err
+		}
+	} else {
+		// No transition: either the thread is already frozen (first
+		// marker wins — nothing more to write) or it does not exist,
+		// which must roll the run completion back rather than strand
+		// a terminal run on a missing thread.
+		var status string
+		if err := tx.QueryRowContext(ctx,
+			`SELECT status FROM threads WHERE id = ?`, c.ThreadID).Scan(&status); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ListRunsByBatch returns runs associated with a batch, newest first.
