@@ -653,7 +653,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 				_ = e.finishTaskWorktree(t, tw, false, taskNode)
 			}
 			e.finishTask(t, "outcome_unknown", "", "outcome_unknown: "+runErr.Error())
-			e.handleDagOutcomeUnknown(runErr)
+			e.handleDagOutcomeUnknown(runErr, runID)
 			return "", nil, true
 		}
 		if runErr != nil && e.isPausing() {
@@ -675,7 +675,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 							if isOutcomeUnknown(cerr) {
 								_ = e.finishTaskWorktree(t, tw, false, taskNode)
 								e.finishTask(t, "outcome_unknown", "", "outcome_unknown: "+cerr.Error())
-								e.handleDagOutcomeUnknown(cerr)
+								e.handleDagOutcomeUnknown(cerr, runID)
 								return "", nil, true
 							}
 							intStatus = "preserved"
@@ -736,7 +736,7 @@ func (e *dagEngine) runTask(t store.DagTask) {
 		switch {
 		case runErr != nil && isOutcomeUnknown(runErr) && (e.ctx.Err() == nil || e.isPausing()):
 			e.finishTask(t, "outcome_unknown", "", "outcome_unknown: "+runErr.Error())
-			e.handleDagOutcomeUnknown(runErr)
+			e.handleDagOutcomeUnknown(runErr, runID)
 			return "", nil, true
 		case runErr != nil && e.ctx.Err() != nil:
 			e.finishTask(t, "cancelled", result, runErr.Error())
@@ -1082,7 +1082,14 @@ func (e *dagEngine) runTaskReview(t store.DagTask, writeResult string) {
 	switch {
 	case isOutcomeUnknown(revErr) && (e.ctx.Err() == nil || e.isPausing()):
 		e.finishTask(fresh, "outcome_unknown", "", "outcome_unknown: "+revErr.Error())
-		e.handleDagOutcomeUnknown(revErr)
+		// The review turn's run id was persisted via SetDagTaskRunID —
+		// re-read the task so the freeze attribution checks the REVIEW
+		// run's 'online' verdict, not the write turn's.
+		revRunID := ""
+		if rt, terr := e.sched.store.GetDagTask(sctx, e.graphID, fresh.ID); terr == nil {
+			revRunID = rt.RunID
+		}
+		e.handleDagOutcomeUnknown(revErr, revRunID)
 		return
 	case e.isPausing():
 		saveReviewPause(fresh, revNode)
@@ -1642,7 +1649,7 @@ func (e *dagEngine) finishTaskWorktree(t store.DagTask, tw *workspace.TaskWorktr
 // are cancelled by cancelGraph's bulk update and the graph never
 // aggregates into a coordinator turn, so nothing auto-continues while
 // the remote result is unverified.
-func (e *dagEngine) handleDagOutcomeUnknown(runErr error) {
+func (e *dagEngine) handleDagOutcomeUnknown(runErr error, runID string) {
 	s := e.sched
 	ctx := context.Background()
 	// The node-offline path may already have frozen this thread — only
@@ -1660,6 +1667,17 @@ func (e *dagEngine) handleDagOutcomeUnknown(runErr error) {
 	cause, kind, ref := "", "", ""
 	if causeNode != "" {
 		cause = "node"
+	}
+	// A persisted 'online' verdict on the implicated run is
+	// authoritative over the error chain: the worker answered on a live
+	// connection before any disconnect, so this freeze is an online
+	// anomaly — the marker must not claim disconnect proof the run
+	// itself denies (the run-level scope guard would refuse the resume
+	// anyway, but the marker should tell the truth).
+	if runID != "" {
+		if oc, _, _, oerr := s.store.RunOutcomeAttribution(ctx, runID); oerr == nil && oc == store.OutcomeCauseOnline {
+			cause, causeNode, lostConn = store.OutcomeCauseOnline, "", ""
+		}
 	}
 	if e.graphID != "" {
 		kind, ref = "graphs", e.graphID
@@ -1920,6 +1938,13 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		turnProg.onEvent(ev)
 	}
 	runStart = time.Now()
+	// Structured verdict: a worker-attested outcome_unknown on a live
+	// connection persists the 'online' human-confirmation verdict the
+	// moment the response is read — before RunTurn returns, before
+	// cancelTurn/rt.Cancel cleanup and before the finalize write — so a
+	// crash in that window still leaves the protection on the run row.
+	verdict := &runTurnVerdictState{}
+	turnCtx = node.WithRunTurnVerdict(turnCtx, s.watchRunTurnVerdict(runID, verdict))
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, onEvent)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
@@ -1927,6 +1952,7 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	durationMs := runEnd.Sub(startedAt).Milliseconds()
 	mt.setRuntime(runEnd.Sub(startedAt))
 	mt.closeApprovalWait(runEnd)
+	onlineAnomaly := false
 	finalizeRun := func(runStatus, errMsg string) {
 		logw.finish(runStatus, errMsg, durationMs)
 		logw.close()
@@ -1946,10 +1972,19 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 			// the worker's online outcome_unknown response and this
 			// commit, an unattributed verdict must overwrite it —
 			// preserve-on-empty would resurrect the wrong proof.
-			causeNode, lostConn := s.outcomeFreezeCause(runErr, taskNode)
-			rc.OutcomeNode, rc.OutcomeLostConn = causeNode, lostConn
-			if causeNode != "" {
-				rc.OutcomeCause = "node"
+			if onlineAnomaly {
+				// The worker answered on a live connection: 'online'
+				// requires human confirmation and is never
+				// auto-resumable — even when the pre-finalize mark
+				// failed, this write is the second chance and
+				// completeRunTx keeps an earlier 'online' sticky.
+				rc.OutcomeCause = store.OutcomeCauseOnline
+			} else {
+				causeNode, lostConn := s.outcomeFreezeCause(runErr, taskNode)
+				rc.OutcomeNode, rc.OutcomeLostConn = causeNode, lostConn
+				if causeNode != "" {
+					rc.OutcomeCause = "node"
+				}
 			}
 			rc.OutcomeExplicit = true
 		}
@@ -1962,6 +1997,11 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	}
 
 	if runErr != nil {
+		// The verdict callback already persisted 'online' at response
+		// time; this retries a failed write BEFORE rt.Cancel and the
+		// finalize below, so the protection lands ahead of every
+		// cleanup and terminal write.
+		onlineAnomaly = s.ensureRunOutcomeOnline(runID, verdict)
 		_ = rt.Cancel(runtimeSID)
 		runStatus := "failed"
 		if isOutcomeUnknown(runErr) && (ctx.Err() == nil || e.isPausing()) {
@@ -2147,6 +2187,11 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		turnProg.onEvent(ev)
 	}
 	runStart = time.Now()
+	// Same structured verdict as the task turn: an online-attested
+	// outcome_unknown persists 'online' before RunTurn returns and
+	// before cancel/finalize, for review turns too.
+	verdict := &runTurnVerdictState{}
+	turnCtx = node.WithRunTurnVerdict(turnCtx, s.watchRunTurnVerdict(runID, verdict))
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, reviewPrompt, onEvent)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
@@ -2154,6 +2199,7 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 	durationMs := runEnd.Sub(startedAt).Milliseconds()
 	mt.setRuntime(runEnd.Sub(startedAt))
 	mt.closeApprovalWait(runEnd)
+	onlineAnomaly := false
 	finalizeRun := func(runStatus, errMsg string) {
 		logw.finish(runStatus, errMsg, durationMs)
 		logw.close()
@@ -2167,10 +2213,14 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 			// interruptions from online anomalies by these columns.
 			// OutcomeExplicit keeps an unattributed verdict from
 			// inheriting a racing offline callback's 'node' stamp.
-			causeNode, lostConn := s.outcomeFreezeCause(runErr, taskNode)
-			rc.OutcomeNode, rc.OutcomeLostConn = causeNode, lostConn
-			if causeNode != "" {
-				rc.OutcomeCause = "node"
+			if onlineAnomaly {
+				rc.OutcomeCause = store.OutcomeCauseOnline
+			} else {
+				causeNode, lostConn := s.outcomeFreezeCause(runErr, taskNode)
+				rc.OutcomeNode, rc.OutcomeLostConn = causeNode, lostConn
+				if causeNode != "" {
+					rc.OutcomeCause = "node"
+				}
 			}
 			rc.OutcomeExplicit = true
 		}
@@ -2183,6 +2233,9 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 	}
 
 	if runErr != nil {
+		// Persist-before-cancel, same as the task turn: retry a failed
+		// 'online' mark before rt.Cancel and the finalize write.
+		onlineAnomaly = s.ensureRunOutcomeOnline(runID, verdict)
 		_ = rt.Cancel(runtimeSID)
 		runStatus := "failed"
 		if isOutcomeUnknown(runErr) && (ctx.Err() == nil || e.isPausing()) {

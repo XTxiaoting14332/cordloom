@@ -4199,6 +4199,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 		}
 	}
 	runTurnInvoked := false
+	var verdict *runTurnVerdictState
 	if vetoErr == nil {
 		// A claimed wake installs the response-receipt hook: any genuine
 		// worker reply — clean result, plain error, auth_required or
@@ -4209,8 +4210,14 @@ func (s *Scheduler) runRuntimeWithProgress(
 		// runtimes ignore the context value entirely.
 		runCtx := turnCtx
 		if wakeClaimed {
-			runCtx = node.WithRunTurnResponse(turnCtx, emitWakeNotice)
+			runCtx = node.WithRunTurnResponse(runCtx, emitWakeNotice)
 		}
+		// Structured verdict on EVERY turn — not just claimed wakes: any
+		// serial turn can hit a worker-attested outcome_unknown on a live
+		// connection, and the 'online' protection must be durable before
+		// RunTurn returns, before cancel cleanup and before finalize.
+		verdict = &runTurnVerdictState{}
+		runCtx = node.WithRunTurnVerdict(runCtx, s.watchRunTurnVerdict(runID, verdict))
 		runTurnInvoked = true
 		reply, err = rt.RunTurn(runCtx, sessionID, turnPrompt, onEvent)
 		if err == nil {
@@ -4283,7 +4290,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 				EndedAt:       time.Now().Unix(),
 				DurationMs:    durMs,
 				DispatchPhase: dispatchPhase,
-			}, err)
+			}, err, verdict)
 		_ = s.store.SetRunMetrics(context.Background(), runID, mt.snapshot())
 		logw.finish(status, errMsg, durMs)
 		s.logger.Info("run finished",
@@ -4330,6 +4337,89 @@ func (s *Scheduler) runRuntimeWithProgress(
 	return reply, resolvedSID, usageJSON, runID, wakeClaimed, nil
 }
 
+// runTurnVerdictState tracks the structured worker verdict observed for
+// one run_turn call and the persistence state of its online-anomaly
+// protection. The verdict callback runs on the worker connection's read
+// loop; the scheduler goroutine reads it after RunTurn returns.
+type runTurnVerdictState struct {
+	mu      sync.Mutex
+	online  bool
+	errMsg  string
+	marked  bool
+	markErr error
+}
+
+// watchRunTurnVerdict returns the WithRunTurnVerdict callback for one
+// run_turn: the moment the worker's response is read off the connection —
+// before RunTurn can return and before any cancel cleanup or finalize
+// write — an outcome_unknown attestation is persisted as the run's
+// 'online' verdict via MarkRunOutcomeOnline, so a crash in that window
+// still leaves human-confirmation protection on the run row and a racing
+// disconnect stamp can never turn it into auto-resumable proof. The
+// store write uses a detached context: turn teardown must never cancel
+// the protection write. A failed write is recorded for
+// ensureRunOutcomeOnline to retry before finalize — never silent.
+func (s *Scheduler) watchRunTurnVerdict(runID string, v *runTurnVerdictState) func(node.RunTurnVerdict) {
+	return func(vd node.RunTurnVerdict) {
+		if !vd.OutcomeUnknown() {
+			return
+		}
+		v.mu.Lock()
+		v.online, v.errMsg = true, vd.Error
+		v.mu.Unlock()
+		s.markRunOutcomeOnline(runID, vd.Error, v)
+	}
+}
+
+func (s *Scheduler) markRunOutcomeOnline(runID, errMsg string, v *runTurnVerdictState) {
+	applied, err := s.store.MarkRunOutcomeOnline(context.Background(), runID, errMsg)
+	v.mu.Lock()
+	v.marked, v.markErr = applied, err
+	v.mu.Unlock()
+	if err != nil {
+		s.logger.Warn("persist run online-outcome verdict failed",
+			"component", "scheduler", "run_id", runID,
+			"err", logging.Redact(err.Error()))
+	}
+}
+
+// ensureRunOutcomeOnline reports whether this turn's worker verdict was
+// an online outcome_unknown anomaly, re-attempting the pre-finalize
+// persistence once when the read-loop write failed. It runs before any
+// cancel cleanup and before the finalize write so the protection is
+// durable ahead of both. The verdict — not the error chain — is
+// authoritative: a response already read stays proof of an online
+// anomaly even when a concurrent close makes RunTurn surface an
+// in-flight disconnect instead. Callers use the result to stamp the
+// finalize's outcome attribution 'online', so even a persist failure
+// cannot silently degrade to auto-resumable disconnect proof.
+func (s *Scheduler) ensureRunOutcomeOnline(runID string, v *runTurnVerdictState) bool {
+	if v == nil {
+		return false
+	}
+	v.mu.Lock()
+	if !v.online {
+		v.mu.Unlock()
+		return false
+	}
+	if v.marked {
+		v.mu.Unlock()
+		return true
+	}
+	errMsg := v.errMsg
+	v.mu.Unlock()
+	s.markRunOutcomeOnline(runID, errMsg, v)
+	v.mu.Lock()
+	marked, markErr := v.marked, v.markErr
+	v.mu.Unlock()
+	if !marked && markErr != nil {
+		s.logger.Error("online outcome verdict still unpersisted; finalize carries the verdict",
+			"component", "scheduler", "run_id", runID,
+			"err", logging.Redact(markErr.Error()))
+	}
+	return true
+}
+
 // completeTurnRun persists a finished run's terminal fields, pairing the
 // write with the wake bookkeeping it implies in ONE transaction whenever
 // the outcome belongs to a claimed wake:
@@ -4361,16 +4451,27 @@ func (s *Scheduler) runRuntimeWithProgress(
 // the audit's own guards. The re-arm failure additionally leaves a
 // persisted guidance note: without a restart nothing refires the wake, so
 // the human needs a concrete way forward.
-func (s *Scheduler) completeTurnRun(ctx context.Context, th store.Thread, triggerMsgID int64, wakeClaimed bool, c store.RunCompletion, turnErr error) {
+func (s *Scheduler) completeTurnRun(ctx context.Context, th store.Thread, triggerMsgID int64, wakeClaimed bool, c store.RunCompletion, turnErr error, verdict *runTurnVerdictState) {
 	// Mirror this turn's trusted freeze attribution onto the run
 	// completion up front, so EVERY persistence path below — the paired
 	// freeze and the auditable fallback alike — carries the same
-	// outcome_* proof startup recovery reads.
+	// outcome_* proof startup recovery reads. An online-anomaly verdict
+	// overrides disconnect attribution: the worker answered on a live
+	// connection, so even an error chain that also carries an in-flight
+	// disconnect finalizes as 'online' — never as auto-resumable
+	// 'node'/'startup' proof. ensureRunOutcomeOnline re-attempts the
+	// pre-finalize mark first; the finalize write itself then carries
+	// 'online' so a persist failure cannot silently degrade.
+	onlineAnomaly := s.ensureRunOutcomeOnline(c.ID, verdict)
 	if isOutcomeUnknown(turnErr) {
-		causeNode, lostConn := s.outcomeFreezeCause(turnErr, th.NodeID)
-		c.OutcomeNode, c.OutcomeLostConn = causeNode, lostConn
-		if causeNode != "" {
-			c.OutcomeCause = "node"
+		if onlineAnomaly {
+			c.OutcomeCause, c.OutcomeNode, c.OutcomeLostConn = store.OutcomeCauseOnline, "", ""
+		} else {
+			causeNode, lostConn := s.outcomeFreezeCause(turnErr, th.NodeID)
+			c.OutcomeNode, c.OutcomeLostConn = causeNode, lostConn
+			if causeNode != "" {
+				c.OutcomeCause = "node"
+			}
 		}
 		// The outcome verdict is decided: every persistence path below
 		// writes the attribution verbatim so a racing stamp can never
@@ -4605,6 +4706,17 @@ func (s *Scheduler) handleTurnError(ctx context.Context, th store.Thread, agent 
 		cause, kind, ref := "", "", ""
 		if causeNode != "" {
 			cause = "node"
+		}
+		// A persisted 'online' verdict on the run is authoritative over
+		// the error chain: the worker answered on a live connection
+		// before any disconnect, so this freeze is an online anomaly —
+		// the marker must not claim disconnect proof the run denies.
+		// This path only runs when the paired freeze write failed, so
+		// the marker is the only attribution left to get right.
+		if runID != "" {
+			if oc, _, _, oerr := s.store.RunOutcomeAttribution(context.Background(), runID); oerr == nil && oc == store.OutcomeCauseOnline {
+				cause, causeNode, lostConn = store.OutcomeCauseOnline, "", ""
+			}
 		}
 		if runID != "" {
 			kind, ref = "run", runID

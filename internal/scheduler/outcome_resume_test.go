@@ -2716,9 +2716,10 @@ func TestOutcomeWakeBusinessFailureOfflineTextNoReplay(t *testing.T) {
 
 // TestOutcomeWakeOnlineUnknownManualConfirmAfterRestart proves an
 // ONLINE outcome_unknown — a worker reporting ambiguous results on a
-// live connection — stays unattributed through a hub restart and node
-// reconnect: automatic recovery must never unlock it, and only the
-// manual !confirm path resolves the guard.
+// live connection — is attributed 'online' by the verdict hook and
+// stays manual-confirm-only through a hub restart and node reconnect:
+// automatic recovery must never unlock it, and only the manual
+// !confirm path resolves the guard.
 func TestOutcomeWakeOnlineUnknownManualConfirmAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	// The worker answers run_turn with the outcome_unknown error code
@@ -2735,8 +2736,9 @@ func TestOutcomeWakeOnlineUnknownManualConfirmAfterRestart(t *testing.T) {
 	restartDagWorker(t, ctx, w, map[string]runtime.Runtime{"remote-mock": remoteRT})
 
 	// The wake turn reaches the executor, gets a genuine outcome_unknown
-	// reply, and the thread freezes — unattributed, because no in-flight
-	// disconnect exists to blame.
+	// reply, and the thread freezes — attributed 'online' by the verdict
+	// hook: no in-flight disconnect exists to blame, but the worker
+	// attested the anomaly on a live connection.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		th, _ := st.GetThread(ctx, "th-1")
@@ -2762,8 +2764,8 @@ func TestOutcomeWakeOnlineUnknownManualConfirmAfterRestart(t *testing.T) {
 	if ft == nil {
 		t.Fatal("th-1 missing from frozen list")
 	}
-	if ft.Cause != "" {
-		t.Fatalf("online anomaly freeze cause = %q, want unattributed", ft.Cause)
+	if ft.Cause != store.OutcomeCauseOnline {
+		t.Fatalf("online anomaly freeze cause = %q, want %q", ft.Cause, store.OutcomeCauseOnline)
 	}
 	// The consumed wake's bookkeeping was reset by the freeze — nothing
 	// may resurrect it.
@@ -2772,7 +2774,7 @@ func TestOutcomeWakeOnlineUnknownManualConfirmAfterRestart(t *testing.T) {
 	}
 
 	// Hub restart + worker reconnect on a NEW connection generation:
-	// neither may unlock the unattributed freeze.
+	// neither may unlock the 'online' freeze.
 	_ = st.CheckpointAndClose()
 	st2, err := store.Open(dbPath)
 	if err != nil {
