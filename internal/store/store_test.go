@@ -1765,3 +1765,69 @@ func TestClaimOutcomeWakeHonorsBoundaries(t *testing.T) {
 		t.Fatal("claim on stopped thread must fail")
 	}
 }
+
+// TestRearmOutcomeWakeHonorsBoundaries covers the re-arm half of the
+// claim lifecycle: a consumed wake may be restored only while the same
+// boundaries that guarded the claim still hold — otherwise a !stop or
+// pause landing after the claim would be silently overridden.
+func TestRearmOutcomeWakeHonorsBoundaries(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	resolve := func(id string) {
+		t.Helper()
+		seedOutcomeThread(t, ctx, st, id)
+		if err := st.MarkThreadOutcomeUnknown(ctx, id, "node", "node-a", "conn-1", "run", ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.AutoResumeUnknownOutcome(ctx, id, "note", "executor", "notice", false); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := st.ClaimOutcomeWake(ctx, id); err != nil || !ok {
+			t.Fatalf("setup claim = %v err=%v", ok, err)
+		}
+	}
+
+	// Happy path: claim → re-arm → claim again, exactly once each.
+	resolve("th-rearm")
+	if err := st.RearmOutcomeWake(ctx, "th-rearm"); err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-rearm"); !w.WakePending {
+		t.Fatal("re-arm did not restore wake_pending")
+	}
+	if ok, _ := st.ClaimOutcomeWake(ctx, "th-rearm"); !ok {
+		t.Fatal("re-armed wake must be claimable")
+	}
+
+	// !stop after the claim vetoes the re-arm: the wake stays consumed.
+	resolve("th-rearm-stop")
+	if err := st.MarkThreadStopBoundary(ctx, "th-rearm-stop"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RearmOutcomeWake(ctx, "th-rearm-stop"); err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-rearm-stop"); w.WakePending {
+		t.Fatal("re-arm overrode a post-claim !stop boundary")
+	}
+
+	// Same for !reset and a non-open status.
+	resolve("th-rearm-reset")
+	if _, err := st.ResetThreadSeq(ctx, "th-rearm-reset"); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.RearmOutcomeWake(ctx, "th-rearm-reset")
+	if w, _ := st.GetOutcomeWake(ctx, "th-rearm-reset"); w.WakePending {
+		t.Fatal("re-arm overrode a post-claim !reset boundary")
+	}
+
+	resolve("th-rearm-status")
+	if err := st.UpdateThreadStatus(ctx, "th-rearm-status", "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.RearmOutcomeWake(ctx, "th-rearm-status")
+	if w, _ := st.GetOutcomeWake(ctx, "th-rearm-status"); w.WakePending {
+		t.Fatal("re-arm fired on a non-open thread")
+	}
+}

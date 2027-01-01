@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -838,5 +839,218 @@ func TestAutoResumeSerialIgnoresStaleDagTasks(t *testing.T) {
 		if strings.Contains(tn.prompt, "g-stale") {
 			t.Fatalf("stale DAG coordinator was woken:\n%s", tn.prompt)
 		}
+	}
+}
+
+// TestOutcomeWakeDefersRegistrationDuringStop pins the stop/wake
+// serialization: while StopThread holds stopInProgress, a wake trigger
+// must not register a chain — the record stays pending and the post-stop
+// rescan resolves it against the fresh boundary.
+func TestOutcomeWakeDefersRegistrationDuringStop(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	deadConn := workerConnID(t, workers[0])
+	stopDagWorker(t, workers[0])
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-DEFER", "node", "node-a", deadConn, "run", "")
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-1", "note", "remoter", "notice", false); err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-1"); !w.WakePending {
+		t.Fatal("wake not pending after resolve")
+	}
+
+	// Simulate a stop mid-evaluation: the gate must refuse registration.
+	sched.mu.Lock()
+	tc := sched.getOrCreateThreadLocked("th-1")
+	tc.stopInProgress = true
+	sched.mu.Unlock()
+	sched.triggerOutcomeWake("th-1", "remoter", 0)
+	sched.mu.Lock()
+	registered := tc.running
+	sched.mu.Unlock()
+	if registered {
+		t.Fatal("wake registered a chain while stop in progress")
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-1"); !w.WakePending {
+		t.Fatal("deferred wake must stay pending")
+	}
+
+	// Once the stop clears and the node is back, the same wake fires.
+	sched.mu.Lock()
+	tc.stopInProgress = false
+	sched.mu.Unlock()
+	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
+	waitThreadDone(t, st, "th-1")
+	waitIdle(t, sched, "th-1")
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "done" {
+		t.Fatalf("deferred wake never fired, status=%s", th.Status)
+	}
+}
+
+// TestOutcomeWakeRearmsOnPreDispatchDisconnect reproduces the second
+// review timing: the wake is claimed, then the node dies in the tiny
+// claim→dispatch gap before the request reaches the wire. Nothing
+// executed, so the wake must be re-armed — the next reconnect resumes
+// the recovery instead of losing it with the consumed record.
+func TestOutcomeWakeRearmsOnPreDispatchDisconnect(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Freeze against the live conn-1, drop it, reconnect on conn-2 so
+	// auto-resume resolves and queues the wake.
+	deadConn := workerConnID(t, workers[0])
+	stopDagWorker(t, workers[0])
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-REARM", "node", "node-a", deadConn, "run", "")
+
+	// Kill the worker at the exact moment the turn is about to dispatch:
+	// claim already consumed the wake, but RunTurn sees a closed node
+	// and returns ErrNodeOffline — definite non-execution.
+	var hooked atomic.Bool
+	sched.preRunTurnHook = func() {
+		if hooked.CompareAndSwap(false, true) {
+			stopDagWorker(t, workers[0])
+		}
+	}
+	// conn-2 registers whenever it diales — the armed hook can kill it
+	// within milliseconds, so don't wait for an online observation.
+	w2, err := node.NewWorker(node.WorkerConfig{
+		HubURL:          "ws" + strings.TrimPrefix(workers[0].server.URL, "http"),
+		Token:           "tok",
+		NodeID:          workers[0].id,
+		WorkspaceRoot:   filepath.Join(t.TempDir(), "ws-"+workers[0].id+"-re2"),
+		Runtimes:        map[string]runtime.Runtime{"remote-mock": remoteRT},
+		MaxConcurrent:   0,
+		ApprovalTimeout: time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("worker %s restart: %v", workers[0].id, err)
+	}
+	wctx, wcancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- w2.Run(wctx) }()
+	workers[0].cancel, workers[0].done, workers[0].worker = wcancel, done, w2
+
+	// Wait for the resolve to reopen the thread, then for the wake turn
+	// to reach dispatch: the run row is created immediately before the
+	// hook fires, so its appearance proves the claim was consumed.
+	runsBefore := runCount(t, st, "th-1")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		th, _ := st.GetThread(ctx, "th-1")
+		if th.Status == "open" && runCount(t, st, "th-1") > runsBefore {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("wake turn never reached dispatch, status=%s", th.Status)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// rn.closed is set before the hub drops the node from its map, so by
+	// the time the hook's stopDagWorker returns the call deterministically
+	// sees ErrNodeOffline — the wake must be re-armed, not lost.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		w, _ := st.GetOutcomeWake(ctx, "th-1")
+		if w.WakePending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("wake was consumed by a turn that never executed — recovery lost")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	waitIdle(t, sched, "th-1")
+
+	// The killed attempt never reached the worker; the re-armed wake
+	// fires on the next reconnect and the turn actually executes once.
+	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
+	waitThreadDone(t, st, "th-1")
+	waitIdle(t, sched, "th-1")
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "done" {
+		t.Fatalf("re-armed wake never completed, status=%s", th.Status)
+	}
+	_, _, _, turns := remoteRT.snapshot()
+	if len(turns) != 1 {
+		t.Fatalf("remote turns = %d, want exactly 1 (only the re-armed dispatch)", len(turns))
+	}
+}
+
+// TestOutcomeWakeDuplicateFireRunsOnce proves concurrent reconnect
+// sweeps can never double-fire a wake: chain registration is serialized
+// and the claim is atomic, so exactly one recovery turn runs.
+func TestOutcomeWakeDuplicateFireRunsOnce(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	deadConn := workerConnID(t, workers[0])
+	stopDagWorker(t, workers[0])
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-ONCE", "node", "node-a", deadConn, "run", "")
+	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
+
+	// Hammer the sweep from several goroutines the moment the node is
+	// back — resolve + fire + claim must still produce one turn.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sched.ResumeOutcomeUnknownThreads(ctx)
+		}()
+	}
+	wg.Wait()
+	// And again once the first chain may already be running.
+	sched.ResumeOutcomeUnknownThreads(ctx)
+	waitThreadDone(t, st, "th-1")
+	waitIdle(t, sched, "th-1")
+
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "done" {
+		t.Fatalf("expected done, got %s", th.Status)
+	}
+	_, _, _, turns := remoteRT.snapshot()
+	if len(turns) != 1 {
+		t.Fatalf("remote turns = %d, want exactly 1", len(turns))
 	}
 }

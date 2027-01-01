@@ -1929,6 +1929,29 @@ func (s *Store) ClearOutcomeWake(ctx context.Context, threadID string) error {
 	return err
 }
 
+// RearmOutcomeWake restores a wake that was claimed but whose turn
+// aborted before the request could reach the executor (the node dropped
+// in the claim→dispatch gap, so nothing ran). The same boundary guards
+// as ClaimOutcomeWake apply in reverse: a !stop/!reset or graph pause
+// that landed after the claim still vetoes the re-arm, and
+// fireOutcomeWake re-verifies node availability and drain state before
+// refiring — the recovery simply waits for the next reconnect.
+func (s *Store) RearmOutcomeWake(ctx context.Context, threadID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE thread_outcomes
+		SET wake_pending = 1, updated_at = ?
+		WHERE thread_id = ? AND wake_pending = 0 AND wake_note_msg_id > 0
+		  AND (SELECT status FROM threads t WHERE t.id = thread_outcomes.thread_id) = 'open'
+		  AND (SELECT cancel_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
+		  AND (SELECT reset_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
+		  AND NOT EXISTS (
+		      SELECT 1 FROM task_graphs g
+		      WHERE g.thread_id = thread_outcomes.thread_id AND g.status = 'paused'
+		  )
+	`, time.Now().Unix(), threadID)
+	return err
+}
+
 // AutoResumeResult reports what AutoResumeUnknownOutcome committed: the
 // latest interrupted run (pre-transition status) and the persisted
 // recovery-note message that anchors the pending wake.

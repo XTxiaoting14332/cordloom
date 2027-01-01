@@ -82,6 +82,17 @@ type threadCtrl struct {
 	contextRetryAgent   string
 	resetting           bool
 	cleaning            bool
+	// claimWake marks a chain registered to consume a persisted
+	// outcome_unknown auto-resume wake. The wake record stays pending
+	// until executeSingleTurn claims it atomically right before the
+	// runtime call — every failure-prone prep step (node lookup, slot
+	// queue, session ensure, history) runs with the record intact, so
+	// an abort simply refires on the next sweep.
+	claimWake bool
+	// stopInProgress serializes !stop against wake registration: while
+	// set, triggerChain refuses claimWake chains so a stop decision can
+	// never race a recovery turn into existence.
+	stopInProgress bool
 }
 
 // ThreadProtection describes whether a thread's workspace is currently
@@ -240,6 +251,10 @@ type Scheduler struct {
 	preAdmitHook func()
 	// nowFn overrides wall-clock time when set (tests only).
 	nowFn func() time.Time
+	// preRunTurnHook, when set (tests only), runs inside
+	// runRuntimeWithProgress immediately before rt.RunTurn — it lets a
+	// test drop the node in the exact claim→dispatch gap.
+	preRunTurnHook func()
 
 	mu             sync.Mutex
 	threads        map[string]*threadCtrl
@@ -1389,7 +1404,7 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runChain(runCtx, threadID, targetAgent.ID, msg.ID, false)
+		s.runChain(runCtx, threadID, targetAgent.ID, msg.ID)
 	}()
 	return nil
 }
@@ -1780,7 +1795,7 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runChain(runCtx, threadID, target.ID, run.TriggerMsgID, false)
+		s.runChain(runCtx, threadID, target.ID, run.TriggerMsgID)
 	}()
 	return nil
 }
@@ -1828,8 +1843,15 @@ func (s *Scheduler) noteSystemEvent(ctx context.Context, threadID, content strin
 // stoppable.
 func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 	s.mu.Lock()
-	tc, ok := s.threads[threadID]
-	running := ok && tc.running
+	tc := s.getOrCreateThreadLocked(threadID)
+	// Serialize the whole stop against outcome-wake registration: while
+	// stopInProgress is set, triggerChain refuses claimWake chains, so a
+	// recovery turn can never slip between the running/wake reads below
+	// and the boundary write. Any registered-but-unclaimed wake on this
+	// thread is disarmed as well — the boundary will refuse its claim.
+	tc.stopInProgress = true
+	tc.claimWake = false
+	running := tc.running
 	var cancel context.CancelFunc
 	var rt runtime.Runtime
 	var sid string
@@ -1839,7 +1861,7 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 		rt = tc.activeRuntime
 		sid = tc.activeSessionID
 	}
-	if ok && len(tc.activePushes) > 0 {
+	if len(tc.activePushes) > 0 {
 		pushCancels = make([]context.CancelFunc, 0, len(tc.activePushes))
 		for _, ap := range tc.activePushes {
 			if ap.cancel != nil {
@@ -1848,6 +1870,18 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 		}
 	}
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if t := s.threads[threadID]; t != nil {
+			t.stopInProgress = false
+		}
+		s.mu.Unlock()
+		// Wakes deferred while the stop ran get one immediate re-check:
+		// the boundary just written refuses them, or — when the stop
+		// found nothing to stop — lets the pending wake proceed now
+		// instead of waiting for an unrelated future event.
+		s.ResumeOutcomeUnknownThreads(context.Background())
+	}()
 
 	pushActive := len(pushCancels) > 0
 
@@ -2367,11 +2401,11 @@ func (s *Scheduler) startPendingHumanFollowup(threadID string, seenID int64) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runChain(runCtx, threadID, target.ID, nextTrig, false)
+		s.runChain(runCtx, threadID, target.ID, nextTrig)
 	}()
 }
 
-func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, triggerMsgID int64, claimWake bool) {
+func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, triggerMsgID int64) {
 	activity.Touch()
 	defer activity.Touch()
 	defer func() {
@@ -2385,6 +2419,7 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			chain = tc.pendingChain
 			tc.humanPending = false
 			tc.pendingChain = nil
+			tc.claimWake = false
 			tc.running = false
 			if tc.pushApprovalWaits == 0 {
 				tc.waitingApproval = false
@@ -2421,32 +2456,6 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			s.triggerChainForMessage(threadID, chain.agentID, chain.msgID)
 		}
 	}()
-
-	if claimWake {
-		// Claim the persisted auto-resume wake at the last possible
-		// moment: the claim re-verifies stop/reset/pause boundaries
-		// atomically, and the record stayed pending through chain
-		// registration — a !stop landing anywhere in that gap still sees
-		// pending work, while a crash before this point simply refires
-		// via the next sweep. A refused claim returns through the defer,
-		// which cleans the chain state and rescans.
-		claimed, err := s.store.ClaimOutcomeWake(context.Background(), threadID)
-		if err != nil {
-			s.logger.Warn("claim outcome wake failed",
-				"component", "scheduler", "thread_id", threadID,
-				"err", logging.Redact(err.Error()))
-		}
-		if err != nil || !claimed {
-			return
-		}
-		if w, werr := s.store.GetOutcomeWake(context.Background(), threadID); werr == nil && w.WakeNotice != "" {
-			if th, terr := s.store.GetThread(context.Background(), threadID); terr == nil {
-				if m := s.getMessenger(); m != nil {
-					_ = m.SendSystemMessage(context.Background(), th, w.WakeNotice)
-				}
-			}
-		}
-	}
 
 	nextAgentID := agentID
 	curTriggerID := triggerMsgID
@@ -3063,9 +3072,63 @@ func (s *Scheduler) executeSingleTurn(
 	s.mu.Unlock()
 
 	mainMT.setPrepare(time.Since(prepStart))
+
+	// Consume the persisted auto-resume wake only now: node lookup, slot
+	// queueing, session ensure/resume and history assembly all ran with
+	// wake_pending intact, so any abort above simply refires on the next
+	// sweep. The claim re-verifies stop/reset/pause boundaries atomically
+	// — a refusal means a human boundary won and the chain must stop. The
+	// Discord notice is decoupled from execution: it is captured before
+	// the claim and sent best-effort in the background so a slow or
+	// failing messenger can neither delay the turn nor lose the wake,
+	// and it only announces once the wake is genuinely committed.
+	s.mu.Lock()
+	claimWake := tc.claimWake
+	tc.claimWake = false
+	s.mu.Unlock()
+	wakeClaimed := false
+	if claimWake {
+		var notice string
+		if w, werr := s.store.GetOutcomeWake(context.Background(), th.ID); werr == nil {
+			notice = w.WakeNotice
+		}
+		claimed, cerr := s.store.ClaimOutcomeWake(context.Background(), th.ID)
+		if cerr != nil {
+			s.logger.Warn("claim outcome wake failed",
+				"component", "scheduler", "thread_id", th.ID,
+				"err", logging.Redact(cerr.Error()))
+		}
+		if cerr != nil || !claimed {
+			return turnOutcome{stop: true}
+		}
+		wakeClaimed = true
+		if notice != "" {
+			// Snapshot th: executeSingleTurn keeps mutating it (turns,
+			// session fields) while the notice send is in flight.
+			noticeTh := th
+			go func() {
+				if m := s.getMessenger(); m != nil {
+					_ = m.SendSystemMessage(context.Background(), noticeTh, notice)
+				}
+			}()
+		}
+	}
+
 	rawReply, resolvedSID, usageJSON, runID, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false, batchID, mainMT)
 	lastRuntimeEnd = time.Now()
 	if err != nil {
+		if wakeClaimed && !isOutcomeUnknown(err) && errors.Is(err, node.ErrNodeOffline) {
+			// The request never reached the wire — the node dropped in
+			// the claim→dispatch gap — so nothing executed and the wake
+			// must survive for the next reconnect rather than being
+			// consumed by a turn that never ran. Requests that may have
+			// executed keep the outcome_unknown freeze path instead.
+			if rerr := s.store.RearmOutcomeWake(context.Background(), th.ID); rerr != nil {
+				s.logger.Warn("rearm outcome wake failed",
+					"component", "scheduler", "thread_id", th.ID,
+					"err", logging.Redact(rerr.Error()))
+			}
+		}
 		s.mu.Lock()
 		alreadyContextRetried := tc.contextRetryAgent == agent.ID
 		s.mu.Unlock()
@@ -3908,6 +3971,9 @@ func (s *Scheduler) runRuntimeWithProgress(
 	}
 
 	runStart = time.Now()
+	if s.preRunTurnHook != nil {
+		s.preRunTurnHook()
+	}
 	reply, err = rt.RunTurn(turnCtx, sessionID, turnPrompt, onEvent)
 	// Single end timestamp for duration_ms, runtime_ms and the approval-wait
 	// close so the three can never disagree by a millisecond boundary.

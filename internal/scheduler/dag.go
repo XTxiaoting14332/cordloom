@@ -2494,6 +2494,14 @@ func (s *Scheduler) triggerChain(threadID, agentID string, msgID int64, claimWak
 		return
 	}
 	tc := s.getOrCreateThreadLocked(threadID)
+	if claimWake && tc.stopInProgress {
+		// A !stop is being evaluated: registering now could slip a
+		// recovery turn past the stop decision. The wake record stays
+		// pending — StopThread's exit rescan either refuses it against
+		// the new boundary or, when the stop found nothing, refires it.
+		s.mu.Unlock()
+		return
+	}
 	if tc.running || tc.cleaning || s.updateDraining || s.writesFrozen {
 		// The chain is mid-turn — or update entry protection is engaged —
 		// so queue an explicit continuation instead of humanPending: the
@@ -2518,12 +2526,13 @@ func (s *Scheduler) triggerChain(threadID, agentID string, msgID int64, claimWak
 	tc.dispatchRetryAgent = ""
 	tc.dispatchRetryCount = 0
 	tc.lastPromptMsgID = msgID
+	tc.claimWake = claimWake
 	s.mu.Unlock()
 
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runChain(runCtx, threadID, agentID, msgID, claimWake)
+		s.runChain(runCtx, threadID, agentID, msgID)
 	}()
 }
 
