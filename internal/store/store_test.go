@@ -1524,12 +1524,12 @@ func TestOutcomeFreezeMarkerAndAutoResume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := st.MarkThreadOutcomeUnknown(ctx, "th-ou", "node", "node-a", "conn-1"); err != nil {
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-ou", "node", "node-a", "conn-1", "run", "run-th-ou"); err != nil {
 		t.Fatal(err)
 	}
 	// Re-freezing an already-frozen thread is a no-op: the FIRST marker
 	// (head/frozen_at) must survive.
-	if err := st.MarkThreadOutcomeUnknown(ctx, "th-ou", "node", "node-a", "conn-1"); err != nil {
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-ou", "node", "node-a", "conn-1", "run", "run-th-ou"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1604,7 +1604,7 @@ func TestAutoResumeRefusesWithoutMarkerAndBoundaries(t *testing.T) {
 
 	// !stop boundary at/after the freeze head vetoes auto recovery.
 	seedOutcomeThread(t, ctx, st, "th-stop")
-	if err := st.MarkThreadOutcomeUnknown(ctx, "th-stop", "node", "node-a", "conn-1"); err != nil {
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-stop", "node", "node-a", "conn-1", "run", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.MarkThreadStopBoundary(ctx, "th-stop"); err != nil {
@@ -1616,7 +1616,7 @@ func TestAutoResumeRefusesWithoutMarkerAndBoundaries(t *testing.T) {
 
 	// !reset boundary likewise vetoes (reset keeps outcome_unknown status).
 	seedOutcomeThread(t, ctx, st, "th-reset")
-	if err := st.MarkThreadOutcomeUnknown(ctx, "th-reset", "node", "node-a", "conn-1"); err != nil {
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-reset", "node", "node-a", "conn-1", "run", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ResetThreadSeq(ctx, "th-reset"); err != nil {
@@ -1641,7 +1641,7 @@ func TestAutoResumeRefusesWithoutMarkerAndBoundaries(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.MarkThreadOutcomeUnknown(ctx, "th-pre", "node", "node-a", "conn-1"); err != nil {
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-pre", "node", "node-a", "conn-1", "run", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-pre", "note", "executor", "notice", false); err != nil {
@@ -1683,5 +1683,85 @@ func TestOutcomeMarkerBackfillOnReopen(t *testing.T) {
 	}
 	if frozen[0].OutcomeFrozenAt != 0 {
 		t.Fatalf("backfilled frozen_at = %d, want 0", frozen[0].OutcomeFrozenAt)
+	}
+}
+
+// TestClaimOutcomeWakeHonorsBoundaries pins the claim-time re-check that
+// closes the resolve→register race: a pending wake must be consumed only
+// while the thread is still open, no !stop/!reset boundary has reached
+// the freeze head, and no task graph is explicitly paused. Each guard is
+// exercised independently so a regression in one cannot hide behind
+// another.
+func TestClaimOutcomeWakeHonorsBoundaries(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	resolve := func(id string) {
+		t.Helper()
+		seedOutcomeThread(t, ctx, st, id)
+		if err := st.MarkThreadOutcomeUnknown(ctx, id, "node", "node-a", "conn-1", "run", ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.AutoResumeUnknownOutcome(ctx, id, "note", "executor", "notice", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Happy path: the claim consumes the wake exactly once.
+	resolve("th-claim")
+	if ok, err := st.ClaimOutcomeWake(ctx, "th-claim"); err != nil || !ok {
+		t.Fatalf("claim = %v err=%v, want claimed", ok, err)
+	}
+	if ok, _ := st.ClaimOutcomeWake(ctx, "th-claim"); ok {
+		t.Fatal("second claim must fail — wake fires exactly once")
+	}
+
+	// !stop landing between resolve and claim: cancel_seq jumps past the
+	// freeze head, the claim refuses, and the record stays pending for
+	// the sweep to re-verify (and eventually clear).
+	resolve("th-claim-stop")
+	if err := st.MarkThreadStopBoundary(ctx, "th-claim-stop"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.ClaimOutcomeWake(ctx, "th-claim-stop"); err != nil || ok {
+		t.Fatalf("claim after !stop = %v err=%v, want refused", ok, err)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-claim-stop"); !w.WakePending {
+		t.Fatal("refused claim must leave wake_pending set for the sweep")
+	}
+
+	// !reset boundary likewise vetoes via reset_seq.
+	resolve("th-claim-reset")
+	if _, err := st.ResetThreadSeq(ctx, "th-claim-reset"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := st.ClaimOutcomeWake(ctx, "th-claim-reset"); ok {
+		t.Fatal("claim after !reset must fail")
+	}
+
+	// An explicitly paused graph vetoes even with no human boundary —
+	// !pause persists graph state before the engine exits, and the wake
+	// must wait for a human rather than auto-firing the Planner.
+	resolve("th-claim-pause")
+	g, tasks := dagTestGraph("g-pause", "th-claim-pause",
+		DagTask{ID: "t1", Goal: "g", AgentID: "executor", AgentName: "执行者", Access: "read", Deps: "[]", Status: "ready"})
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetTaskGraphStatus(ctx, "g-pause", []string{"active"}, "paused", ""); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := st.ClaimOutcomeWake(ctx, "th-claim-pause"); ok {
+		t.Fatal("claim with paused graph must fail")
+	}
+
+	// A thread no longer 'open' (e.g. !stop already flipped the status)
+	// can never claim its wake.
+	resolve("th-claim-status")
+	if err := st.UpdateThreadStatus(ctx, "th-claim-status", "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := st.ClaimOutcomeWake(ctx, "th-claim-status"); ok {
+		t.Fatal("claim on stopped thread must fail")
 	}
 }

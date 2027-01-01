@@ -315,6 +315,8 @@ CREATE TABLE IF NOT EXISTS thread_outcomes (
     cause            TEXT NOT NULL DEFAULT '',
     cause_node       TEXT NOT NULL DEFAULT '',
     lost_conn        TEXT NOT NULL DEFAULT '',
+    cause_kind       TEXT NOT NULL DEFAULT '',
+    cause_ref        TEXT NOT NULL DEFAULT '',
     wake_pending     INTEGER NOT NULL DEFAULT 0,
     wake_agent_id    TEXT NOT NULL DEFAULT '',
     wake_note_msg_id INTEGER NOT NULL DEFAULT 0,
@@ -622,8 +624,9 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	// Threads that lose in-flight tasks are frozen the same way a live
 	// node disconnect freezes them.
 	lostThreads := make(map[string]bool)
+	lostGraphs := make(map[string]map[string]bool)
 	ltRows, err := tx.QueryContext(ctx, `
-		SELECT DISTINCT thread_id FROM dag_tasks
+		SELECT DISTINCT thread_id, graph_id FROM dag_tasks
 		WHERE status IN ('running','in_review')
 		  AND graph_id IN (SELECT id FROM task_graphs WHERE status IN ('active','paused'))
 	`)
@@ -631,12 +634,16 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		return res, err
 	}
 	for ltRows.Next() {
-		var tid string
-		if err := ltRows.Scan(&tid); err != nil {
+		var tid, gid string
+		if err := ltRows.Scan(&tid, &gid); err != nil {
 			_ = ltRows.Close()
 			return res, err
 		}
 		lostThreads[tid] = true
+		if lostGraphs[tid] == nil {
+			lostGraphs[tid] = make(map[string]bool)
+		}
+		lostGraphs[tid][gid] = true
 	}
 	_ = ltRows.Close()
 	if _, err := tx.ExecContext(ctx, `
@@ -718,7 +725,18 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 			// 'startup' attribution: the daemon restart itself is the
 			// disconnect — every remote node reconnects with a fresh
 			// connection, so recovery only requires them online again.
-			if err := recordThreadOutcomeFreezeTx(ctx, tx, tid, "startup", "", "", now); err != nil {
+			// The graph ids pin recovery to exactly the graphs that lost
+			// in-flight work — no timestamp-window guessing.
+			var gids []string
+			for gid := range lostGraphs[tid] {
+				gids = append(gids, gid)
+			}
+			sort.Strings(gids)
+			kind, ref := "", ""
+			if len(gids) > 0 {
+				kind, ref = "graphs", strings.Join(gids, ",")
+			}
+			if err := recordThreadOutcomeFreezeTx(ctx, tx, tid, "startup", "", "", kind, ref, now); err != nil {
 				return res, err
 			}
 		}
@@ -1638,29 +1656,34 @@ func (s *Store) resolveUnknownOutcome(ctx context.Context, threadID, newThreadSt
 // needs — cause is 'node' (a specific node's connection was lost),
 // 'startup' (daemon restart froze in-flight work) or ” (unattributed:
 // online runtime ambiguity, legacy rows — manual recovery only).
-// Callers must invoke it only when the freeze transition actually
-// happened — an already-frozen thread keeps its FIRST marker.
-func recordThreadOutcomeFreezeTx(ctx context.Context, tx sqlTx, threadID, cause, causeNode, lostConn string, now int64) error {
+// causeKind/causeRef pin the freeze to the exact work that was lost:
+// 'run' + run_id for a serial turn, 'graphs' + comma-joined graph ids
+// for DAG freezes — recovery never has to guess attribution from a
+// time window. Callers must invoke it only when the freeze transition
+// actually happened — an already-frozen thread keeps its FIRST marker.
+func recordThreadOutcomeFreezeTx(ctx context.Context, tx sqlTx, threadID, cause, causeNode, lostConn, causeKind, causeRef string, now int64) error {
 	var head int64
 	if err := tx.QueryRowContext(ctx,
 		`SELECT COALESCE(MAX(id), 0) FROM messages WHERE thread_id = ?`, threadID).Scan(&head); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO thread_outcomes(thread_id, head, frozen_at, cause, cause_node, lost_conn, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO thread_outcomes(thread_id, head, frozen_at, cause, cause_node, lost_conn, cause_kind, cause_ref, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(thread_id) DO UPDATE SET
 			head = excluded.head,
 			frozen_at = excluded.frozen_at,
 			cause = excluded.cause,
 			cause_node = excluded.cause_node,
 			lost_conn = excluded.lost_conn,
+			cause_kind = excluded.cause_kind,
+			cause_ref = excluded.cause_ref,
 			wake_pending = 0,
 			wake_agent_id = '',
 			wake_note_msg_id = 0,
 			wake_notice = '',
 			updated_at = excluded.updated_at
-	`, threadID, head, now, cause, causeNode, lostConn, now, now)
+	`, threadID, head, now, cause, causeNode, lostConn, causeKind, causeRef, now, now)
 	return err
 }
 
@@ -1671,11 +1694,13 @@ func recordThreadOutcomeFreezeTx(ctx context.Context, tx sqlTx, threadID, cause,
 // connection generation was lost, ("startup", "", "") for crash-recovery
 // freezes, or ("", "", "") when the cause is not a node disconnect (e.g.
 // an online worker reporting an ambiguous turn) — unattributed freezes
-// never auto-resume. It is a no-op when the thread is already frozen or
-// missing, preserving the FIRST freeze's marker; like the previous
-// unconditional UpdateThreadStatus call sites it does not restrict
-// which prior status may freeze.
-func (s *Store) MarkThreadOutcomeUnknown(ctx context.Context, threadID, cause, causeNode, lostConn string) error {
+// never auto-resume. causeKind/causeRef identify the interrupted work
+// ('run'+run_id, 'graphs'+comma-joined ids, or ” when unknown). It is
+// a no-op when the thread is already frozen or missing, preserving the
+// FIRST freeze's marker; like the previous unconditional
+// UpdateThreadStatus call sites it does not restrict which prior
+// status may freeze.
+func (s *Store) MarkThreadOutcomeUnknown(ctx context.Context, threadID, cause, causeNode, lostConn, causeKind, causeRef string) error {
 	now := time.Now().Unix()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1692,7 +1717,7 @@ func (s *Store) MarkThreadOutcomeUnknown(ctx context.Context, threadID, cause, c
 	if n, _ := res.RowsAffected(); n == 0 {
 		return tx.Commit()
 	}
-	if err := recordThreadOutcomeFreezeTx(ctx, tx, threadID, cause, causeNode, lostConn, now); err != nil {
+	if err := recordThreadOutcomeFreezeTx(ctx, tx, threadID, cause, causeNode, lostConn, causeKind, causeRef, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1704,7 +1729,11 @@ func (s *Store) MarkThreadOutcomeUnknown(ctx context.Context, threadID, cause, c
 // freeze timestamp. Cause attributes the freeze: 'node' (CauseNode lost
 // connection LostConn), 'startup' (daemon restart), or ” (unattributed —
 // online runtime ambiguity or a legacy freeze, which never auto-resumes).
-// All marker fields are zero/empty when no marker row exists.
+// CauseKind/CauseRef pin the interrupted work: 'run'+run id for serial
+// turns, 'graphs'+comma-joined graph ids for DAG freezes, ” when the
+// freeze predates precise attribution (callers then fall back to the
+// timestamp-window heuristic). All marker fields are zero/empty when no
+// marker row exists.
 type FrozenOutcomeThread struct {
 	Thread
 	OutcomeHead     int64
@@ -1712,6 +1741,8 @@ type FrozenOutcomeThread struct {
 	Cause           string
 	CauseNode       string
 	LostConn        string
+	CauseKind       string
+	CauseRef        string
 }
 
 // ListOutcomeUnknownThreads returns every thread currently guarded by
@@ -1748,7 +1779,7 @@ func (s *Store) ListOutcomeUnknownThreads(ctx context.Context) ([]FrozenOutcomeT
 	}
 	markers := make(map[string]FrozenOutcomeThread, len(out))
 	mrows, err := s.db.QueryContext(ctx, `
-		SELECT thread_id, head, frozen_at, cause, cause_node, lost_conn
+		SELECT thread_id, head, frozen_at, cause, cause_node, lost_conn, cause_kind, cause_ref
 		FROM thread_outcomes
 	`)
 	if err != nil {
@@ -1758,7 +1789,7 @@ func (s *Store) ListOutcomeUnknownThreads(ctx context.Context) ([]FrozenOutcomeT
 	for mrows.Next() {
 		var tid string
 		var ft FrozenOutcomeThread
-		if err := mrows.Scan(&tid, &ft.OutcomeHead, &ft.OutcomeFrozenAt, &ft.Cause, &ft.CauseNode, &ft.LostConn); err != nil {
+		if err := mrows.Scan(&tid, &ft.OutcomeHead, &ft.OutcomeFrozenAt, &ft.Cause, &ft.CauseNode, &ft.LostConn, &ft.CauseKind, &ft.CauseRef); err != nil {
 			return nil, err
 		}
 		markers[tid] = ft
@@ -1773,6 +1804,8 @@ func (s *Store) ListOutcomeUnknownThreads(ctx context.Context) ([]FrozenOutcomeT
 			out[i].Cause = m.Cause
 			out[i].CauseNode = m.CauseNode
 			out[i].LostConn = m.LostConn
+			out[i].CauseKind = m.CauseKind
+			out[i].CauseRef = m.CauseRef
 		}
 	}
 	return out, nil
@@ -1784,24 +1817,35 @@ func (s *Store) ListOutcomeUnknownThreads(ctx context.Context) ([]FrozenOutcomeT
 // fires the wake, so a crash or drain between unlock and dispatch can
 // never lose the recovery silently.
 type OutcomeWake struct {
-	ThreadID      string
-	Status        string
-	ResetSeq      int64
-	CancelSeq     int64
-	ChannelID     string
-	NodeID        string
-	OutcomeHead   int64
-	WakePending   bool
-	WakeAgentID   string
-	WakeNoteMsgID int64
-	WakeNotice    string
+	ThreadID        string
+	Status          string
+	ResetSeq        int64
+	CancelSeq       int64
+	ChannelID       string
+	NodeID          string
+	OutcomeHead     int64
+	OutcomeFrozenAt int64
+	Cause           string
+	CauseNode       string
+	LostConn        string
+	CauseKind       string
+	CauseRef        string
+	WakePending     bool
+	WakeAgentID     string
+	WakeNoteMsgID   int64
+	WakeNotice      string
 }
 
 // outcomeWakeCols scans the thread + marker columns GetOutcomeWake and
-// ListOutcomeWakes share.
+// ListOutcomeWakes share. The marker fields let the wake path re-verify
+// disconnect attribution and implicated nodes at fire time — state that
+// may have changed since the resolve committed.
 const outcomeWakeCols = `
 	SELECT t.id, t.status, t.reset_seq, t.cancel_seq, t.channel_id, t.node_id,
-	       COALESCE(o.head, 0), COALESCE(o.wake_pending, 0),
+	       COALESCE(o.head, 0), COALESCE(o.frozen_at, 0),
+	       COALESCE(o.cause, ''), COALESCE(o.cause_node, ''), COALESCE(o.lost_conn, ''),
+	       COALESCE(o.cause_kind, ''), COALESCE(o.cause_ref, ''),
+	       COALESCE(o.wake_pending, 0),
 	       COALESCE(o.wake_agent_id, ''), COALESCE(o.wake_note_msg_id, 0),
 	       COALESCE(o.wake_notice, '')
 	FROM thread_outcomes o JOIN threads t ON t.id = o.thread_id`
@@ -1810,7 +1854,8 @@ func scanOutcomeWake(row rowScanner) (OutcomeWake, error) {
 	var w OutcomeWake
 	var pending int
 	err := row.Scan(&w.ThreadID, &w.Status, &w.ResetSeq, &w.CancelSeq,
-		&w.ChannelID, &w.NodeID, &w.OutcomeHead, &pending,
+		&w.ChannelID, &w.NodeID, &w.OutcomeHead, &w.OutcomeFrozenAt,
+		&w.Cause, &w.CauseNode, &w.LostConn, &w.CauseKind, &w.CauseRef, &pending,
 		&w.WakeAgentID, &w.WakeNoteMsgID, &w.WakeNotice)
 	w.WakePending = pending != 0
 	return w, err
@@ -1846,13 +1891,28 @@ func (s *Store) ListOutcomeWakes(ctx context.Context) ([]OutcomeWake, error) {
 	return out, rows.Err()
 }
 
-// ClaimOutcomeWake atomically consumes a pending wake: exactly one
-// caller sees RowsAffected==1, so duplicate scans and racing sweeps can
-// never fire the same recovery twice.
+// ClaimOutcomeWake atomically consumes a pending wake — but only while
+// every boundary that could have vetoed it still holds: the thread must
+// remain 'open', no !stop/!reset boundary may have reached the freeze
+// head, and no task graph may be explicitly paused. The claim runs at
+// chain start (not at fire time) so human boundaries landing anywhere
+// in the register→claim gap still win; a refused claim leaves
+// wake_pending set for the next sweep to re-verify or clear. Exactly
+// one caller sees RowsAffected==1, so duplicate scans and racing sweeps
+// can never fire the same recovery twice.
 func (s *Store) ClaimOutcomeWake(ctx context.Context, threadID string) (bool, error) {
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE thread_outcomes SET wake_pending = 0, updated_at = ?
-		 WHERE thread_id = ? AND wake_pending != 0`, time.Now().Unix(), threadID)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE thread_outcomes
+		SET wake_pending = 0, updated_at = ?
+		WHERE thread_id = ? AND wake_pending != 0 AND wake_note_msg_id > 0
+		  AND (SELECT status FROM threads t WHERE t.id = thread_outcomes.thread_id) = 'open'
+		  AND (SELECT cancel_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
+		  AND (SELECT reset_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
+		  AND NOT EXISTS (
+		      SELECT 1 FROM task_graphs g
+		      WHERE g.thread_id = thread_outcomes.thread_id AND g.status = 'paused'
+		  )
+	`, time.Now().Unix(), threadID)
 	if err != nil {
 		return false, err
 	}
@@ -1878,8 +1938,10 @@ type AutoResumeResult struct {
 	WakeAgentID string
 }
 
-// LatestOutcomeUnknownRun returns the most recent run frozen as
-// outcome_unknown on the thread. Callers use it to pick the agent an
+// LatestOutcomeUnknownRun returns the most recent SERIAL run frozen as
+// outcome_unknown on the thread. Runs referenced by dag_tasks are
+// excluded: an old graph's interrupted subtasks must never hijack the
+// wake target of a serial freeze. Callers use it to pick the agent an
 // auto-resume should wake before the resolve transaction; a missing row
 // yields a zero Run with ErrNoRows.
 func (s *Store) LatestOutcomeUnknownRun(ctx context.Context, threadID string) (Run, error) {
@@ -1887,9 +1949,24 @@ func (s *Store) LatestOutcomeUnknownRun(ctx context.Context, threadID string) (R
 		SELECT `+runCols+`
 		FROM runs
 		WHERE thread_id = ? AND status = 'outcome_unknown'
+		  AND id NOT IN (SELECT run_id FROM dag_tasks WHERE run_id != '')
 		ORDER BY started_at DESC, id DESC
 		LIMIT 1
 	`, threadID))
+}
+
+// OutcomeFreezeCause returns the disconnect attribution recorded on the
+// thread's freeze marker ('node', 'startup' or ” for unattributed), or
+// "" when no marker row exists. Used by user-facing hints that must not
+// promise automatic recovery for freezes that can never auto-resume.
+func (s *Store) OutcomeFreezeCause(ctx context.Context, threadID string) (string, error) {
+	var cause string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT cause FROM thread_outcomes WHERE thread_id = ?`, threadID).Scan(&cause)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return cause, err
 }
 
 // AutoResumeUnknownOutcome resolves an 'outcome_unknown' thread as a
@@ -3392,6 +3469,8 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"dag_tasks", "review_feedback", "ALTER TABLE dag_tasks ADD COLUMN review_feedback TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "pause_checkpoint", "ALTER TABLE dag_tasks ADD COLUMN pause_checkpoint TEXT NOT NULL DEFAULT ''"},
 		{"dag_tasks", "verify_tasks", "ALTER TABLE dag_tasks ADD COLUMN verify_tasks TEXT NOT NULL DEFAULT '[]'"},
+		{"thread_outcomes", "cause_kind", "ALTER TABLE thread_outcomes ADD COLUMN cause_kind TEXT NOT NULL DEFAULT ''"},
+		{"thread_outcomes", "cause_ref", "ALTER TABLE thread_outcomes ADD COLUMN cause_ref TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))

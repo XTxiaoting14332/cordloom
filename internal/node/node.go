@@ -61,6 +61,10 @@ type InFlightDisconnectError struct {
 	NodeID string
 	Method string
 	Cause  error
+	// ConnID is the connection generation the request was written on —
+	// the dead generation outcome_unknown freeze markers compare against
+	// when deciding whether a later connection proves a real reconnect.
+	ConnID string
 }
 
 func (e *InFlightDisconnectError) Error() string {

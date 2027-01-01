@@ -1654,16 +1654,24 @@ func (e *dagEngine) handleDagOutcomeUnknown(runErr error) {
 	// Attribute the freeze like the serial path: only an in-flight
 	// disconnect (request written, conn dropped before the response)
 	// makes it auto-resumable; a worker-side ambiguous outcome on a live
-	// connection stays unattributed and keeps the manual path.
+	// connection stays unattributed and keeps the manual path. The graph
+	// id pins recovery to exactly this graph — no timestamp guessing.
 	causeNode, lostConn := s.outcomeFreezeCause(runErr, "")
-	cause := ""
+	cause, kind, ref := "", "", ""
 	if causeNode != "" {
 		cause = "node"
 	}
-	_ = s.store.MarkThreadOutcomeUnknown(ctx, e.threadID, cause, causeNode, lostConn)
+	if e.graphID != "" {
+		kind, ref = "graphs", e.graphID
+	}
+	_ = s.store.MarkThreadOutcomeUnknown(ctx, e.threadID, cause, causeNode, lostConn, kind, ref)
 	if th, err := s.store.GetThread(ctx, e.threadID); err == nil && !alreadyFrozen {
 		if m := s.getMessenger(); m != nil {
-			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 任务图执行期间执行节点断线，任务结果未知（`outcome_unknown`），已暂停自动调度；执行节点恢复连接后将自动解除保护并唤醒派发者核对进度继续。也可发送 `!confirm`（标记已生效并继续）或 `!reset` 后重新派发，或在 WebUI 处理。错误：%v", runErr))
+			if causeNode != "" {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 任务图执行期间执行节点断线，任务结果未知（`outcome_unknown`），已暂停自动调度；执行节点恢复连接后将自动解除保护并唤醒派发者核对进度继续。也可发送 `!confirm`（标记已生效并继续）或 `!reset` 后重新派发，或在 WebUI 处理。错误：%v", runErr))
+			} else {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 任务图执行期间出现「执行结果未知（`outcome_unknown`）」，未确认远端是否已执行完成。为避免重复执行副作用，已暂停自动调度；该状态不会因重连自动恢复，请核实远端进度后发送 `!confirm`（标记已生效并继续）或 `!reset` 后重新派发，或在 WebUI 处理。错误：%v", runErr))
+			}
 		}
 	}
 	e.markOutcomeUnknown()
@@ -2468,6 +2476,18 @@ func (e *dagEngine) tryAutoReport(ctx context.Context, g store.TaskGraph, tasks 
 // existing thread message — the same bookkeeping HandleHumanMessage does,
 // minus routing (the caller already resolved the target).
 func (s *Scheduler) triggerChainForMessage(threadID, agentID string, msgID int64) {
+	s.triggerChain(threadID, agentID, msgID, false)
+}
+
+// triggerOutcomeWake registers a chain for a persisted auto-resume wake.
+// Unlike triggerChainForMessage it never queues pendingChain — the wake
+// record itself is the durable continuation, refired by sweeps until
+// runChain's guarded start claims it.
+func (s *Scheduler) triggerOutcomeWake(threadID, agentID string, msgID int64) {
+	s.triggerChain(threadID, agentID, msgID, true)
+}
+
+func (s *Scheduler) triggerChain(threadID, agentID string, msgID int64, claimWake bool) {
 	s.mu.Lock()
 	if s.shuttingDown {
 		s.mu.Unlock()
@@ -2480,8 +2500,12 @@ func (s *Scheduler) triggerChainForMessage(threadID, agentID string, msgID int64
 		// followup path only scans human messages and would drop this
 		// system-triggered resume. runChain's defer consumes pendingChain
 		// exactly once when the chain ends; ResumePendingChains fires
-		// drain-deferred triggers after an aborted switch.
-		tc.pendingChain = &pendingChainTrigger{agentID: agentID, msgID: msgID}
+		// drain-deferred triggers after an aborted switch. Outcome wakes
+		// skip pendingChain: their durable wake_pending record refires
+		// through ResumeOutcomeUnknownThreads instead.
+		if !claimWake {
+			tc.pendingChain = &pendingChainTrigger{agentID: agentID, msgID: msgID}
+		}
 		s.mu.Unlock()
 		return
 	}
@@ -2499,7 +2523,7 @@ func (s *Scheduler) triggerChainForMessage(threadID, agentID string, msgID int64
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runChain(runCtx, threadID, agentID, msgID)
+		s.runChain(runCtx, threadID, agentID, msgID, claimWake)
 	}()
 }
 

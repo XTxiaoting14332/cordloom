@@ -261,14 +261,6 @@ type Scheduler struct {
 	// the install trigger. Any other disconnect (crash, network) keeps
 	// the normal outcome_unknown protection even while paused.
 	expectedRestartConn map[string]string
-	// nodeLostConn records the connection generation each node lost on
-	// its most recent unexpected disconnect. outcome_unknown freeze
-	// attribution consumes it: a freeze written while the node is
-	// already back online can still prove the lost work belonged to the
-	// dead generation (fast reconnect racing the freeze write), while an
-	// online worker reporting an ambiguous turn — no disconnect at all —
-	// stays manual and can never auto-resume in a loop.
-	nodeLostConn map[string]nodeLostConnInfo
 	// assignMu serializes DAG node selection + claim so concurrent
 	// frontier tasks observe each other's persisted assignment when
 	// load-balancing — without it two tasks could pick the same
@@ -319,7 +311,6 @@ func New(st *store.Store, rts map[string]runtime.Runtime, coord *approval.Coordi
 		semNotify:           make(chan struct{}),
 		pausedNodes:         make(map[string]string),
 		expectedRestartConn: make(map[string]string),
-		nodeLostConn:        make(map[string]nodeLostConnInfo),
 		dagEngines:          make(map[string]*dagEngine),
 		summarySem:          make(chan struct{}, sessionSummaryCallConcurrency),
 	}
@@ -382,16 +373,6 @@ func (s *Scheduler) SetNodeManager(m *node.Manager) {
 	s.mu.Unlock()
 	if m != nil {
 		m.AddOnNodeOffline(func(nodeID, connID string) {
-			// Record the lost connection generation BEFORE the freeze
-			// paths run: a turn error or engine freeze landing after a
-			// fast reconnect still needs this to prove the interrupted
-			// work belonged to the dead connection. Planned upgrade
-			// restarts are exempt — they carry no outcome_unknown work.
-			if !s.nodeExpectedRestart(nodeID, connID) {
-				s.mu.Lock()
-				s.nodeLostConn[nodeID] = nodeLostConnInfo{connID: connID, at: time.Now()}
-				s.mu.Unlock()
-			}
 			s.handleNodeOffline(nodeID, connID)
 		})
 		// A worker that was offline at startup resume time gets another
@@ -648,17 +629,6 @@ const dagUnknownTaskSlackSec = 3
 // duplicate callbacks, human !confirm/!retry/!reset/!stop races and
 // cross-node partial recovery all resolve to exactly one outcome.
 func (s *Scheduler) ResumeOutcomeUnknownThreads(ctx context.Context) {
-	// Prune stale disconnect records: entries are consumed by the first
-	// freeze they attribute, so survivors are nodes that dropped without
-	// producing an unknown outcome — bound their lifetime here.
-	s.mu.Lock()
-	for id, rec := range s.nodeLostConn {
-		if time.Since(rec.at) > nodeLostConnTTL {
-			delete(s.nodeLostConn, id)
-		}
-	}
-	s.mu.Unlock()
-
 	frozen, err := s.store.ListOutcomeUnknownThreads(ctx)
 	if err != nil {
 		s.logger.Warn("list outcome_unknown threads failed",
@@ -714,45 +684,19 @@ func (s *Scheduler) autoResumeUnknownThread(ctx context.Context, ft store.Frozen
 		return
 	}
 
-	// Scope interrupted DAG tasks to THIS freeze. frozen_at = 0 (legacy
-	// marker) means unbounded — every unknown task is a candidate.
-	since := int64(0)
-	if ft.OutcomeFrozenAt > 0 {
-		since = ft.OutcomeFrozenAt - dagUnknownTaskSlackSec
-		if since < 0 {
-			since = 0
-		}
-	}
-	dagTasks, err := s.store.ListInterruptedDagTasks(ctx, th.ID, since)
-	if err != nil {
-		s.logger.Warn("list interrupted dag tasks failed",
-			"component", "scheduler", "thread_id", th.ID, "err", logging.Redact(err.Error()))
-		return
-	}
+	// Attribute the freeze to the exact work that was lost: the marker's
+	// cause_kind/cause_ref pin a serial run id or the precise graph ids,
+	// so an old graph's lingering unknown tasks can never hijack a new
+	// serial freeze (or vice versa). Markers written before precise
+	// attribution existed fall back to the frozen_at time window.
+	dagTasks, graphs, isDag := s.outcomeFreezeWork(ctx, th.ID, ft.CauseKind, ft.CauseRef, ft.OutcomeFrozenAt)
 
 	// Every node the unknown work touched must be reachable before the
 	// guard lifts: the thread's bound node (the wake turn runs there) plus
 	// each interrupted task's assigned node. A freeze caused purely by
 	// local-runtime failures has no remote node and keeps the manual path.
 	bound := node.NormalizeNodeID(th.NodeID)
-	implicated := map[string]bool{bound: true}
-	hasRemote := bound != node.LocalNodeID
-	for _, dt := range dagTasks {
-		n := node.NormalizeNodeID(dt.AssignedNode)
-		implicated[n] = true
-		if n != node.LocalNodeID {
-			hasRemote = true
-		}
-	}
-	if !hasRemote {
-		return
-	}
-	for n := range implicated {
-		if !s.resumeNodeAvailable(n) {
-			return
-		}
-	}
-	if ft.Cause == "node" && !s.outcomeNodeReconnected(ft.CauseNode, ft.LostConn) {
+	if !s.outcomeNodesReady(bound, ft.Cause, ft.CauseNode, ft.LostConn, dagTasks) {
 		return
 	}
 
@@ -762,10 +706,7 @@ func (s *Scheduler) autoResumeUnknownThread(ctx context.Context, ft store.Frozen
 		return
 	}
 
-	isDag := len(dagTasks) > 0
-	var graphs map[string]store.TaskGraph
 	if isDag {
-		graphs = s.loadInterruptedGraphs(ctx, th.ID, dagTasks)
 		// An explicit human pause outranks automatic recovery: the
 		// resolve transaction re-verifies this, the early check just
 		// avoids the work.
@@ -800,12 +741,7 @@ func (s *Scheduler) autoResumeUnknownThread(ctx context.Context, ft store.Frozen
 			notice = "🔁 执行节点已恢复连接，已自动解除「执行结果未知」保护并唤醒派发者核对进度继续（系统自动恢复，非人工确认）。"
 		}
 	} else {
-		run, rerr := s.store.LatestOutcomeUnknownRun(ctx, th.ID)
-		if rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
-			s.logger.Warn("read latest unknown run failed",
-				"component", "scheduler", "thread_id", th.ID, "err", logging.Redact(rerr.Error()))
-			return
-		}
+		run := s.outcomeFrozenRun(ctx, th.ID, ft.CauseKind, ft.CauseRef)
 		wakeAgentID = run.AgentID
 		note = s.buildSerialResumeNote(th)
 		target := findAgentByID(wakeAgentID, routable)
@@ -829,16 +765,127 @@ func (s *Scheduler) autoResumeUnknownThread(ctx context.Context, ft store.Frozen
 	}
 
 	// Resolve committed: thread open, note persisted, wake_pending set.
-	// fireOutcomeWake re-verifies stop/reset/drain state before claiming;
-	// sweeps retry it if a human boundary or drain intervened.
+	// fireOutcomeWake re-verifies stop/reset/drain/node state before
+	// registering the chain; the wake record itself is only consumed
+	// inside runChain's guarded start.
 	s.fireOutcomeWake(ctx, th.ID)
+}
+
+// outcomeFreezeWork resolves which DAG tasks and graphs a freeze
+// actually interrupted. The marker's cause_kind/cause_ref pin the exact
+// graph ids when present — an old graph's lingering unknown tasks can
+// never be mistaken for a new serial freeze's work (or vice versa).
+// Markers predating precise attribution (cause_kind=”) keep the
+// frozen_at time-window heuristic. Returns the interrupted
+// (status 'outcome_unknown') tasks, the parent graphs (nil when they
+// still need loading), and whether the freeze is DAG-attributed.
+func (s *Scheduler) outcomeFreezeWork(ctx context.Context, threadID, kind, ref string, frozenAt int64) ([]store.DagTask, map[string]store.TaskGraph, bool) {
+	if kind == "run" {
+		// Serial freeze: any DAG state on the thread is unrelated
+		// history and must not steer attribution.
+		return nil, nil, false
+	}
+	if kind == "graphs" && ref != "" {
+		graphs := make(map[string]store.TaskGraph)
+		var tasks []store.DagTask
+		for _, gid := range strings.Split(ref, ",") {
+			gid = strings.TrimSpace(gid)
+			if gid == "" {
+				continue
+			}
+			g, gtasks, err := s.store.GetTaskGraphWithTasks(ctx, gid)
+			if err != nil {
+				continue
+			}
+			graphs[gid] = g
+			for _, t := range gtasks {
+				if t.Status == "outcome_unknown" {
+					tasks = append(tasks, t)
+				}
+			}
+		}
+		if len(graphs) > 0 {
+			return tasks, graphs, true
+		}
+		// Every referenced graph is gone — degrade to the window
+		// heuristic rather than dropping the freeze's DAG context.
+	}
+	// Legacy markers (and the all-graphs-gone edge): frozen_at = 0 means
+	// unbounded — every unknown task is a candidate.
+	since := int64(0)
+	if frozenAt > 0 {
+		since = frozenAt - dagUnknownTaskSlackSec
+		if since < 0 {
+			since = 0
+		}
+	}
+	dagTasks, err := s.store.ListInterruptedDagTasks(ctx, threadID, since)
+	if err != nil {
+		s.logger.Warn("list interrupted dag tasks failed",
+			"component", "scheduler", "thread_id", threadID, "err", logging.Redact(err.Error()))
+		return nil, nil, false
+	}
+	return dagTasks, nil, len(dagTasks) > 0
+}
+
+// outcomeFrozenRun resolves the serial run an auto-resume attributes the
+// freeze to: the exact run id recorded in the marker when present,
+// otherwise the latest non-DAG outcome_unknown run.
+func (s *Scheduler) outcomeFrozenRun(ctx context.Context, threadID, kind, ref string) store.Run {
+	if kind == "run" && ref != "" {
+		if run, err := s.store.GetRun(ctx, ref); err == nil {
+			return run
+		}
+	}
+	run, err := s.store.LatestOutcomeUnknownRun(ctx, threadID)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			s.logger.Warn("read latest unknown run failed",
+				"component", "scheduler", "thread_id", threadID, "err", logging.Redact(err.Error()))
+		}
+		return store.Run{}
+	}
+	return run
+}
+
+// outcomeNodesReady re-verifies that every node the frozen work touched
+// is reachable: the bound node plus each interrupted task's assigned
+// node, and — for 'node'-cause freezes — that the lost connection
+// generation has actually been superseded by a newer live one. Shared
+// by the resolve scan and the wake fire path so a node dropping between
+// the two still vetoes the wake. A freeze touching only the local node
+// keeps the manual path (local runtime ambiguity is not a reconnect).
+func (s *Scheduler) outcomeNodesReady(bound, cause, causeNode, lostConn string, dagTasks []store.DagTask) bool {
+	implicated := map[string]bool{bound: true}
+	hasRemote := bound != node.LocalNodeID
+	for _, dt := range dagTasks {
+		n := node.NormalizeNodeID(dt.AssignedNode)
+		implicated[n] = true
+		if n != node.LocalNodeID {
+			hasRemote = true
+		}
+	}
+	if !hasRemote {
+		return false
+	}
+	for n := range implicated {
+		if !s.resumeNodeAvailable(n) {
+			return false
+		}
+	}
+	if cause == "node" && !s.outcomeNodeReconnected(causeNode, lostConn) {
+		return false
+	}
+	return true
 }
 
 // fireOutcomeWake dispatches one persisted auto-resume wake. Every
 // precondition is re-verified here — not trusted from resolve time —
-// because human !stop/!reset, graph pauses and update drains can all
-// land in the gap. The wake is claimed atomically so duplicate sweeps
-// fire it exactly once; any veto clears the pending record.
+// because human !stop/!reset, graph pauses, node dropouts and update
+// drains can all land in the gap. The wake record stays pending until
+// runChain's guarded start claims it atomically, so a crash or a human
+// boundary anywhere between resolve and turn start can neither lose
+// the recovery nor let it override a !stop.
 func (s *Scheduler) fireOutcomeWake(ctx context.Context, threadID string) {
 	w, err := s.store.GetOutcomeWake(ctx, threadID)
 	if err != nil {
@@ -867,6 +914,14 @@ func (s *Scheduler) fireOutcomeWake(ctx context.Context, threadID string) {
 	// An explicit graph pause committed after the resolve likewise wins.
 	if _, perr := s.store.PausedTaskGraph(ctx, threadID); perr == nil {
 		_ = s.store.ClearOutcomeWake(ctx, threadID)
+		return
+	}
+	// Node availability is re-verified at fire time too: a node that
+	// dropped between resolve and now defers the wake — the pending
+	// record survives for the next reconnect sweep rather than firing
+	// into a dead executor or being silently dropped.
+	dagTasks, _, _ := s.outcomeFreezeWork(ctx, threadID, w.CauseKind, w.CauseRef, w.OutcomeFrozenAt)
+	if !s.outcomeNodesReady(node.NormalizeNodeID(w.NodeID), w.Cause, w.CauseNode, w.LostConn, dagTasks) {
 		return
 	}
 
@@ -916,32 +971,16 @@ func (s *Scheduler) fireOutcomeWake(ctx context.Context, threadID string) {
 		return
 	}
 
-	// Claim atomically — racing sweeps fire the wake exactly once. The
-	// chain is triggered BEFORE the Discord notice: SendSystemMessage is
-	// network I/O and would leave a window where !stop sees no pending
-	// wake and no running chain and wrongly reports "nothing to stop".
-	claimed, err := s.store.ClaimOutcomeWake(ctx, threadID)
-	if err != nil || !claimed {
-		return
-	}
-	s.triggerChainForMessage(threadID, target.ID, w.WakeNoteMsgID)
-	if m := s.getMessenger(); m != nil {
-		_ = m.SendSystemMessage(ctx, th, notice)
-	}
+	// Register the chain WITHOUT consuming the wake: wake_pending stays
+	// set until runChain's guarded start claims it atomically with fresh
+	// boundary checks. !stop landing anywhere in this gap still sees
+	// pending work via StopThread's wake check, a crash before the claim
+	// simply refires via the next sweep, and the claim itself re-verifies
+	// stop/reset/pause so a boundary racing the registration still wins.
+	// Wakes never queue pendingChain — the persisted record is the
+	// continuation mechanism.
+	s.triggerOutcomeWake(threadID, target.ID, w.WakeNoteMsgID)
 }
-
-// nodeLostConnInfo records the connection generation a node lost on its
-// most recent unexpected disconnect, with the time it was observed.
-type nodeLostConnInfo struct {
-	connID string
-	at     time.Time
-}
-
-// nodeLostConnTTL bounds how long a recorded disconnect may attribute a
-// freeze: turn errors propagate within seconds of the drop, so anything
-// older is stale evidence — treating it as fresh would let an unrelated
-// online runtime error inherit a dead generation and auto-resume.
-const nodeLostConnTTL = 10 * time.Minute
 
 // outcomeFreezeCause decides whether an outcome_unknown freeze was
 // caused by an actual node disconnect, and if so returns the cause node
@@ -951,9 +990,11 @@ const nodeLostConnTTL = 10 * time.Minute
 // a worker-side ambiguous outcome (errCodeOutcomeUnknown) arriving as a
 // normal response on a live connection, which returns ("", "") and
 // keeps the manual path so a persistently failing runtime can never
-// auto-resume in a loop. fallbackNode covers errors that lost their
-// node identity. The lost conn comes from the recorded disconnect (the
-// dead generation); "" stays a wildcard meaning any reconnect qualifies.
+// auto-resume in a loop. The error carries the dead connection
+// generation itself, so attribution stays correct even when the freeze
+// lands before the offline callback or after a fast reconnect; an empty
+// ConnID degrades to the wildcard (any live connection qualifies).
+// fallbackNode covers errors that lost their node identity.
 func (s *Scheduler) outcomeFreezeCause(err error, fallbackNode string) (string, string) {
 	var inFlight *node.InFlightDisconnectError
 	if err == nil || !errors.As(err, &inFlight) {
@@ -966,15 +1007,7 @@ func (s *Scheduler) outcomeFreezeCause(err error, fallbackNode string) (string, 
 	if id == "" || id == node.LocalNodeID {
 		return "", ""
 	}
-	s.mu.Lock()
-	rec, ok := s.nodeLostConn[id]
-	delete(s.nodeLostConn, id)
-	s.mu.Unlock()
-	lostConn := ""
-	if ok && time.Since(rec.at) <= nodeLostConnTTL {
-		lostConn = rec.connID
-	}
-	return id, lostConn
+	return id, inFlight.ConnID
 }
 
 // outcomeNodeReconnected reports whether the node named by a 'node'-cause
@@ -1232,11 +1265,28 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 	}
 	if th.Status == "outcome_unknown" {
 		if m := s.getMessenger(); m != nil {
-			hint := "⚠️ 上一回合执行节点断线，目前处于「执行结果未知（`outcome_unknown`）」状态，已记录您的消息并暂停自动调度；执行节点恢复连接后将自动解除保护并继续，您也可发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续），或在 WebUI 处理。"
+			// Only disconnect-attributed freezes auto-resume on
+			// reconnect — the hint must not promise it for freezes that
+			// can never auto-resume (online runtime ambiguity, legacy
+			// markers).
+			autoResume := false
+			if cause, cerr := s.store.OutcomeFreezeCause(ctx, threadID); cerr == nil {
+				autoResume = cause == "node" || cause == "startup"
+			}
 			// DAG freezes cannot use !retry (subtask replay is
 			// impossible) — point at the paths that actually work.
+			isDag := false
 			if n, derr := s.store.CountOutcomeUnknownDagTasks(ctx, threadID); derr == nil && n > 0 {
-				hint = "⚠️ 上一回合执行节点断线，目前处于「执行结果未知（`outcome_unknown`）」状态，已记录您的消息并暂停自动调度；执行节点恢复连接后将自动解除保护并唤醒派发者核对进度继续，您也可发送 `!confirm`（标记已生效并继续）或 `!reset` 后重新派发，或在 WebUI 处理。"
+				isDag = true
+			}
+			hint := "⚠️ 上一回合处于「执行结果未知（`outcome_unknown`）」状态，已记录您的消息并暂停自动调度；"
+			if autoResume {
+				hint += "执行节点恢复连接后将自动解除保护并继续，"
+			}
+			if isDag {
+				hint += "您也可发送 `!confirm`（标记已生效并继续）或 `!reset` 后重新派发，或在 WebUI 处理。"
+			} else {
+				hint += "您也可发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续），或在 WebUI 处理。"
 			}
 			_ = m.SendSystemMessage(ctx, th, hint)
 		}
@@ -1339,7 +1389,7 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runChain(runCtx, threadID, targetAgent.ID, msg.ID)
+		s.runChain(runCtx, threadID, targetAgent.ID, msg.ID, false)
 	}()
 	return nil
 }
@@ -1730,7 +1780,7 @@ func (s *Scheduler) RetryUnknownThread(ctx context.Context, threadID string) err
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runChain(runCtx, threadID, target.ID, run.TriggerMsgID)
+		s.runChain(runCtx, threadID, target.ID, run.TriggerMsgID, false)
 	}()
 	return nil
 }
@@ -2317,11 +2367,11 @@ func (s *Scheduler) startPendingHumanFollowup(threadID string, seenID int64) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runChain(runCtx, threadID, target.ID, nextTrig)
+		s.runChain(runCtx, threadID, target.ID, nextTrig, false)
 	}()
 }
 
-func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, triggerMsgID int64) {
+func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, triggerMsgID int64, claimWake bool) {
 	activity.Touch()
 	defer activity.Touch()
 	defer func() {
@@ -2371,6 +2421,32 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			s.triggerChainForMessage(threadID, chain.agentID, chain.msgID)
 		}
 	}()
+
+	if claimWake {
+		// Claim the persisted auto-resume wake at the last possible
+		// moment: the claim re-verifies stop/reset/pause boundaries
+		// atomically, and the record stayed pending through chain
+		// registration — a !stop landing anywhere in that gap still sees
+		// pending work, while a crash before this point simply refires
+		// via the next sweep. A refused claim returns through the defer,
+		// which cleans the chain state and rescans.
+		claimed, err := s.store.ClaimOutcomeWake(context.Background(), threadID)
+		if err != nil {
+			s.logger.Warn("claim outcome wake failed",
+				"component", "scheduler", "thread_id", threadID,
+				"err", logging.Redact(err.Error()))
+		}
+		if err != nil || !claimed {
+			return
+		}
+		if w, werr := s.store.GetOutcomeWake(context.Background(), threadID); werr == nil && w.WakeNotice != "" {
+			if th, terr := s.store.GetThread(context.Background(), threadID); terr == nil {
+				if m := s.getMessenger(); m != nil {
+					_ = m.SendSystemMessage(context.Background(), th, w.WakeNotice)
+				}
+			}
+		}
+	}
 
 	nextAgentID := agentID
 	curTriggerID := triggerMsgID
@@ -2895,7 +2971,7 @@ func (s *Scheduler) executeSingleTurn(
 				"runtime", agent.Runtime,
 				"err", eErr,
 			)
-			return s.handleTurnError(ctx, th, agent, triggerMsgID, false, eErr)
+			return s.handleTurnError(ctx, th, agent, triggerMsgID, false, "", eErr)
 		}
 		runtimeSID = sid
 		budget := s.effectiveTurnBudget(ctx, th, ch)
@@ -3009,7 +3085,7 @@ func (s *Scheduler) executeSingleTurn(
 				"err", logging.Redact(invErr.Error()),
 			)
 		}
-		return s.handleTurnError(ctx, th, agent, triggerMsgID, false, err)
+		return s.handleTurnError(ctx, th, agent, triggerMsgID, false, runID, err)
 	}
 	if resolvedSID != "" {
 		runtimeSID = resolvedSID
@@ -3090,14 +3166,14 @@ func (s *Scheduler) executeSingleTurn(
 		repairMT.setPrepare(time.Since(lastRuntimeEnd))
 		repairReason := prompt.DiagnoseActionFailure(rawReply)
 		repairPrompt := prompt.BuildTurnIdentity(agent) + "\n\n" + prompt.BuildActionRepairPrompt(agent, routableAgents, repairReason)
-		repairReply, rSID, _, _, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true, batchID, repairMT)
+		repairReply, rSID, _, rRunID, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true, batchID, repairMT)
 		lastRuntimeEnd = time.Now()
 		if rSID != "" {
 			runtimeSID = rSID
 		}
 		if rErr != nil && isOutcomeUnknown(rErr) && ctx.Err() == nil {
 			_ = s.store.CompleteRun(context.Background(), runID, "done", "repair_unknown", "", usageJSON, time.Now().Unix(), mainMT.runtimeDuration())
-			return s.handleTurnError(ctx, th, agent, triggerMsgID, true, rErr)
+			return s.handleTurnError(ctx, th, agent, triggerMsgID, true, rRunID, rErr)
 		}
 		// Check preemption again after repair turn
 		if preemptAgent, nextTrig, ok := s.checkHumanPreemption(ctx, th, ch, enabledAgents, routableAgents, maxSeenID); ok {
@@ -4032,21 +4108,28 @@ func isOutcomeUnknown(err error) bool {
 	return errors.Is(err, node.ErrTurnOutcomeUnknown) || errors.Is(err, runtime.ErrOutcomeUnknown)
 }
 
-func (s *Scheduler) handleTurnError(ctx context.Context, th store.Thread, agent store.Agent, _ int64, _ bool, err error) turnOutcome {
+func (s *Scheduler) handleTurnError(ctx context.Context, th store.Thread, agent store.Agent, _ int64, _ bool, runID string, err error) turnOutcome {
 	if isOutcomeUnknown(err) && ctx.Err() == nil {
 		// Attribute the freeze: only an in-flight disconnect (the turn
 		// request was written and the conn dropped before the response)
 		// makes it auto-resumable on reconnect; a worker-side ambiguous
 		// outcome on a live connection stays unattributed — manual path,
-		// no resume loop.
+		// no resume loop. The run id pins recovery to THIS turn.
 		causeNode, lostConn := s.outcomeFreezeCause(err, th.NodeID)
-		cause := ""
+		cause, kind, ref := "", "", ""
 		if causeNode != "" {
 			cause = "node"
 		}
-		_ = s.store.MarkThreadOutcomeUnknown(context.Background(), th.ID, cause, causeNode, lostConn)
+		if runID != "" {
+			kind, ref = "run", runID
+		}
+		_ = s.store.MarkThreadOutcomeUnknown(context.Background(), th.ID, cause, causeNode, lostConn, kind, ref)
 		if m := s.getMessenger(); m != nil {
-			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 执行节点 `%s` 在回合执行期间断开连接，未能确认远端是否已执行完成（状态已置为 `outcome_unknown`）。为避免重复执行副作用，已暂停自动重试；执行节点恢复连接后将自动解除保护并唤醒 Agent 核对进度继续。也可发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续），或在 WebUI 处理。", th.NodeID))
+			if causeNode != "" {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 执行节点 `%s` 在回合执行期间断开连接，未能确认远端是否已执行完成（状态已置为 `outcome_unknown`）。为避免重复执行副作用，已暂停自动重试；执行节点恢复连接后将自动解除保护并唤醒 Agent 核对进度继续。也可发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续），或在 WebUI 处理。", th.NodeID))
+			} else {
+				_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 执行节点 `%s` 回合执行结果未知（`outcome_unknown`），未确认远端是否已执行完成。为避免重复执行副作用，已暂停自动重试；该状态不会因重连自动恢复，请在核实远端进度后发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续），或在 WebUI 处理。", th.NodeID))
+			}
 		}
 		return turnOutcome{stop: true}
 	}

@@ -866,6 +866,7 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 			NodeID: rn.info.ID,
 			Method: method,
 			Cause:  ErrNodeOffline,
+			ConnID: rn.info.ConnID,
 		}
 	case <-ctx.Done():
 		rn.mu.Lock()
