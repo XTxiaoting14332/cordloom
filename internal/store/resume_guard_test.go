@@ -343,8 +343,10 @@ func TestAutoResumeVerdictRecordsScopedToRun(t *testing.T) {
 
 // TestAutoResumeCorruptVerdictRecordScopedAndQuarantined proves a
 // damaged record fails CLOSED for exactly its own run — never leaking
-// onto unrelated threads — and that once recovery quarantines it and
-// the daemon restarts, the freeze resumes on its main-db proof.
+// onto unrelated threads — and that quarantining it does NOT lift the
+// protection: the .corrupt-* remnant keeps vetoing auto-resume for its
+// run across repeated restarts and fresh freeze identities, until a
+// human resolves the freeze through the manual path.
 func TestAutoResumeCorruptVerdictRecordScopedAndQuarantined(t *testing.T) {
 	ctx := context.Background()
 	st, dbPath := openVerdictStore(t)
@@ -355,6 +357,12 @@ func TestAutoResumeCorruptVerdictRecordScopedAndQuarantined(t *testing.T) {
 	}
 	seedOutcomeThread(t, ctx, st, "th-ok")
 	if err := st.MarkThreadOutcomeUnknown(ctx, "th-ok", "node", "node-a", "conn-1", "run", "run-th-ok"); err != nil {
+		t.Fatal(err)
+	}
+	// th-ok2 stays frozen through the whole test: quarantine evidence
+	// must never leak onto an unrelated thread's resume.
+	seedOutcomeThread(t, ctx, st, "th-ok2")
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-ok2", "node", "node-a", "conn-1", "run", "run-th-ok2"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -398,36 +406,70 @@ func TestAutoResumeCorruptVerdictRecordScopedAndQuarantined(t *testing.T) {
 		t.Fatal("no .corrupt-* quarantine file found")
 	}
 
-	// Restart: reopen the store and run recovery again — the 'node'
-	// marker is re-attributed 'startup' (conn generations reset), so
-	// the resume pins the FRESH identity.
-	if err := st.CheckpointAndClose(); err != nil {
+	// Restart — repeatedly: reopen the store and run recovery again.
+	// The 'node' marker is re-attributed 'startup' (conn generations
+	// reset), so each pass pins the FRESH identity — and each pass must
+	// still refuse: the quarantined record is durable evidence that a
+	// verdict existed for run-th-cor, and only a human may lift it.
+	for i := 0; i < 2; i++ {
+		if err := st.CheckpointAndClose(); err != nil {
+			t.Fatal(err)
+		}
+		st, err = Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen store (cycle %d): %v", i, err)
+		}
+		stCur := st
+		t.Cleanup(func() { _ = stCur.CheckpointAndClose() })
+		if _, err := st.RecoverOnStartup(ctx); err != nil {
+			t.Fatalf("RecoverOnStartup after quarantine (cycle %d): %v", i, err)
+		}
+		idn, err := st.FreezeIdentity(ctx, "th-cor")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if idn.Cause != "startup" {
+			t.Fatalf("post-restart freeze cause = %q, want startup", idn.Cause)
+		}
+		if _, err := st.AutoResumeUnknownOutcome(ctx, "th-cor", idn, "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
+			t.Fatalf("th-cor auto resume after quarantine+restart (cycle %d) = %v, want ErrNoUnknownOutcome", i, err)
+		}
+		if r, _ := st.GetRun(ctx, "run-th-cor"); r.Status != "outcome_unknown" {
+			t.Fatalf("run-th-cor = %s, want outcome_unknown", r.Status)
+		}
+		if th, _ := st.GetThread(ctx, "th-cor"); th.Status != "outcome_unknown" {
+			t.Fatalf("th-cor = %s, want outcome_unknown", th.Status)
+		}
+	}
+
+	// The quarantined evidence stays on disk — it is the forensic
+	// record of the anomaly, never silently dropped.
+	entries, err = os.ReadDir(vdir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	st2, err := Open(dbPath)
-	if err != nil {
-		t.Fatalf("reopen store: %v", err)
+	stillQuarantined := false
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".corrupt-") {
+			stillQuarantined = true
+		}
 	}
-	t.Cleanup(func() { _ = st2.CheckpointAndClose() })
-	if _, err := st2.RecoverOnStartup(ctx); err != nil {
-		t.Fatalf("RecoverOnStartup after quarantine: %v", err)
+	if !stillQuarantined {
+		t.Fatal("quarantine evidence vanished across restarts")
 	}
-	idn, err := st2.FreezeIdentity(ctx, "th-cor")
-	if err != nil {
-		t.Fatal(err)
+
+	// Unrelated threads still auto-resume on their own clean proof —
+	// the quarantine evidence is scoped to run-th-cor only.
+	if _, err := autoResumeOutcome(t, ctx, st, "th-ok2", "note", "executor", "notice", false); err != nil {
+		t.Fatalf("th-ok2 auto resume = %v, want success", err)
 	}
-	if idn.Cause != "startup" {
-		t.Fatalf("post-restart freeze cause = %q, want startup", idn.Cause)
+	// And the manual boundary resolves th-cor — protection is
+	// preserved for humans, not removed.
+	if _, err := st.ConfirmUnknownOutcome(ctx, "th-cor", "open"); err != nil {
+		t.Fatalf("confirm th-cor: %v", err)
 	}
-	res, err := st2.AutoResumeUnknownOutcome(ctx, "th-cor", idn, "note", "executor", "notice", false)
-	if err != nil {
-		t.Fatalf("th-cor auto resume after quarantine+restart = %v, want success", err)
-	}
-	if res.NoteMsgID <= 0 {
-		t.Fatal("resolve did not persist note")
-	}
-	if r, _ := st2.GetRun(ctx, "run-th-cor"); r.Status != "auto_resumed" {
-		t.Fatalf("run-th-cor = %s, want auto_resumed", r.Status)
+	if r, _ := st.GetRun(ctx, "run-th-cor"); r.Status != "confirmed_done" {
+		t.Fatalf("run-th-cor = %s, want confirmed_done", r.Status)
 	}
 }
 
