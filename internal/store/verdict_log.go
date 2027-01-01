@@ -356,6 +356,24 @@ func (s *Store) quarantineOnlineVerdict(path string) {
 	_ = os.Rename(path, dst)
 }
 
+// stampOnlineOutcomeTx writes the 'online' outcome triple onto one run
+// still in an admittable status — the shared guarded write behind both
+// the durable-record merge and the quarantine-evidence audit. Returns
+// whether the run row was updated.
+func stampOnlineOutcomeTx(ctx context.Context, tx sqlTx, runID string) (bool, error) {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE runs
+		SET outcome_cause = ?, outcome_node = '', outcome_lost_conn = ''
+		WHERE id = ?
+		  AND status IN ('queued', 'running', 'waiting_approval', 'outcome_unknown', 'interrupted')
+	`, OutcomeCauseOnline, runID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // mergeOnlineVerdictsTx writes the 'online' outcome triple onto every
 // run a pending verdict still admits, inside tx. It runs BEFORE the
 // interrupted/startup attribution sweeps so the verdict is already on
@@ -367,20 +385,110 @@ func (s *Store) quarantineOnlineVerdict(path string) {
 func mergeOnlineVerdictsTx(ctx context.Context, tx sqlTx, records []pendingOnlineVerdict) (int, error) {
 	merged := 0
 	for _, p := range records {
-		res, err := tx.ExecContext(ctx, `
-			UPDATE runs
-			SET outcome_cause = ?, outcome_node = '', outcome_lost_conn = ''
-			WHERE id = ?
-			  AND status IN ('queued', 'running', 'waiting_approval', 'outcome_unknown', 'interrupted')
-		`, OutcomeCauseOnline, p.rec.RunID)
+		ok, err := stampOnlineOutcomeTx(ctx, tx, p.rec.RunID)
 		if err != nil {
 			return merged, err
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			merged += int(n)
+		if ok {
+			merged++
 		}
 	}
 	return merged, nil
+}
+
+// quarantinedVerdictRunIDs returns the subset of runIDs carrying
+// durable quarantine evidence: a "<name>.corrupt-<ts>-<ns>" remnant of
+// the run's canonical verdict record file, named exactly as
+// quarantineOnlineVerdict leaves it. Only file NAMES are consulted —
+// the corrupt payload is never read or trusted — so the evidence binds
+// a run id with the same precision runsHavePendingOnlineVerdict
+// applies, but per run so startup recovery can protect each one.
+// Runs whose id cannot name a record file simply have no evidence.
+func (s *Store) quarantinedVerdictRunIDs(runIDs []string) (map[string]bool, error) {
+	matched := make(map[string]bool)
+	if s.verdictDir == "" || len(runIDs) == 0 {
+		return matched, nil
+	}
+	entries, err := os.ReadDir(s.verdictDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return matched, nil
+		}
+		return nil, fmt.Errorf("list online verdicts: %w", err)
+	}
+	for _, id := range runIDs {
+		name, err := onlineVerdictFileName(id)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if isQuarantinedVerdictFile(e.Name(), name) {
+				matched[id] = true
+				break
+			}
+		}
+	}
+	return matched, nil
+}
+
+// mergeQuarantinedVerdictsTx stamps the 'online' outcome triple onto
+// every STARTED, still-pending run whose canonical verdict record has
+// a quarantined .corrupt-* remnant. An earlier recovery pass already
+// moved the damaged record aside for forensics, so
+// readOnlineVerdictRecords no longer sees it — but the remnant's file
+// name is still durable proof an online-anomaly verdict existed for
+// that run, and its corrupt payload is never read or trusted. Without
+// this audit a serial turn still 'running' — or already flipped to
+// 'interrupted' by a previous pass — keeps only startup/node
+// attribution and could auto-resume possibly-executed work; stamping
+// 'online' BEFORE the interrupted sweep lets the same upgrade and
+// freeze audits that handle merged records park the turn on the human
+// path instead. 'started_at > 0' keeps never-dispatched rows out (they
+// cannot carry a received anomaly) and the status guard keeps resolved
+// terminals untouched — a human or system resolution always wins.
+// Returns the number of run rows newly stamped.
+func (s *Store) mergeQuarantinedVerdictsTx(ctx context.Context, tx sqlTx) (int, error) {
+	if s.verdictDir == "" {
+		return 0, nil
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id FROM runs
+		WHERE started_at > 0
+		  AND status IN ('queued', 'running', 'waiting_approval', 'outcome_unknown', 'interrupted')
+		  AND outcome_cause != 'online'
+	`)
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
+	matched, err := s.quarantinedVerdictRunIDs(ids)
+	if err != nil {
+		return 0, err
+	}
+	stamped := 0
+	for id := range matched {
+		ok, err := stampOnlineOutcomeTx(ctx, tx, id)
+		if err != nil {
+			return stamped, err
+		}
+		if ok {
+			stamped++
+		}
+	}
+	return stamped, nil
 }
 
 // cleanupOnlineVerdicts deletes each record whose protection is
