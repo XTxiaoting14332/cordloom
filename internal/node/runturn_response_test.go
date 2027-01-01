@@ -619,7 +619,7 @@ func TestRunTurnResponseHookInFlightCallbackSurvivesCancel(t *testing.T) {
 	go func() {
 		resCh <- rn.callWithResponseHook(ctx, methodRuntimeRunTurn, runTurnReq{
 			Runtime: "mock", SessionID: "sess-1", RunID: "run-hook-race",
-		}, &out, hook)
+		}, &out, responseHooks{receipt: hook})
 	}()
 
 	req := peer.waitRequest(t, methodRuntimeRunTurn, 0)
