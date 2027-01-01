@@ -1054,3 +1054,248 @@ func TestOutcomeWakeDuplicateFireRunsOnce(t *testing.T) {
 		t.Fatalf("remote turns = %d, want exactly 1", len(turns))
 	}
 }
+
+// gateRuntime parks EnsureSession until released or the call context is
+// cancelled — it holds a wake chain in the prep window between chain
+// registration and the claim/dispatch point so tests can land a !stop
+// (or a stop-in-progress flag) in that gap deterministically.
+type gateRuntime struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	turns   atomic.Int32
+}
+
+func newGateRuntime() *gateRuntime {
+	return &gateRuntime{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *gateRuntime) EnsureSession(ctx context.Context, _ store.Agent, _ store.Thread, _ string) (string, error) {
+	g.once.Do(func() { close(g.entered) })
+	select {
+	case <-g.release:
+		return "sess-gate", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (g *gateRuntime) RunTurn(_ context.Context, _, _ string, _ func(runtime.Event)) (string, error) {
+	g.turns.Add(1)
+	return "ok", nil
+}
+
+func (g *gateRuntime) Cancel(string) error { return nil }
+
+// failEnsureRuntime always fails session preparation — a persistent
+// runtime-side problem (e.g. expired auth) on an otherwise healthy,
+// online node. RunTurn counts prove the wake never reaches dispatch.
+type failEnsureRuntime struct {
+	turns atomic.Int32
+}
+
+func (f *failEnsureRuntime) EnsureSession(context.Context, store.Agent, store.Thread, string) (string, error) {
+	return "", runtime.ErrAuthRequired
+}
+
+func (f *failEnsureRuntime) RunTurn(context.Context, string, string, func(runtime.Event)) (string, error) {
+	f.turns.Add(1)
+	return "ok", nil
+}
+
+func (f *failEnsureRuntime) Cancel(string) error { return nil }
+
+// outcomeWakeTestRig boots the standard remote-node fixture and freezes
+// th-1 against node-a's live connection, returning everything the wake
+// tests need. The caller stops/restarts the worker to drive reconnects.
+func outcomeWakeTestRig(t *testing.T, workerRT runtime.Runtime) (*store.Store, *Scheduler, *dagNodeWorker, string) {
+	t.Helper()
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, _ := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": workerRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	deadConn := workerConnID(t, workers[0])
+	stopDagWorker(t, workers[0])
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-WAKE", "node", "node-a", deadConn, "run", "")
+	return st, sched, workers[0], deadConn
+}
+
+// TestOutcomeWakeClaimDefersDuringStop reproduces the review timing: a
+// wake chain is REGISTERED and parked in session prep while a !stop
+// evaluation is in flight. When prep completes, the claim point must
+// see stopInProgress and defer — the turn must not dispatch to the
+// worker as an ordinary run. A subsequent real !stop then retires the
+// still-pending wake against its boundary.
+func TestOutcomeWakeClaimDefersDuringStop(t *testing.T) {
+	ctx := context.Background()
+	gate := newGateRuntime()
+	st, sched, w, _ := outcomeWakeTestRig(t, gate)
+
+	// The reconnect drives resolve + wake fire by itself; the chain
+	// parks inside worker-side session ensure.
+	restartDagWorker(t, ctx, w, map[string]runtime.Runtime{"remote-mock": gate})
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wake chain never reached session ensure")
+	}
+	runsBefore := runCount(t, st, "th-1")
+
+	// Simulate the stop mid-evaluation, then let prep complete: the
+	// claim point must defer instead of dispatching as a plain turn.
+	sched.mu.Lock()
+	tc := sched.getOrCreateThreadLocked("th-1")
+	tc.stopInProgress = true
+	sched.mu.Unlock()
+	close(gate.release)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sched.mu.Lock()
+		running := tc.running
+		sched.mu.Unlock()
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("wake chain did not end after deferred claim")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := runCount(t, st, "th-1"); n != runsBefore {
+		t.Fatalf("deferred wake created run rows: %d -> %d", runsBefore, n)
+	}
+	if gate.turns.Load() != 0 {
+		t.Fatal("wake turn dispatched to worker despite in-progress stop")
+	}
+	if wk, _ := st.GetOutcomeWake(ctx, "th-1"); !wk.WakePending {
+		t.Fatal("deferred wake must stay pending")
+	}
+
+	// The real !stop lands next: pending wake counts as stoppable work,
+	// the boundary lands, and the exit rescan retires the wake.
+	sched.mu.Lock()
+	tc.stopInProgress = false
+	sched.mu.Unlock()
+	if !sched.StopThread(ctx, "th-1") {
+		t.Fatal("!stop found nothing to stop — pending wake not counted")
+	}
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "stopped" {
+		t.Fatalf("expected stopped, got %s", th.Status)
+	}
+	if wk, _ := st.GetOutcomeWake(ctx, "th-1"); wk.WakePending {
+		t.Fatal("wake survived !stop — recovery would resurrect the thread")
+	}
+	if gate.turns.Load() != 0 {
+		t.Fatal("worker executed despite !stop")
+	}
+}
+
+// TestOutcomeWakeRealStopThreadPreDispatch covers the same gap through
+// the REAL StopThread entry point: the wake chain is registered and
+// parked in worker-side session ensure when !stop arrives. The cancel
+// must propagate through the in-flight RPC so the chain ends before
+// dispatch — the worker sees zero turns and the wake is retired by the
+// stop boundary.
+func TestOutcomeWakeRealStopThreadPreDispatch(t *testing.T) {
+	ctx := context.Background()
+	gate := newGateRuntime()
+	st, sched, w, _ := outcomeWakeTestRig(t, gate)
+
+	// The reconnect drives resolve + wake fire by itself; the chain
+	// parks inside worker-side session ensure.
+	restartDagWorker(t, ctx, w, map[string]runtime.Runtime{"remote-mock": gate})
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wake chain never reached session ensure")
+	}
+	runsBefore := runCount(t, st, "th-1")
+
+	// The gate is never released: only the stop's context cancellation
+	// can unwind the parked ensure.
+	if !sched.StopThread(ctx, "th-1") {
+		t.Fatal("!stop returned false with a registered wake turn")
+	}
+	waitIdle(t, sched, "th-1")
+
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "stopped" {
+		t.Fatalf("expected stopped, got %s", th.Status)
+	}
+	if gate.turns.Load() != 0 {
+		t.Fatal("worker executed the wake turn despite !stop")
+	}
+	if n := runCount(t, st, "th-1"); n != runsBefore {
+		t.Fatalf("stopped wake created run rows: %d -> %d", runsBefore, n)
+	}
+	if wk, _ := st.GetOutcomeWake(ctx, "th-1"); wk.WakePending {
+		t.Fatal("wake survived !stop — recovery would resurrect the thread")
+	}
+}
+
+// TestOutcomeWakePersistentPrepFailureStopsRetrying reproduces the
+// third review timing: the node stays ONLINE but session preparation
+// fails persistently (expired auth). Without a bound, every chain-end
+// sweep would refire the wake forever; instead the wake is dropped
+// after a fixed number of pre-dispatch failures with explicit human
+// guidance, and the worker never sees a turn.
+func TestOutcomeWakePersistentPrepFailureStopsRetrying(t *testing.T) {
+	ctx := context.Background()
+	failRT := &failEnsureRuntime{}
+	st, sched, w, _ := outcomeWakeTestRig(t, failRT)
+
+	// The reconnect resolves the freeze and fires the wake; every
+	// attempt then dies inside worker-side session ensure.
+	restartDagWorker(t, ctx, w, map[string]runtime.Runtime{"remote-mock": failRT})
+
+	// Each failed chain re-arms the sweep, which refires the wake —
+	// poll until the bounded retries exhaust and the wake is dropped.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		wk, _ := st.GetOutcomeWake(ctx, "th-1")
+		if !wk.WakePending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("wake never exhausted — persistent prep failure loops forever")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	waitIdle(t, sched, "th-1")
+
+	if failRT.turns.Load() != 0 {
+		t.Fatal("worker executed turns despite session prep never succeeding")
+	}
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "open" {
+		t.Fatalf("expected thread to stay open for human handling, got %s", th.Status)
+	}
+
+	// The exhaustion path must leave concrete guidance, not silence.
+	msgs, err := st.ListThreadMessages(ctx, "th-1", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range msgs {
+		if strings.Contains(m.Content, "已停止自动重试") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("no human guidance note after wake exhaustion")
+	}
+}

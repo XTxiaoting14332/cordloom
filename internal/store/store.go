@@ -1920,6 +1920,48 @@ func (s *Store) ClaimOutcomeWake(ctx context.Context, threadID string) (bool, er
 	return n > 0, nil
 }
 
+// ClaimOutcomeWakeAndCreateRun consumes a pending outcome wake and
+// records the run that will carry it out in ONE transaction. The claim
+// applies the same boundary guards as ClaimOutcomeWake; the run insert
+// either commits with it or rolls the whole thing back — a crash or
+// insert failure between the two can never leave the wake consumed
+// with no run to show for it (or vice versa). Returns claimed=false
+// when a boundary refused the claim; in that case nothing was written.
+func (s *Store) ClaimOutcomeWakeAndCreateRun(ctx context.Context, threadID string, r Run) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE thread_outcomes
+		SET wake_pending = 0, updated_at = ?
+		WHERE thread_id = ? AND wake_pending != 0 AND wake_note_msg_id > 0
+		  AND (SELECT status FROM threads t WHERE t.id = thread_outcomes.thread_id) = 'open'
+		  AND (SELECT cancel_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
+		  AND (SELECT reset_seq FROM threads t WHERE t.id = thread_outcomes.thread_id) < thread_outcomes.head
+		  AND NOT EXISTS (
+		      SELECT 1 FROM task_graphs g
+		      WHERE g.thread_id = thread_outcomes.thread_id AND g.status = 'paused'
+		  )
+	`, time.Now().Unix(), threadID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return false, nil
+	}
+	if err := insertRun(ctx, tx, r); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // ClearOutcomeWake drops a pending wake that must never fire (a human
 // !stop/!reset or graph pause landed between resolve and dispatch).
 func (s *Store) ClearOutcomeWake(ctx context.Context, threadID string) error {
@@ -3013,13 +3055,21 @@ func (s *Store) PutSessionSummary(ctx context.Context, sum SessionSummary) error
 // --- Runs ---
 
 func (s *Store) CreateRun(ctx context.Context, r Run) error {
+	return insertRun(ctx, s.db, r)
+}
+
+// insertRun writes a run row through any SQL executor (db or tx) so the
+// insert can participate in a larger transaction.
+func insertRun(ctx context.Context, ex interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, r Run) error {
 	metricsJSON := ""
 	if r.Metrics != nil {
 		if b, err := json.Marshal(r.Metrics); err == nil {
 			metricsJSON = string(b)
 		}
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := ex.ExecContext(ctx, `
 		INSERT INTO runs(id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id, metrics_json)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, r.ID, r.ThreadID, r.AgentID, r.TriggerMsgID, boolToInt(r.IsRepair), r.Status, r.Action, r.ErrorMsg, r.StartedAt, r.EndedAt, r.DurationMs, r.TokenUsage, r.LogPath, r.BatchID, metricsJSON)

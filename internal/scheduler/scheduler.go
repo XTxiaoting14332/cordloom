@@ -84,11 +84,16 @@ type threadCtrl struct {
 	cleaning            bool
 	// claimWake marks a chain registered to consume a persisted
 	// outcome_unknown auto-resume wake. The wake record stays pending
-	// until executeSingleTurn claims it atomically right before the
-	// runtime call — every failure-prone prep step (node lookup, slot
-	// queue, session ensure, history) runs with the record intact, so
-	// an abort simply refires on the next sweep.
+	// until runRuntimeWithProgress claims it atomically with the run
+	// row — every failure-prone prep step (node lookup, slot queue,
+	// session ensure, history) runs with the record intact, so an
+	// abort simply refires on the next sweep.
 	claimWake bool
+	// wakePreClaimAborts counts consecutive wake chains that ended
+	// without ever reaching the claim point — persistent prep failures
+	// (e.g. auth expiry on an online node) would otherwise refire
+	// forever. At the cap the wake is dropped with human guidance.
+	wakePreClaimAborts int
 	// stopInProgress serializes !stop against wake registration: while
 	// set, triggerChain refuses claimWake chains so a stop decision can
 	// never race a recovery turn into existence.
@@ -997,6 +1002,59 @@ func (s *Scheduler) fireOutcomeWake(ctx context.Context, threadID string) {
 	s.triggerOutcomeWake(threadID, target.ID, w.WakeNoteMsgID)
 }
 
+// recordWakePreClaimAbort counts a wake chain that ended without ever
+// reaching the claim/dispatch point. Persistent prep failures (auth
+// expiry, broken session state on an online node) would otherwise
+// refire the wake on every sweep forever; once the cap is hit the wake
+// is dropped and the human gets explicit recovery guidance instead of
+// a silent retry loop.
+func (s *Scheduler) recordWakePreClaimAbort(threadID string) {
+	s.mu.Lock()
+	tc := s.threads[threadID]
+	if tc == nil {
+		s.mu.Unlock()
+		return
+	}
+	tc.wakePreClaimAborts++
+	n := tc.wakePreClaimAborts
+	exhausted := n >= outcomeWakeMaxPreClaimAborts
+	if exhausted {
+		// Fresh budget for the next wake cycle on this thread.
+		tc.wakePreClaimAborts = 0
+	}
+	s.mu.Unlock()
+	if !exhausted {
+		return
+	}
+	s.logger.Warn("outcome wake dropped after repeated pre-dispatch failures",
+		"component", "scheduler", "thread_id", threadID, "attempts", n)
+	if err := s.store.ClearOutcomeWake(context.Background(), threadID); err != nil {
+		s.logger.Warn("clear exhausted outcome wake failed",
+			"component", "scheduler", "thread_id", threadID,
+			"err", logging.Redact(err.Error()))
+	}
+	s.noteSystemEvent(context.Background(), threadID, fmt.Sprintf(
+		"（系统提示）节点重连自动恢复已连续 %d 次在回合派发前失败（通常为执行节点运行时登录/配置问题，而非断线）。已停止自动重试；请人工处理：核实远端状态后发送 `!confirm` 标记已生效并继续，或发送 `!reset` 后重新发起，或在 WebUI 处理。", n))
+}
+
+// sendOutcomeWakeNotice announces a committed auto-resume wake. It runs
+// only after ClaimOutcomeWakeAndCreateRun has committed, so the message
+// can never claim a recovery that was refused — and it is sent
+// best-effort in the background so messenger latency can neither delay
+// nor lose the turn.
+func (s *Scheduler) sendOutcomeWakeNotice(th store.Thread) {
+	w, err := s.store.GetOutcomeWake(context.Background(), th.ID)
+	if err != nil || w.WakeNotice == "" {
+		return
+	}
+	noticeTh := th
+	go func() {
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(context.Background(), noticeTh, w.WakeNotice)
+		}
+	}()
+}
+
 // outcomeFreezeCause decides whether an outcome_unknown freeze was
 // caused by an actual node disconnect, and if so returns the cause node
 // and lost connection generation for the freeze marker. Only an
@@ -1643,6 +1701,24 @@ func (s *Scheduler) handleCommand(ctx context.Context, threadID, cmdLine string)
 // remote state, then re-dispatch — or !reset.
 var errDagRetryUnsupported = errors.New("未知回合来自任务图子任务，无法按普通串行回合重试（原任务目标、依赖与隔离工作区无法完整还原，执行 Agent 可能只在外节点可用）。请核实远端状态后发送 `!confirm` 标记已处理，再重新派发任务图；或发送 `!reset`。Thread 保持 outcome_unknown 保护中。")
 
+// Outcome-wake claim sentinels returned by runRuntimeWithProgress when a
+// wake chain reaches the dispatch point but must not run: the persisted
+// wake was refused by a human boundary, or a !stop evaluation is in
+// flight. Both leave the chain to stop quietly — the wake record itself
+// is either already cleared by the boundary or still pending for the
+// post-stop rescan.
+var (
+	errOutcomeWakeRefused  = errors.New("outcome wake refused by thread boundary")
+	errOutcomeWakeDeferred = errors.New("outcome wake deferred by in-progress stop")
+)
+
+// outcomeWakeMaxPreClaimAborts bounds how many consecutive wake chains
+// may end before ever reaching the claim/dispatch point. Persistent
+// prep failures on an online node (e.g. auth expiry, broken session
+// state) would otherwise refire the wake forever; at the cap the wake
+// is dropped and the human gets explicit recovery guidance instead.
+const outcomeWakeMaxPreClaimAborts = 3
+
 // RetryUnknownThread confirms re-running the last 'outcome_unknown' turn for a thread.
 // All preconditions (bound node online, agent runtime available, agent enabled) are
 // validated BEFORE the outcome_unknown guard is lifted, so a failed precondition
@@ -1847,10 +1923,12 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 	// Serialize the whole stop against outcome-wake registration: while
 	// stopInProgress is set, triggerChain refuses claimWake chains, so a
 	// recovery turn can never slip between the running/wake reads below
-	// and the boundary write. Any registered-but-unclaimed wake on this
-	// thread is disarmed as well — the boundary will refuse its claim.
+	// and the boundary write. tc.claimWake is deliberately NOT cleared:
+	// a wake chain already registered keeps its identity so the claim
+	// point inside runRuntimeWithProgress still runs its stop check —
+	// clearing it here would let an in-flight wake turn dispatch as an
+	// ordinary turn while the stop is being evaluated.
 	tc.stopInProgress = true
-	tc.claimWake = false
 	running := tc.running
 	var cancel context.CancelFunc
 	var rt runtime.Runtime
@@ -2412,6 +2490,7 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 		followup := false
 		var seenID int64
 		var chain *pendingChainTrigger
+		unclaimedWake := false
 		s.mu.Lock()
 		if tc := s.threads[threadID]; tc != nil {
 			followup = tc.humanPending
@@ -2419,6 +2498,10 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			chain = tc.pendingChain
 			tc.humanPending = false
 			tc.pendingChain = nil
+			// claimWake still set means the chain ended before the
+			// claim/dispatch point consumed it — a prep failure, not a
+			// boundary refusal or a stop (those consume or cancel).
+			unclaimedWake = tc.claimWake
 			tc.claimWake = false
 			tc.running = false
 			if tc.pushApprovalWaits == 0 {
@@ -2435,6 +2518,9 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			}
 		}
 		s.mu.Unlock()
+		if ctx.Err() == nil && unclaimedWake {
+			s.recordWakePreClaimAbort(threadID)
+		}
 		// A turn may have frozen a thread as outcome_unknown while its
 		// node was already back online — the online callback raced ahead
 		// of the freeze write, so rescan now that no chain is running.
@@ -3073,50 +3159,27 @@ func (s *Scheduler) executeSingleTurn(
 
 	mainMT.setPrepare(time.Since(prepStart))
 
-	// Consume the persisted auto-resume wake only now: node lookup, slot
-	// queueing, session ensure/resume and history assembly all ran with
-	// wake_pending intact, so any abort above simply refires on the next
-	// sweep. The claim re-verifies stop/reset/pause boundaries atomically
-	// — a refusal means a human boundary won and the chain must stop. The
-	// Discord notice is decoupled from execution: it is captured before
-	// the claim and sent best-effort in the background so a slow or
-	// failing messenger can neither delay the turn nor lose the wake,
-	// and it only announces once the wake is genuinely committed.
-	s.mu.Lock()
-	claimWake := tc.claimWake
-	tc.claimWake = false
-	s.mu.Unlock()
-	wakeClaimed := false
-	if claimWake {
-		var notice string
-		if w, werr := s.store.GetOutcomeWake(context.Background(), th.ID); werr == nil {
-			notice = w.WakeNotice
-		}
-		claimed, cerr := s.store.ClaimOutcomeWake(context.Background(), th.ID)
-		if cerr != nil {
-			s.logger.Warn("claim outcome wake failed",
-				"component", "scheduler", "thread_id", th.ID,
-				"err", logging.Redact(cerr.Error()))
-		}
-		if cerr != nil || !claimed {
+	// The persisted auto-resume wake is consumed inside
+	// runRuntimeWithProgress: node lookup, slot queueing, session
+	// ensure/resume and history assembly all ran with wake_pending
+	// intact, and the claim commits atomically with the run row right
+	// before dispatch — a crash or insert failure can never strand the
+	// wake, and a !stop landing anywhere still wins via the boundary
+	// guards plus the in-progress stop check at the claim point. The
+	// Discord notice fires only after that commit, off the critical path.
+	rawReply, resolvedSID, usageJSON, runID, wakeClaimed, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false, batchID, mainMT)
+	lastRuntimeEnd = time.Now()
+	if wakeClaimed {
+		s.sendOutcomeWakeNotice(th)
+	}
+	if err != nil {
+		if errors.Is(err, errOutcomeWakeRefused) || errors.Is(err, errOutcomeWakeDeferred) {
+			// A human boundary or an in-progress !stop vetoed the wake
+			// at the claim point — stop the chain quietly; the wake
+			// record is either cleared by the boundary or still pending
+			// for the post-stop rescan.
 			return turnOutcome{stop: true}
 		}
-		wakeClaimed = true
-		if notice != "" {
-			// Snapshot th: executeSingleTurn keeps mutating it (turns,
-			// session fields) while the notice send is in flight.
-			noticeTh := th
-			go func() {
-				if m := s.getMessenger(); m != nil {
-					_ = m.SendSystemMessage(context.Background(), noticeTh, notice)
-				}
-			}()
-		}
-	}
-
-	rawReply, resolvedSID, usageJSON, runID, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false, batchID, mainMT)
-	lastRuntimeEnd = time.Now()
-	if err != nil {
 		if wakeClaimed && !isOutcomeUnknown(err) && errors.Is(err, node.ErrNodeOffline) {
 			// The request never reached the wire — the node dropped in
 			// the claim→dispatch gap — so nothing executed and the wake
@@ -3229,7 +3292,7 @@ func (s *Scheduler) executeSingleTurn(
 		repairMT.setPrepare(time.Since(lastRuntimeEnd))
 		repairReason := prompt.DiagnoseActionFailure(rawReply)
 		repairPrompt := prompt.BuildTurnIdentity(agent) + "\n\n" + prompt.BuildActionRepairPrompt(agent, routableAgents, repairReason)
-		repairReply, rSID, _, rRunID, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true, batchID, repairMT)
+		repairReply, rSID, _, rRunID, _, rErr := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, repairPrompt, triggerMsgID, true, batchID, repairMT)
 		lastRuntimeEnd = time.Now()
 		if rSID != "" {
 			runtimeSID = rSID
@@ -3796,7 +3859,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 	isRepair bool,
 	batchID string,
 	mt *turnMetrics,
-) (reply, resolvedSID, usageJSON, runID string, err error) {
+) (reply, resolvedSID, usageJSON, runID string, wakeClaimed bool, err error) {
 	if mt == nil {
 		mt = &turnMetrics{}
 	}
@@ -3806,7 +3869,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 	defer logw.close()
 	logPath := logw.path
 
-	if err := s.store.CreateRun(ctx, store.Run{
+	run := store.Run{
 		ID:           runID,
 		ThreadID:     th.ID,
 		AgentID:      agent.ID,
@@ -3816,7 +3879,47 @@ func (s *Scheduler) runRuntimeWithProgress(
 		StartedAt:    startedAt.Unix(),
 		LogPath:      logPath,
 		BatchID:      batchID,
-	}); err != nil {
+	}
+
+	// Consume the persisted outcome wake at the last possible moment,
+	// under the same mutex that serializes !stop: a stop evaluation in
+	// flight defers the claim (the wake stays pending for the post-stop
+	// rescan), and the claim itself commits atomically with the run row
+	// so a crash or insert failure can never strand it. Only the FIRST
+	// turn of a wake chain carries claimWake; handoffs and repair turns
+	// see it already consumed.
+	s.mu.Lock()
+	wakeToClaim := tc.claimWake
+	if wakeToClaim {
+		if tc.stopInProgress {
+			tc.claimWake = false
+			s.mu.Unlock()
+			return "", "", "", runID, false, errOutcomeWakeDeferred
+		}
+		tc.claimWake = false
+		tc.wakePreClaimAborts = 0
+	}
+	s.mu.Unlock()
+
+	if wakeToClaim {
+		claimed, cerr := s.store.ClaimOutcomeWakeAndCreateRun(ctx, th.ID, run)
+		if cerr != nil {
+			s.logger.Warn("claim outcome wake failed",
+				"component", "scheduler", "thread_id", th.ID,
+				"err", logging.Redact(cerr.Error()))
+			// The transaction rolled back — the wake is still pending.
+			// Restore the in-memory flag so chain-end accounting counts
+			// this as an unconsumed wake bounded by the abort cap.
+			s.mu.Lock()
+			tc.claimWake = true
+			s.mu.Unlock()
+			return "", "", "", runID, false, fmt.Errorf("claim outcome wake %s: %w", th.ID, cerr)
+		}
+		if !claimed {
+			return "", "", "", runID, false, errOutcomeWakeRefused
+		}
+		wakeClaimed = true
+	} else if err := s.store.CreateRun(ctx, run); err != nil {
 		s.logger.Error("failed to record run before starting runtime",
 			"component", "scheduler",
 			"thread_id", th.ID,
@@ -3824,7 +3927,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 			"agent_id", agent.ID,
 			"err", logging.Redact(err.Error()),
 		)
-		return "", "", "", runID, fmt.Errorf("record run %s: %w", runID, err)
+		return "", "", "", runID, false, fmt.Errorf("record run %s: %w", runID, err)
 	}
 	s.logger.Info("run started",
 		"component", "scheduler",
@@ -4029,7 +4132,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 		if sawToolEvent && retErr != nil {
 			retErr = &sideEffectTurnError{err: retErr}
 		}
-		return "", resolvedSID, usageJSON, runID, retErr
+		return "", resolvedSID, usageJSON, runID, wakeClaimed, retErr
 	}
 
 	if isRepair {
@@ -4047,7 +4150,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 		"duration_ms", durMs,
 		"timed_out", isTimedOut,
 	)
-	return reply, resolvedSID, usageJSON, runID, nil
+	return reply, resolvedSID, usageJSON, runID, wakeClaimed, nil
 }
 
 // agentForDisplay returns a copy of agent whose Model carries the model the

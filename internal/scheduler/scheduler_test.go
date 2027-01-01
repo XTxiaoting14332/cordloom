@@ -1841,7 +1841,7 @@ func TestRunRecordFailureAbortsBeforeRuntime(t *testing.T) {
 	if err := st.CheckpointAndClose(); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, _, err = sched.runRuntimeWithProgress(ctx, &threadCtrl{}, th, agent, mockRT, sid, "prompt", 0, false, "", &turnMetrics{})
+	_, _, _, _, _, err = sched.runRuntimeWithProgress(ctx, &threadCtrl{}, th, agent, mockRT, sid, "prompt", 0, false, "", &turnMetrics{})
 	if err == nil || !strings.Contains(err.Error(), "record run") {
 		t.Fatalf("expected run-record failure, got %v", err)
 	}

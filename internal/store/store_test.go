@@ -1831,3 +1831,85 @@ func TestRearmOutcomeWakeHonorsBoundaries(t *testing.T) {
 		t.Fatal("re-arm fired on a non-open thread")
 	}
 }
+
+// TestClaimOutcomeWakeAndCreateRunAtomicity proves the wake claim and
+// the run insert commit or roll back together: a failed insert can
+// never consume the wake without leaving a run behind (or vice versa),
+// a boundary refusal writes nothing, and the pending record survives a
+// full close/reopen so a crash mid-dispatch still recovers on restart.
+func TestClaimOutcomeWakeAndCreateRunAtomicity(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db", "test.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	resolve := func(id string) {
+		t.Helper()
+		seedOutcomeThread(t, ctx, st, id)
+		if err := st.MarkThreadOutcomeUnknown(ctx, id, "node", "node-a", "conn-1", "run", ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.AutoResumeUnknownOutcome(ctx, id, "note", "executor", "notice", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wakeRun := func(id, runID string) Run {
+		return Run{ID: runID, ThreadID: id, AgentID: "executor", Status: "running", StartedAt: 1}
+	}
+
+	// Run-insert failure rolls the whole claim back: the wake stays
+	// pending with no partial state — the gap the separate
+	// claim-then-create steps used to leave open.
+	resolve("th-atomic")
+	if err := st.CreateRun(ctx, Run{ID: "run-dup", ThreadID: "th-atomic", AgentID: "executor", Status: "done", StartedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-atomic", wakeRun("th-atomic", "run-dup")); err == nil || ok {
+		t.Fatalf("claim+create with duplicate run id = %v err=%v, want error", ok, err)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-atomic"); !w.WakePending {
+		t.Fatal("failed claim+create consumed the wake — recovery would be lost")
+	}
+
+	// The pending record survives a full close/reopen: a crash between
+	// claim and dispatch (or anywhere in it) still recovers on restart.
+	if err := st.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+	if w, _ := st.GetOutcomeWake(ctx, "th-atomic"); !w.WakePending {
+		t.Fatal("wake lost across restart after failed claim+create")
+	}
+
+	// A boundary refusal writes nothing either.
+	resolve("th-atomic-stop")
+	if err := st.MarkThreadStopBoundary(ctx, "th-atomic-stop"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-atomic-stop", wakeRun("th-atomic-stop", "run-new")); err != nil || ok {
+		t.Fatalf("claim+create after !stop = %v err=%v, want refused", ok, err)
+	}
+	if _, gerr := st.GetRun(ctx, "run-new"); !errors.Is(gerr, ErrNotFound) {
+		t.Fatalf("refused claim still wrote a run row: %v", gerr)
+	}
+
+	// Happy path on the reopened DB: claim and run land together,
+	// exactly once — then the pre-existing pending wake claims too.
+	ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-atomic", wakeRun("th-atomic", "run-wake"))
+	if err != nil || !ok {
+		t.Fatalf("claim+create after restart = %v err=%v", ok, err)
+	}
+	if run, gerr := st.GetRun(ctx, "run-wake"); gerr != nil || run.Status != "running" {
+		t.Fatalf("run row missing after committed claim+create: %+v err=%v", run, gerr)
+	}
+	if ok, _ := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-atomic", wakeRun("th-atomic", "run-wake2")); ok {
+		t.Fatal("second claim+create must fail — wake fires exactly once")
+	}
+}
