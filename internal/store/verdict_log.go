@@ -145,6 +145,15 @@ func (s *Store) recordOnlineVerdict(runID string) error {
 	if s.verdictDir == "" {
 		return nil
 	}
+	// The rename below is the durable commit point. Holding verdictMu
+	// across it lets AutoResumeUnknownOutcome's read-locked admission
+	// scan treat "record visible" and "record committed" as one
+	// linearization: a verdict either verifiably exists before the
+	// resume's side-log check (resume refuses) or lands only after the
+	// auto_resumed commit (the run is resolved and the verdict
+	// legitimately loses the race).
+	s.verdictMu.Lock()
+	defer s.verdictMu.Unlock()
 	name, err := onlineVerdictFileName(runID)
 	if err != nil {
 		return err
@@ -330,6 +339,58 @@ func (s *Store) cleanupOnlineVerdicts(ctx context.Context, records []pendingOnli
 		}
 	}
 	return nil
+}
+
+// threadHasPendingOnlineVerdict reports whether any run currently in
+// 'outcome_unknown' on threadID still has a durable verdict record on
+// disk. AutoResumeUnknownOutcome consults it inside its transaction:
+// the record is written BEFORE MarkRunOutcomeOnline's SQLite
+// attribution UPDATE, so a failed write — or a crash between the two —
+// leaves the run row showing 'node'/'startup' proof while the anomaly
+// waits unmerged in the side log. Existence is the test, not validity:
+// a corrupt record still proves a verdict was recorded (recovery
+// quarantines and reports it separately), and only the exact per-run
+// file name counts, so records for other threads or non-unknown runs
+// never block this resume. The caller must hold verdictMu (read lock
+// suffices) across both this check and the guarded transition.
+func (s *Store) threadHasPendingOnlineVerdict(ctx context.Context, tx sqlTx, threadID string) (bool, error) {
+	if s.verdictDir == "" {
+		return false, nil
+	}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id FROM runs WHERE thread_id = ? AND status = 'outcome_unknown'`, threadID)
+	if err != nil {
+		return false, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	_ = rows.Close()
+	for _, id := range ids {
+		name, err := onlineVerdictFileName(id)
+		if err != nil {
+			// An id that can never name a record file cannot have one.
+			continue
+		}
+		_, err = os.Stat(filepath.Join(s.verdictDir, name))
+		if err == nil {
+			return true, nil
+		}
+		if !os.IsNotExist(err) {
+			return false, fmt.Errorf("stat online verdict %s: %w", name, err)
+		}
+	}
+	return false, nil
 }
 
 // PendingOnlineVerdicts lists the durable verdict records still waiting

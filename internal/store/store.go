@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"cordloom/internal/config"
@@ -349,6 +350,13 @@ type Store struct {
 	dbPath            string
 	verdictDir        string
 	addedThreadNodeID bool
+	// verdictMu serializes durable online-verdict record writes against
+	// auto-resume admission: recordOnlineVerdict holds the write lock
+	// across its atomic rename and AutoResumeUnknownOutcome holds the
+	// read lock across the side-log scan AND the auto_resumed commit,
+	// so a verdict record can never slip between the guard and the
+	// transition it protects.
+	verdictMu sync.RWMutex
 }
 
 // Open initializes SQLite with WAL mode, busy timeout, foreign keys, 0700 dir, 0600 file, and MaxOpenConns(1).
@@ -2624,9 +2632,13 @@ func (s *Store) OutcomeFreezeCause(ctx context.Context, threadID string) (string
 // reached the freeze head (a human !reset/!stop intervened), when any
 // 'outcome_unknown' run on the thread falls outside the freeze's
 // recorded scope (an online anomaly that landed while the thread was
-// already frozen keeps its own human-confirmation protection), or —
-// for DAG-attributed freezes (refuseIfGraphPaused) — when a task graph
-// on the thread is explicitly paused. The recovery note and the
+// already frozen keeps its own human-confirmation protection), when any
+// run this transition would flip still has a durable online-verdict
+// record whose SQLite attribution never committed (the side log is
+// checked inside the transaction, serialized against record writes by
+// verdictMu — main-db 'node'/'startup' proof alone is not sufficient),
+// or — for DAG-attributed freezes (refuseIfGraphPaused) — when a task
+// graph on the thread is explicitly paused. The recovery note and the
 // pending-wake intent are written in the SAME transaction, so unlock
 // can never leave a thread open with its recovery brief missing or its
 // wake forgotten; the scheduler claims the wake via ClaimOutcomeWake
@@ -2634,6 +2646,19 @@ func (s *Store) OutcomeFreezeCause(ctx context.Context, threadID string) (string
 // ErrNoUnknownOutcome for every guard failure so callers can treat
 // races with !confirm/!retry/!reset uniformly.
 func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, expected OutcomeFreezeIdentity, noteContent, wakeAgentID, wakeNotice string, refuseIfGraphPaused bool) (AutoResumeResult, error) {
+	// The durable-verdict scan below and the auto_resumed commit must be
+	// atomic against verdict record writes: MarkRunOutcomeOnline
+	// persists its side-log record BEFORE the SQLite attribution UPDATE,
+	// so a failed write (or a crash in between) leaves the run row still
+	// showing 'node'/'startup' proof while the anomaly record waits
+	// unmerged. Holding the read lock for the whole call serializes the
+	// scan against recordOnlineVerdict's rename — a record either
+	// verifiably exists at scan time (resume refuses) or lands only
+	// after this commit (the run is already resolved and the verdict
+	// legitimately loses the race).
+	s.verdictMu.RLock()
+	defer s.verdictMu.RUnlock()
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return AutoResumeResult{}, err
@@ -2712,6 +2737,23 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, e
 		return AutoResumeResult{}, err
 	}
 	if !covered {
+		return AutoResumeResult{}, ErrNoUnknownOutcome
+	}
+
+	// Durable-verdict guard: the coverage check above reads only the
+	// main database, but a pending side-log record proves an online
+	// anomaly whose attribution write never committed — the run row can
+	// still carry 'node'/'startup' proof. Resuming past it would stamp
+	// 'auto_resumed' and let verdict cleanup retire the record as
+	// resolved, silently dropping a possibly-executed turn's
+	// human-confirmation protection. Any pending record for a run this
+	// transition would flip refuses the whole resume; records belonging
+	// to other threads or non-unknown runs never block it.
+	pending, err := s.threadHasPendingOnlineVerdict(ctx, tx, threadID)
+	if err != nil {
+		return AutoResumeResult{}, err
+	}
+	if pending {
 		return AutoResumeResult{}, ErrNoUnknownOutcome
 	}
 
