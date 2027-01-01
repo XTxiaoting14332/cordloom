@@ -25,15 +25,20 @@ import (
 //
 // Scenario: a file-backed database holds an OPEN thread whose old
 // serial round was started on a remote node, never finalized, and has
-// a CORRUPT online-verdict record — the state recovery parks as
-// outcome_unknown/'online' for human confirmation. A human !stop then
-// landed on that thread (persisted as the system note plus the
-// cancel_seq boundary below every old message id), and the daemon
-// restarted twice. A NEW human message must still start a fresh turn;
-// when THAT turn is lost to a real worker disconnect and the node
-// reconnects, automatic recovery must wake exactly one verification
-// turn — while the boundary-vetoed old round and its queued message
-// stay dead forever, across every repeated restart and reconnect.
+// a CORRUPT online-verdict record — durable proof an online-anomaly
+// verdict existed for that run. A human !stop then landed on that
+// thread (persisted as the system note plus the cancel_seq boundary
+// below every old message id), and the daemon restarted twice. The
+// Store contract is explicit about what recovery may do with that
+// evidence: the human boundary vetoes the outcome_unknown upgrade, so
+// the covered run keeps its plain 'interrupted' row with the 'online'
+// attribution stamped — it must NEVER be upgraded, flipped to
+// 'auto_resumed', or executed. A NEW human message must still start a
+// fresh turn; when THAT turn is lost to a real worker disconnect and
+// the node reconnects, automatic recovery must wake exactly one
+// verification turn — while the boundary-vetoed old round and its
+// queued message stay dead forever, across every repeated restart and
+// reconnect.
 //
 // Two controls ride the same database: th-quar carries the identical
 // corrupt evidence with NO !stop, so its uncancelled isolation
@@ -42,22 +47,22 @@ import (
 // confirmation — a real !stop on it must still record the boundary
 // without ever downgrading the guard.
 //
-// On the unfixed baseline the second freeze's auto-resume is refused
-// forever: the freeze-scope guard sees run-stop-old — an
-// outcome_unknown run the NEW freeze does not cover — and the
-// pending-verdict check sees its .corrupt-* remnant, so
-// AutoResumeUnknownOutcome returns ErrNoUnknownOutcome on every sweep
-// and the thread wedges in outcome_unknown even though the human
-// already stopped the old work and the new turn's disconnect is
-// exactly the auto-resumable kind. This test therefore FAILS on the
-// baseline by design; the post-fix pass is verified by the
-// integration gate.
+// On the pre-fix baseline the boundary-blind upgrade parks
+// run-stop-old as outcome_unknown/'online': the freeze-scope guard
+// then sees an unknown run the NEW freeze does not cover and refuses
+// every auto-resume, so th-stop wedges in outcome_unknown even though
+// the human already stopped the old work and the new turn's disconnect
+// is exactly the auto-resumable kind. This test therefore FAILS on
+// the pre-fix baseline by design; the post-fix pass is verified by
+// the integration gate.
 
 // assertStopBoundaryEndState verifies the full desired end state on
-// one store generation: the new round auto-recovered exactly once,
-// every cancelled/old message stayed dead, and both controls kept
-// their protection. It runs on the post-reconnect store and again
-// after a second restart to prove repeated recovery stays idempotent.
+// one store generation: the new round auto-recovered exactly once, the
+// boundary-covered old round kept its interrupted/'online' attribution
+// without ever executing or being mislabeled, every cancelled/old
+// message stayed dead, and both controls kept their protection. It
+// runs on the post-reconnect store and again after a second restart
+// to prove repeated recovery stays idempotent.
 func assertStopBoundaryEndState(t *testing.T, st *store.Store, fm *sqMessenger, remoteRT *recRuntime,
 	vdir string, mOldID, mOldQID, mNewID, qQueuedID int64) {
 	t.Helper()
@@ -123,13 +128,17 @@ func assertStopBoundaryEndState(t *testing.T, st *store.Store, fm *sqMessenger, 
 	if resumedTriggers != 1 || runResumed.ID == "" || runResumed.Status != "done" {
 		t.Fatalf("resumed wake runs = %d (status %q), want exactly 1 done turn", resumedTriggers, runResumed.Status)
 	}
-	// The boundary-vetoed old round must never have executed: any
-	// non-executed terminal/protected status is acceptable — what is
-	// forbidden is a live or completed execution, or a human/system
-	// resolution that implies the work ran again.
-	switch runOld.Status {
-	case "", "queued", "running", "waiting_approval", "done", "confirmed_done", "retried":
-		t.Fatalf("old round run-stop-old = %s — cancelled work resurrected", runOld.Status)
+	// The boundary-vetoed old round keeps its honest interrupted
+	// attribution: the !stop boundary vetoed the outcome_unknown
+	// upgrade, the 'online' verdict evidence stays stamped for
+	// forensics, and the run must never be flipped to auto_resumed —
+	// stamping it would fake a safe recovery of possibly-executed work
+	// the operator already chose to set aside.
+	if runOld.Status != "interrupted" {
+		t.Fatalf("old round run-stop-old = %s, want interrupted (!stop-covered: never outcome_unknown, never auto_resumed)", runOld.Status)
+	}
+	if oc, _, _, oerr := st.RunOutcomeAttribution(ctx, "run-stop-old"); oerr != nil || oc != "online" {
+		t.Fatalf("run-stop-old attribution = %q err=%v, want 'online'", oc, oerr)
 	}
 
 	// The wake fired exactly once: one notice, the claim bound to the
@@ -435,8 +444,11 @@ func TestSchedulerStopBoundaryQuarantineRestartRegression(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runOld.Status != "outcome_unknown" {
-		t.Fatalf("run-stop-old = %s, want outcome_unknown (protected, never executed)", runOld.Status)
+	// !stop-covered: the boundary vetoes the outcome_unknown upgrade —
+	// the run keeps 'interrupted' with the 'online' verdict attribution
+	// stamped for forensics, never executed, never auto_resumed.
+	if runOld.Status != "interrupted" {
+		t.Fatalf("run-stop-old = %s, want interrupted (stop-covered, protected, never executed)", runOld.Status)
 	}
 	if oc, _, _, oerr := stLive.RunOutcomeAttribution(ctx, "run-stop-old"); oerr != nil || oc != "online" {
 		t.Fatalf("run-stop-old attribution = %q err=%v, want 'online'", oc, oerr)
@@ -612,10 +624,10 @@ func TestSchedulerStopBoundaryQuarantineRestartRegression(t *testing.T) {
 	// callback drives the same scans the explicit repeats below do.
 	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
 
-	// Desired end state — FAILS on the unfixed baseline: the second
-	// freeze's auto-resume is vetoed forever by the boundary-covered
-	// old run's uncovered outcome_unknown row and its .corrupt-*
-	// verdict remnant, so th-stop wedges in outcome_unknown.
+	// Desired end state — on the pre-fix baseline the boundary-blind
+	// upgrade leaves run-stop-old outcome_unknown and the stale row
+	// vetoes this freeze's auto-resume forever, so th-stop wedges in
+	// outcome_unknown instead of recovering.
 	waitThreadDone(t, stLive, "th-stop")
 	waitIdle(t, sched, "th-stop")
 
@@ -682,4 +694,423 @@ func TestSchedulerStopBoundaryQuarantineRestartRegression(t *testing.T) {
 	waitIdle(t, schedD, "th-stop")
 
 	assertStopBoundaryEndState(t, stD, fm, remoteRT, vdir, mOld.ID, mOldQ.ID, mNewID, qQueued.ID)
+}
+
+// ---------------------------------------------------------------------
+// Second regression in this file: the SAME human-boundary rules applied
+// to a TRIGGERLESS (internal/scheduled) turn created AFTER the
+// historical !stop/!reset boundary.
+//
+// A run with no message trigger — the shape DAG task turns and other
+// internally dispatched work take — cannot be covered by a message-id
+// boundary. The historical-boundary veto exists for work the operator
+// already decided; a triggerless turn that only STARTED after the
+// boundary is new, undecided work and must keep the full online-anomaly
+// protection: outcome_unknown run + frozen thread + quarantine
+// evidence, forever, across every restart and reconnect — the queued
+// human message above the boundary included. The pre-boundary
+// triggerless run on the same threads is the control: genuinely old
+// decided work still keeps its interrupted/'online' row.
+//
+// On the current implementation humanBoundaryCoveredRun treats ANY
+// triggerless run on a boundary-touched thread as decided, so the new
+// turn's corrupt-verdict evidence is ignored: both runs stay
+// 'interrupted', both threads stay 'open', and the queued message is
+// auto-consumed and executed — exactly the confirmation skip this test
+// forbids. It therefore FAILS until the store-side boundary semantics
+// distinguish pre- from post-boundary triggerless work; the post-fix
+// pass is verified by the integration gate.
+// ---------------------------------------------------------------------
+
+// tlBoundaryCase is one thread's seeded boundary scenario: a
+// pre-boundary triggerless run (decided), a post-boundary triggerless
+// run (new undecided work), and a post-boundary queued human message.
+type tlBoundaryCase struct {
+	threadID string
+	oldRunID string
+	newRunID string
+	queuedID int64
+}
+
+// assertTriggerlessBoundaryEndState verifies the desired end state on
+// one store generation for every seeded boundary thread: the new
+// triggerless turn and its thread sit outcome_unknown with 'online'
+// attribution, no wake is armed, nothing was noticed or executed, and
+// the covered old turn plus the queued message stayed dead.
+func assertTriggerlessBoundaryEndState(t *testing.T, st *store.Store, fm *sqMessenger, remoteRT *recRuntime, vdir string, cases []tlBoundaryCase) {
+	t.Helper()
+	ctx := context.Background()
+
+	frozen := mustListFrozen(t, st)
+	ftByID := make(map[string]store.FrozenOutcomeThread, len(frozen))
+	for _, ft := range frozen {
+		ftByID[ft.ID] = ft
+	}
+
+	for _, c := range cases {
+		th, err := st.GetThread(ctx, c.threadID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if th.Status != "outcome_unknown" {
+			t.Fatalf("%s = %s, want outcome_unknown (post-boundary anomaly must keep human confirmation — the historical boundary must not skip it)", c.threadID, th.Status)
+		}
+		ft, ok := ftByID[c.threadID]
+		if !ok {
+			t.Fatalf("%s missing from the frozen list", c.threadID)
+		}
+		if ft.Cause != "online" || ft.CauseKind != "run" || ft.CauseRef != c.newRunID {
+			t.Fatalf("%s freeze marker = %+v, want cause=online kind=run ref=%s", c.threadID, ft, c.newRunID)
+		}
+		wk, err := st.GetOutcomeWake(ctx, c.threadID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wk.WakePending || wk.WakeNoteMsgID != 0 || wk.WakeNotice != "" || wk.WakeClaimRunID != "" {
+			t.Fatalf("%s wake record = %+v, want fully empty (no auto-resume may arm)", c.threadID, wk)
+		}
+
+		runNew, err := st.GetRun(ctx, c.newRunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runNew.Status != "outcome_unknown" {
+			t.Fatalf("%s %s = %s, want outcome_unknown", c.threadID, c.newRunID, runNew.Status)
+		}
+		if oc, _, _, oerr := st.RunOutcomeAttribution(ctx, c.newRunID); oerr != nil || oc != "online" {
+			t.Fatalf("%s %s attribution = %q err=%v, want 'online'", c.threadID, c.newRunID, oc, oerr)
+		}
+
+		// The pre-boundary triggerless run IS decided work: the
+		// historical boundary covers it, so it keeps its interrupted/
+		// 'online' row and is never upgraded, resumed or executed.
+		runOld, err := st.GetRun(ctx, c.oldRunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runOld.Status != "interrupted" {
+			t.Fatalf("%s %s = %s, want interrupted (boundary-covered)", c.threadID, c.oldRunID, runOld.Status)
+		}
+		if oc, _, _, oerr := st.RunOutcomeAttribution(ctx, c.oldRunID); oerr != nil || oc != "online" {
+			t.Fatalf("%s %s attribution = %q err=%v, want 'online'", c.threadID, c.oldRunID, oc, oerr)
+		}
+
+		if n := runCount(t, st, c.threadID); n != 2 {
+			t.Fatalf("%s runs = %d, want 2 (old + new triggerless; queued message never consumed)", c.threadID, n)
+		}
+		runs, err := st.ListRuns(ctx, c.threadID, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range runs {
+			if r.TriggerMsgID == c.queuedID {
+				t.Fatalf("%s queued message %d consumed by run %s (status %s)", c.threadID, c.queuedID, r.ID, r.Status)
+			}
+		}
+
+		msgs, err := st.ListThreadMessages(ctx, c.threadID, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queuedSeen := false
+		for _, m := range msgs {
+			if m.ID == c.queuedID {
+				queuedSeen = true
+			}
+			if strings.Contains(m.Content, "已自动解除") || strings.Contains(m.Content, "执行结果未知") {
+				t.Fatalf("%s persisted a recovery note despite the freeze: %q", c.threadID, m.Content)
+			}
+		}
+		if !queuedSeen {
+			t.Fatalf("%s queued human message vanished", c.threadID)
+		}
+		// systemCount with an empty substring counts EVERY system
+		// notice: an online-attributed freeze must never announce an
+		// automatic recovery it cannot perform.
+		if n := fm.systemCount(c.threadID, ""); n != 0 {
+			t.Fatalf("%s system notices = %d, want 0", c.threadID, n)
+		}
+	}
+
+	// Nothing may ever reach the remote worker: neither the covered
+	// old turn, the protected new turn, nor the queued human message.
+	_, _, _, turns := remoteRT.snapshot()
+	if len(turns) != 0 {
+		t.Fatalf("remote turns = %d, want 0 (no execution may reach the worker); first: %.200s", len(turns), turns[0].prompt)
+	}
+}
+
+func TestSchedulerStopBoundaryTriggerlessVerdictRestartRegression(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db", "test.db")
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Defaults: config.Defaults{
+			MaxConcurrentRuns:  1,
+			MaxIdleACPProcs:    1,
+			TurnBudget:         50,
+			TurnTimeoutMin:     15,
+			ApprovalTimeoutMin: 5,
+			ACPIdleTimeoutMin:  10,
+		},
+		SeedChannels: []config.SeedChannel{{DiscordChannelID: "dc-1", Name: "dev"}},
+	}
+	if err := st.SeedIfEmpty(ctx, cfg, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+
+	mkThread := func(id string) {
+		t.Helper()
+		if err := st.CreateThread(ctx, store.Thread{
+			ID:              id,
+			ChannelID:       "ch-1",
+			DiscordThreadID: "dt-" + id,
+			Title:           id,
+			WorkspacePath:   filepath.Join(dir, "ws-"+id),
+			WorkspaceType:   "empty",
+			Status:          "open",
+			TurnBudget:      50,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpdateThreadNodeID(ctx, id, "node-a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const (
+		tlStop  = "th-tl-stop"
+		tlReset = "th-tl-reset"
+	)
+	mkThread(tlStop)
+	mkThread(tlReset)
+
+	mkTriggerlessRun := func(runID, tid string, startedAt int64) {
+		t.Helper()
+		if err := st.CreateRun(ctx, store.Run{
+			ID: runID, ThreadID: tid, AgentID: "remoter",
+			Status: "running", StartedAt: startedAt,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkHumanMsg := func(tid, discordID, content string) store.Message {
+		t.Helper()
+		m, _, err := st.InsertMessage(ctx, store.Message{
+			ThreadID: tid, AuthorType: "human", AuthorID: "human", Kind: "speech",
+			Content: content, DiscordMsgID: discordID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	// ---- Phase A: historical state on both threads -------------------
+	// Each carries a pre-boundary human message, a pre-boundary
+	// TRIGGERLESS turn still in flight (internal/scheduled work — no
+	// message trigger) whose online-anomaly verdict arrived on a live
+	// connection, and then the human boundary itself.
+	mkHumanMsg(tlStop, "m-tlstop-old", "@remoter TLSTOP-OLD-WORK")
+	mkTriggerlessRun("run-tlstop-old", tlStop, time.Now().Unix()-120)
+	if applied, err := st.MarkRunOutcomeOnline(ctx, "run-tlstop-old", "ambiguous worker outcome"); err != nil || !applied {
+		t.Fatalf("MarkRunOutcomeOnline run-tlstop-old = applied %v err %v", applied, err)
+	}
+	// StopThread's persisted effects, in its own order: the system note
+	// lands first (below the boundary), then cancel_seq pins the head
+	// so every message at/below it is cancelled work.
+	if _, _, err := st.InsertMessage(ctx, store.Message{
+		ThreadID: tlStop, AuthorType: "system", AuthorID: "system", Kind: "speech",
+		Content: "（系统提示）人类执行了 !stop/停止操作：运行中的回合、后台验证任务、任务图及当前活动批次均已终止或取消。请勿假设此前任务仍在运行；如需继续请等待新的人工指令或批次下发。",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkThreadStopBoundary(ctx, tlStop); err != nil {
+		t.Fatal(err)
+	}
+
+	mkHumanMsg(tlReset, "m-tlreset-old", "@remoter TLRESET-OLD-WORK")
+	mkTriggerlessRun("run-tlreset-old", tlReset, time.Now().Unix()-120)
+	if applied, err := st.MarkRunOutcomeOnline(ctx, "run-tlreset-old", "ambiguous worker outcome"); err != nil || !applied {
+		t.Fatalf("MarkRunOutcomeOnline run-tlreset-old = applied %v err %v", applied, err)
+	}
+	// !reset's persisted effect on an idle thread: reset_seq advances
+	// to the current head (ResetThreadSeq also clears sessions).
+	if _, err := st.ResetThreadSeq(ctx, tlReset); err != nil {
+		t.Fatal(err)
+	}
+
+	// started_at has one-second granularity: pause so every
+	// post-boundary run's start strictly postdates the boundary
+	// however the store timestamps it — the new turns must be
+	// distinguishable from the decided pre-boundary work.
+	time.Sleep(1200 * time.Millisecond)
+
+	// ---- Phase B: post-boundary triggerless turns + queued work ------
+	// These turns STARTED after the historical boundary existed: new,
+	// undecided work that must keep full anomaly protection. Each gets
+	// a CORRUPT verdict record — the isolation evidence recovery must
+	// quarantine and keep failing closed on.
+	mkTriggerlessRun("run-tlstop-new", tlStop, time.Now().Unix())
+	mkTriggerlessRun("run-tlreset-new", tlReset, time.Now().Unix())
+	qStop := mkHumanMsg(tlStop, "m-tlstop-q", "@remoter TLSTOP-QUEUED")
+	qReset := mkHumanMsg(tlReset, "m-tlreset-q", "@remoter TLRESET-QUEUED")
+
+	vdir := dbPath + ".online-verdicts"
+	if err := os.MkdirAll(vdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, rid := range []string{"run-tlstop-new", "run-tlreset-new"} {
+		if err := os.WriteFile(filepath.Join(vdir, rid+".json"), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := st.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+
+	// ---- Phase C: repeated startup recovery --------------------------
+	// Two corrupt records are quarantined one per pass; the next pass
+	// merges the valid verdicts AND the quarantined remnants ('online'
+	// attribution) and runs the interrupted/orphan audits; the last
+	// proves the state is stable.
+	var stLive *store.Store
+	for round := 0; round < 4; round++ {
+		cur, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen store (round %d): %v", round, err)
+		}
+		res, rerr := cur.RecoverOnStartup(ctx)
+		if round < 2 {
+			if rerr == nil || !strings.Contains(rerr.Error(), "corrupt") {
+				_ = cur.CheckpointAndClose()
+				t.Fatalf("RecoverOnStartup round %d = %v, want corrupt-record error", round, rerr)
+			}
+		} else if rerr != nil {
+			_ = cur.CheckpointAndClose()
+			t.Fatalf("RecoverOnStartup round %d: %v", round, rerr)
+		}
+		if round == 2 && res.MergedQuarantinedVerdicts != 2 {
+			_ = cur.CheckpointAndClose()
+			t.Fatalf("round 2 merged %d quarantined verdicts, want 2", res.MergedQuarantinedVerdicts)
+		}
+		if round == 3 {
+			stLive = cur
+		} else if err := cur.CheckpointAndClose(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { _ = stLive.CheckpointAndClose() })
+
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := newRecRuntime(reportHandler)
+	fm := &sqMessenger{}
+
+	cases := []tlBoundaryCase{
+		{threadID: tlStop, oldRunID: "run-tlstop-old", newRunID: "run-tlstop-new", queuedID: qStop.ID},
+		{threadID: tlReset, oldRunID: "run-tlreset-old", newRunID: "run-tlreset-new", queuedID: qReset.ID},
+	}
+
+	// The freeze must already be complete straight out of recovery —
+	// before any scheduler or worker exists.
+	assertTriggerlessBoundaryEndState(t, stLive, fm, remoteRT, vdir, cases)
+
+	// ---- Phase D: scheduler + real worker; scans; real reconnect -----
+	coord := approval.NewCoordinator(stLive, nil)
+	sched := New(stLive, map[string]runtime.Runtime{"mock": localRT}, coord, fm, filepath.Join(dir, "runlogs"))
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sched.Shutdown(c)
+	})
+	wsMgr := workspace.NewManager(filepath.Join(dir, "ws-mgr"))
+	sched.SetWorkspaceManager(wsMgr)
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+
+	for i := 0; i < 3; i++ {
+		sched.ResumeOutcomeUnknownThreads(ctx)
+		sched.ResumeUnconsumedHumanWork(ctx)
+		time.Sleep(150 * time.Millisecond)
+	}
+	// A real disconnect + reconnect on a newer connection generation —
+	// the node-online callback drives the same scans the explicit
+	// repeats above do.
+	stopDagWorker(t, workers[0])
+	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
+	for i := 0; i < 3; i++ {
+		sched.ResumeOutcomeUnknownThreads(ctx)
+		sched.ResumeUnconsumedHumanWork(ctx)
+		time.Sleep(150 * time.Millisecond)
+	}
+	waitIdle(t, sched, tlStop)
+	waitIdle(t, sched, tlReset)
+	time.Sleep(300 * time.Millisecond)
+
+	assertTriggerlessBoundaryEndState(t, stLive, fm, remoteRT, vdir, cases)
+
+	// ---- Phase E: a second restart + reconnect stays idempotent ------
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	sched.Shutdown(shutdownCtx)
+	cancel()
+	if err := stLive.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+	stD, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stD.CheckpointAndClose() })
+	resD, err := stD.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatalf("second restart recovery: %v", err)
+	}
+	if resD.RearmedOutcomeWakes != 0 || resD.FrozenWakeRuns != 0 {
+		t.Fatalf("second recovery re-armed/froze wakes: %+v", resD)
+	}
+
+	schedD := New(stD, map[string]runtime.Runtime{"mock": localRT},
+		approval.NewCoordinator(stD, nil), fm, filepath.Join(dir, "runlogs-d"))
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		schedD.Shutdown(c)
+	})
+	wsMgrD := workspace.NewManager(filepath.Join(dir, "ws-mgr-d"))
+	schedD.SetWorkspaceManager(wsMgrD)
+	_, workers2 := startDagNodeWorkers(t, schedD, wsMgrD, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+
+	for i := 0; i < 3; i++ {
+		schedD.ResumeOutcomeUnknownThreads(ctx)
+		schedD.ResumeUnconsumedHumanWork(ctx)
+		time.Sleep(150 * time.Millisecond)
+	}
+	// Worker reconnect on a newer generation of a brand-new hub.
+	restartDagWorker(t, ctx, workers2[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
+	for i := 0; i < 3; i++ {
+		schedD.ResumeOutcomeUnknownThreads(ctx)
+		schedD.ResumeUnconsumedHumanWork(ctx)
+		time.Sleep(150 * time.Millisecond)
+	}
+	waitIdle(t, schedD, tlStop)
+	waitIdle(t, schedD, tlReset)
+
+	assertTriggerlessBoundaryEndState(t, stD, fm, remoteRT, vdir, cases)
 }
