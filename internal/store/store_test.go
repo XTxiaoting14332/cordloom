@@ -2297,3 +2297,502 @@ func TestOutcomeWakeColumnsMigrateLegacyDB(t *testing.T) {
 		t.Fatalf("migrated claim fields = %+v", w)
 	}
 }
+
+// claimWakeForFinalize seeds an outcome thread, resolves it and lets
+// runID claim the wake — optionally marking dispatch — mirroring the
+// scheduler's claim path. Returns the recovery-note message id.
+func claimWakeForFinalize(t *testing.T, ctx context.Context, st *Store, id, runID string, dispatch bool) int64 {
+	t.Helper()
+	seedOutcomeThread(t, ctx, st, id)
+	if err := st.MarkThreadOutcomeUnknown(ctx, id, "node", "node-a", "conn-1", "run", ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.AutoResumeUnknownOutcome(ctx, id, "note-"+id, "executor", "notice-"+id, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, id, Run{
+		ID: runID, ThreadID: id, AgentID: "executor",
+		TriggerMsgID: res.NoteMsgID, Status: "running", StartedAt: 1,
+	})
+	if err != nil || !ok {
+		t.Fatalf("claim+create %s = %v err=%v", id, ok, err)
+	}
+	if dispatch {
+		marked, err := st.MarkOutcomeWakeDispatching(ctx, id, runID)
+		if err != nil || !marked {
+			t.Fatalf("mark dispatching %s = %v err=%v", id, marked, err)
+		}
+	}
+	return res.NoteMsgID
+}
+
+// TestCompleteRunAndRearmWakeAtomic proves the transactional
+// finalization interface closes the CompleteRun→RearmOutcomeWake crash
+// window: run completion and wake re-arm commit or roll back together,
+// the re-arm re-verifies claim run + note identity + every boundary,
+// and the whole thing survives a close/reopen.
+func TestCompleteRunAndRearmWakeAtomic(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db", "test.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	// Happy path: a dispatched claim finalized 'failed' with the
+	// pre-wire node-offline error re-arms the ORIGINAL wake verbatim —
+	// run completed, wake_pending restored, dispatch mark reset, claim
+	// identity kept as audit.
+	note := claimWakeForFinalize(t, ctx, st, "th-rw", "run-rw", true)
+	rearmed, err := st.CompleteRunAndRearmWake(ctx, RunCompletion{
+		ID: "run-rw", ThreadID: "th-rw", Status: "failed",
+		ErrMsg:  "execution node is offline: send runtime.run_turn to node node-a: write failed",
+		EndedAt: 10, DurationMs: 5,
+	})
+	if err != nil || !rearmed {
+		t.Fatalf("rearm finalize = %v err=%v, want rearmed", rearmed, err)
+	}
+	run, _ := st.GetRun(ctx, "run-rw")
+	if run.Status != "failed" || run.EndedAt != 10 || run.DurationMs != 5 {
+		t.Fatalf("run not completed atomically: %+v", run)
+	}
+	w, _ := st.GetOutcomeWake(ctx, "th-rw")
+	if !w.WakePending || w.WakeNoteMsgID != note || w.WakeAgentID != "executor" ||
+		w.WakeNotice != "notice-th-rw" || w.WakeDispatchAt != 0 ||
+		w.WakeClaimRunID != "run-rw" || w.WakeClaimNoteID != note {
+		t.Fatalf("wake not re-armed verbatim: %+v", w)
+	}
+
+	// The committed state survives a full close/reopen.
+	if err := st.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+	w, _ = st.GetOutcomeWake(ctx, "th-rw")
+	if !w.WakePending || w.WakeClaimRunID != "run-rw" {
+		t.Fatalf("re-armed wake lost across restart: %+v", w)
+	}
+
+	// A !stop landing after the claim vetoes the re-arm but the run
+	// completion still commits — refusal is reported, not an error.
+	claimWakeForFinalize(t, ctx, st, "th-rw-stop", "run-rw-stop", false)
+	if err := st.MarkThreadStopBoundary(ctx, "th-rw-stop"); err != nil {
+		t.Fatal(err)
+	}
+	rearmed, err = st.CompleteRunAndRearmWake(ctx, RunCompletion{
+		ID: "run-rw-stop", ThreadID: "th-rw-stop", Status: "cancelled", EndedAt: 11,
+	})
+	if err != nil || rearmed {
+		t.Fatalf("rearm over !stop = %v err=%v, want refused", rearmed, err)
+	}
+	if run, _ := st.GetRun(ctx, "run-rw-stop"); run.Status != "cancelled" {
+		t.Fatalf("refused rearm must still complete the run, got %+v", run)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-rw-stop"); w.WakePending {
+		t.Fatal("rearm resurrected a wake over a !stop boundary")
+	}
+
+	// A non-claiming run on the same thread completes normally but can
+	// never re-arm a wake it does not own.
+	claimWakeForFinalize(t, ctx, st, "th-rw-other", "run-rw-claim", false)
+	if err := st.CreateRun(ctx, Run{ID: "run-rw-other", ThreadID: "th-rw-other", AgentID: "executor", Status: "running", StartedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	rearmed, err = st.CompleteRunAndRearmWake(ctx, RunCompletion{
+		ID: "run-rw-other", ThreadID: "th-rw-other", Status: "failed", EndedAt: 12,
+	})
+	if err != nil || rearmed {
+		t.Fatalf("foreign run rearm = %v err=%v, want refused", rearmed, err)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-rw-other"); w.WakePending || w.WakeClaimRunID != "run-rw-claim" {
+		t.Fatalf("foreign run disturbed the claim: %+v", w)
+	}
+
+	// Success and ambiguous statuses never re-arm: 'done' consumed the
+	// wake legitimately, 'outcome_unknown' must freeze instead.
+	claimWakeForFinalize(t, ctx, st, "th-rw-done", "run-rw-done", false)
+	rearmed, err = st.CompleteRunAndRearmWake(ctx, RunCompletion{
+		ID: "run-rw-done", ThreadID: "th-rw-done", Status: "done", EndedAt: 13,
+	})
+	if err != nil || rearmed {
+		t.Fatalf("done rearm = %v err=%v, want refused", rearmed, err)
+	}
+	claimWakeForFinalize(t, ctx, st, "th-rw-unk", "run-rw-unk", false)
+	rearmed, err = st.CompleteRunAndRearmWake(ctx, RunCompletion{
+		ID: "run-rw-unk", ThreadID: "th-rw-unk", Status: "outcome_unknown", EndedAt: 14,
+	})
+	if err != nil || rearmed {
+		t.Fatalf("outcome_unknown rearm = %v err=%v, want refused", rearmed, err)
+	}
+
+	// A wake re-resolved to a newer note refuses the stale claim's
+	// re-arm — the old claim can never overwrite the new wake.
+	claimWakeForFinalize(t, ctx, st, "th-rw-sup", "run-rw-sup", false)
+	if _, err := st.db.ExecContext(ctx, `
+		UPDATE thread_outcomes SET wake_note_msg_id = wake_note_msg_id + 100000
+		WHERE thread_id = 'th-rw-sup'
+	`); err != nil {
+		t.Fatal(err)
+	}
+	rearmed, err = st.CompleteRunAndRearmWake(ctx, RunCompletion{
+		ID: "run-rw-sup", ThreadID: "th-rw-sup", Status: "failed", EndedAt: 15,
+	})
+	if err != nil || rearmed {
+		t.Fatalf("superseded rearm = %v err=%v, want refused", rearmed, err)
+	}
+
+	// A missing run rolls everything back with ErrNotFound.
+	if _, err := st.CompleteRunAndRearmWake(ctx, RunCompletion{
+		ID: "run-ghost", ThreadID: "th-rw", Status: "failed", EndedAt: 16,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing run err = %v, want ErrNotFound", err)
+	}
+}
+
+// TestCompleteRunAndFreezeOutcomeAtomic proves the freeze half of the
+// transactional interface: run completion and thread freeze commit
+// together, an already-frozen thread keeps its first marker, and a
+// missing thread rolls the run completion back entirely.
+func TestCompleteRunAndFreezeOutcomeAtomic(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db", "test.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	// Happy path: run + thread freeze + accurate attribution in one tx.
+	createBatchTestThread(t, ctx, st, "th-frz")
+	if _, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-frz", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "work",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{ID: "run-frz", ThreadID: "th-frz", AgentID: "executor", Status: "running", StartedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	fr := OutcomeFreezeAttribution{Cause: "node", CauseNode: "node-a", LostConn: "conn-9", CauseKind: "run", CauseRef: "run-frz"}
+	if err := st.CompleteRunAndFreezeOutcome(ctx, RunCompletion{
+		ID: "run-frz", ThreadID: "th-frz", Status: "outcome_unknown",
+		ErrMsg: "turn outcome unknown", EndedAt: 20, DurationMs: 7,
+	}, fr); err != nil {
+		t.Fatalf("freeze finalize: %v", err)
+	}
+	run, _ := st.GetRun(ctx, "run-frz")
+	if run.Status != "outcome_unknown" || run.EndedAt != 20 {
+		t.Fatalf("run not completed: %+v", run)
+	}
+	th, _ := st.GetThread(ctx, "th-frz")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread not frozen: %s", th.Status)
+	}
+	frozen, err := st.ListOutcomeUnknownThreads(ctx)
+	if err != nil || len(frozen) != 1 {
+		t.Fatalf("frozen list = %+v err=%v", frozen, err)
+	}
+	ft := frozen[0]
+	if ft.Cause != "node" || ft.CauseNode != "node-a" || ft.LostConn != "conn-9" ||
+		ft.CauseKind != "run" || ft.CauseRef != "run-frz" || ft.OutcomeHead <= 0 || ft.OutcomeFrozenAt <= 0 {
+		t.Fatalf("freeze marker = %+v", ft)
+	}
+
+	// Re-freezing an already-frozen thread completes the run but keeps
+	// the FIRST marker — head/frozen_at/attribution must not move.
+	if err := st.CreateRun(ctx, Run{ID: "run-frz-2", ThreadID: "th-frz", AgentID: "executor", Status: "running", StartedAt: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteRunAndFreezeOutcome(ctx, RunCompletion{
+		ID: "run-frz-2", ThreadID: "th-frz", Status: "outcome_unknown", EndedAt: 21,
+	}, OutcomeFreezeAttribution{Cause: "", CauseKind: "run", CauseRef: "run-frz-2"}); err != nil {
+		t.Fatalf("re-freeze: %v", err)
+	}
+	frozen2, _ := st.ListOutcomeUnknownThreads(ctx)
+	if len(frozen2) != 1 || frozen2[0].OutcomeHead != ft.OutcomeHead ||
+		frozen2[0].OutcomeFrozenAt != ft.OutcomeFrozenAt || frozen2[0].CauseRef != "run-frz" {
+		t.Fatalf("first marker overwritten: %+v vs %+v", frozen2[0], ft)
+	}
+
+	// A run on a missing thread fails mid-transaction: the run update
+	// lands but the freeze cannot, so EVERYTHING rolls back — the run
+	// stays 'running' for the next startup sweep instead of stranding
+	// a terminal row on a ghost thread.
+	if err := st.CreateRun(ctx, Run{ID: "run-ghost", ThreadID: "th-ghost", AgentID: "executor", Status: "running", StartedAt: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteRunAndFreezeOutcome(ctx, RunCompletion{
+		ID: "run-ghost", ThreadID: "th-ghost", Status: "outcome_unknown", EndedAt: 22,
+	}, fr); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ghost thread freeze err = %v, want ErrNotFound", err)
+	}
+	if run, _ := st.GetRun(ctx, "run-ghost"); run.Status != "running" {
+		t.Fatalf("rolled-back completion leaked: %+v", run)
+	}
+
+	// The committed freeze survives a close/reopen.
+	if err := st.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+	th, _ = st.GetThread(ctx, "th-frz")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("freeze lost across restart: %s", th.Status)
+	}
+}
+
+// TestRecoverOnStartupFinalizedClaimRecovery exercises the startup
+// audit's coverage of runs already finalized 'failed'/'outcome_unknown'
+// when the daemon died — the states CompleteRun commits BEFORE the
+// paired wake re-arm / thread freeze. Every scenario is checkpointed,
+// the store closed, reopened, audited, then audited a SECOND time to
+// prove idempotency.
+func TestRecoverOnStartupFinalizedClaimRecovery(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db", "test.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	// finalizeClaim completes the claiming run with the given terminal
+	// status/error — simulating a crash after CompleteRun but before
+	// the wake re-arm or thread freeze committed.
+	finalizeClaim := func(id, runID, status, errMsg string) {
+		t.Helper()
+		if err := st.CompleteRun(ctx, runID, status, "", errMsg, "", 2, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodeOfflineMsg := "execution node is offline: send runtime.run_turn to node node-a: write failed"
+
+	// Dispatched claim finalized 'failed' with the pre-wire node-offline
+	// error: provably undelivered → wake re-arms.
+	claimWakeForFinalize(t, ctx, st, "th-fw", "run-fw", true)
+	finalizeClaim("th-fw", "run-fw", "failed", nodeOfflineMsg)
+	// Dispatched claim finalized 'failed' with an ordinary business
+	// error: determinate outcome → wake stays consumed, nothing frozen.
+	claimWakeForFinalize(t, ctx, st, "th-fb", "run-fb", true)
+	finalizeClaim("th-fb", "run-fb", "failed", "agent reported error")
+	// Undispatched claim finalized 'failed': provably undispatched →
+	// re-arms regardless of the error text.
+	claimWakeForFinalize(t, ctx, st, "th-fu", "run-fu", false)
+	finalizeClaim("th-fu", "run-fu", "failed", "vetoed")
+	// Dispatched claim finalized 'outcome_unknown': possibly executed →
+	// thread freezes, original marker preserved, wake never replays.
+	claimWakeForFinalize(t, ctx, st, "th-uk", "run-uk", true)
+	finalizeClaim("th-uk", "run-uk", "outcome_unknown", "turn outcome unknown after disconnect")
+	// Undispatched claim finalized 'outcome_unknown': contradictory but
+	// freezing is always the safe side — never replays.
+	claimWakeForFinalize(t, ctx, st, "th-uk0", "run-uk0", false)
+	finalizeClaim("th-uk0", "run-uk0", "outcome_unknown", "turn outcome unknown")
+
+	// Non-claimed outcome_unknown runs on still-open threads: the
+	// CompleteRun→MarkThreadOutcomeUnknown gap. Serial run with a
+	// node-disconnect error recovers 'node' attribution; a !stop
+	// boundary at the trigger vetoes; a DAG task run freezes with
+	// 'graphs' attribution; an ordinary 'failed' run is untouched.
+	seedPlainUnknownRun := func(id, runID, errMsg string) int64 {
+		t.Helper()
+		createBatchTestThread(t, ctx, st, id)
+		msg, _, err := st.InsertMessage(ctx, Message{
+			ThreadID: id, AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "TASK-" + id,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CreateRun(ctx, Run{
+			ID: runID, ThreadID: id, AgentID: "executor",
+			TriggerMsgID: msg.ID, Status: "outcome_unknown", ErrorMsg: errMsg, StartedAt: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return msg.ID
+	}
+	seedPlainUnknownRun("th-ou-node", "run-ou-node",
+		"turn outcome unknown after disconnect: node node-b disconnected while runtime.run_turn was in flight: execution node is offline")
+	seedPlainUnknownRun("th-ou-stop", "run-ou-stop", "turn outcome unknown")
+	if err := st.MarkThreadStopBoundary(ctx, "th-ou-stop"); err != nil {
+		t.Fatal(err)
+	}
+	// A plain 'failed' run on an open thread is a determinate outcome —
+	// the audit must never replay or freeze it.
+	createBatchTestThread(t, ctx, st, "th-plain-fail")
+	if _, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-plain-fail", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "TASK-FAIL",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-plain-fail", ThreadID: "th-plain-fail", AgentID: "executor",
+		Status: "failed", ErrorMsg: "boom", StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// DAG task run whose thread freeze never committed: graph still
+	// active → freeze with 'graphs' attribution.
+	createBatchTestThread(t, ctx, st, "th-ou-dag")
+	if _, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-ou-dag", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "TASK-DAG",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	g, tasks := dagTestGraph("g-ou", "th-ou-dag",
+		DagTask{ID: "t1", Goal: "write", AgentID: "executor", Status: "outcome_unknown", RunID: "run-ou-dag"},
+	)
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-ou-dag", ThreadID: "th-ou-dag", AgentID: "executor",
+		Status: "outcome_unknown", ErrorMsg: "outcome_unknown: node node-c disconnected while runtime.run_turn was in flight", StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture th-uk's freeze marker before shutdown: the audit must not
+	// rewrite it — head/frozen_at stay pinned to the original freeze.
+	var ukHead, ukFrozenAt int64
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT head, frozen_at FROM thread_outcomes WHERE thread_id = 'th-uk'`,
+	).Scan(&ukHead, &ukFrozenAt); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	rec, err := st.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+	// Rearmed: th-fw (failed+prewire), th-fu (failed+undispatched).
+	// Frozen: th-uk, th-uk0 (claimed outcome_unknown), th-ou-node,
+	// th-ou-dag (orphan outcome_unknown). th-fb skipped, th-ou-stop
+	// vetoed, th-plain-fail untouched.
+	if rec.RearmedOutcomeWakes != 2 {
+		t.Fatalf("RearmedOutcomeWakes = %d, want 2", rec.RearmedOutcomeWakes)
+	}
+	if rec.FrozenWakeRuns != 4 {
+		t.Fatalf("FrozenWakeRuns = %d, want 4", rec.FrozenWakeRuns)
+	}
+
+	// --- dispatched failed+prewire: re-armed verbatim ---------------
+	w, _ := st.GetOutcomeWake(ctx, "th-fw")
+	if !w.WakePending || w.WakeNoteMsgID == 0 || w.WakeDispatchAt != 0 {
+		t.Fatalf("prewire-failed wake not re-armed: %+v", w)
+	}
+	if run, _ := st.GetRun(ctx, "run-fw"); run.Status != "failed" {
+		t.Fatalf("prewire-failed run status = %s, want failed", run.Status)
+	}
+	// --- business-failed claim: untouched ----------------------------
+	w, _ = st.GetOutcomeWake(ctx, "th-fb")
+	if w.WakePending {
+		t.Fatal("business failure re-armed — would replay executed work")
+	}
+	if th, _ := st.GetThread(ctx, "th-fb"); th.Status != "open" {
+		t.Fatalf("business-failed thread status = %s, want open", th.Status)
+	}
+	if run, _ := st.GetRun(ctx, "run-fb"); run.Status != "failed" {
+		t.Fatalf("business-failed run status = %s, want failed", run.Status)
+	}
+	// --- undispatched failed claim: re-armed --------------------------
+	w, _ = st.GetOutcomeWake(ctx, "th-fu")
+	if !w.WakePending {
+		t.Fatal("undispatched failed claim not re-armed")
+	}
+	// --- outcome_unknown claims: frozen, never replayed ---------------
+	for _, id := range []string{"th-uk", "th-uk0"} {
+		th, _ := st.GetThread(ctx, id)
+		if th.Status != "outcome_unknown" {
+			t.Fatalf("%s thread status = %s, want outcome_unknown", id, th.Status)
+		}
+		if w, _ := st.GetOutcomeWake(ctx, id); w.WakePending {
+			t.Fatalf("%s outcome_unknown wake re-armed — would replay", id)
+		}
+	}
+	// The dispatched claim keeps its ORIGINAL freeze marker: the claimed
+	// audit froze the thread without touching thread_outcomes, so
+	// head/frozen_at still pin the pre-shutdown freeze. (The pre-existing
+	// startup sweep legitimately re-attributes every pre-restart 'node'
+	// cause to 'startup' since connection generations reset — that is not
+	// the audit overwriting the marker.)
+	frozen, _ := st.ListOutcomeUnknownThreads(ctx)
+	var uk *FrozenOutcomeThread
+	for i := range frozen {
+		if frozen[i].ID == "th-uk" {
+			uk = &frozen[i]
+		}
+	}
+	if uk == nil || uk.OutcomeHead != ukHead || uk.OutcomeFrozenAt != ukFrozenAt ||
+		uk.Cause != "startup" {
+		t.Fatalf("claimed freeze marker not preserved: %+v (want head=%d frozen_at=%d cause=startup)",
+			uk, ukHead, ukFrozenAt)
+	}
+	// --- orphan serial run: frozen with node attribution --------------
+	th, _ := st.GetThread(ctx, "th-ou-node")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("orphan thread status = %s, want outcome_unknown", th.Status)
+	}
+	var ouNode *FrozenOutcomeThread
+	for i := range frozen {
+		if frozen[i].ID == "th-ou-node" {
+			ouNode = &frozen[i]
+		}
+	}
+	if ouNode == nil || ouNode.Cause != "node" || ouNode.CauseNode != "node-b" ||
+		ouNode.CauseKind != "run" || ouNode.CauseRef != "run-ou-node" {
+		t.Fatalf("orphan freeze attribution = %+v", ouNode)
+	}
+	// --- orphan behind a !stop boundary: not frozen -------------------
+	if th, _ := st.GetThread(ctx, "th-ou-stop"); th.Status == "outcome_unknown" {
+		t.Fatal("audit froze over a !stop boundary")
+	}
+	// --- orphan DAG run: frozen with graphs attribution ---------------
+	th, _ = st.GetThread(ctx, "th-ou-dag")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("dag orphan thread status = %s, want outcome_unknown", th.Status)
+	}
+	var ouDag *FrozenOutcomeThread
+	frozen, _ = st.ListOutcomeUnknownThreads(ctx)
+	for i := range frozen {
+		if frozen[i].ID == "th-ou-dag" {
+			ouDag = &frozen[i]
+		}
+	}
+	if ouDag == nil || ouDag.CauseKind != "graphs" || ouDag.CauseRef != "g-ou" {
+		t.Fatalf("dag orphan freeze attribution = %+v", ouDag)
+	}
+	// --- ordinary failure: untouched ----------------------------------
+	if th, _ := st.GetThread(ctx, "th-plain-fail"); th.Status == "outcome_unknown" {
+		t.Fatal("audit froze a thread with only a determinate failure")
+	}
+
+	// A second audit on the same committed state must be a no-op:
+	// re-armed wakes are pending again, frozen threads already carry
+	// outcome_unknown, and skipped claims classify identically.
+	rec2, err := st.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatalf("second RecoverOnStartup: %v", err)
+	}
+	if rec2.RearmedOutcomeWakes != 0 || rec2.FrozenWakeRuns != 0 {
+		t.Fatalf("second audit not idempotent: rearmed=%d frozen=%d",
+			rec2.RearmedOutcomeWakes, rec2.FrozenWakeRuns)
+	}
+}
