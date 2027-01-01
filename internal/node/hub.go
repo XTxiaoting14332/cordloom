@@ -530,9 +530,15 @@ type RemoteNode struct {
 	mu      sync.Mutex
 	info    NodeInfo
 	pending map[string]chan Envelope
-	turns   map[string]*activeRemoteTurn
-	closed  bool
-	done    chan struct{}
+	// respHooks binds an optional one-shot "response received" callback to
+	// an in-flight request id (currently only runtime.run_turn via
+	// WithRunTurnResponse). It fires on the read loop when the matching
+	// response envelope arrives — before the response is delivered — so
+	// receipt is proven even for error replies that carry no events.
+	respHooks map[string]func()
+	turns     map[string]*activeRemoteTurn
+	closed    bool
+	done      chan struct{}
 }
 
 type activeRemoteTurn struct {
@@ -543,13 +549,14 @@ type activeRemoteTurn struct {
 
 func newRemoteNode(mgr *Manager, conn *websocket.Conn, connID string, info NodeInfo) *RemoteNode {
 	return &RemoteNode{
-		mgr:     mgr,
-		conn:    conn,
-		connID:  connID,
-		info:    info,
-		pending: make(map[string]chan Envelope),
-		turns:   make(map[string]*activeRemoteTurn),
-		done:    make(chan struct{}),
+		mgr:       mgr,
+		conn:      conn,
+		connID:    connID,
+		info:      info,
+		pending:   make(map[string]chan Envelope),
+		respHooks: make(map[string]func()),
+		turns:     make(map[string]*activeRemoteTurn),
+		done:      make(chan struct{}),
 	}
 }
 
@@ -622,9 +629,8 @@ func (rn *RemoteNode) close() {
 	}
 	rn.closed = true
 	close(rn.done)
-	for id := range rn.pending {
-		delete(rn.pending, id)
-	}
+	clear(rn.pending)
+	clear(rn.respHooks)
 	rn.mu.Unlock()
 	_ = rn.conn.Close()
 }
@@ -676,7 +682,18 @@ func (rn *RemoteNode) run() {
 			rn.mu.Lock()
 			ch := rn.pending[env.ID]
 			delete(rn.pending, env.ID)
+			onResp := rn.respHooks[env.ID]
+			delete(rn.respHooks, env.ID)
 			rn.mu.Unlock()
+			if onResp != nil {
+				// Fire before delivery: a caller that observes this
+				// response (RunTurn returning) can rely on the receipt
+				// hook having already run. The hook is per request id,
+				// so other RPCs' replies and runtime.cancel acks never
+				// match; a hook left behind by a ctx-cancelled call still
+				// fires here because the response genuinely arrived.
+				onResp()
+			}
 			if ch != nil {
 				ch <- env
 			}
@@ -787,6 +804,22 @@ func (rn *RemoteNode) handleApprovalReq(env Envelope) {
 }
 
 func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out any) error {
+	return rn.callWithResponseHook(ctx, method, payload, out, nil)
+}
+
+// callWithResponseHook is call plus an optional receipt hook bound to this
+// request's id: onResponse runs once, synchronously on the connection read
+// loop, when the response envelope matching this request arrives — before
+// the response is handed to the caller. It fires for ANY genuine worker
+// reply, including error responses (plain errors, auth_required,
+// outcome_unknown) that carry no payload; it never fires for a request
+// that was only written, a failed send, a local context cancellation, a
+// disconnect without a response, or another request's reply. The hook
+// survives a caller-side ctx cancellation so a response arriving after the
+// caller gave up still counts as receipt evidence; it is dropped with the
+// request when the write fails and with the connection on close. Because
+// it runs on the read loop it must return quickly and must not block.
+func (rn *RemoteNode) callWithResponseHook(ctx context.Context, method string, payload any, out any, onResponse func()) error {
 	id := fmt.Sprintf("%s-req-%d", rn.connID, rn.mgr.reqSeq.Add(1))
 	ch := make(chan Envelope, 1)
 
@@ -797,6 +830,9 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 		return fmt.Errorf("%w: %s", ErrNodeOffline, nodeID)
 	}
 	rn.pending[id] = ch
+	if onResponse != nil {
+		rn.respHooks[id] = onResponse
+	}
 	rn.mu.Unlock()
 
 	if err := rn.writeEnvelopeCtx(ctx, Envelope{
@@ -807,6 +843,7 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 	}); err != nil {
 		rn.mu.Lock()
 		delete(rn.pending, id)
+		delete(rn.respHooks, id)
 		rn.mu.Unlock()
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -890,6 +927,9 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 	case <-ctx.Done():
 		rn.mu.Lock()
 		delete(rn.pending, id)
+		// respHooks deliberately survives: the request was already on the
+		// wire, so a response that arrives after the caller gave up is
+		// still genuine receipt evidence. It is dropped on conn close.
 		rn.mu.Unlock()
 		return ctx.Err()
 	}
@@ -1277,6 +1317,40 @@ func (rn *RemoteNode) Runtime(name string) (runtime.Runtime, bool) {
 	return nil, false
 }
 
+// runTurnResponseHookKey is the context key carrying the optional
+// run_turn receipt callback installed by WithRunTurnResponse.
+type runTurnResponseHookKey struct{}
+
+// WithRunTurnResponse returns a context that makes a REMOTE runtime's
+// RunTurn invoke fn — at most once — at the moment the worker's response
+// envelope for that exact runtime.run_turn request is read off the
+// connection, before the response is delivered to RunTurn's caller.
+//
+// fn is receipt evidence only: it fires for any genuine worker reply to
+// the request — a clean result, a plain error, an auth_required or
+// outcome_unknown reply — including replies that carry no runtime events.
+// It never fires for a merely-written request, a failed send, a local
+// context cancellation, a disconnect without a response, another RPC's
+// reply, or a runtime.cancel acknowledgement: those outcomes leave the
+// turn's remote result unproven. Local (non-remote) runtimes ignore the
+// value entirely, and a response arriving after a local cancellation
+// still counts because it proves the worker answered.
+//
+// fn runs synchronously on the worker connection's read loop, so it must
+// be fast and must not block. A later WithRunTurnResponse call on the
+// same context replaces an earlier callback.
+func WithRunTurnResponse(ctx context.Context, fn func()) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, runTurnResponseHookKey{}, fn)
+}
+
+func runTurnResponseHook(ctx context.Context) func() {
+	fn, _ := ctx.Value(runTurnResponseHookKey{}).(func())
+	return fn
+}
+
 // remoteRuntime implements runtime.Runtime and runtime.SessionResumer over a RemoteNode.
 type remoteRuntime struct {
 	node *RemoteNode
@@ -1352,7 +1426,7 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 		coAuthor = &v
 	}
 	var resp runTurnResp
-	err := r.node.call(ctx, methodRuntimeRunTurn, runTurnReq{
+	err := r.node.callWithResponseHook(ctx, methodRuntimeRunTurn, runTurnReq{
 		Runtime:            r.name,
 		SessionID:          sessionID,
 		Prompt:             prompt,
@@ -1361,7 +1435,7 @@ func (r *remoteRuntime) RunTurn(ctx context.Context, sessionID, prompt string, o
 		BypassSeq:          bypassSeq,
 		ThreadID:           meta.ThreadID,
 		GitCoAuthorEnabled: coAuthor,
-	}, &resp)
+	}, &resp, runTurnResponseHook(ctx))
 	if err != nil {
 		var inFlight *InFlightDisconnectError
 		lostContact := errors.As(err, &inFlight)
