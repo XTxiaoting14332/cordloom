@@ -987,14 +987,22 @@ func (s *Scheduler) fireOutcomeWake(ctx context.Context, threadID string) {
 		}
 	}
 
-	notice := w.WakeNotice
-	if notice == "" {
-		notice = "🔁 执行节点已恢复连接，已自动解除「执行结果未知」保护并继续（系统自动恢复，非人工确认）。"
-	}
-	if target.ID == "" || w.WakeNoteMsgID <= 0 {
+	// A wake that can never produce a turn is dropped with a standalone
+	// explanation naming the REAL reason — never the "已唤醒" notice,
+	// which would falsely claim a recovery that did not happen. The
+	// record check runs first: a wake without its recovery note can
+	// never be claimed regardless of agent availability.
+	if w.WakeNoteMsgID <= 0 {
 		_ = s.store.ClearOutcomeWake(ctx, threadID)
 		if m := s.getMessenger(); m != nil {
-			_ = m.SendSystemMessage(ctx, th, notice+" 当前没有可调度的 Agent，请发送新指令或在 WebUI 处理。")
+			_ = m.SendSystemMessage(ctx, th, "⚠️ 自动恢复未能继续：持久化的恢复记录不完整（缺少恢复说明消息），已放弃本次自动唤醒。请发送新指令或在 WebUI 处理。")
+		}
+		return
+	}
+	if target.ID == "" {
+		_ = s.store.ClearOutcomeWake(ctx, threadID)
+		if m := s.getMessenger(); m != nil {
+			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 自动恢复未能继续：执行节点 `%s` 上当前没有可调度的 Agent，已放弃本次自动唤醒。请发送新指令或在 WebUI 处理。", bound))
 		}
 		return
 	}
@@ -3207,35 +3215,13 @@ func (s *Scheduler) executeSingleTurn(
 	// guards plus the in-progress stop check at the claim point. The
 	// dispatch mark commits at the point of no return; the Discord
 	// notice waits for proof the request actually reached the executor.
-	rawReply, resolvedSID, usageJSON, runID, wakeClaimed, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false, batchID, mainMT)
+	rawReply, resolvedSID, usageJSON, runID, _, err := s.runRuntimeWithProgress(ctx, tc, th, agent, rt, runtimeSID, turnPrompt, triggerMsgID, false, batchID, mainMT)
 	lastRuntimeEnd = time.Now()
 	if err != nil {
-		if wakeClaimed && !isOutcomeUnknown(err) && (errors.Is(err, node.ErrNodeOffline) || errors.Is(err, errDispatchVetoed)) {
-			// The request never reached the wire — the node dropped in
-			// the claim→dispatch gap, or the dispatch gate vetoed the
-			// turn before RunTurn — so nothing executed and the wake
-			// must survive for the next attempt rather than being
-			// consumed by a turn that never ran. Requests that may have
-			// executed keep the outcome_unknown freeze path instead.
-			// The store's boundary guards refuse the re-arm when a
-			// human !stop/!reset already landed.
-			rearm := true
-			if errors.Is(err, errWakeDispatchMark) {
-				// A persistently failing dispatch-mark write would
-				// otherwise claim→fail→re-arm→refire forever. It shares
-				// the wake's bounded abort budget; at the cap the wake
-				// is dropped with guidance and must stay dropped.
-				rearm = !s.recordWakePreClaimAbort(th.ID, triggerMsgID,
-					"派发状态写入失败（本地存储故障，远端请求未发出）")
-			}
-			if rearm {
-				if rerr := s.store.RearmOutcomeWake(context.Background(), th.ID); rerr != nil {
-					s.logger.Warn("rearm outcome wake failed",
-						"component", "scheduler", "thread_id", th.ID,
-						"err", logging.Redact(rerr.Error()))
-				}
-			}
-		}
+		// The wake's re-arm/freeze pairing committed atomically inside
+		// runRuntimeWithProgress via the store's completion APIs — a
+		// provable non-delivery re-hangs the wake, an ambiguous outcome
+		// freezes the thread, and nothing here can split the two writes.
 		if errors.Is(err, errOutcomeWakeRefused) || errors.Is(err, errOutcomeWakeDeferred) || errors.Is(err, errDispatchVetoed) {
 			// A human boundary, an in-progress !stop, or the dispatch
 			// gate vetoed the turn — stop the chain quietly; the wake
@@ -4204,7 +4190,18 @@ func (s *Scheduler) runRuntimeWithProgress(
 		}
 	}
 	if vetoErr == nil {
-		reply, err = rt.RunTurn(turnCtx, sessionID, turnPrompt, onEvent)
+		// A claimed wake installs the response-receipt hook: any genuine
+		// worker reply — clean result, plain error, auth_required or
+		// outcome_unknown — proves the request reached the executor, so
+		// the recovery notice fires on receipt even when the turn ends
+		// in an error with no runtime events. It shares emitWakeNotice's
+		// once-guard with the first-event and clean-return paths; local
+		// runtimes ignore the context value entirely.
+		runCtx := turnCtx
+		if wakeClaimed {
+			runCtx = node.WithRunTurnResponse(turnCtx, emitWakeNotice)
+		}
+		reply, err = rt.RunTurn(runCtx, sessionID, turnPrompt, onEvent)
 		if err == nil {
 			// A clean return proves end-to-end execution even when the
 			// runtime emitted no events — the notice is still owed once.
@@ -4250,7 +4247,16 @@ func (s *Scheduler) runRuntimeWithProgress(
 				status = "cancelled"
 			}
 		}
-		_ = s.store.CompleteRun(context.Background(), runID, status, "", errMsg, usageJSON, time.Now().Unix(), durMs)
+		s.completeTurnRun(context.Background(), th, triggerMsgID, wakeClaimed,
+			store.RunCompletion{
+				ID:         runID,
+				ThreadID:   th.ID,
+				Status:     status,
+				ErrMsg:     errMsg,
+				TokenUsage: usageJSON,
+				EndedAt:    time.Now().Unix(),
+				DurationMs: durMs,
+			}, err)
 		_ = s.store.SetRunMetrics(context.Background(), runID, mt.snapshot())
 		logw.finish(status, errMsg, durMs)
 		s.logger.Info("run finished",
@@ -4286,6 +4292,89 @@ func (s *Scheduler) runRuntimeWithProgress(
 		"timed_out", isTimedOut,
 	)
 	return reply, resolvedSID, usageJSON, runID, wakeClaimed, nil
+}
+
+// completeTurnRun persists a finished run's terminal fields, pairing the
+// write with the wake bookkeeping it implies in ONE transaction whenever
+// the outcome belongs to a claimed wake:
+//
+//   - outcome_unknown (the turn may have executed): the run row and the
+//     thread's outcome_unknown freeze commit together via
+//     CompleteRunAndFreezeOutcome — the old split left a crash window in
+//     which the run read 'outcome_unknown' while the thread stayed
+//     schedulable over unverified remote side effects.
+//   - provable non-delivery on a claimed wake (pre-wire node offline or a
+//     dispatch veto): the run row and the wake's re-arm commit together
+//     via CompleteRunAndRearmWake — the old split could strand the
+//     consumed wake forever or double-process it.
+//
+// Every other outcome keeps the plain CompleteRun. If an atomic call
+// fails, the historical split writes run as a fallback so a transient
+// store error degrades exactly like before instead of leaving the run
+// 'running' with its wake bookkeeping untouched.
+func (s *Scheduler) completeTurnRun(ctx context.Context, th store.Thread, triggerMsgID int64, wakeClaimed bool, c store.RunCompletion, turnErr error) {
+	completePlain := func() {
+		if err := s.store.CompleteRun(ctx, c.ID, c.Status, c.Action, c.ErrMsg, c.TokenUsage, c.EndedAt, c.DurationMs); err != nil {
+			s.logger.Warn("complete run failed",
+				"component", "scheduler", "thread_id", th.ID, "run_id", c.ID,
+				"err", logging.Redact(err.Error()))
+		}
+	}
+
+	switch {
+	case c.Status == "outcome_unknown":
+		causeNode, lostConn := s.outcomeFreezeCause(turnErr, th.NodeID)
+		cause := ""
+		if causeNode != "" {
+			cause = "node"
+		}
+		if err := s.store.CompleteRunAndFreezeOutcome(ctx, c, store.OutcomeFreezeAttribution{
+			Cause:     cause,
+			CauseNode: causeNode,
+			LostConn:  lostConn,
+			CauseKind: "run",
+			CauseRef:  c.ID,
+		}); err != nil {
+			s.logger.Warn("atomic run completion + outcome freeze failed; falling back to split writes",
+				"component", "scheduler", "thread_id", th.ID, "run_id", c.ID,
+				"err", logging.Redact(err.Error()))
+			completePlain()
+			// The freeze itself is retried by handleTurnError's
+			// MarkThreadOutcomeUnknown, same as before the atomic path.
+		}
+
+	case wakeClaimed && !isOutcomeUnknown(turnErr) &&
+		(errors.Is(turnErr, node.ErrNodeOffline) || errors.Is(turnErr, errDispatchVetoed)):
+		// Provable non-delivery: only these two error shapes prove the
+		// request never reached the executor — a plain failure or an
+		// ambiguous outcome must NOT resurrect the wake.
+		rearm := true
+		if errors.Is(turnErr, errWakeDispatchMark) {
+			// A persistently failing dispatch-mark write would otherwise
+			// claim → fail → re-arm → refire forever; it shares the
+			// wake's bounded pre-claim abort budget.
+			rearm = !s.recordWakePreClaimAbort(th.ID, triggerMsgID,
+				"派发状态写入失败（本地存储故障，远端请求未发出）")
+		}
+		if !rearm {
+			completePlain()
+			return
+		}
+		if _, err := s.store.CompleteRunAndRearmWake(ctx, c); err != nil {
+			s.logger.Warn("atomic run completion + wake re-arm failed; falling back to split writes",
+				"component", "scheduler", "thread_id", th.ID, "run_id", c.ID,
+				"err", logging.Redact(err.Error()))
+			completePlain()
+			if rerr := s.store.RearmOutcomeWake(ctx, th.ID); rerr != nil {
+				s.logger.Warn("rearm outcome wake failed",
+					"component", "scheduler", "thread_id", th.ID,
+					"err", logging.Redact(rerr.Error()))
+			}
+		}
+
+	default:
+		completePlain()
+	}
 }
 
 // agentForDisplay returns a copy of agent whose Model carries the model the
