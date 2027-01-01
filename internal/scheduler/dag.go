@@ -2000,11 +2000,14 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		// The verdict callback already persisted 'online' at response
 		// time; this retries a failed write BEFORE rt.Cancel and the
 		// finalize below, so the protection lands ahead of every
-		// cleanup and terminal write.
-		onlineAnomaly = s.ensureRunOutcomeOnline(runID, verdict)
+		// cleanup and terminal write. The structured verdict — not the
+		// surfaced error — decides whether this is a trusted online
+		// anomaly: a turn timeout or a bounded-delivery expiry must not
+		// downgrade it to 'failed'.
+		onlineAnomaly = s.turnOnlineAnomaly(runID, verdict, runErr)
 		_ = rt.Cancel(runtimeSID)
 		runStatus := "failed"
-		if isOutcomeUnknown(runErr) && (ctx.Err() == nil || e.isPausing()) {
+		if (isOutcomeUnknown(runErr) || onlineAnomaly) && (ctx.Err() == nil || e.isPausing()) {
 			runStatus = "outcome_unknown"
 		} else if e.isPausing() {
 			runStatus = "interrupted"
@@ -2019,8 +2022,15 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 				})
 			}
 		}
-		finalizeRun(runStatus, runErr.Error())
-		return reply, runtimeSID, fmt.Errorf("runtime turn: %w", runErr)
+		effErr := runErr
+		if runStatus == "outcome_unknown" && !isOutcomeUnknown(effErr) {
+			// The attested anomaly outranked the surfaced error: hand
+			// the caller the same structured judgment so task/thread
+			// terminal state agrees with the run's.
+			effErr = verdict.anomalyError(runErr)
+		}
+		finalizeRun(runStatus, effErr.Error())
+		return reply, runtimeSID, fmt.Errorf("runtime turn: %w", effErr)
 	}
 	// Action blocks are protocol for the serial chain; inside a task they
 	// carry no scheduling meaning — strip them and keep the result text.
@@ -2234,17 +2244,23 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 
 	if runErr != nil {
 		// Persist-before-cancel, same as the task turn: retry a failed
-		// 'online' mark before rt.Cancel and the finalize write.
-		onlineAnomaly = s.ensureRunOutcomeOnline(runID, verdict)
+		// 'online' mark before rt.Cancel and the finalize write. The
+		// structured verdict decides the anomaly — a turn timeout or a
+		// bounded-delivery expiry must not downgrade it to 'failed'.
+		onlineAnomaly = s.turnOnlineAnomaly(runID, verdict, runErr)
 		_ = rt.Cancel(runtimeSID)
 		runStatus := "failed"
-		if isOutcomeUnknown(runErr) && (ctx.Err() == nil || e.isPausing()) {
+		if (isOutcomeUnknown(runErr) || onlineAnomaly) && (ctx.Err() == nil || e.isPausing()) {
 			runStatus = "outcome_unknown"
 		} else if e.isPausing() {
 			runStatus = "interrupted"
 		}
-		finalizeRun(runStatus, runErr.Error())
-		return "", fmt.Errorf("review turn: %w", runErr)
+		effErr := runErr
+		if runStatus == "outcome_unknown" && !isOutcomeUnknown(effErr) {
+			effErr = verdict.anomalyError(runErr)
+		}
+		finalizeRun(runStatus, effErr.Error())
+		return "", fmt.Errorf("review turn: %w", effErr)
 	}
 	clean, _, _, _ := prompt.ParseAction(reply)
 	if strings.TrimSpace(clean) == "" {
