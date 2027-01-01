@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 )
@@ -477,5 +478,486 @@ func TestInScopeDecidedRunKeepsAttributionCheck(t *testing.T) {
 	// for the current freeze is never relaxed.
 	if _, err := autoResumeOutcome(t, ctx, st, "th-in", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
 		t.Fatalf("auto resume = %v, want ErrNoUnknownOutcome", err)
+	}
+}
+
+// boundaryCoveredMark reads the explicit coverage mark for assertions:
+// valid=false mirrors the NULL legacy rows predating the column.
+func boundaryCoveredMark(t *testing.T, st *Store, runID string) (int64, bool) {
+	t.Helper()
+	var v sql.NullInt64
+	if err := st.db.QueryRowContext(context.Background(),
+		`SELECT boundary_covered FROM runs WHERE id = ?`, runID).Scan(&v); err != nil {
+		t.Fatalf("boundary_covered %s: %v", runID, err)
+	}
+	return v.Int64, v.Valid
+}
+
+// seedTriggerlessRun inserts a run with NO message trigger on an
+// existing thread — internal/scheduled turns (DAG tasks, wake chains)
+// carry trigger_msg_id = 0, the shape the historical-boundary bug
+// exempted.
+func seedTriggerlessRun(t *testing.T, ctx context.Context, st *Store, threadID, runID string) {
+	t.Helper()
+	if err := st.CreateRun(ctx, Run{
+		ID: runID, ThreadID: threadID, AgentID: "executor",
+		Status: "running", StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestHumanBoundaryCoveredRunEvidence pins the coverage precedence the
+// three audits share: the explicit stop/reset mark is authoritative,
+// and only NULL (pre-mechanism) rows fall back to message-id evidence.
+func TestHumanBoundaryCoveredRunEvidence(t *testing.T) {
+	cases := []struct {
+		name                                  string
+		trigger, resetSeq, cancelSeq, covered int64
+		want                                  bool
+	}{
+		{"explicit mark covered", 5, 0, 0, 1, true},
+		// A run written under the mechanism that no boundary has
+		// covered stays live even when its trigger predates a
+		// historical boundary — the retried-turn shape.
+		{"explicit uncovered ignores trigger evidence", 5, 9, 9, 0, false},
+		{"explicit uncovered triggerless ignores boundaries", 0, 9, 9, 0, false},
+		{"legacy triggered covered by reset", 5, 5, 0, boundaryCoveredLegacy, true},
+		{"legacy triggered covered by cancel", 5, 0, 5, boundaryCoveredLegacy, true},
+		{"legacy triggered uncovered", 5, 4, 4, boundaryCoveredLegacy, false},
+		// The bug being fixed: a legacy triggerless row has no
+		// ordering proof, so ANY historical boundary must not exempt it.
+		{"legacy triggerless never covered by history", 0, 9, 9, boundaryCoveredLegacy, false},
+		{"legacy triggerless no boundary", 0, 0, 0, boundaryCoveredLegacy, false},
+	}
+	for _, tc := range cases {
+		if got := humanBoundaryCoveredRun(tc.trigger, tc.resetSeq, tc.cancelSeq, tc.covered); got != tc.want {
+			t.Fatalf("%s: humanBoundaryCoveredRun = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestBoundaryCoveredMarkLifecycle pins the persisted mechanism
+// itself: new runs start uncovered, a stop or reset marks exactly the
+// runs existing at that instant, and later runs stay live.
+func TestBoundaryCoveredMarkLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openVerdictStore(t)
+	createBatchTestThread(t, ctx, st, "th-mk")
+
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-mk1", ThreadID: "th-mk", AgentID: "executor",
+		Status: "running", StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, valid := boundaryCoveredMark(t, st, "run-mk1"); !valid || got != 0 {
+		t.Fatalf("run-mk1 mark = (%d, valid %v), want (0, true)", got, valid)
+	}
+
+	if err := st.MarkThreadStopBoundary(ctx, "th-mk"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := boundaryCoveredMark(t, st, "run-mk1"); got != 1 {
+		t.Fatalf("run-mk1 mark after stop = %d, want 1", got)
+	}
+
+	// A run created after the stop is NOT covered — even on a thread
+	// whose cancel_seq/reset_seq are now non-zero forever.
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-mk2", ThreadID: "th-mk", AgentID: "executor",
+		Status: "running", StartedAt: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := boundaryCoveredMark(t, st, "run-mk2"); got != 0 {
+		t.Fatalf("run-mk2 mark = %d, want 0 (post-boundary run)", got)
+	}
+
+	// !reset is the same kind of boundary: it covers run-mk2 too.
+	if _, err := st.ResetThreadSeq(ctx, "th-mk"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := boundaryCoveredMark(t, st, "run-mk2"); got != 1 {
+		t.Fatalf("run-mk2 mark after reset = %d, want 1", got)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-mk3", ThreadID: "th-mk", AgentID: "executor",
+		Status: "running", StartedAt: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := boundaryCoveredMark(t, st, "run-mk3"); got != 0 {
+		t.Fatalf("run-mk3 mark = %d, want 0 (post-reset run)", got)
+	}
+}
+
+// TestStopCoveredTriggerlessRunKeepsInterruptedAndOnline is the
+// triggerless counterpart of the headline regression: a turn with no
+// message trigger that a !stop explicitly covered keeps its
+// 'interrupted' + 'online' attribution across restarts and never
+// blocks a later disconnect freeze's auto-resume.
+func TestStopCoveredTriggerlessRunKeepsInterruptedAndOnline(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openVerdictStore(t)
+	createBatchTestThread(t, ctx, st, "th-tc")
+
+	if _, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-tc", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "PRIOR",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedTriggerlessRun(t, ctx, st, "th-tc", "run-tc")
+	if _, err := st.MarkRunOutcomeOnline(ctx, "run-tc", "ambiguous worker outcome"); err != nil {
+		t.Fatal(err)
+	}
+	// The stop lands AFTER the run exists: explicit coverage.
+	if err := st.MarkThreadStopBoundary(ctx, "th-tc"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.RecoverOnStartup(ctx); err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+	r, _ := st.GetRun(ctx, "run-tc")
+	if r.Status != "interrupted" {
+		t.Fatalf("run-tc = %s, want interrupted (stop-covered)", r.Status)
+	}
+	if got := outcomeCauseOf(t, st, "run-tc"); got != OutcomeCauseOnline {
+		t.Fatalf("run-tc outcome_cause = %q, want online", got)
+	}
+	if th, _ := st.GetThread(ctx, "th-tc"); th.Status == "outcome_unknown" {
+		t.Fatal("th-tc frozen by covered triggerless run")
+	}
+
+	// A NEW disconnect freeze on the same thread auto-resumes; the
+	// covered triggerless run is decided foreign work and is never
+	// flipped to auto_resumed.
+	freezeNewDisconnectRun(t, ctx, st, "th-tc", "run-new")
+	res, err := autoResumeOutcome(t, ctx, st, "th-tc", "note", "executor", "notice", false)
+	if err != nil {
+		t.Fatalf("auto resume = %v, want success", err)
+	}
+	if res.Run.ID != "run-new" {
+		t.Fatalf("resume run = %s, want run-new", res.Run.ID)
+	}
+	if r, _ := st.GetRun(ctx, "run-new"); r.Status != "auto_resumed" {
+		t.Fatalf("run-new = %s, want auto_resumed", r.Status)
+	}
+	if r, _ := st.GetRun(ctx, "run-tc"); r.Status != "interrupted" {
+		t.Fatalf("run-tc = %s, want interrupted (never auto_resumed)", r.Status)
+	}
+
+	// Repeated recovery stays idempotent.
+	if _, err := st.RecoverOnStartup(ctx); err != nil {
+		t.Fatalf("second RecoverOnStartup: %v", err)
+	}
+	if r, _ := st.GetRun(ctx, "run-tc"); r.Status != "interrupted" {
+		t.Fatalf("run-tc = %s after second recovery, want interrupted", r.Status)
+	}
+	assertNoPendingVerdicts(t, st)
+}
+
+// TestResetCoveredTriggerlessRunKeepsInterrupted covers the !reset
+// variant for triggerless work: ResetThreadSeq marks existing runs in
+// the same transaction, so the covered turn keeps its attribution.
+func TestResetCoveredTriggerlessRunKeepsInterrupted(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openVerdictStore(t)
+	createBatchTestThread(t, ctx, st, "th-rt")
+
+	seedTriggerlessRun(t, ctx, st, "th-rt", "run-rt")
+	if _, err := st.MarkRunOutcomeOnline(ctx, "run-rt", "ambiguous"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ResetThreadSeq(ctx, "th-rt"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := boundaryCoveredMark(t, st, "run-rt"); got != 1 {
+		t.Fatalf("run-rt mark = %d, want 1 after reset", got)
+	}
+	if _, err := st.RecoverOnStartup(ctx); err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+	if r, _ := st.GetRun(ctx, "run-rt"); r.Status != "interrupted" {
+		t.Fatalf("run-rt = %s, want interrupted (reset-covered)", r.Status)
+	}
+	if got := outcomeCauseOf(t, st, "run-rt"); got != OutcomeCauseOnline {
+		t.Fatalf("run-rt outcome_cause = %q, want online", got)
+	}
+	if th, _ := st.GetThread(ctx, "th-rt"); th.Status == "outcome_unknown" {
+		t.Fatal("th-rt frozen by reset-covered run")
+	}
+}
+
+// TestPostBoundaryTriggerlessVerdictStillProtects is the headline
+// regression for the reported bug: a NEW triggerless turn created
+// AFTER a historical !stop must NOT inherit that boundary's coverage.
+// Its online anomaly — here surviving only as quarantined forensic
+// evidence — upgrades to outcome_unknown and freezes the thread on
+// every restart cycle.
+func TestPostBoundaryTriggerlessVerdictStillProtects(t *testing.T) {
+	ctx := context.Background()
+	st, dbPath := openVerdictStore(t)
+	createBatchTestThread(t, ctx, st, "th-pb2")
+
+	// Historical boundary first: a real message makes cancel_seq > 0,
+	// the only signal the old inference had.
+	if _, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-pb2", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "PRIOR",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkThreadStopBoundary(ctx, "th-pb2"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The NEW triggerless turn: no message trigger, created after the
+	// boundary — under the old rule "any boundary ever landed" exempted
+	// it forever.
+	seedTriggerlessRun(t, ctx, st, "th-pb2", "run-pb2")
+	if got, _ := boundaryCoveredMark(t, st, "run-pb2"); got != 0 {
+		t.Fatalf("run-pb2 mark = %d, want 0 (post-boundary run)", got)
+	}
+	// Quarantined verdict evidence: the anomaly's SQLite attribution
+	// never committed — only the .corrupt-* remnant survives.
+	writeQuarantinedVerdictFile(t, dbPath, "run-pb2", []byte("{not json"))
+
+	// Repeated restart cycles: protection must hold every time.
+	for i := 0; i < 2; i++ {
+		if i > 0 {
+			if err := st.CheckpointAndClose(); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			st, err = Open(dbPath)
+			if err != nil {
+				t.Fatalf("reopen (cycle %d): %v", i, err)
+			}
+			stCur := st
+			t.Cleanup(func() { _ = stCur.CheckpointAndClose() })
+		}
+		if _, err := st.RecoverOnStartup(ctx); err != nil {
+			t.Fatalf("RecoverOnStartup (cycle %d): %v", i, err)
+		}
+		if r, _ := st.GetRun(ctx, "run-pb2"); r.Status != "outcome_unknown" {
+			t.Fatalf("cycle %d: run-pb2 = %s, want outcome_unknown", i, r.Status)
+		}
+		if got := outcomeCauseOf(t, st, "run-pb2"); got != OutcomeCauseOnline {
+			t.Fatalf("cycle %d: run-pb2 cause = %q, want online", i, got)
+		}
+		if th, _ := st.GetThread(ctx, "th-pb2"); th.Status != "outcome_unknown" {
+			t.Fatalf("cycle %d: th-pb2 = %s, want outcome_unknown", i, th.Status)
+		}
+	}
+	if got := quarantinedVerdictFiles(t, dbPath); len(got) == 0 {
+		t.Fatal("quarantine evidence vanished")
+	}
+	// An 'online' freeze never auto-resumes — human path only.
+	if _, err := autoResumeOutcome(t, ctx, st, "th-pb2", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("auto resume = %v, want ErrNoUnknownOutcome", err)
+	}
+}
+
+// TestPostBoundaryTriggerlessAnomalyVetoesDisconnectResume pins the
+// coexistence case: after a historical boundary, a NEW triggerless
+// online anomaly (outcome_unknown, verdict evidence still pending)
+// shares the thread with a DIFFERENT run's disconnect freeze. The
+// anomaly is live undecided work — the old boundary must not exempt
+// it — so the freeze's auto-resume refuses and nothing is flipped.
+func TestPostBoundaryTriggerlessAnomalyVetoesDisconnectResume(t *testing.T) {
+	ctx := context.Background()
+	st, dbPath := openVerdictStore(t)
+	createBatchTestThread(t, ctx, st, "th-mix")
+
+	if _, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-mix", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "PRIOR",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkThreadStopBoundary(ctx, "th-mix"); err != nil {
+		t.Fatal(err)
+	}
+
+	// New triggerless anomaly turn, finalized outcome_unknown with the
+	// explicit online verdict; its durable record is still pending.
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-anom", ThreadID: "th-mix", AgentID: "executor",
+		Status: "running", StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteRunDetailed(ctx, RunCompletion{
+		ID: "run-anom", ThreadID: "th-mix", Status: "outcome_unknown",
+		OutcomeCause: OutcomeCauseOnline, OutcomeExplicit: true,
+		EndedAt: 2, DurationMs: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.recordOnlineVerdict("run-anom"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A separate disconnect freeze scoped to run-disc on the same
+	// thread — its own work is cleanly auto-resumable.
+	freezeNewDisconnectRun(t, ctx, st, "th-mix", "run-disc")
+
+	if _, err := autoResumeOutcome(t, ctx, st, "th-mix", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("auto resume = %v, want ErrNoUnknownOutcome (live triggerless anomaly)", err)
+	}
+	for _, id := range []string{"run-anom", "run-disc"} {
+		if r, _ := st.GetRun(ctx, id); r.Status != "outcome_unknown" {
+			t.Fatalf("%s = %s, want outcome_unknown (resume refused)", id, r.Status)
+		}
+	}
+	if th, _ := st.GetThread(ctx, "th-mix"); th.Status != "outcome_unknown" {
+		t.Fatalf("th-mix = %s, want outcome_unknown", th.Status)
+	}
+	// The anomaly's pending verdict evidence is untouched — the refused
+	// resume never consumed it.
+	if !verdictFileExists(dbPath, "run-anom") {
+		t.Fatal("run-anom pending verdict record lost")
+	}
+}
+
+// TestLegacyBoundaryCoverageFallback pins historical-data compatibility:
+// run rows written before boundary_covered existed (NULL) keep the
+// message-id evidence for TRIGGERED runs, while triggerless legacy rows
+// — which carry no ordering proof — stay conservatively protected
+// rather than inheriting any historical non-zero boundary.
+func TestLegacyBoundaryCoverageFallback(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openVerdictStore(t)
+
+	// th-leg-t: legacy triggered run whose trigger a pre-mechanism
+	// !stop covered — still decided work, keeps interrupted+online.
+	createBatchTestThread(t, ctx, st, "th-leg-t")
+	trig, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-leg-t", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "TASK",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-leg-t", ThreadID: "th-leg-t", AgentID: "executor",
+		TriggerMsgID: trig.ID, Status: "running", StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Rewrite history: NULL coverage (pre-mechanism row) and a
+	// cancel_seq advanced WITHOUT the run marking new code performs.
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE runs SET boundary_covered = NULL WHERE id = 'run-leg-t'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE threads SET cancel_seq = ? WHERE id = 'th-leg-t'`, trig.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MarkRunOutcomeOnline(ctx, "run-leg-t", "ambiguous"); err != nil {
+		t.Fatal(err)
+	}
+
+	// th-leg-u: legacy triggerless run on a boundary-touched thread —
+	// no ordering evidence exists, so it must be conservatively
+	// protected (upgraded + frozen), NOT exempted by history.
+	createBatchTestThread(t, ctx, st, "th-leg-u")
+	if _, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-leg-u", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "PRIOR",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-leg-u", ThreadID: "th-leg-u", AgentID: "executor",
+		Status: "running", StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE runs SET boundary_covered = NULL WHERE id = 'run-leg-u'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE threads SET cancel_seq = (SELECT COALESCE(MAX(id),0) FROM messages WHERE thread_id = 'th-leg-u') WHERE id = 'th-leg-u'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MarkRunOutcomeOnline(ctx, "run-leg-u", "ambiguous"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.RecoverOnStartup(ctx); err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+
+	// Triggered legacy row: trigger <= cancel_seq → covered → keeps
+	// interrupted + online, thread stays open.
+	if r, _ := st.GetRun(ctx, "run-leg-t"); r.Status != "interrupted" {
+		t.Fatalf("run-leg-t = %s, want interrupted (legacy covered)", r.Status)
+	}
+	if got := outcomeCauseOf(t, st, "run-leg-t"); got != OutcomeCauseOnline {
+		t.Fatalf("run-leg-t cause = %q, want online", got)
+	}
+	if th, _ := st.GetThread(ctx, "th-leg-t"); th.Status == "outcome_unknown" {
+		t.Fatal("th-leg-t frozen by legacy covered run")
+	}
+
+	// Triggerless legacy row: no ordering proof → upgraded and frozen.
+	if r, _ := st.GetRun(ctx, "run-leg-u"); r.Status != "outcome_unknown" {
+		t.Fatalf("run-leg-u = %s, want outcome_unknown (conservative)", r.Status)
+	}
+	if got := outcomeCauseOf(t, st, "run-leg-u"); got != OutcomeCauseOnline {
+		t.Fatalf("run-leg-u cause = %q, want online", got)
+	}
+	if th, _ := st.GetThread(ctx, "th-leg-u"); th.Status != "outcome_unknown" {
+		t.Fatalf("th-leg-u = %s, want outcome_unknown", th.Status)
+	}
+	assertNoPendingVerdicts(t, st)
+}
+
+// TestLegacyOutcomeUnknownRowExemptButNotFlipped covers databases an
+// older build left with a boundary-covered outcome_unknown row whose
+// coverage column is still NULL: the message-id fallback still exempts
+// it as decided foreign work for a NEW freeze's auto-resume, and it is
+// never flipped to auto_resumed.
+func TestLegacyOutcomeUnknownRowExemptButNotFlipped(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openVerdictStore(t)
+
+	triggerID := seedRunningVerdictRun(t, ctx, st, "th-lu", "run-old")
+	// Pre-mechanism boundary evidence only: NULL coverage + cancel_seq
+	// at the trigger — exactly what a migrated old database carries.
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE runs SET boundary_covered = NULL WHERE id = 'run-old'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE threads SET cancel_seq = ? WHERE id = 'th-lu'`, triggerID); err != nil {
+		t.Fatal(err)
+	}
+	// The stale outcome_unknown row an older build produced.
+	if err := st.CompleteRunDetailed(ctx, RunCompletion{
+		ID: "run-old", ThreadID: "th-lu", Status: "outcome_unknown",
+		OutcomeCause: OutcomeCauseOnline, OutcomeExplicit: true,
+		EndedAt: 2, DurationMs: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if triggerID == 0 {
+		t.Fatal("no trigger")
+	}
+
+	freezeNewDisconnectRun(t, ctx, st, "th-lu", "run-new")
+	if _, err := autoResumeOutcome(t, ctx, st, "th-lu", "note", "executor", "notice", false); err != nil {
+		t.Fatalf("auto resume = %v, want success", err)
+	}
+	if r, _ := st.GetRun(ctx, "run-new"); r.Status != "auto_resumed" {
+		t.Fatalf("run-new = %s, want auto_resumed", r.Status)
+	}
+	// The legacy decided row keeps its honest status — never flipped.
+	if r, _ := st.GetRun(ctx, "run-old"); r.Status != "outcome_unknown" {
+		t.Fatalf("run-old = %s, want outcome_unknown (decided, untouched)", r.Status)
+	}
+	if th, _ := st.GetThread(ctx, "th-lu"); th.Status != "open" {
+		t.Fatalf("th-lu = %s, want open", th.Status)
 	}
 }

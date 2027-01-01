@@ -235,7 +235,8 @@ CREATE TABLE IF NOT EXISTS runs (
     dispatch_phase    TEXT NOT NULL DEFAULT '',
     outcome_cause     TEXT NOT NULL DEFAULT '',
     outcome_node      TEXT NOT NULL DEFAULT '',
-    outcome_lost_conn TEXT NOT NULL DEFAULT ''
+    outcome_lost_conn TEXT NOT NULL DEFAULT '',
+    boundary_covered  INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
@@ -782,15 +783,16 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	// rows out: they cannot carry a received anomaly.
 	//
 	// The SAME human-boundary veto the orphan audit applies also gates
-	// the upgrade: a run whose trigger a !stop/!reset already covers
-	// (or a triggerless run on a boundary-touched thread) was decided
-	// by the operator — upgrading it would leave an outcome_unknown
-	// row no freeze ever claims, which then vetoes every LATER freeze's
-	// auto-resume on this thread. Such runs keep the plain
-	// 'interrupted' attribution instead.
+	// the upgrade: a run a !stop/!reset already covers (explicitly
+	// marked, or a legacy triggered run whose trigger the boundary
+	// reached) was decided by the operator — upgrading it would leave
+	// an outcome_unknown row no freeze ever claims, which then vetoes
+	// every LATER freeze's auto-resume on this thread. Such runs keep
+	// the plain 'interrupted' attribution instead.
 	ouRows, err := tx.QueryContext(ctx, `
 		SELECT r.id, r.trigger_msg_id,
-		       COALESCE(t.reset_seq, 0), COALESCE(t.cancel_seq, 0)
+		       COALESCE(t.reset_seq, 0), COALESCE(t.cancel_seq, 0),
+		       COALESCE(r.boundary_covered, -1)
 		FROM runs r
 		LEFT JOIN threads t ON t.id = r.thread_id
 		WHERE r.status = 'interrupted'
@@ -803,12 +805,12 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	var onlineUpgrades []string
 	for ouRows.Next() {
 		var id string
-		var triggerID, resetSeq, cancelSeq int64
-		if err := ouRows.Scan(&id, &triggerID, &resetSeq, &cancelSeq); err != nil {
+		var triggerID, resetSeq, cancelSeq, covered int64
+		if err := ouRows.Scan(&id, &triggerID, &resetSeq, &cancelSeq, &covered); err != nil {
 			_ = ouRows.Close()
 			return res, err
 		}
-		if humanBoundaryCoveredRun(triggerID, resetSeq, cancelSeq) {
+		if humanBoundaryCoveredRun(triggerID, resetSeq, cancelSeq, covered) {
 			continue
 		}
 		onlineUpgrades = append(onlineUpgrades, id)
@@ -1130,10 +1132,9 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	// resolved them and re-bound the freeze marker to the claiming run
 	// (a fresh marker write here would wrongly overwrite it and lose
 	// the wake bookkeeping). Human
-	// !stop/!reset boundaries at or past the run's trigger veto the
-	// freeze — the human already decided the turn's fate; runs without
-	// a message trigger freeze only on threads no boundary ever
-	// touched.
+	// !stop/!reset boundaries veto the freeze for the runs they
+	// actually covered — explicit marks first, legacy trigger evidence
+	// only for rows that predate the marking column.
 	// Freeze attribution comes ONLY from the run's persisted
 	// outcome_cause/outcome_node/outcome_lost_conn — the trusted triple
 	// the finalize path recorded atomically with the terminal status
@@ -1152,7 +1153,7 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	orRows, err := tx.QueryContext(ctx, `
 		SELECT r.id, r.thread_id, r.trigger_msg_id,
 		       r.outcome_cause, r.outcome_node, r.outcome_lost_conn,
-		       t.reset_seq, t.cancel_seq
+		       t.reset_seq, t.cancel_seq, COALESCE(r.boundary_covered, -1)
 		FROM runs r
 		JOIN threads t ON t.id = r.thread_id
 		WHERE r.status = 'outcome_unknown'
@@ -1175,12 +1176,14 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		lostConn  string
 		resetSeq  int64
 		cancelSeq int64
+		covered   int64
 	}
 	var orphans []orphanUnknownRun
 	for orRows.Next() {
 		var o orphanUnknownRun
 		if err := orRows.Scan(&o.runID, &o.threadID, &o.triggerID,
-			&o.cause, &o.causeNode, &o.lostConn, &o.resetSeq, &o.cancelSeq); err != nil {
+			&o.cause, &o.causeNode, &o.lostConn, &o.resetSeq, &o.cancelSeq,
+			&o.covered); err != nil {
 			_ = orRows.Close()
 			return res, err
 		}
@@ -1191,12 +1194,13 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 		return res, err
 	}
 	for _, o := range orphans {
-		// A human boundary at or past the turn's trigger means the
-		// operator already saw this work and chose a resolution —
-		// re-freezing would override that decision. Triggerless runs
-		// (internal/scheduled turns) freeze only when no boundary
-		// ever landed on the thread.
-		if humanBoundaryCoveredRun(o.triggerID, o.resetSeq, o.cancelSeq) {
+		// A human boundary covering this run means the operator
+		// already saw this work and chose a resolution — re-freezing
+		// would override that decision. Coverage comes from the
+		// explicit stop/reset mark (or the legacy trigger evidence
+		// for pre-marking rows), never from a bare historical
+		// boundary on the thread.
+		if humanBoundaryCoveredRun(o.triggerID, o.resetSeq, o.cancelSeq, o.covered) {
 			continue
 		}
 		// DAG task runs freeze with 'graphs' attribution — the same
@@ -2165,19 +2169,41 @@ func (s *Store) resolveUnknownOutcome(ctx context.Context, threadID, newThreadSt
 	return latest, nil
 }
 
+// boundaryCoveredLegacy is the sentinel callers pass for
+// runs.boundary_covered when the row predates the explicit
+// boundary-marking mechanism (the column stays NULL on such rows):
+// neither provably covered nor provably uncovered, so the legacy
+// message-id evidence decides.
+const boundaryCoveredLegacy = -1
+
 // humanBoundaryCoveredRun reports whether a human !stop/!reset boundary
-// already covers this run's trigger — the single per-run veto every
-// audit shares: a triggered run is covered when reset_seq or cancel_seq
-// reached its trigger message (the operator saw this work and chose a
-// resolution); a triggerless run (internal/scheduled turns) is covered
-// once ANY boundary ever landed on the thread. Frozen threads keep
-// their protection regardless — this only decides whether NEW freeze
-// or upgrade work may treat the run as already decided.
-func humanBoundaryCoveredRun(triggerMsgID, resetSeq, cancelSeq int64) bool {
-	if triggerMsgID > 0 {
-		return resetSeq >= triggerMsgID || cancelSeq >= triggerMsgID
+// already covers this run — the single per-run veto every audit shares.
+// Coverage evidence, strongest first:
+//
+//   - boundaryCovered = 1: a stop/reset transaction explicitly marked
+//     this run while it existed — the boundary strictly follows the
+//     run's creation, whatever its trigger or message ordering.
+//   - boundaryCovered = 0: the run was written under the marking
+//     mechanism and no boundary has covered it since — never covered,
+//     even when its trigger message predates a historical boundary (a
+//     retried turn legitimately reuses the old trigger id, and a
+//     triggerless turn has no message ordering at all).
+//   - boundaryCoveredLegacy (NULL column): fall back to the only
+//     ordering evidence old rows carry — a triggered run is covered
+//     when reset_seq or cancel_seq reached its trigger message. A
+//     triggerless legacy run has NO proof any boundary postdates its
+//     creation, so it stays conservatively uncovered: historical
+//     non-zero boundaries must never exempt work they cannot be shown
+//     to have decided.
+//
+// Frozen threads keep their protection regardless — this only decides
+// whether NEW freeze or upgrade work may treat the run as already
+// decided.
+func humanBoundaryCoveredRun(triggerMsgID, resetSeq, cancelSeq, boundaryCovered int64) bool {
+	if boundaryCovered >= 0 {
+		return boundaryCovered > 0
 	}
-	return resetSeq != 0 || cancelSeq != 0
+	return triggerMsgID > 0 && (resetSeq >= triggerMsgID || cancelSeq >= triggerMsgID)
 }
 
 // recordThreadOutcomeFreezeTx writes the freeze marker for a thread that
@@ -2919,11 +2945,13 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, e
 }
 
 // outcomeUnknownRun is one 'outcome_unknown' run row plus the trigger
-// message and persisted attribution the freeze-scope guard needs.
+// message, persisted attribution and boundary coverage the
+// freeze-scope guard needs.
 type outcomeUnknownRun struct {
 	id      string
 	cause   string
 	trigger int64
+	covered int64
 }
 
 // outcomeUnknownRunsTx lists every 'outcome_unknown' run on the thread
@@ -2931,14 +2959,14 @@ type outcomeUnknownRun struct {
 // UPDATE's snapshot exactly.
 func outcomeUnknownRunsTx(ctx context.Context, tx sqlTx, threadID string) ([]outcomeUnknownRun, error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, outcome_cause, trigger_msg_id FROM runs WHERE thread_id = ? AND status = 'outcome_unknown'`, threadID)
+		`SELECT id, outcome_cause, trigger_msg_id, COALESCE(boundary_covered, -1) FROM runs WHERE thread_id = ? AND status = 'outcome_unknown'`, threadID)
 	if err != nil {
 		return nil, err
 	}
 	var unknown []outcomeUnknownRun
 	for rows.Next() {
 		var u outcomeUnknownRun
-		if err := rows.Scan(&u.id, &u.cause, &u.trigger); err != nil {
+		if err := rows.Scan(&u.id, &u.cause, &u.trigger, &u.covered); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -2964,7 +2992,7 @@ func outcomeUnknownRunsTx(ctx context.Context, tx sqlTx, threadID string) ([]out
 // legacy freezes, under which EVERY unknown run is this freeze's work.
 //
 // One exemption keeps old decided work from wedging new freezes: a run
-// whose trigger a human !stop/!reset boundary already covers
+// a human !stop/!reset boundary already covers
 // (humanBoundaryCoveredRun — the same veto the startup orphan audit
 // applies) is work the operator resolved BEFORE this freeze existed.
 // It is exempt ONLY while it sits outside the freeze's scope: foreign
@@ -3001,13 +3029,14 @@ func outcomeRunsCoveredByFreeze(ctx context.Context, tx sqlTx, threadID string, 
 		return nil, true, nil
 	}
 
-	// Partition human-decided runs: a boundary-covered trigger means
-	// the operator already chose this work's fate, so it is exempt
-	// from the scope requirement — but only OUTSIDE the freeze's
-	// covered set (enforced below).
+	// Partition human-decided runs: explicit stop/reset coverage (or
+	// the legacy trigger evidence for pre-marking rows) means the
+	// operator already chose this work's fate, so it is exempt from the
+	// scope requirement — but only OUTSIDE the freeze's covered set
+	// (enforced below).
 	decided := make(map[string]bool)
 	for _, u := range unknown {
-		if humanBoundaryCoveredRun(u.trigger, resetSeq, cancelSeq) {
+		if humanBoundaryCoveredRun(u.trigger, resetSeq, cancelSeq, u.covered) {
 			decided[u.id] = true
 		}
 	}
@@ -3351,6 +3380,14 @@ func (s *Store) ResetThreadSeq(ctx context.Context, threadID string) (int64, err
 	if _, err := tx.ExecContext(ctx, "DELETE FROM thread_push_retries WHERE thread_id = ?", threadID); err != nil {
 		return 0, err
 	}
+	// !reset is a human boundary like !stop: every run existing now is
+	// decided work, marked explicitly so audits never infer coverage
+	// from the historical reset_seq/cancel_seq values alone.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE runs SET boundary_covered = 1 WHERE thread_id = ?
+	`, threadID); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -3362,15 +3399,34 @@ func (s *Store) ResetThreadSeq(ctx context.Context, threadID string) (int64, err
 // must never be resurrected by restart recovery, worker-online resume or
 // update drain-resume, while messages arriving after the stop (id >
 // cancel_seq) remain resumable. Monotonic — repeated stops only advance it.
+//
+// The same transaction explicitly marks every run row that already
+// exists as boundary-covered: the stop decides the fate of all work
+// present at this instant — triggered or triggerless, message-backed or
+// not — so later audits never have to infer coverage from historical
+// non-zero boundaries. Runs created after this commit keep
+// boundary_covered = 0 and stay live work.
 func (s *Store) MarkThreadStopBoundary(ctx context.Context, threadID string) error {
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE threads
 		SET cancel_seq = MAX(cancel_seq, COALESCE((
 			SELECT MAX(id) FROM messages WHERE thread_id = ?
 		), 0))
 		WHERE id = ?
-	`, threadID, threadID)
-	return err
+	`, threadID, threadID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE runs SET boundary_covered = 1 WHERE thread_id = ?
+	`, threadID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) DeleteThread(ctx context.Context, threadID string) error {
@@ -4037,9 +4093,13 @@ func insertRun(ctx context.Context, ex interface {
 			metricsJSON = string(b)
 		}
 	}
+	// boundary_covered starts at 0 — "written under the marking
+	// mechanism, not yet covered by any human boundary". Stop/reset
+	// transactions flip existing rows to 1; rows predating the column
+	// keep NULL and are handled by the legacy evidence fallback.
 	_, err := ex.ExecContext(ctx, `
-		INSERT INTO runs(id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id, metrics_json)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO runs(id, thread_id, agent_id, trigger_msg_id, is_repair, status, action, error_msg, started_at, ended_at, duration_ms, token_usage, log_path, batch_id, metrics_json, boundary_covered)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
 	`, r.ID, r.ThreadID, r.AgentID, r.TriggerMsgID, boolToInt(r.IsRepair), r.Status, r.Action, r.ErrorMsg, r.StartedAt, r.EndedAt, r.DurationMs, r.TokenUsage, r.LogPath, r.BatchID, metricsJSON)
 	return err
 }
@@ -4936,6 +4996,10 @@ func migrateColumns(db *sql.DB) (bool, error) {
 		{"thread_outcomes", "wake_claim_run_id", "ALTER TABLE thread_outcomes ADD COLUMN wake_claim_run_id TEXT NOT NULL DEFAULT ''"},
 		{"thread_outcomes", "wake_claim_note_id", "ALTER TABLE thread_outcomes ADD COLUMN wake_claim_note_id INTEGER NOT NULL DEFAULT 0"},
 		{"thread_outcomes", "wake_dispatch_at", "ALTER TABLE thread_outcomes ADD COLUMN wake_dispatch_at INTEGER NOT NULL DEFAULT 0"},
+		// Nullable on purpose: NULL marks run rows written before the
+		// explicit boundary-marking mechanism existed, so audits can
+		// tell "provably uncovered" (0) from "no evidence" (NULL).
+		{"runs", "boundary_covered", "ALTER TABLE runs ADD COLUMN boundary_covered INTEGER"},
 	}
 	for _, m := range migrations {
 		rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", m.table))
