@@ -534,7 +534,11 @@ type RemoteNode struct {
 	// an in-flight request id (currently only runtime.run_turn via
 	// WithRunTurnResponse). It fires on the read loop when the matching
 	// response envelope arrives — before the response is delivered — so
-	// receipt is proven even for error replies that carry no events.
+	// receipt is proven even for error replies that carry no events. An
+	// entry lives only as long as its call: it is removed when the
+	// response is read, when the send fails, when the caller's context
+	// ends, and on connection close, so a reply landing after the call
+	// finished can never fire a stale callback.
 	respHooks map[string]func()
 	turns     map[string]*activeRemoteTurn
 	closed    bool
@@ -690,8 +694,9 @@ func (rn *RemoteNode) run() {
 				// response (RunTurn returning) can rely on the receipt
 				// hook having already run. The hook is per request id,
 				// so other RPCs' replies and runtime.cancel acks never
-				// match; a hook left behind by a ctx-cancelled call still
-				// fires here because the response genuinely arrived.
+				// match; a ctx-cancelled call has already removed its
+				// hook, so only a response dequeued before the cancel
+				// cleanup can still fire here.
 				onResp()
 			}
 			if ch != nil {
@@ -814,11 +819,17 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 // reply, including error responses (plain errors, auth_required,
 // outcome_unknown) that carry no payload; it never fires for a request
 // that was only written, a failed send, a local context cancellation, a
-// disconnect without a response, or another request's reply. The hook
-// survives a caller-side ctx cancellation so a response arriving after the
-// caller gave up still counts as receipt evidence; it is dropped with the
-// request when the write fails and with the connection on close. Because
-// it runs on the read loop it must return quickly and must not block.
+// disconnect without a response, or another request's reply.
+//
+// The hook is bound to the call's lifetime: the ctx.Done branch removes
+// it together with the pending entry, so a response that arrives after
+// the caller has cancelled finds nothing registered and cannot fire. The
+// read loop's map removal is the linearization point — a hook it already
+// dequeued still fires once because that response was read before the
+// cancel cleanup, while anything still in the map is dropped. The hook is
+// also dropped with the request when the write fails and with the
+// connection on close. Because it runs on the read loop it must return
+// quickly and must not block.
 func (rn *RemoteNode) callWithResponseHook(ctx context.Context, method string, payload any, out any, onResponse func()) error {
 	id := fmt.Sprintf("%s-req-%d", rn.connID, rn.mgr.reqSeq.Add(1))
 	ch := make(chan Envelope, 1)
@@ -927,9 +938,12 @@ func (rn *RemoteNode) callWithResponseHook(ctx context.Context, method string, p
 	case <-ctx.Done():
 		rn.mu.Lock()
 		delete(rn.pending, id)
-		// respHooks deliberately survives: the request was already on the
-		// wire, so a response that arrives after the caller gave up is
-		// still genuine receipt evidence. It is dropped on conn close.
+		// The call is over, so the receipt hook goes with the pending
+		// entry: a response arriving after cancellation finds nothing
+		// registered and cannot fire it. A hook the read loop already
+		// dequeued still fires — that response was read before this
+		// cleanup, so it is genuine receipt rather than a late reply.
+		delete(rn.respHooks, id)
 		rn.mu.Unlock()
 		return ctx.Err()
 	}
@@ -1333,8 +1347,12 @@ type runTurnResponseHookKey struct{}
 // context cancellation, a disconnect without a response, another RPC's
 // reply, or a runtime.cancel acknowledgement: those outcomes leave the
 // turn's remote result unproven. Local (non-remote) runtimes ignore the
-// value entirely, and a response arriving after a local cancellation
-// still counts because it proves the worker answered.
+// value entirely. The hook is bound to the call's lifetime: once RunTurn
+// has returned — including via local cancellation — any hook still
+// registered is dropped, so a reply arriving afterwards finds nothing and
+// cannot fire. A reply the connection's read loop already dequeued still
+// fires once, because it proves the worker answered before the call
+// ended.
 //
 // fn runs synchronously on the worker connection's read loop, so it must
 // be fast and must not block. A later WithRunTurnResponse call on the
