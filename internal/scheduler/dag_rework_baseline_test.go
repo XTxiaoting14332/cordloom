@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -338,7 +339,7 @@ func TestDagPauseResumeUndeliveredRequeueKeepsCommitBaseline(t *testing.T) {
 			}
 			once.Do(func() { close(started) })
 			<-tctx.Done()
-			return "", tctx.Err()
+			return "", fmt.Errorf("%w: %w", runtime.ErrTurnStoppedByCancel, tctx.Err())
 		}
 		if _, err := os.Stat(filepath.Join(th.WorkspacePath, "paused.txt")); err == nil {
 			sawPaused.Store(true)

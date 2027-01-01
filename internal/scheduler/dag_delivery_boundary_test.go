@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -614,7 +615,7 @@ func TestDagMixedPoolReadCheckpointPlanClaims(t *testing.T) {
 				default:
 				}
 				<-tctx.Done()
-				return "", tctx.Err()
+				return "", fmt.Errorf("%w: %w", runtime.ErrTurnStoppedByCancel, tctx.Err())
 			}
 			return "规划完成。", nil
 		case "executor":

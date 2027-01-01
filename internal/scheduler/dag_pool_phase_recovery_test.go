@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -214,7 +215,7 @@ func TestDagReadCheckpointResumeByPlanMember(t *testing.T) {
 			if planCalls.Add(1) == 1 {
 				startedOnce.Do(func() { close(started) })
 				<-tctx.Done()
-				return "", tctx.Err()
+				return "", fmt.Errorf("%w: %w", runtime.ErrTurnStoppedByCancel, tctx.Err())
 			}
 			return "规划完成。", nil
 		case "executor":
