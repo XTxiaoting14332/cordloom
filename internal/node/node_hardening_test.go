@@ -707,3 +707,109 @@ func TestCallCancelDuringWriteLockWaitSkipsWrite(t *testing.T) {
 		t.Fatalf("peer received %d requests, want exactly the control run_turn: %+v", len(reqs), reqs)
 	}
 }
+
+// ctxGateRuntime parks RunTurn until the turn context ends, then reports
+// the context error — the same shape real runtimes produce when the
+// worker's connection context is torn down mid-turn.
+type ctxGateRuntime struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (g *ctxGateRuntime) EnsureSession(_ context.Context, _ store.Agent, _ store.Thread, _ string) (string, error) {
+	return "ctxgate-sess", nil
+}
+
+func (g *ctxGateRuntime) RunTurn(ctx context.Context, _, _ string, _ func(runtime.Event)) (string, error) {
+	g.once.Do(func() { close(g.started) })
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func (g *ctxGateRuntime) Cancel(_ string) error { return nil }
+
+// TestWorkerTeardownTurnReplyStaysDisconnect: when the worker's run
+// context is cancelled mid-turn (planned restart, process exit), the
+// parked turn reports context.Canceled and the reply path races the
+// connection teardown. That reply is teardown noise — it must never
+// reach the hub, or the hub would classify the lost turn as a plain
+// failure instead of the in-flight disconnect (outcome_unknown) it
+// really is.
+func TestWorkerTeardownTurnReplyStaysDisconnect(t *testing.T) {
+	ctx := context.Background()
+	mgr, wsURL, cleanup := startTestHub(t, "tok", nil)
+	defer cleanup()
+
+	dir := t.TempDir()
+	gate := &ctxGateRuntime{started: make(chan struct{})}
+	w, err := NewWorker(WorkerConfig{
+		HubURL:        wsURL,
+		Token:         "tok",
+		NodeID:        "node-teardown",
+		WorkspaceRoot: filepath.Join(dir, "worker-ws"),
+		Runtimes:      map[string]runtime.Runtime{"mock": gate},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerCtx, workerCancel := context.WithCancel(ctx)
+	defer workerCancel()
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- w.Run(workerCtx) }()
+	defer func() {
+		workerCancel()
+		select {
+		case <-workerDone:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	waitNodeOnline(t, mgr, "node-teardown", nil)
+	exec, err := mgr.Get("node-teardown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, ok := exec.Runtime("mock")
+	if !ok {
+		t.Fatal("mock runtime not advertised")
+	}
+	sid, err := rt.EnsureSession(ctx, store.Agent{ID: "a"}, store.Thread{ID: "th"}, "sys")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type turnResult struct {
+		reply string
+		err   error
+	}
+	resCh := make(chan turnResult, 1)
+	go func() {
+		reply, err := rt.RunTurn(runtime.WithTurnMeta(ctx, runtime.TurnMeta{RunID: "run-teardown"}), sid, "task", nil)
+		resCh <- turnResult{reply, err}
+	}()
+
+	select {
+	case <-gate.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never started the gated turn")
+	}
+
+	// Worker teardown mid-turn: the conn context dies, the parked turn
+	// reports ctx.Err(), and writeEnvelope must suppress the reply so
+	// the hub only ever observes the disconnect.
+	workerCancel()
+	select {
+	case <-workerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not exit after cancel")
+	}
+
+	select {
+	case res := <-resCh:
+		if !errors.Is(res.err, ErrTurnOutcomeUnknown) {
+			t.Fatalf("expected ErrTurnOutcomeUnknown, got reply=%q err=%v", res.reply, res.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunTurn did not return after worker teardown")
+	}
+}

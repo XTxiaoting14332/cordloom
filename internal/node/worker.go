@@ -529,8 +529,26 @@ func (w *Worker) SetUpdateHold(on bool) {
 }
 
 func (wc *workerConn) writeEnvelope(env Envelope) error {
+	// A dead connection context means teardown is already underway:
+	// connCancel fires before wc.close() marks the conn closed, so
+	// frames written in that window can still reach the hub ahead of
+	// the close. A turn's "context canceled" error response delivered
+	// that way is teardown noise, not a business answer — the hub
+	// would classify it as a definitive failure instead of the
+	// in-flight disconnect (outcome_unknown) it really is. Suppress
+	// every frame once the conn context is done.
+	if wc.ctx != nil {
+		if err := wc.ctx.Err(); err != nil {
+			return err
+		}
+	}
 	wc.writeMu.Lock()
 	defer wc.writeMu.Unlock()
+	if wc.ctx != nil {
+		if err := wc.ctx.Err(); err != nil {
+			return err
+		}
+	}
 	wc.closedMu.Lock()
 	closed := wc.closed
 	wc.closedMu.Unlock()
