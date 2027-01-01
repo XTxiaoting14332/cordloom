@@ -1486,3 +1486,181 @@ func TestThreadPushRetryCleanedOnResetAndDelete(t *testing.T) {
 		t.Fatalf("expected retry cleared on DeleteThread, got %v", err)
 	}
 }
+
+func seedOutcomeThread(t *testing.T, ctx context.Context, st *Store, id string) (triggerMsg Message) {
+	t.Helper()
+	createBatchTestThread(t, ctx, st, id)
+	if _, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: id, AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "earlier",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	triggerMsg, _, err = st.InsertMessage(ctx, Message{
+		ThreadID: id, AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "TASK-LOST",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-" + id, ThreadID: id, AgentID: "executor",
+		TriggerMsgID: triggerMsg.ID, Status: "outcome_unknown",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return triggerMsg
+}
+
+func TestOutcomeFreezeMarkerAndAutoResume(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	trigger := seedOutcomeThread(t, ctx, st, "th-ou")
+
+	// A session watermark behind the trigger proves auto-resume advances it.
+	if err := st.UpsertSession(ctx, Session{
+		AgentID: "executor", ThreadID: "th-ou", RuntimeSessionID: "s-1",
+		LastSeenMsgID: trigger.ID - 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-ou"); err != nil {
+		t.Fatal(err)
+	}
+	// Re-freezing an already-frozen thread is a no-op: the FIRST marker
+	// (head/frozen_at) must survive.
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-ou"); err != nil {
+		t.Fatal(err)
+	}
+
+	frozen, err := st.ListOutcomeUnknownThreads(ctx)
+	if err != nil || len(frozen) != 1 {
+		t.Fatalf("frozen list = %+v err=%v", frozen, err)
+	}
+	if frozen[0].OutcomeHead != trigger.ID || frozen[0].OutcomeFrozenAt <= 0 {
+		t.Fatalf("marker = head %d frozen_at %d, want head %d frozen_at>0",
+			frozen[0].OutcomeHead, frozen[0].OutcomeFrozenAt, trigger.ID)
+	}
+
+	run, err := st.AutoResumeUnknownOutcome(ctx, "th-ou")
+	if err != nil {
+		t.Fatalf("auto resume: %v", err)
+	}
+	if run.Status != "outcome_unknown" {
+		t.Fatalf("returned run status = %s", run.Status)
+	}
+	th, _ := st.GetThread(ctx, "th-ou")
+	if th.Status != "open" {
+		t.Fatalf("thread status = %s, want open", th.Status)
+	}
+	got, _ := st.GetRun(ctx, "run-th-ou")
+	if got.Status != "auto_resumed" {
+		t.Fatalf("run status = %s, want auto_resumed (never confirmed_done)", got.Status)
+	}
+	sess, err := st.GetSession(ctx, "executor", "th-ou")
+	if err != nil || sess.LastSeenMsgID < trigger.ID {
+		t.Fatalf("session watermark = %+v err=%v, want >= %d", sess, err, trigger.ID)
+	}
+
+	// Second resolve is a no-op guard failure, not a double transition.
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-ou"); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("second auto resume = %v, want ErrNoUnknownOutcome", err)
+	}
+}
+
+func TestAutoResumeRefusesWithoutMarkerAndBoundaries(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Legacy freeze: status flipped without a marker must stay manual.
+	seedOutcomeThread(t, ctx, st, "th-legacy")
+	if err := st.UpdateThreadStatus(ctx, "th-legacy", "outcome_unknown"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-legacy"); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("markerless freeze = %v, want ErrNoUnknownOutcome", err)
+	}
+
+	// !stop boundary at/after the freeze head vetoes auto recovery.
+	seedOutcomeThread(t, ctx, st, "th-stop")
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-stop"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkThreadStopBoundary(ctx, "th-stop"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-stop"); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("post-freeze !stop = %v, want ErrNoUnknownOutcome", err)
+	}
+
+	// !reset boundary likewise vetoes (reset keeps outcome_unknown status).
+	seedOutcomeThread(t, ctx, st, "th-reset")
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-reset"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ResetThreadSeq(ctx, "th-reset"); err != nil {
+		t.Fatal(err)
+	}
+	th, _ := st.GetThread(ctx, "th-reset")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("reset must preserve outcome_unknown, got %s", th.Status)
+	}
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-reset"); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("post-freeze !reset = %v, want ErrNoUnknownOutcome", err)
+	}
+
+	// A boundary BEFORE the freeze does not veto: messages after it are
+	// exactly what the recovery is allowed to continue from.
+	seedOutcomeThread(t, ctx, st, "th-pre")
+	if err := st.MarkThreadStopBoundary(ctx, "th-pre"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.InsertMessage(ctx, Message{
+		ThreadID: "th-pre", AuthorType: "human", AuthorID: "human", Kind: "speech", Content: "after-stop",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-pre"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-pre"); err != nil {
+		t.Fatalf("pre-freeze boundary must not veto: %v", err)
+	}
+}
+
+func TestOutcomeMarkerBackfillOnReopen(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db", "test.db")
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trigger := seedOutcomeThread(t, ctx, st, "th-old")
+	// Freeze WITHOUT a marker — simulates a pre-upgrade outcome_unknown row.
+	if err := st.UpdateThreadStatus(ctx, "th-old", "outcome_unknown"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.CheckpointAndClose() })
+	frozen, err := st2.ListOutcomeUnknownThreads(ctx)
+	if err != nil || len(frozen) != 1 {
+		t.Fatalf("frozen list = %+v err=%v", frozen, err)
+	}
+	// Backfilled marker: head = current max message id, frozen_at = 0
+	// (unbounded DAG scoping for legacy freezes).
+	if frozen[0].OutcomeHead != trigger.ID {
+		t.Fatalf("backfilled head = %d, want %d", frozen[0].OutcomeHead, trigger.ID)
+	}
+	if frozen[0].OutcomeFrozenAt != 0 {
+		t.Fatalf("backfilled frozen_at = %d, want 0", frozen[0].OutcomeFrozenAt)
+	}
+}

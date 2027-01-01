@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -376,8 +377,13 @@ func (s *Scheduler) SetNodeManager(m *node.Manager) {
 		// A worker that was offline at startup resume time gets another
 		// chance here: unconsumed human messages bound to it were left
 		// pending and are re-driven once the node is reachable again.
+		// outcome_unknown threads recover automatically too — the per-
+		// thread node checks inside keep this scoped to freezes whose
+		// implicated nodes are ALL back, so unrelated reconnects cannot
+		// unlock them. Human work keeps priority inside each resume.
 		m.AddOnNodeOnline(func(nodeID string) {
 			s.ResumeUnconsumedHumanWork(context.Background())
+			s.ResumeOutcomeUnknownThreads(context.Background())
 		})
 		// Worker-reported update phases change assignment eligibility
 		// (a node mid-roll must not receive new work from ANY hub) —
@@ -605,6 +611,326 @@ func (s *Scheduler) resumeNodeAvailable(nodeID string) bool {
 	return err == nil
 }
 
+// dagUnknownTaskSlackSec widens the freeze-timestamp bound when scoping
+// interrupted DAG tasks to the current freeze: task finished_at values
+// are written in the same scan/transaction as the thread freeze, so a few
+// seconds of slack absorbs cross-statement clock skew without admitting
+// tasks from an older resolved freeze.
+const dagUnknownTaskSlackSec = 3
+
+// ResumeOutcomeUnknownThreads scans threads parked in 'outcome_unknown'
+// and automatically resumes those whose interrupted work ran on nodes
+// that are all reachable again — the node-reconnect counterpart of
+// ResumeUnconsumedHumanWork. It is invoked on every node-online event,
+// after freeze paths persist their state (covering fast reconnects that
+// beat the offline bookkeeping), at startup, and when update drains
+// release. Every guard is re-verified inside the store transaction, so
+// duplicate callbacks, human !confirm/!retry/!reset/!stop races and
+// cross-node partial recovery all resolve to exactly one outcome.
+func (s *Scheduler) ResumeOutcomeUnknownThreads(ctx context.Context) {
+	frozen, err := s.store.ListOutcomeUnknownThreads(ctx)
+	if err != nil {
+		s.logger.Warn("list outcome_unknown threads failed",
+			"component", "scheduler", "err", logging.Redact(err.Error()))
+		return
+	}
+	for _, ft := range frozen {
+		s.autoResumeUnknownThread(ctx, ft)
+	}
+}
+
+// autoResumeUnknownThread resolves one frozen thread and wakes the right
+// agent when every node the unknown work touched is online again. It
+// never replays DAG subtasks as serial turns: a graph-caused freeze wakes
+// the original dispatcher with a recovery brief instead.
+func (s *Scheduler) autoResumeUnknownThread(ctx context.Context, ft store.FrozenOutcomeThread) {
+	th := ft.Thread
+
+	s.mu.Lock()
+	if s.shuttingDown || s.updateDraining || s.writesFrozen {
+		s.mu.Unlock()
+		return
+	}
+	tc := s.threads[th.ID]
+	if (tc != nil && (tc.cleaning || tc.running)) || ft.OutcomeHead <= 0 ||
+		th.ResetSeq >= ft.OutcomeHead || th.CancelSeq >= ft.OutcomeHead {
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+
+	// Scope interrupted DAG tasks to THIS freeze. frozen_at = 0 (legacy
+	// marker) means unbounded — every unknown task is a candidate.
+	since := int64(0)
+	if ft.OutcomeFrozenAt > 0 {
+		since = ft.OutcomeFrozenAt - dagUnknownTaskSlackSec
+		if since < 0 {
+			since = 0
+		}
+	}
+	dagTasks, err := s.store.ListInterruptedDagTasks(ctx, th.ID, since)
+	if err != nil {
+		s.logger.Warn("list interrupted dag tasks failed",
+			"component", "scheduler", "thread_id", th.ID, "err", logging.Redact(err.Error()))
+		return
+	}
+
+	// Every node the unknown work touched must be reachable before the
+	// guard lifts: the thread's bound node (the wake turn runs there) plus
+	// each interrupted task's assigned node. A freeze caused purely by
+	// local-runtime failures has no remote node and keeps the manual path.
+	bound := node.NormalizeNodeID(th.NodeID)
+	implicated := map[string]bool{bound: true}
+	hasRemote := bound != node.LocalNodeID
+	for _, dt := range dagTasks {
+		n := node.NormalizeNodeID(dt.AssignedNode)
+		implicated[n] = true
+		if n != node.LocalNodeID {
+			hasRemote = true
+		}
+	}
+	if !hasRemote {
+		return
+	}
+	for n := range implicated {
+		if !s.resumeNodeAvailable(n) {
+			return
+		}
+	}
+
+	// A live engine is still draining the freeze — it re-triggers this
+	// scan from unregisterDagEngine once the graph is terminal.
+	if s.dagEngineFor(th.ID) != nil {
+		return
+	}
+
+	run, err := s.store.AutoResumeUnknownOutcome(ctx, th.ID)
+	if err != nil {
+		if !errors.Is(err, store.ErrNoUnknownOutcome) && !errors.Is(err, store.ErrNotFound) {
+			s.logger.Warn("auto-resume outcome_unknown failed",
+				"component", "scheduler", "thread_id", th.ID, "err", logging.Redact(err.Error()))
+		}
+		return
+	}
+
+	ch, err := s.store.GetChannel(ctx, th.ChannelID)
+	if err != nil {
+		return
+	}
+	enabledAgents, err := s.store.ListAgents(ctx, true)
+	if err != nil {
+		return
+	}
+	routable := s.dispatchableAgents(bound, enabledAgents)
+
+	isDag := len(dagTasks) > 0
+	var note, notice, wakeAgentID string
+	if isDag {
+		graphs := s.loadInterruptedGraphs(ctx, th.ID, dagTasks)
+		wakeAgentID, note = s.buildDagResumeNote(ctx, th, graphs, dagTasks)
+		if g := latestInterruptedGraph(graphs); g.ID != "" {
+			notice = fmt.Sprintf("🔁 执行节点已恢复连接，已自动解除任务图「%s」的「执行结果未知」保护并唤醒派发者核对进度继续（系统自动恢复，非人工确认）。",
+				g.ID)
+		} else {
+			notice = "🔁 执行节点已恢复连接，已自动解除「执行结果未知」保护并唤醒派发者核对进度继续（系统自动恢复，非人工确认）。"
+		}
+	} else {
+		wakeAgentID = run.AgentID
+		note = s.buildSerialResumeNote(th)
+	}
+
+	// Persist the recovery brief BEFORE deciding who wakes: it is the
+	// durable context the woken turn (or a human-driven follow-up) reads.
+	noteMsg, _, err := s.store.InsertMessage(ctx, store.Message{
+		ThreadID:   th.ID,
+		AuthorType: "system",
+		AuthorID:   "scheduler",
+		Kind:       "speech",
+		Content:    note,
+	})
+	if err != nil {
+		s.logger.Warn("insert resume note failed",
+			"component", "scheduler", "thread_id", th.ID, "err", logging.Redact(err.Error()))
+		return
+	}
+
+	target := findAgentByID(wakeAgentID, routable)
+	if target.ID == "" {
+		target = findAgentByIDOrFirst(ch.DefaultAgentID, routable)
+	}
+	if !isDag {
+		wakeName := target.Name
+		if wakeName == "" {
+			wakeName = agentDisplayName(wakeAgentID, enabledAgents)
+		}
+		notice = fmt.Sprintf("🔁 执行节点 `%s` 已恢复连接，已自动解除「执行结果未知」保护并唤醒 Agent「%s」核对进度继续（系统自动恢复，非人工确认）。",
+			bound, wakeName)
+	}
+	if m := s.getMessenger(); m != nil {
+		if target.ID == "" {
+			_ = m.SendSystemMessage(ctx, th, notice+" 当前没有可调度的 Agent，请发送新指令或在 WebUI 处理。")
+		} else {
+			_ = m.SendSystemMessage(ctx, th, notice)
+		}
+	}
+
+	// Human instructions queued while the thread was frozen take priority:
+	// drive them through the normal follow-up path first; the woken turn
+	// (if any) still sees the recovery note via the session cursor.
+	if boundary, berr := s.store.HumanConsumptionBoundary(ctx, th.ID); berr == nil {
+		s.startPendingHumanFollowup(th.ID, boundary)
+	}
+	s.mu.Lock()
+	running := false
+	if tc := s.threads[th.ID]; tc != nil {
+		running = tc.running
+	}
+	s.mu.Unlock()
+	if running || target.ID == "" || noteMsg.ID <= 0 {
+		return
+	}
+	s.triggerChainForMessage(th.ID, target.ID, noteMsg.ID)
+}
+
+// loadInterruptedGraphs fetches the parent graphs of interrupted DAG
+// tasks, keyed by graph id.
+func (s *Scheduler) loadInterruptedGraphs(ctx context.Context, threadID string, dagTasks []store.DagTask) map[string]store.TaskGraph {
+	out := make(map[string]store.TaskGraph)
+	for _, dt := range dagTasks {
+		if _, ok := out[dt.GraphID]; ok {
+			continue
+		}
+		if g, err := s.store.GetTaskGraph(ctx, dt.GraphID); err == nil {
+			out[dt.GraphID] = g
+		}
+	}
+	return out
+}
+
+// latestInterruptedGraph returns the newest graph among the interrupted
+// set — the freeze's primary graph whose coordinator should be woken.
+func latestInterruptedGraph(graphs map[string]store.TaskGraph) store.TaskGraph {
+	var best store.TaskGraph
+	for _, g := range graphs {
+		if g.CreatedAt >= best.CreatedAt {
+			best = g
+		}
+	}
+	return best
+}
+
+// agentDisplayName resolves an agent id to its display name for notices.
+func agentDisplayName(agentID string, agents []store.Agent) string {
+	if a := findAgentByID(agentID, agents); a.ID != "" {
+		return a.Name
+	}
+	return agentID
+}
+
+// buildSerialResumeNote is the persisted recovery brief for a serial
+// turn interrupted by a node disconnect.
+func (s *Scheduler) buildSerialResumeNote(th store.Thread) string {
+	return fmt.Sprintf("（系统提示）执行节点 `%s` 已恢复连接。系统检测到上一回合因该节点断线而「执行结果未知」，已自动解除保护并恢复调度（系统自动处理，非人类确认，不代表远端任务已成功）。\n请先核对实际进度：检查 git 提交记录与未提交改动、已推送分支及其他外部副作用（消息、评论、已创建资源等），从未完成处继续；不要重复执行可能已生效的操作，也不要把未知结果当作成功。",
+		node.NormalizeNodeID(th.NodeID))
+}
+
+// buildDagResumeNote composes the recovery brief handed to the original
+// dispatcher: graph identity and status, per-task outcomes with node and
+// artifact clues, workspace hints, and explicit verify-first rules. It
+// returns the coordinator agent id to wake (empty when the newest graph
+// has none — callers fall back to the channel default).
+func (s *Scheduler) buildDagResumeNote(ctx context.Context, th store.Thread, graphs map[string]store.TaskGraph, interrupted []store.DagTask) (string, string) {
+	g := latestInterruptedGraph(graphs)
+	coordID := strings.TrimSpace(g.CoordinatorAgentID)
+
+	var b strings.Builder
+	if g.ID != "" {
+		fmt.Fprintf(&b, "（系统提示）执行节点已恢复连接。系统检测到任务图 `%s` 因节点断线产生「执行结果未知」的子任务，已自动解除保护并唤醒你继续（系统自动处理，非人类确认，不代表远端任务已成功）。\n", g.ID)
+	} else {
+		b.WriteString("（系统提示）执行节点已恢复连接。系统检测到任务图因节点断线产生「执行结果未知」的子任务，已自动解除保护并唤醒你继续（系统自动处理，非人类确认，不代表远端任务已成功）。\n")
+	}
+	if g.Status != "" {
+		fmt.Fprintf(&b, "图状态：`%s`。", g.Status)
+	}
+	fmt.Fprintf(&b, "工作区：`%s`（分支 `%s`，基线 `%s`）。\n", th.WorkspacePath, th.BranchName, th.BaseRef)
+
+	// Per-graph task digest: every task of each interrupted graph with
+	// its status, node and artifact clues — the planner needs the full
+	// picture to decide what really finished.
+	for _, gid := range sortedGraphIDs(graphs, interrupted) {
+		gg := graphs[gid]
+		tasks, err := s.store.ListDagTasks(ctx, gid)
+		if err != nil {
+			continue
+		}
+		counts := map[string]int{}
+		for _, t := range tasks {
+			counts[t.Status]++
+		}
+		fmt.Fprintf(&b, "\n任务图 `%s`（状态 `%s`，共 %d 个任务：", gid, gg.Status, len(tasks))
+		keys := make([]string, 0, len(counts))
+		for k := range counts {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for i, k := range keys {
+			if i > 0 {
+				b.WriteString("、")
+			}
+			fmt.Fprintf(&b, "%s %d", k, counts[k])
+		}
+		b.WriteString("）：\n")
+		for _, t := range tasks {
+			fmt.Fprintf(&b, "- `%s` [%s/%s] 状态=`%s`", t.ID, t.AgentName, t.Access, t.Status)
+			if n := node.NormalizeNodeID(t.AssignedNode); n != node.LocalNodeID || t.AssignedNode != "" {
+				fmt.Fprintf(&b, " 节点=`%s`", t.AssignedNode)
+			}
+			if goal := boundRunes(strings.TrimSpace(t.Goal), 120); goal != "" {
+				fmt.Fprintf(&b, " 目标：%s", goal)
+			}
+			if t.TaskBranch != "" || t.ResultSHA != "" {
+				sha := t.ResultSHA
+				if len(sha) > 12 {
+					sha = sha[:12]
+				}
+				fmt.Fprintf(&b, " 分支=`%s` 提交=`%s`", t.TaskBranch, sha)
+			}
+			if t.Status == "outcome_unknown" && strings.TrimSpace(t.Error) != "" {
+				fmt.Fprintf(&b, " 错误：%s", boundRunes(strings.TrimSpace(t.Error), 120))
+			}
+			b.WriteString("\n")
+		}
+	}
+
+	b.WriteString(`
+请先核对实际进度再决定如何继续：在执行节点上检查 git 提交记录、未提交改动、各任务分支与 result_sha、以及可能的外部副作用，确认哪些任务真实完成、哪些实际中断；然后基于真实进度继续推进或重新派发剩余任务。
+禁止：把 outcome_unknown 任务当作成功、把 DAG 子任务当普通串行回合重放、无条件重复执行原始派发指令。`)
+	return coordID, boundRunes(b.String(), 8000)
+}
+
+// sortedGraphIDs orders graph ids for the recovery note: the newest
+// (primary) graph first, then the rest deterministically.
+func sortedGraphIDs(graphs map[string]store.TaskGraph, interrupted []store.DagTask) []string {
+	seen := make(map[string]bool)
+	var order []string
+	for _, dt := range interrupted {
+		if !seen[dt.GraphID] {
+			seen[dt.GraphID] = true
+			order = append(order, dt.GraphID)
+		}
+	}
+	for gid := range graphs {
+		if !seen[gid] {
+			seen[gid] = true
+			order = append(order, gid)
+		}
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		return graphs[order[i]].CreatedAt > graphs[order[j]].CreatedAt
+	})
+	return order
+}
+
 // ResumePendingChains fires chain continuations deferred while update
 // draining was engaged (e.g. a DAG aggregation trigger queued inside the
 // switch window). Only idle threads fire; running threads keep their
@@ -679,7 +1005,7 @@ func (s *Scheduler) HandleHumanMessage(ctx context.Context, threadID, content, d
 	}
 	if th.Status == "outcome_unknown" {
 		if m := s.getMessenger(); m != nil {
-			_ = m.SendSystemMessage(ctx, th, "⚠️ 上一回合执行节点断线，目前处于「执行结果未知（`outcome_unknown`）」状态，已记录您的消息并暂停自动调度；请核实远端状态后发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续），也可在 WebUI 处理。")
+			_ = m.SendSystemMessage(ctx, th, "⚠️ 上一回合执行节点断线，目前处于「执行结果未知（`outcome_unknown`）」状态，已记录您的消息并暂停自动调度；执行节点恢复连接后将自动解除保护并继续，您也可发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续），或在 WebUI 处理。")
 		}
 		return nil
 	}
@@ -1269,7 +1595,16 @@ func (s *Scheduler) StopThread(_ context.Context, threadID string) bool {
 		batchActive = true
 	}
 
-	if !running && !verifyActive && !dagActive && !pushActive && !batchActive {
+	// An outcome_unknown guard is itself stoppable work: !stop must still
+	// record the cancel boundary so automatic node-reconnect recovery
+	// cannot resurrect the frozen turn against the human's decision. The
+	// guard itself is never downgraded (checked again below).
+	frozen := false
+	if th, terr := s.store.GetThread(context.Background(), threadID); terr == nil && th.Status == "outcome_unknown" {
+		frozen = true
+	}
+
+	if !running && !verifyActive && !dagActive && !pushActive && !batchActive && !frozen {
 		return false
 	}
 	// Cancel active batches so the next turn hits the one-time batch
@@ -1775,6 +2110,11 @@ func (s *Scheduler) runChain(ctx context.Context, threadID, agentID string, trig
 			}
 		}
 		s.mu.Unlock()
+		// A turn may have frozen a thread as outcome_unknown while its
+		// node was already back online — the online callback raced ahead
+		// of the freeze write, so rescan now that no chain is running.
+		// Frozen threads whose nodes are still down simply skip.
+		s.ResumeOutcomeUnknownThreads(context.Background())
 		if ctx.Err() != nil {
 			// Cancelled chain (stop/reset/shutdown): queued continuations
 			// are dropped with it — human preemption, cancel and reset
@@ -3454,9 +3794,9 @@ func isOutcomeUnknown(err error) bool {
 
 func (s *Scheduler) handleTurnError(ctx context.Context, th store.Thread, agent store.Agent, _ int64, _ bool, err error) turnOutcome {
 	if isOutcomeUnknown(err) && ctx.Err() == nil {
-		_ = s.store.UpdateThreadStatus(context.Background(), th.ID, "outcome_unknown")
+		_ = s.store.MarkThreadOutcomeUnknown(context.Background(), th.ID)
 		if m := s.getMessenger(); m != nil {
-			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 执行节点 `%s` 在回合执行期间断开连接，未能确认远端是否已执行完成（状态已置为 `outcome_unknown`）。为避免重复执行副作用，已暂停自动重试；请核实远端状态后发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续），也可在 WebUI 处理。", th.NodeID))
+			_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 执行节点 `%s` 在回合执行期间断开连接，未能确认远端是否已执行完成（状态已置为 `outcome_unknown`）。为避免重复执行副作用，已暂停自动重试；执行节点恢复连接后将自动解除保护并唤醒 Agent 核对进度继续。也可发送 `!retry`（重试本轮）或 `!confirm`（标记已生效并继续），或在 WebUI 处理。", th.NodeID))
 		}
 		return turnOutcome{stop: true}
 	}

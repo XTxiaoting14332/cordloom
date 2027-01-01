@@ -747,6 +747,35 @@ func (s *Store) ThreadHasUnknownDagRuns(ctx context.Context, threadID string) (b
 	return n > 0, err
 }
 
+// ListInterruptedDagTasks returns the thread's DAG tasks frozen as
+// outcome_unknown whose finished_at is at or after sinceUnix. Pass
+// sinceUnix <= 0 for an unbounded scan — used for freeze markers with no
+// recorded timestamp (frozen_at = 0) where every unknown task is a
+// candidate. Callers scope the result to the CURRENT freeze; tasks left
+// over from older resolved freezes keep their status but predate the
+// marker and are excluded by the time bound.
+func (s *Store) ListInterruptedDagTasks(ctx context.Context, threadID string, sinceUnix int64) ([]DagTask, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+dagTaskCols+` FROM dag_tasks
+		WHERE thread_id = ? AND status = 'outcome_unknown'
+		  AND (? <= 0 OR finished_at >= ?)
+		ORDER BY graph_id, rowid
+	`, threadID, sinceUnix, sinceUnix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DagTask
+	for rows.Next() {
+		t, err := scanDagTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 // ListDagTasksForNode returns non-terminal tasks claimed by nodeID —
 // assigned or running — across all graphs. Used by node-loss handling.
 func (s *Store) ListDagTasksForNode(ctx context.Context, nodeID string) ([]DagTask, error) {

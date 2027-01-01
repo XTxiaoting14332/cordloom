@@ -264,7 +264,7 @@ type Run struct {
 	AgentID      string      `json:"agent_id"`
 	TriggerMsgID int64       `json:"trigger_msg_id"`
 	IsRepair     bool        `json:"is_repair"`
-	Status       string      `json:"status"` // "queued"|"running"|"done"|"failed"|"cancelled"|"waiting_approval"|"interrupted"|"outcome_unknown"|"confirmed_done"|"retried"
+	Status       string      `json:"status"` // "queued"|"running"|"done"|"failed"|"cancelled"|"waiting_approval"|"interrupted"|"outcome_unknown"|"confirmed_done"|"auto_resumed"|"retried"
 	Action       string      `json:"action"`
 	ErrorMsg     string      `json:"error_msg"`
 	StartedAt    int64       `json:"started_at"`

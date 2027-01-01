@@ -118,6 +118,10 @@ func (g workerWriteGate) ResumeUnconsumedHumanWork(context.Context) {
 }
 func (g workerWriteGate) ResumePendingChains() {}
 
+// Workers own no scheduler state — outcome_unknown recovery is a Hub
+// concern; the interface method is a no-op here.
+func (g workerWriteGate) ResumeOutcomeUnknownThreads(context.Context) {}
+
 // setHealthHold engages/releases the post-upgrade health-window gate.
 // The false->true edge is silent (workers report the state through
 // hello/Status); the true->false edge means the journal committed and

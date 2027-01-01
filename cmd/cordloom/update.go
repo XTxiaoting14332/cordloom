@@ -32,6 +32,7 @@ type writeGate interface {
 	SetUpdateDraining(on bool)
 	ResumeUnconsumedHumanWork(ctx context.Context)
 	ResumePendingChains()
+	ResumeOutcomeUnknownThreads(ctx context.Context)
 }
 
 // upgradeDeps bundles everything switchVersion needs.
@@ -164,6 +165,7 @@ resolved:
 	gate.SetUpdateDraining(false)
 	gate.ResumeUnconsumedHumanWork(context.Background())
 	gate.ResumePendingChains()
+	gate.ResumeOutcomeUnknownThreads(context.Background())
 }
 
 func probeBusy(counts map[string]int) bool {

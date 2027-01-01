@@ -308,8 +308,10 @@ func (s *Scheduler) handleNodeOffline(nodeID, connID string) {
 // freezeThreadForUnknownOutcome parks a thread in outcome_unknown after
 // its DAG graph lost in-flight work — identical semantics to a serial
 // turn whose remote result was never observed: auto-scheduling stops,
-// the aggregation summary still lands for forensics, and only a human
-// (!confirm/!retry/!reset or WebUI) can resume.
+// the aggregation summary still lands for forensics, and the freeze
+// marker lets automatic node-reconnect recovery resume it once every
+// implicated node is back (a human !confirm/!retry/!reset or WebUI
+// action still works and takes precedence).
 func (s *Scheduler) freezeThreadForUnknownOutcome(threadID, nodeID string) {
 	ctx := context.Background()
 	th, err := s.store.GetThread(ctx, threadID)
@@ -321,14 +323,20 @@ func (s *Scheduler) freezeThreadForUnknownOutcome(threadID, nodeID string) {
 	default:
 		return // done/stopped/already-frozen threads need no transition
 	}
-	if err := s.store.UpdateThreadStatus(ctx, threadID, "outcome_unknown"); err != nil {
+	if err := s.store.MarkThreadOutcomeUnknown(ctx, threadID); err != nil {
 		s.logger.Warn("dag node-loss thread freeze failed",
 			"component", "scheduler", "thread_id", threadID, "err", err)
 		return
 	}
 	if m := s.getMessenger(); m != nil {
-		_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 任务图执行期间执行节点 `%s` 断开连接，任务结果未知（`outcome_unknown`），已暂停自动调度。请核实远端状态后发送 `!confirm`（标记已生效并继续）或 `!reset` 后重新派发；也可在 WebUI 处理。", nodeID))
+		_ = m.SendSystemMessage(ctx, th, fmt.Sprintf("⚠️ 任务图执行期间执行节点 `%s` 断开连接，任务结果未知（`outcome_unknown`），已暂停自动调度；执行节点恢复连接后将自动解除保护并唤醒派发者核对进度继续。也可发送 `!confirm`（标记已生效并继续）或 `!reset` 后重新派发，或在 WebUI 处理。", nodeID))
 	}
+	// Rescan immediately: a worker that reconnected while this freeze was
+	// being persisted already fired its online callback before the marker
+	// existed, and the engine's own unregister rescan may have run even
+	// earlier — without this the thread could wait forever for an event
+	// that already happened. Nodes still down simply skip inside.
+	s.ResumeOutcomeUnknownThreads(ctx)
 }
 
 // NodeLoadInfo is the per-node load snapshot exposed to the WebUI:

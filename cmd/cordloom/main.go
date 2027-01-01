@@ -434,6 +434,10 @@ func runWithArgs(args []string) int {
 	// mention semantics match a live message; discord_msg_id dedup makes
 	// gateway redelivery harmless.
 	sched.ResumeUnconsumedHumanWork(ctx)
+	// Threads frozen as outcome_unknown by the pre-restart crash (or a
+	// node that is already back) recover automatically here — the scan
+	// is a no-op for threads whose nodes are still unreachable.
+	sched.ResumeOutcomeUnknownThreads(ctx)
 
 	webSrv := webui.NewServer(cfg.Server.WebUIAddr, cfg.Server.WebUIToken, cfg.Server.LogDir, st, sched, coord, logger)
 	webSrv.SetWorkspaceManager(wsMgr)
@@ -514,6 +518,7 @@ func runWithArgs(args []string) int {
 				// resume it through the normal follow-up paths.
 				sched.ResumeUnconsumedHumanWork(context.Background())
 				sched.ResumePendingChains()
+				sched.ResumeOutcomeUnknownThreads(context.Background())
 			},
 			// P1-2/P1-3 + P2-1: workers roll FIRST through the same
 			// verified pipeline, coordinated per-node (pause → hold →

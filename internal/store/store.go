@@ -296,6 +296,20 @@ CREATE TABLE IF NOT EXISTS update_events (
     detail  TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_update_events_ts ON update_events(ts DESC, id DESC);
+
+-- thread_outcomes records the freeze marker captured when a thread
+-- entered 'outcome_unknown': the highest message id visible at freeze
+-- time and the freeze timestamp. Automatic node-reconnect recovery uses
+-- the head marker to prove no human !stop/!reset boundary landed after
+-- the freeze, and the timestamp to scope which DAG tasks belong to THIS
+-- freeze rather than an older resolved one.
+CREATE TABLE IF NOT EXISTS thread_outcomes (
+    thread_id  TEXT PRIMARY KEY,
+    head       INTEGER NOT NULL DEFAULT 0,
+    frozen_at  INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 `
 
 type Store struct {
@@ -341,6 +355,23 @@ func Open(dbPath string) (*Store, error) {
 	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+
+	// Threads frozen before freeze markers existed get a best-effort
+	// marker: head = current max message id, frozen_at = 0 (unbounded DAG
+	// scoping). Rows are only inserted when missing so markers written by
+	// real freeze transitions always win.
+	now := time.Now().Unix()
+	if _, err := db.Exec(`INSERT INTO thread_outcomes(thread_id, head, frozen_at, created_at, updated_at)
+		SELECT t.id,
+		       COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.thread_id = t.id), 0),
+		       0, ?, ?
+		FROM threads t
+		WHERE t.status = 'outcome_unknown'
+		  AND NOT EXISTS (SELECT 1 FROM thread_outcomes o WHERE o.thread_id = t.id)
+	`, now, now); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("backfill outcome markers: %w", err)
 	}
 
 	if !isMemory {
@@ -647,13 +678,21 @@ func (s *Store) RecoverOnStartup(ctx context.Context) (RecoveryResult, error) {
 	}
 	// Freeze parent threads that lost in-flight DAG work — identical to
 	// the live node-disconnect path: auto-scheduling pauses until a
-	// human resolves via !confirm/!retry/!reset.
+	// human resolves via !confirm/!retry/!reset, or automatic
+	// node-reconnect recovery resumes it once every implicated node is
+	// reachable again.
 	for tid := range lostThreads {
-		if _, err := tx.ExecContext(ctx, `
+		fres, err := tx.ExecContext(ctx, `
 			UPDATE threads SET status = 'outcome_unknown', updated_at = ?
 			WHERE id = ? AND status IN ('open','waiting_human','paused')
-		`, now, tid); err != nil {
+		`, now, tid)
+		if err != nil {
 			return res, err
+		}
+		if n, _ := fres.RowsAffected(); n > 0 {
+			if err := recordThreadOutcomeFreezeTx(ctx, tx, tid, now); err != nil {
+				return res, err
+			}
 		}
 	}
 	gRes, err := tx.ExecContext(ctx, `
@@ -1564,6 +1603,218 @@ func (s *Store) resolveUnknownOutcome(ctx context.Context, threadID, newThreadSt
 	return latest, nil
 }
 
+// recordThreadOutcomeFreezeTx writes the freeze marker for a thread that
+// just transitioned into 'outcome_unknown' inside tx: head is the highest
+// message id visible at freeze time, frozen_at the freeze timestamp.
+// Automatic node-reconnect recovery compares later !stop/!reset boundaries
+// (cancel_seq/reset_seq) against head, and scopes interrupted DAG tasks by
+// frozen_at. Callers must invoke it only when the freeze transition
+// actually happened — an already-frozen thread keeps its FIRST marker.
+func recordThreadOutcomeFreezeTx(ctx context.Context, tx sqlTx, threadID string, now int64) error {
+	var head int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(id), 0) FROM messages WHERE thread_id = ?`, threadID).Scan(&head); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO thread_outcomes(thread_id, head, frozen_at, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT(thread_id) DO UPDATE SET
+			head = excluded.head,
+			frozen_at = excluded.frozen_at,
+			updated_at = excluded.updated_at
+	`, threadID, head, now, now, now)
+	return err
+}
+
+// MarkThreadOutcomeUnknown atomically freezes a thread into
+// 'outcome_unknown' and records the freeze marker used by automatic
+// node-reconnect recovery. It is a no-op when the thread is already
+// frozen or missing, preserving the FIRST freeze's marker; like the
+// previous unconditional UpdateThreadStatus call sites it does not
+// restrict which prior status may freeze.
+func (s *Store) MarkThreadOutcomeUnknown(ctx context.Context, threadID string) error {
+	now := time.Now().Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE threads SET status = 'outcome_unknown', updated_at = ?
+		WHERE id = ? AND status != 'outcome_unknown'
+	`, now, threadID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return tx.Commit()
+	}
+	if err := recordThreadOutcomeFreezeTx(ctx, tx, threadID, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// FrozenOutcomeThread is a thread parked in 'outcome_unknown' plus the
+// freeze bookkeeping captured when protection engaged. OutcomeHead is the
+// highest message id visible at freeze time; OutcomeFrozenAt is the unix
+// freeze timestamp. Both are zero when no marker row exists (threads
+// frozen before markers were introduced keep manual-only recovery until
+// the Open-time backfill assigns them one).
+type FrozenOutcomeThread struct {
+	Thread
+	OutcomeHead     int64
+	OutcomeFrozenAt int64
+}
+
+// ListOutcomeUnknownThreads returns every thread currently guarded by
+// outcome_unknown, each with its freeze marker (zero values when the
+// marker row is absent).
+func (s *Store) ListOutcomeUnknownThreads(ctx context.Context) ([]FrozenOutcomeThread, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, channel_id, discord_thread_id, title, workspace_path, workspace_type,
+		       branch_name, base_ref, node_id, status, turn_budget, turns_used,
+		       reset_seq, cancel_seq, created_at, updated_at
+		FROM threads
+		WHERE status = 'outcome_unknown'
+		ORDER BY updated_at, id
+	`)
+	if err != nil {
+		return nil, err
+	}
+	var out []FrozenOutcomeThread
+	for rows.Next() {
+		var ft FrozenOutcomeThread
+		if err := scanThread(rows, &ft.Thread); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		out = append(out, ft)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	if len(out) == 0 {
+		return out, nil
+	}
+	markers := make(map[string][2]int64, len(out))
+	mrows, err := s.db.QueryContext(ctx, `SELECT thread_id, head, frozen_at FROM thread_outcomes`)
+	if err != nil {
+		return nil, err
+	}
+	defer mrows.Close()
+	for mrows.Next() {
+		var tid string
+		var head, frozenAt int64
+		if err := mrows.Scan(&tid, &head, &frozenAt); err != nil {
+			return nil, err
+		}
+		markers[tid] = [2]int64{head, frozenAt}
+	}
+	if err := mrows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if m, ok := markers[out[i].ID]; ok {
+			out[i].OutcomeHead = m[0]
+			out[i].OutcomeFrozenAt = m[1]
+		}
+	}
+	return out, nil
+}
+
+// AutoResumeUnknownOutcome resolves an 'outcome_unknown' thread as a
+// SYSTEM-automatic node-reconnect recovery. Bookkeeping matches
+// ConfirmUnknownOutcome — runs move to 'auto_resumed' (an honest label,
+// never 'confirmed_done' which would fake a human confirmation), the
+// thread reopens, and session watermarks advance past the interrupted
+// turn's trigger so the original instruction is not replayed — but the
+// transition additionally requires the freeze marker and yields to any
+// human boundary: it refuses when no marker exists (legacy freeze), or
+// when reset_seq/cancel_seq reached the freeze head, meaning a human
+// !reset/!stop intervened after the freeze and the automatic path must
+// not override that decision. Returns ErrNoUnknownOutcome for every
+// guard failure so callers can treat races with !confirm/!retry/!reset
+// uniformly.
+func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string) (Run, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Run{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var status string
+	var resetSeq, cancelSeq int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT status, reset_seq, cancel_seq FROM threads WHERE id = ?`, threadID,
+	).Scan(&status, &resetSeq, &cancelSeq); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Run{}, ErrNotFound
+		}
+		return Run{}, err
+	}
+	if status != "outcome_unknown" {
+		return Run{}, ErrNoUnknownOutcome
+	}
+	var head int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT head FROM thread_outcomes WHERE thread_id = ?`, threadID,
+	).Scan(&head); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Run{}, ErrNoUnknownOutcome
+		}
+		return Run{}, err
+	}
+	if head <= 0 || resetSeq >= head || cancelSeq >= head {
+		return Run{}, ErrNoUnknownOutcome
+	}
+
+	var latest Run
+	latest, err = scanRun(tx.QueryRowContext(ctx, `
+		SELECT `+runCols+`
+		FROM runs
+		WHERE thread_id = ? AND status = 'outcome_unknown'
+		ORDER BY started_at DESC, id DESC
+		LIMIT 1
+	`, threadID))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Run{}, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE runs SET status = 'auto_resumed' WHERE thread_id = ? AND status = 'outcome_unknown'
+	`, threadID); err != nil {
+		return Run{}, err
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE threads SET status = 'open', updated_at = ? WHERE id = ? AND status = 'outcome_unknown'
+	`, time.Now().Unix(), threadID)
+	if err != nil {
+		return Run{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Run{}, ErrNoUnknownOutcome
+	}
+
+	if latest.TriggerMsgID > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE sessions SET last_seen_msg_id = ?
+			WHERE thread_id = ? AND last_seen_msg_id < ?
+		`, latest.TriggerMsgID, threadID, latest.TriggerMsgID); err != nil {
+			return Run{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Run{}, err
+	}
+	return latest, nil
+}
+
 // BackfillLegacyThreadNodes conservatively backfills threads with node_id == ”
 // once after schema migration. Only threads provably belonging to the local Hub
 // machine are assigned 'local'; ambiguous legacy threads keep ” so execution pauses.
@@ -1828,6 +2079,7 @@ func (s *Store) DeleteThread(ctx context.Context, threadID string) error {
 		"DELETE FROM thread_batches WHERE thread_id = ?",
 		"DELETE FROM dag_tasks WHERE thread_id = ?",
 		"DELETE FROM task_graphs WHERE thread_id = ?",
+		"DELETE FROM thread_outcomes WHERE thread_id = ?",
 	} {
 		if _, err := tx.ExecContext(ctx, q, threadID); err != nil {
 			return err
