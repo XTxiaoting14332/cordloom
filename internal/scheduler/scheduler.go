@@ -4372,6 +4372,10 @@ func (s *Scheduler) completeTurnRun(ctx context.Context, th store.Thread, trigge
 		if causeNode != "" {
 			c.OutcomeCause = "node"
 		}
+		// The outcome verdict is decided: every persistence path below
+		// writes the attribution verbatim so a racing stamp can never
+		// be preserved into an unattributed result.
+		c.OutcomeExplicit = true
 	}
 
 	// finalizeRun is the auditable fallback: it persists the run's

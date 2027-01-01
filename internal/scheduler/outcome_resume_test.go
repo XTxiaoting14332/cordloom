@@ -733,6 +733,92 @@ func TestAutoResumeStaleScanSkipsNewFreeze(t *testing.T) {
 	}
 }
 
+// TestDagOutcomeUnknownFinalizeClearsRacingOfflineStamp reproduces the
+// finalize/offline-callback race end to end: the worker's ONLINE
+// outcome_unknown response has been received (the handler is running)
+// but the turn's terminal row has not committed when the node-offline
+// callback's store effect lands — MarkDagRunOutcomeUnknown sees the
+// run still 'running' and stamps 'node' disconnect proof on it. The
+// finalize that follows carries the anomaly's unattributed verdict
+// explicitly, so the stale stamp must be overwritten: the run keeps
+// NO freeze proof, the thread stays protected, and no wake arms.
+func TestDagOutcomeUnknownFinalizeClearsRacingOfflineStamp(t *testing.T) {
+	ctx := context.Background()
+	var st *store.Store
+	rt := newRecRuntime(func(ctx context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		// The response is already decided — this is the ONLINE anomaly
+		// verdict. Before returning it, land the offline callback's
+		// exact store effect on the still-'running' run: flip to
+		// outcome_unknown and stamp 'node' disconnect proof, exactly
+		// what handleNodeOffline does for a task caught mid-flight.
+		if meta := runtime.TurnMetaFromContext(ctx); meta.RunID != "" && st != nil {
+			_ = st.MarkDagRunOutcomeUnknown(ctx, meta.RunID, "execution node node-a disconnected while running",
+				"node", "node-a", "conn-race")
+		}
+		return "", runtime.ErrOutcomeUnknown
+	})
+	st, sched, _ := setupContextLayerTest(t, rt)
+
+	seedDagGraph(t, st, "th-1", "g-race", "planner",
+		dagTask("ta", "planner", "规划者", "read", "任务A"))
+	sched.launchTaskGraph(ctx, "th-1", "g-race")
+	g := waitDagTerminal(t, st, "g-race")
+	if g.Status != "cancelled" {
+		t.Fatalf("graph = %q, want cancelled", g.Status)
+	}
+	waitIdle(t, sched, "th-1")
+
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread = %s, want outcome_unknown", th.Status)
+	}
+
+	// The run's persisted attribution is the finalize's verdict —
+	// empty — NOT the 'node' stamp the racing callback wrote first.
+	task, err := st.GetDagTask(ctx, "g-race", "ta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.RunID == "" {
+		t.Fatal("task has no run_id")
+	}
+	run, err := st.GetRun(ctx, task.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != "outcome_unknown" {
+		t.Fatalf("run = %s, want outcome_unknown", run.Status)
+	}
+	cause, nodeID, lostConn, aerr := st.RunOutcomeAttribution(ctx, task.RunID)
+	if aerr != nil {
+		t.Fatal(aerr)
+	}
+	if cause != "" || nodeID != "" || lostConn != "" {
+		t.Fatalf("run attribution = (%q,%q,%q), want all empty — the anomaly must not inherit the racing 'node' stamp", cause, nodeID, lostConn)
+	}
+
+	// The freeze stays protected: even a perfectly scanned identity is
+	// refused — the marker is unattributed AND the run carries no
+	// disconnect proof.
+	idn, err := st.FreezeIdentity(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AutoResumeUnknownOutcome(ctx, "th-1", idn, "note", "planner", "notice", false); !errors.Is(err, store.ErrNoUnknownOutcome) {
+		t.Fatalf("auto resume = %v, want ErrNoUnknownOutcome", err)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-1"); w.WakePending {
+		t.Fatal("refused resume left a pending wake")
+	}
+	th, _ = st.GetThread(ctx, "th-1")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("thread lifted: %s", th.Status)
+	}
+}
+
 // TestOutcomeWakeHonorsPostResolveStop proves the unlock→wake gap is
 // closed: a !stop landing after AutoResumeUnknownOutcome committed but
 // before the wake fired vetoes the wake — the thread stays stopped and

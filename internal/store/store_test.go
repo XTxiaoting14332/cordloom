@@ -3020,6 +3020,99 @@ func TestCompleteRunAndFreezeOutcomeAtomic(t *testing.T) {
 	}
 }
 
+// TestCompleteRunOutcomeExplicitOverridesStaleStamp reproduces the
+// finalize/offline-callback race the review caught: a DAG task turn
+// received the worker's ONLINE outcome_unknown response but had not
+// committed its terminal row when the node-offline callback saw the
+// run still 'running' and stamped disconnect proof on it. The
+// finalize's unattributed verdict must overwrite that stale stamp —
+// preserve-on-empty would resurrect 'node' proof and let the anomaly
+// auto-resume on reconnect.
+func TestCompleteRunOutcomeExplicitOverridesStaleStamp(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	createBatchTestThread(t, ctx, st, "th-race")
+	createBatchTestThread(t, ctx, st, "th-race2")
+
+	// The 'graphs' freeze scope needs the task→run link the node-loss
+	// path leaves behind.
+	g, tasks := dagTestGraph("g-race", "th-race",
+		DagTask{ID: "ta", Goal: "g", AgentID: "executor", AgentName: "执行者", Access: "read", Deps: "[]", Status: "outcome_unknown", RunID: "run-race"})
+	if err := st.CreateTaskGraph(ctx, g, tasks); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-race", ThreadID: "th-race", AgentID: "executor",
+		Status: "running", StartedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The offline callback wins the race: the run is still 'running',
+	// so it flips outcome_unknown AND stamps 'node' disconnect proof.
+	if err := st.MarkDagRunOutcomeUnknown(ctx, "run-race", "node lost", "node", "node-a", "conn-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := outcomeCauseOf(t, st, "run-race"); got != "node" {
+		t.Fatalf("pre-finalize outcome_cause = %q, want node", got)
+	}
+
+	// The finalize then commits the ONLINE anomaly verdict — empty
+	// attribution, explicit write. Without OutcomeExplicit the stale
+	// 'node' stamp survives (the bug); with it the verdict is final.
+	if err := st.CompleteRunDetailed(ctx, RunCompletion{
+		ID: "run-race", ThreadID: "th-race", Status: "outcome_unknown",
+		Action: "dag_task", ErrMsg: "turn outcome unknown", EndedAt: 2, DurationMs: 1,
+		OutcomeExplicit: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := outcomeCauseOf(t, st, "run-race"); got != "" {
+		t.Fatalf("post-finalize outcome_cause = %q, want empty", got)
+	}
+
+	// Contrast on a second thread: the same finalize WITHOUT
+	// OutcomeExplicit preserves the stale stamp — documenting why the
+	// flag exists.
+	if err := st.CreateRun(ctx, Run{
+		ID: "run-race2", ThreadID: "th-race2", AgentID: "executor",
+		Status: "running", StartedAt: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkDagRunOutcomeUnknown(ctx, "run-race2", "node lost", "node", "node-a", "conn-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteRunDetailed(ctx, RunCompletion{
+		ID: "run-race2", ThreadID: "th-race2", Status: "outcome_unknown",
+		Action: "dag_task", EndedAt: 4, DurationMs: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := outcomeCauseOf(t, st, "run-race2"); got != "node" {
+		t.Fatalf("non-explicit outcome_cause = %q, want preserved node", got)
+	}
+
+	// The node-loss freeze marker ('node', graphs scope) passes cause
+	// admission — the cleared run is what must veto the resume: it
+	// sits inside the freeze's scope yet carries no disconnect proof.
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-race", "node", "node-a", "conn-1", "graphs", "g-race"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := autoResumeOutcome(t, ctx, st, "th-race", "note", "executor", "notice", false); !errors.Is(err, ErrNoUnknownOutcome) {
+		t.Fatalf("auto resume over cleared anomaly = %v, want ErrNoUnknownOutcome", err)
+	}
+	if th, _ := st.GetThread(ctx, "th-race"); th.Status != "outcome_unknown" {
+		t.Fatalf("thread = %s, want outcome_unknown", th.Status)
+	}
+	if r, _ := st.GetRun(ctx, "run-race"); r.Status != "outcome_unknown" {
+		t.Fatalf("run-race = %s, want outcome_unknown", r.Status)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-race"); w.WakePending {
+		t.Fatal("refused resume left a pending wake")
+	}
+}
+
 // TestRecoverOnStartupFinalizedClaimRecovery exercises the startup
 // audit's coverage of runs already finalized 'failed'/'outcome_unknown'
 // when the daemon died — the states CompleteRun commits BEFORE the

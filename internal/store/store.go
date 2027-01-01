@@ -3818,6 +3818,20 @@ func (s *Store) GetRun(ctx context.Context, id string) (Run, error) {
 	return r, err
 }
 
+// RunOutcomeAttribution returns the persisted freeze-proof columns of a
+// run — the outcome_cause/outcome_node/outcome_lost_conn triple the
+// finalize and startup paths stamp. Read-only diagnostics for tests and
+// audits; the Run struct deliberately does not carry these columns.
+func (s *Store) RunOutcomeAttribution(ctx context.Context, runID string) (cause, node, lostConn string, err error) {
+	err = s.db.QueryRowContext(ctx, `
+		SELECT outcome_cause, outcome_node, outcome_lost_conn FROM runs WHERE id = ?
+	`, runID).Scan(&cause, &node, &lostConn)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", "", ErrNotFound
+	}
+	return cause, node, lostConn, err
+}
+
 // RunCursor is an exclusive keyset position in the runs list ordering
 // (started_at DESC, id DESC).
 type RunCursor struct {
@@ -3960,7 +3974,7 @@ const (
 // OutcomeFreezeAttribution persists on the thread marker, so a crash
 // between run completion and the paired thread freeze still leaves
 // trusted evidence on the run row. Empty fields never overwrite
-// previously recorded proof.
+// previously recorded proof — unless OutcomeExplicit is set.
 type RunCompletion struct {
 	ID              string
 	ThreadID        string
@@ -3974,23 +3988,49 @@ type RunCompletion struct {
 	OutcomeCause    string
 	OutcomeNode     string
 	OutcomeLostConn string
+	// OutcomeExplicit writes the Outcome* triple verbatim — including
+	// empty values — instead of preserve-on-empty. A finalize whose
+	// outcome verdict is already decided sets it so a stamp a racing
+	// callback wrote earlier (e.g. the node-offline path marking a
+	// still-'running' row 'node' in the window between the worker's
+	// online outcome_unknown response and this commit) can never
+	// masquerade as disconnect proof for an online anomaly.
+	OutcomeExplicit bool
 }
 
 // completeRunTx writes the terminal run fields inside tx, reporting
 // whether a run row on the given thread was actually updated. The
 // structured proof columns use preserve-on-empty semantics: a caller
 // that cannot attest a phase or attribution leaves whatever was
-// recorded before untouched instead of erasing it.
+// recorded before untouched instead of erasing it — unless
+// RunCompletion.OutcomeExplicit marks the outcome verdict as final,
+// in which case the Outcome* triple is written verbatim.
 func completeRunTx(ctx context.Context, tx sqlTx, c RunCompletion) (bool, error) {
-	res, err := tx.ExecContext(ctx, `
-		UPDATE runs SET status=?, action=?, error_msg=?, token_usage=?, ended_at=?, duration_ms=?,
+	var q string
+	var args []any
+	if c.OutcomeExplicit {
+		// The caller's outcome verdict is final: write the attribution
+		// verbatim so empty (unattributed) overwrites any proof a
+		// racing callback stamped while the run was still in-flight.
+		// dispatch_phase keeps preserve-on-empty — it attests delivery,
+		// not the outcome classification.
+		q = `UPDATE runs SET status=?, action=?, error_msg=?, token_usage=?, ended_at=?, duration_ms=?,
+			dispatch_phase = COALESCE(NULLIF(?, ''), dispatch_phase),
+			outcome_cause = ?, outcome_node = ?, outcome_lost_conn = ?
+			WHERE id=? AND thread_id=?`
+		args = []any{c.Status, c.Action, c.ErrMsg, c.TokenUsage, c.EndedAt, c.DurationMs,
+			c.DispatchPhase, c.OutcomeCause, c.OutcomeNode, c.OutcomeLostConn, c.ID, c.ThreadID}
+	} else {
+		q = `UPDATE runs SET status=?, action=?, error_msg=?, token_usage=?, ended_at=?, duration_ms=?,
 			dispatch_phase    = COALESCE(NULLIF(?, ''), dispatch_phase),
 			outcome_cause     = COALESCE(NULLIF(?, ''), outcome_cause),
 			outcome_node      = COALESCE(NULLIF(?, ''), outcome_node),
 			outcome_lost_conn = COALESCE(NULLIF(?, ''), outcome_lost_conn)
-		WHERE id=? AND thread_id=?
-	`, c.Status, c.Action, c.ErrMsg, c.TokenUsage, c.EndedAt, c.DurationMs,
-		c.DispatchPhase, c.OutcomeCause, c.OutcomeNode, c.OutcomeLostConn, c.ID, c.ThreadID)
+			WHERE id=? AND thread_id=?`
+		args = []any{c.Status, c.Action, c.ErrMsg, c.TokenUsage, c.EndedAt, c.DurationMs,
+			c.DispatchPhase, c.OutcomeCause, c.OutcomeNode, c.OutcomeLostConn, c.ID, c.ThreadID}
+	}
+	res, err := tx.ExecContext(ctx, q, args...)
 	if err != nil {
 		return false, err
 	}
@@ -4134,6 +4174,10 @@ func (s *Store) CompleteRunAndFreezeOutcome(ctx context.Context, c RunCompletion
 	c.OutcomeCause = fr.Cause
 	c.OutcomeNode = fr.CauseNode
 	c.OutcomeLostConn = fr.LostConn
+	// fr IS the outcome verdict: write it verbatim so an empty
+	// (unattributed) result clears any disconnect proof a racing
+	// callback stamped while the run was still in-flight.
+	c.OutcomeExplicit = true
 
 	ok, err := completeRunTx(ctx, tx, c)
 	if err != nil {

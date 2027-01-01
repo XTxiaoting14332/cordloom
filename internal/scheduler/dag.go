@@ -1940,12 +1940,18 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 			// disconnect is auto-resumable, a worker-side ambiguous
 			// outcome stays unattributed for the manual path. The
 			// startup audit and the auto-resume scope guard read
-			// these columns back after a crash.
+			// these columns back after a crash. OutcomeExplicit makes
+			// the verdict final: if the node-offline callback stamped
+			// 'node' on this still-running row in the window between
+			// the worker's online outcome_unknown response and this
+			// commit, an unattributed verdict must overwrite it —
+			// preserve-on-empty would resurrect the wrong proof.
 			causeNode, lostConn := s.outcomeFreezeCause(runErr, taskNode)
 			rc.OutcomeNode, rc.OutcomeLostConn = causeNode, lostConn
 			if causeNode != "" {
 				rc.OutcomeCause = "node"
 			}
+			rc.OutcomeExplicit = true
 		}
 		_ = s.store.CompleteRunDetailed(sctx, rc)
 		snap := mt.snapshot()
@@ -2159,11 +2165,14 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 			// Same freeze proof as the task turn: the startup audit
 			// and auto-resume scope guard distinguish disconnect
 			// interruptions from online anomalies by these columns.
+			// OutcomeExplicit keeps an unattributed verdict from
+			// inheriting a racing offline callback's 'node' stamp.
 			causeNode, lostConn := s.outcomeFreezeCause(runErr, taskNode)
 			rc.OutcomeNode, rc.OutcomeLostConn = causeNode, lostConn
 			if causeNode != "" {
 				rc.OutcomeCause = "node"
 			}
+			rc.OutcomeExplicit = true
 		}
 		_ = s.store.CompleteRunDetailed(sctx, rc)
 		snap := mt.snapshot()
