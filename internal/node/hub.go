@@ -543,10 +543,11 @@ type RemoteNode struct {
 	// delivering marks request ids whose response envelope the read
 	// loop has already dequeued but not yet handed to the caller: the
 	// receipt/verdict hooks run before the channel send, so the reply
-	// is mid-delivery for that whole window. A concurrent close()
-	// must let the waiter collect that matched reply instead of
-	// reporting a no-response disconnect, so the done branch of
-	// callWithResponseHook consults this set. Entries are removed by
+	// is mid-delivery for that whole window. A concurrent close() or
+	// caller-context end must let the waiter collect that matched
+	// reply instead of reporting a no-response disconnect or a plain
+	// deadline/cancel error, so both the done and ctx.Done branches of
+	// callWithResponseHook consult this set. Entries are removed by
 	// the read loop immediately after the send; close() deliberately
 	// does not clear them — an entry only exists while its delivery
 	// is still in progress on the read loop.
@@ -874,6 +875,20 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 	return rn.callWithResponseHook(ctx, method, payload, out, responseHooks{})
 }
 
+// matchedDeliveryTimeout bounds how long callWithResponseHook waits for
+// a response the connection read loop already matched — dequeued under
+// rn.mu and mid-delivery through the response hooks — after the caller's
+// context has ended or the connection has closed. Once a reply is
+// matched it is owed to its caller: a local timeout/cancel or a dropped
+// connection must not replace the structured response (e.g. the worker's
+// outcome_unknown attestation) with a plain deadline/cancel/disconnect
+// error. The hooks are contractually non-blocking, so this bound is only
+// a safety net — it must comfortably exceed the slowest legitimate hook
+// (the scheduler's verdict persistence is a detached store write bounded
+// by SQLite's busy timeout) while guaranteeing a stuck hook cannot park
+// the caller forever. It is a var so tests can shrink it.
+var matchedDeliveryTimeout = 30 * time.Second
+
 // callWithResponseHook is call plus optional per-request callbacks bound
 // to this request's id: hooks.receipt is the legacy WithRunTurnResponse
 // notification and hooks.verdict carries the structured WithRunTurnVerdict
@@ -882,24 +897,25 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 // response is handed to the caller. They fire for ANY genuine worker
 // reply, including error responses (plain errors, auth_required,
 // outcome_unknown) that carry no payload; they never fire for a request
-// that was only written, a failed send, a local context cancellation, a
-// disconnect without a response, or another request's reply.
+// that was only written, a failed send, a local context cancellation that
+// won the dequeue race, a disconnect without a response, or another
+// request's reply.
 //
-// The hooks are bound to the call's lifetime: the ctx.Done branch removes
-// them together with the pending entry, so a response that arrives after
-// the caller has cancelled finds nothing registered and cannot fire. The
-// read loop's map removal is the linearization point — hooks it already
-// dequeued still fire once because that response was read before the
-// cancel cleanup, while anything still in the map is dropped. The hooks
+// The hooks are bound to the call's lifetime and the read loop's map
+// dequeue under rn.mu is the linearization point against cancellation:
+// whichever side removes the pending/hook entries first decides the
+// outcome. If the ctx.Done branch wins, the entries are deleted and a
+// response arriving afterwards finds nothing registered and cannot fire
+// the callbacks. If the read loop dequeued first, the response is owed
+// to the caller: both the rn.done and ctx.Done branches then wait —
+// bounded by matchedDeliveryTimeout — for the in-flight delivery and
+// return the decoded response, so a matched reply is never replaced by
+// a plain deadline/cancel error and the verdict the hooks persisted
+// always describes the same genuine response RunTurn surfaces. The hooks
 // are also dropped with the request when the write fails and with the
 // connection on close. Because they run on the read loop they must
-// return quickly and must not block.
-//
-// A dequeued response is owed to its caller even across close(): the
-// read loop marks the request as mid-delivery before running the hooks
-// and clears the mark only after the channel send, so the done branch
-// above waits for that delivery (bounded by ctx) rather than reporting
-// a no-response disconnect for a reply that was genuinely received.
+// return quickly and must not block; rn.mu is never held while they (or
+// the delivery wait) run, so other RPCs' cancellation is unaffected.
 func (rn *RemoteNode) callWithResponseHook(ctx context.Context, method string, payload any, out any, hooks responseHooks) error {
 	id := fmt.Sprintf("%s-req-%d", rn.connID, rn.mgr.reqSeq.Add(1))
 	ch := make(chan Envelope, 1)
@@ -989,6 +1005,30 @@ func (rn *RemoteNode) callWithResponseHook(ctx context.Context, method string, p
 		return nil
 	}
 
+	// awaitDelivery waits for the read loop to finish handing a matched
+	// response to ch. It is bounded by matchedDeliveryTimeout: the hooks
+	// are contractually non-blocking, so the bound is only a safety net
+	// against a stuck callback parking this caller forever.
+	awaitDelivery := func() (Envelope, bool) {
+		select {
+		case resp := <-ch:
+			return resp, true
+		case <-time.After(matchedDeliveryTimeout):
+			return Envelope{}, false
+		}
+	}
+	// matched reports whether the read loop already dequeued this
+	// request's response and its delivery is still in progress (hooks
+	// running or the channel send in flight). delivering is set under
+	// rn.mu before the hooks run and cleared after the send, so a true
+	// result means the reply is owed to this call.
+	matched := func() bool {
+		rn.mu.Lock()
+		defer rn.mu.Unlock()
+		_, ok := rn.delivering[id]
+		return ok
+	}
+
 	select {
 	case resp := <-ch:
 		return decodeResp(resp)
@@ -999,16 +1039,13 @@ func (rn *RemoteNode) callWithResponseHook(ctx context.Context, method string, p
 		// closes. close() must not turn that matched reply into a
 		// "no response" disconnect — the hooks may still be persisting
 		// the reply's verdict — so wait for the delivery, bounded by
-		// the caller's context.
-		rn.mu.Lock()
-		_, midDelivery := rn.delivering[id]
-		rn.mu.Unlock()
-		if midDelivery {
-			select {
-			case resp := <-ch:
+		// matchedDeliveryTimeout. ctx does not compete here: once the
+		// reply is matched it outranks a local timeout or cancel, so a
+		// turn deadline firing mid-delivery cannot replace the worker's
+		// structured answer (e.g. outcome_unknown) with ctx.Err().
+		if matched() {
+			if resp, ok := awaitDelivery(); ok {
 				return decodeResp(resp)
-			case <-ctx.Done():
-				return ctx.Err()
 			}
 		}
 		// If a valid response raced with close(), prefer the delivered response.
@@ -1024,15 +1061,45 @@ func (rn *RemoteNode) callWithResponseHook(ctx context.Context, method string, p
 			ConnID: rn.info.ConnID,
 		}
 	case <-ctx.Done():
+		// A response already handed to ch wins outright — select picks
+		// randomly when several cases are ready.
+		select {
+		case resp := <-ch:
+			return decodeResp(resp)
+		default:
+		}
+		if matched() {
+			// The read loop dequeued this request's response before the
+			// cancel cleanup ran: the reply was genuinely received, so
+			// it is owed to the caller even though ctx is done. Wait —
+			// bounded — for the in-flight delivery so the structured
+			// response (and the verdict the hooks are persisting for it)
+			// is not replaced by a plain deadline/cancel error.
+			if resp, ok := awaitDelivery(); ok {
+				return decodeResp(resp)
+			}
+			return ctx.Err()
+		}
+		// No response is matched or in delivery: this call loses the
+		// linearization against the read loop's dequeue, so the request
+		// id is still registered. Remove the pending channel and the
+		// receipt/verdict hooks atomically under rn.mu — the read loop
+		// takes the same lock to dequeue, so whichever side wins decides
+		// whether a late response may still fire the callbacks. A reply
+		// arriving after this point finds nothing registered and stays
+		// silent.
 		rn.mu.Lock()
 		delete(rn.pending, id)
-		// The call is over, so the receipt hook goes with the pending
-		// entry: a response arriving after cancellation finds nothing
-		// registered and cannot fire it. A hook the read loop already
-		// dequeued still fires — that response was read before this
-		// cleanup, so it is genuine receipt rather than a late reply.
 		delete(rn.respHooks, id)
 		rn.mu.Unlock()
+		// The response may have completed delivery in the window between
+		// the drain above and the lock (dequeue, hooks and send can all
+		// fit there): prefer the delivered reply over ctx.Err().
+		select {
+		case resp := <-ch:
+			return decodeResp(resp)
+		default:
+		}
 		return ctx.Err()
 	}
 }
