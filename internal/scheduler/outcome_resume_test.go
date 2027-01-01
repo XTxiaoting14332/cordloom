@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"cordloom/internal/approval"
 	"cordloom/internal/node"
 	"cordloom/internal/runtime"
 	"cordloom/internal/store"
@@ -1297,5 +1299,337 @@ func TestOutcomeWakePersistentPrepFailureStopsRetrying(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no human guidance note after wake exhaustion")
+	}
+}
+
+// TestOutcomeWakeStopAtDispatchGate reproduces the claim→dispatch stop
+// race end to end: the wake chain has already committed its claim (run
+// row 'running', wake consumed, dispatch unmarked) and is parked inside
+// preRunTurnHook when a REAL StopThread lands. Releasing the hook must
+// veto RunTurn — the worker sees zero turns, no recovery-success notice
+// is sent, the run is finalized honestly, and later sweeps cannot
+// resurrect the stopped thread.
+func TestOutcomeWakeStopAtDispatchGate(t *testing.T) {
+	ctx := context.Background()
+	remoteRT := newRecRuntime(reportHandler)
+	st, sched, w, _ := outcomeWakeTestRig(t, remoteRT)
+	fm := &fakeMessenger{}
+	sched.SetMessenger(fm)
+
+	hookEntered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	sched.preRunTurnHook = func() {
+		once.Do(func() { close(hookEntered) })
+		<-release
+	}
+
+	restartDagWorker(t, ctx, w, map[string]runtime.Runtime{"remote-mock": remoteRT})
+	select {
+	case <-hookEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wake chain never reached the dispatch gate")
+	}
+
+	// The claim committed before the hook: the wake is consumed with a
+	// bound run id and no dispatch mark yet.
+	wk, err := st.GetOutcomeWake(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wk.WakePending || wk.WakeClaimRunID == "" || wk.WakeDispatchAt != 0 {
+		t.Fatalf("pre-gate wake state = %+v, want consumed+undispatched claim", wk)
+	}
+	runsBefore := runCount(t, st, "th-1")
+
+	// Real !stop while parked at the gate, then release.
+	if !sched.StopThread(ctx, "th-1") {
+		t.Fatal("!stop found nothing to stop — claimed wake turn not counted")
+	}
+	close(release)
+	waitIdle(t, sched, "th-1")
+
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "stopped" {
+		t.Fatalf("expected stopped, got %s", th.Status)
+	}
+	_, _, _, turns := remoteRT.snapshot()
+	if len(turns) != 0 {
+		t.Fatalf("worker executed %d turns despite !stop at the dispatch gate", len(turns))
+	}
+	if fm.hasSystem("已自动解除") {
+		t.Fatal("recovery-success notice sent for a vetoed wake dispatch")
+	}
+
+	// The claimed run was finalized — nothing may stay 'running'.
+	runs, err := st.ListRuns(ctx, "th-1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cancelled bool
+	for _, r := range runs {
+		if r.Status == "running" {
+			t.Fatalf("vetoed run %s left running", r.ID)
+		}
+		if r.Status == "cancelled" && r.ID == wk.WakeClaimRunID {
+			cancelled = true
+		}
+	}
+	if !cancelled {
+		t.Fatalf("claimed run %s not finalized as cancelled; runs=%+v", wk.WakeClaimRunID, runs)
+	}
+	if n := runCount(t, st, "th-1"); n != runsBefore {
+		t.Fatalf("vetoed dispatch created extra run rows: %d -> %d", runsBefore, n)
+	}
+
+	// Later scans must not resurrect the stopped thread.
+	for i := 0; i < 3; i++ {
+		sched.ResumeOutcomeUnknownThreads(ctx)
+	}
+	time.Sleep(200 * time.Millisecond)
+	waitIdle(t, sched, "th-1")
+	th, _ = st.GetThread(ctx, "th-1")
+	if th.Status != "stopped" {
+		t.Fatalf("sweep resurrected stopped thread: %s", th.Status)
+	}
+	if wk, _ := st.GetOutcomeWake(ctx, "th-1"); wk.WakePending {
+		t.Fatal("wake re-armed after !stop — recovery would resurrect the thread")
+	}
+	_, _, _, turns = remoteRT.snapshot()
+	if len(turns) != 0 {
+		t.Fatalf("worker executed %d turns after post-stop sweeps", len(turns))
+	}
+}
+
+// TestOutcomeWakeRunInsertFailureBounded injects a persistent run INSERT
+// failure: every claim transaction rolls back, so each wake attempt
+// ends before dispatch and must accumulate against the SAME wake
+// identity. After the bounded cap the wake is dropped with status-
+// appropriate guidance (the thread is 'open' — !confirm would be
+// invalid), no run rows leak, and the thread stays recoverable for a
+// later human instruction once the fault clears.
+func TestOutcomeWakeRunInsertFailureBounded(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, dbPath := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	_, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	deadConn := workerConnID(t, workers[0])
+	stopDagWorker(t, workers[0])
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-INSERT-FAIL", "node", "node-a", deadConn, "run", "")
+	runsBefore := runCount(t, st, "th-1")
+
+	// A second connection installs a trigger that aborts every runs
+	// INSERT — the claim transaction's insertRun fails deterministically
+	// while its wake UPDATE would otherwise succeed.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`CREATE TRIGGER test_fail_runs_insert
+		BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT, 'injected run insert failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = rawDB.Exec(`DROP TRIGGER IF EXISTS test_fail_runs_insert`) }()
+
+	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
+
+	// Each failed claim rolls back, leaving the wake pending for the
+	// next sweep — poll until the bounded retries exhaust it.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		wk, _ := st.GetOutcomeWake(ctx, "th-1")
+		if !wk.WakePending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("wake never exhausted — persistent insert failure loops forever")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	waitIdle(t, sched, "th-1")
+
+	ensured, _, _, turns := remoteRT.snapshot()
+	if ensured != outcomeWakeMaxPreClaimAborts {
+		t.Fatalf("session ensures = %d, want exactly %d bounded attempts", ensured, outcomeWakeMaxPreClaimAborts)
+	}
+	if len(turns) != 0 {
+		t.Fatalf("worker executed %d turns despite every claim insert failing", len(turns))
+	}
+	if n := runCount(t, st, "th-1"); n != runsBefore {
+		t.Fatalf("rolled-back claims leaked run rows: %d -> %d", runsBefore, n)
+	}
+	th, _ := st.GetThread(ctx, "th-1")
+	if th.Status != "open" {
+		t.Fatalf("expected thread to stay open for human handling, got %s", th.Status)
+	}
+
+	// Extra sweeps must not restart the dropped wake.
+	for i := 0; i < 3; i++ {
+		sched.ResumeOutcomeUnknownThreads(ctx)
+	}
+	time.Sleep(200 * time.Millisecond)
+	ensured2, _, _, _ := remoteRT.snapshot()
+	if ensured2 != ensured {
+		t.Fatalf("post-exhaustion sweeps spawned more attempts: %d -> %d", ensured, ensured2)
+	}
+
+	// Guidance must fit the real status: 'open' has no outcome_unknown
+	// guard, so !confirm would be invalid — and the recoverable clues
+	// (recovery note + guidance) stay in thread history.
+	msgs, err := st.ListThreadMessages(ctx, "th-1", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundGuidance, foundNote := false, false
+	for _, m := range msgs {
+		if strings.Contains(m.Content, "已停止自动重试") {
+			foundGuidance = true
+			if strings.Contains(m.Content, "!confirm") {
+				t.Fatalf("open-status guidance recommends invalid !confirm: %s", m.Content)
+			}
+		}
+		if m.AuthorType == "system" && strings.Contains(m.Content, "执行结果未知") {
+			foundNote = true
+		}
+	}
+	if !foundGuidance {
+		t.Fatal("no human guidance note after wake exhaustion")
+	}
+	if !foundNote {
+		t.Fatal("recovery note missing — recoverable clue lost")
+	}
+
+	// Fault cleared: the system still accepts and runs human work.
+	if _, err := rawDB.Exec(`DROP TRIGGER test_fail_runs_insert`); err != nil {
+		t.Fatal(err)
+	}
+	if err := sched.HandleHumanMessage(ctx, "th-1", "@remoter 继续", "dm-recover"); err != nil {
+		t.Fatal(err)
+	}
+	waitThreadDone(t, st, "th-1")
+	waitIdle(t, sched, "th-1")
+	_, _, _, turns = remoteRT.snapshot()
+	if len(turns) != 1 {
+		t.Fatalf("remote turns = %d, want exactly 1 (post-recovery human turn)", len(turns))
+	}
+}
+
+// TestOutcomeWakeCommittedUndispatchedRestart covers the crash window
+// the dispatch mark exists for: the wake claim AND its run row commit,
+// then the daemon dies before RunTurn — no graceful re-arm possible.
+// Startup recovery must re-arm the ORIGINAL wake verbatim and the
+// resumed scheduler must take it over exactly once.
+func TestOutcomeWakeCommittedUndispatchedRestart(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	remoteRT := newRecRuntime(reportHandler)
+	st, sched, wsMgr, dbPath := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	mgr, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "accept-edits")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	deadConn := workerConnID(t, workers[0])
+	stopDagWorker(t, workers[0])
+	freezeSerialUnknown(t, st, "th-1", "remoter", "TASK-CRASH-CLAIM", "node", "node-a", deadConn, "run", "")
+
+	// preRunTurnHook runs after the claim commit and before RunTurn:
+	// closing the store here simulates the daemon dying in the gap —
+	// the dispatch mark fails, no re-arm can run, nothing reaches the
+	// worker.
+	hookEntered := make(chan struct{})
+	var once sync.Once
+	sched.preRunTurnHook = func() {
+		once.Do(func() {
+			_ = st.CheckpointAndClose()
+			close(hookEntered)
+		})
+	}
+	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT})
+	select {
+	case <-hookEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wake chain never reached the dispatch gate")
+	}
+	waitIdle(t, sched, "th-1")
+	_, _, _, turns := remoteRT.snapshot()
+	if len(turns) != 0 {
+		t.Fatalf("worker executed %d turns before the simulated crash", len(turns))
+	}
+
+	// Reopen and run startup recovery on a fresh scheduler sharing the
+	// same live worker connection.
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.CheckpointAndClose() })
+	res, err := st2.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RearmedOutcomeWakes != 1 {
+		t.Fatalf("RearmedOutcomeWakes = %d, want exactly 1", res.RearmedOutcomeWakes)
+	}
+	if res.FrozenWakeRuns != 0 {
+		t.Fatalf("FrozenWakeRuns = %d, want 0 (claim provably undispatched)", res.FrozenWakeRuns)
+	}
+
+	fm2 := &fakeMessenger{}
+	coord2 := approval.NewCoordinator(st2, nil)
+	sched2 := New(st2, map[string]runtime.Runtime{"mock": localRT}, coord2, fm2, t.TempDir())
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sched2.Shutdown(c)
+	})
+	sched2.SetWorkspaceManager(wsMgr)
+	sched2.SetNodeManager(mgr)
+
+	sched2.ResumeOutcomeUnknownThreads(ctx)
+	waitThreadDone(t, st2, "th-1")
+	waitIdle(t, sched2, "th-1")
+
+	th2, err := st2.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th2.Status != "done" {
+		t.Fatalf("expected exactly-once takeover to finish done, got %s", th2.Status)
+	}
+	_, _, _, turns = remoteRT.snapshot()
+	if len(turns) != 1 {
+		t.Fatalf("remote turns = %d, want exactly 1 (single post-restart takeover)", len(turns))
+	}
+
+	// Repeat sweeps and a second resume scan must not double-fire.
+	sched2.ResumeOutcomeUnknownThreads(ctx)
+	sched2.ResumeOutcomeUnknownThreads(ctx)
+	time.Sleep(300 * time.Millisecond)
+	waitIdle(t, sched2, "th-1")
+	_, _, _, turns = remoteRT.snapshot()
+	if len(turns) != 1 {
+		t.Fatalf("duplicate sweeps spawned extra turns: %d", len(turns))
 	}
 }
