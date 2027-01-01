@@ -4257,14 +4257,34 @@ func (s *Scheduler) runRuntimeWithProgress(
 	pauseMu.Unlock()
 
 	if err != nil {
+		// Structured verdict BEFORE classification: a trusted online
+		// anomaly (matched worker outcome_unknown, or a local runtime's
+		// own attestation) gets its durable record + 'online' mark
+		// (re)attempted here — after RunTurn returned but before cancel
+		// cleanup, the finalize write, notification and the terminal
+		// status — and it outranks the turn timeout. Only a human stop
+		// boundary (ctx.Err()) still wins below.
+		onlineAnomaly := s.turnOnlineAnomaly(runID, verdict, err)
 		status := "failed"
 		errMsg := err.Error()
 		retErr := err
-		if isOutcomeUnknown(err) && ctx.Err() == nil {
+		classErr := err
+		if (onlineAnomaly || isOutcomeUnknown(err)) && ctx.Err() == nil {
 			// A turn that timed out AND lost contact with the worker is not a
 			// clean timeout: the remote side may have executed, so it must go
-			// through manual verification instead of auto-continuation.
+			// through manual verification instead of auto-continuation. A
+			// matched online anomaly likewise outranks isTimedOut: the
+			// attested verdict — not the surfaced deadline — decides.
 			status = "outcome_unknown"
+			if !isOutcomeUnknown(classErr) {
+				// The anomaly outranked the surfaced error (the bounded
+				// matched-delivery wait expired or the deadline raced the
+				// persist): return the attested verdict so the caller
+				// freezes and notifies on the same structured judgment.
+				classErr = verdict.anomalyError(err)
+				retErr = classErr
+				errMsg = classErr.Error()
+			}
 		} else if isTimedOut {
 			errMsg = "turn timeout"
 			retErr = fmt.Errorf("单回合已超时（%d 分钟），可在系统设置中调大单回合超时时间", timeoutMin)
@@ -4290,7 +4310,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 				EndedAt:       time.Now().Unix(),
 				DurationMs:    durMs,
 				DispatchPhase: dispatchPhase,
-			}, err, verdict)
+			}, classErr, verdict)
 		_ = s.store.SetRunMetrics(context.Background(), runID, mt.snapshot())
 		logw.finish(status, errMsg, durMs)
 		s.logger.Info("run finished",
@@ -4418,6 +4438,70 @@ func (s *Scheduler) ensureRunOutcomeOnline(runID string, v *runTurnVerdictState)
 			"err", logging.Redact(markErr.Error()))
 	}
 	return true
+}
+
+// adoptOnline promotes a trusted online anomaly that arrived WITHOUT
+// the RPC verdict hook — a local runtime's own runtime.ErrOutcomeUnknown
+// attestation — into the verdict state, so every turn finalizes through
+// the same durable-record-then-attribution path. Remote disconnects
+// never reach this: they surface node.ErrTurnOutcomeUnknown over
+// InFlightDisconnectError, not runtime.ErrOutcomeUnknown.
+func (v *runTurnVerdictState) adoptOnline(errMsg string) {
+	v.mu.Lock()
+	if !v.online {
+		v.online, v.errMsg = true, errMsg
+	}
+	v.mu.Unlock()
+}
+
+// anomalyError returns an error isOutcomeUnknown recognizes for a
+// matched online anomaly whose RunTurn surfaced a different failure —
+// e.g. the bounded matched-delivery wait expired or the turn deadline
+// raced the persist — so the returned error, the run's persisted error
+// and every downstream freeze/notification decision describe the same
+// attested anomaly. The worker's (or runtime's) own error text is
+// preserved; the deadline/cancel detail is deliberately dropped because
+// the anomaly — not the transport — is the outcome.
+func (v *runTurnVerdictState) anomalyError(fallback error) error {
+	msg := ""
+	if v != nil {
+		v.mu.Lock()
+		msg = v.errMsg
+		v.mu.Unlock()
+	}
+	if msg == "" && fallback != nil {
+		msg = fallback.Error()
+	}
+	return fmt.Errorf("%w: %s", node.ErrTurnOutcomeUnknown, msg)
+}
+
+// turnOnlineAnomaly is the single structured judgment every turn path
+// (serial, DAG task, DAG review) consults before terminal
+// classification: it reports whether the turn carries a TRUSTED online
+// anomaly — the worker's matched outcome_unknown verdict, or a local
+// runtime's own ErrOutcomeUnknown attestation adopted into the verdict
+// state — and re-attempts the durable 'online' persistence FIRST, so
+// the independent record and the main-db mark both land ahead of
+// attribution, notification and termination writes.
+//
+// Crash guarantees: MarkRunOutcomeOnline persists the per-run verdict
+// record (fsync + rename, independent of the SQLite write lock) before
+// its database UPDATE. Once that record exists, a crash at ANY later
+// point — including while the main-db attribution is still blocked —
+// still recovers the run as 'online'/outcome_unknown for human
+// confirmation via RecoverOnStartup's verdict merge. Before the record
+// commits there is no durable evidence (the same exposure any in-memory
+// observation has); after it commits the anomaly can never be silently
+// downgraded to disconnect or 'startup' proof. A persist failure is
+// never silent either: it is logged, retried by ensureRunOutcomeOnline
+// and later by ApplyOnlineVerdicts/RecoverOnStartup, and the turn still
+// classifies as outcome_unknown — never as an auto-resumable
+// disconnect or a plain timeout/failure.
+func (s *Scheduler) turnOnlineAnomaly(runID string, verdict *runTurnVerdictState, turnErr error) bool {
+	if verdict != nil && turnErr != nil && errors.Is(turnErr, runtime.ErrOutcomeUnknown) {
+		verdict.adoptOnline(turnErr.Error())
+	}
+	return s.ensureRunOutcomeOnline(runID, verdict)
 }
 
 // completeTurnRun persists a finished run's terminal fields, pairing the

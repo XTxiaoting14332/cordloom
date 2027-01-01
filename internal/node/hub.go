@@ -889,6 +889,16 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 // the caller forever. It is a var so tests can shrink it.
 var matchedDeliveryTimeout = 30 * time.Second
 
+// SetMatchedDeliveryTimeoutForTest overrides matchedDeliveryTimeout and
+// returns a restore function. Cross-package scheduler tests use it to
+// exercise the bounded matched-delivery expiry deterministically.
+// Tests only.
+func SetMatchedDeliveryTimeoutForTest(d time.Duration) func() {
+	old := matchedDeliveryTimeout
+	matchedDeliveryTimeout = d
+	return func() { matchedDeliveryTimeout = old }
+}
+
 // callWithResponseHook is call plus optional per-request callbacks bound
 // to this request's id: hooks.receipt is the legacy WithRunTurnResponse
 // notification and hooks.verdict carries the structured WithRunTurnVerdict
