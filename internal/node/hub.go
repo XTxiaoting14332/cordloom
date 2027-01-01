@@ -540,9 +540,20 @@ type RemoteNode struct {
 	// context ends, and on connection close, so a reply landing after
 	// the call finished can never fire a stale callback.
 	respHooks map[string]responseHooks
-	turns     map[string]*activeRemoteTurn
-	closed    bool
-	done      chan struct{}
+	// delivering marks request ids whose response envelope the read
+	// loop has already dequeued but not yet handed to the caller: the
+	// receipt/verdict hooks run before the channel send, so the reply
+	// is mid-delivery for that whole window. A concurrent close()
+	// must let the waiter collect that matched reply instead of
+	// reporting a no-response disconnect, so the done branch of
+	// callWithResponseHook consults this set. Entries are removed by
+	// the read loop immediately after the send; close() deliberately
+	// does not clear them — an entry only exists while its delivery
+	// is still in progress on the read loop.
+	delivering map[string]struct{}
+	turns      map[string]*activeRemoteTurn
+	closed     bool
+	done       chan struct{}
 }
 
 type activeRemoteTurn struct {
@@ -574,14 +585,15 @@ type responseHooks struct {
 
 func newRemoteNode(mgr *Manager, conn *websocket.Conn, connID string, info NodeInfo) *RemoteNode {
 	return &RemoteNode{
-		mgr:       mgr,
-		conn:      conn,
-		connID:    connID,
-		info:      info,
-		pending:   make(map[string]chan Envelope),
-		respHooks: make(map[string]responseHooks),
-		turns:     make(map[string]*activeRemoteTurn),
-		done:      make(chan struct{}),
+		mgr:        mgr,
+		conn:       conn,
+		connID:     connID,
+		info:       info,
+		pending:    make(map[string]chan Envelope),
+		respHooks:  make(map[string]responseHooks),
+		delivering: make(map[string]struct{}),
+		turns:      make(map[string]*activeRemoteTurn),
+		done:       make(chan struct{}),
 	}
 }
 
@@ -709,20 +721,30 @@ func (rn *RemoteNode) run() {
 			delete(rn.pending, env.ID)
 			hooks := rn.respHooks[env.ID]
 			delete(rn.respHooks, env.ID)
-			rn.mu.Unlock()
-			// Fire before delivery: a caller that observes this
-			// response (RunTurn returning) can rely on the receipt
-			// hooks having already run. They are per request id, so
-			// other RPCs' replies and runtime.cancel acks never match;
-			// a ctx-cancelled call has already removed its hooks, so
-			// only a response dequeued before the cancel cleanup can
-			// still fire here. The verdict is captured from the same
-			// dequeued envelope, so it inherits the identical matching
-			// guarantees: conn_id was verified above and env.ID is the
-			// request id the hooks were registered under.
-			if hooks.receipt != nil {
-				hooks.receipt()
+			if ch != nil {
+				// The reply is matched and owed to a live caller:
+				// until the channel send below completes, a
+				// concurrent close() must not let that caller
+				// mistake the in-flight delivery for a
+				// no-response disconnect.
+				rn.delivering[env.ID] = struct{}{}
 			}
+			rn.mu.Unlock()
+			// The verdict fires before the receipt notice and before
+			// delivery: persisting the worker's structured attestation
+			// (e.g. an online outcome_unknown) is what the recovery
+			// notice and the caller's finalize rely on, so it must
+			// complete first. Both still precede the channel send, so
+			// a caller that observes this response (RunTurn returning)
+			// can rely on the hooks having already run. They are per
+			// request id, so other RPCs' replies and runtime.cancel
+			// acks never match; a ctx-cancelled call has already
+			// removed its hooks, so only a response dequeued before
+			// the cancel cleanup can still fire here. The verdict is
+			// captured from the same dequeued envelope, so it inherits
+			// the identical matching guarantees: conn_id was verified
+			// above and env.ID is the request id the hooks were
+			// registered under.
 			if hooks.verdict != nil {
 				hooks.verdict(RunTurnVerdict{
 					ConnID:     rn.connID,
@@ -733,8 +755,14 @@ func (rn *RemoteNode) run() {
 					AtUnix:     time.Now().Unix(),
 				})
 			}
+			if hooks.receipt != nil {
+				hooks.receipt()
+			}
 			if ch != nil {
 				ch <- env
+				rn.mu.Lock()
+				delete(rn.delivering, env.ID)
+				rn.mu.Unlock()
 			}
 		case msgTypeEvent:
 			if env.ConnID != rn.connID {
@@ -866,6 +894,12 @@ func (rn *RemoteNode) call(ctx context.Context, method string, payload any, out 
 // are also dropped with the request when the write fails and with the
 // connection on close. Because they run on the read loop they must
 // return quickly and must not block.
+//
+// A dequeued response is owed to its caller even across close(): the
+// read loop marks the request as mid-delivery before running the hooks
+// and clears the mark only after the channel send, so the done branch
+// above waits for that delivery (bounded by ctx) rather than reporting
+// a no-response disconnect for a reply that was genuinely received.
 func (rn *RemoteNode) callWithResponseHook(ctx context.Context, method string, payload any, out any, hooks responseHooks) error {
 	id := fmt.Sprintf("%s-req-%d", rn.connID, rn.mgr.reqSeq.Add(1))
 	ch := make(chan Envelope, 1)
@@ -959,6 +993,24 @@ func (rn *RemoteNode) callWithResponseHook(ctx context.Context, method string, p
 	case resp := <-ch:
 		return decodeResp(resp)
 	case <-rn.done:
+		// A response the read loop already dequeued is still owed to
+		// this call: its receipt/verdict hooks run before the channel
+		// send, so the reply can be mid-delivery when the connection
+		// closes. close() must not turn that matched reply into a
+		// "no response" disconnect — the hooks may still be persisting
+		// the reply's verdict — so wait for the delivery, bounded by
+		// the caller's context.
+		rn.mu.Lock()
+		_, midDelivery := rn.delivering[id]
+		rn.mu.Unlock()
+		if midDelivery {
+			select {
+			case resp := <-ch:
+				return decodeResp(resp)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		// If a valid response raced with close(), prefer the delivered response.
 		select {
 		case resp := <-ch:
@@ -1491,10 +1543,11 @@ func (v RunTurnVerdict) OutcomeUnknown() bool {
 // the node lock, so it must return quickly and must not block: a stalled
 // fn stalls every later frame on that connection. It must also avoid
 // acquiring locks that can be held across a RunTurn call, or the read
-// loop, the caller and fn can deadlock. A verdict already delivered
-// stays authoritative even when a concurrent close() makes RunTurn
-// surface InFlightDisconnectError instead of the decoded reply — check
-// the verdict, not the error chain, for receipt proof.
+// loop, the caller and fn can deadlock. A matched reply is always
+// delivered to RunTurn even when a concurrent close() lands while fn is
+// still running — the caller waits for the hooks to finish rather than
+// seeing a no-response disconnect — so the verdict and the decoded reply
+// describe the same genuine response.
 func WithRunTurnVerdict(ctx context.Context, fn func(RunTurnVerdict)) context.Context {
 	if fn == nil {
 		return ctx

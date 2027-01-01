@@ -3,6 +3,8 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -250,6 +252,280 @@ func TestDagOnlineVerdictCrashRestartKeepsProtection(t *testing.T) {
 	}
 	if _, _, _, turns := remoteRT2.snapshot(); len(turns) != 0 {
 		t.Fatalf("fresh worker executed %d turns — online anomaly was auto-run", len(turns))
+	}
+	if _, _, _, turns := localRT.snapshot(); len(turns) != 0 {
+		t.Fatalf("coordinator ran %d turns — recovery note was dispatched", len(turns))
+	}
+	if wk, err := st2.GetOutcomeWake(ctx, "th-1"); err == nil && wk.WakePending {
+		t.Fatal("wake_pending set after restart scans")
+	}
+	msgs, err := st2.ListThreadMessages(ctx, "th-1", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if strings.Contains(m.Content, "已自动解除") {
+			t.Fatalf("auto-resume notice persisted for an online anomaly: %q", m.Content)
+		}
+	}
+}
+
+// TestDagOnlineVerdictDropDuringPersistKeepsProtection is the
+// matched-response-vs-close regression: the worker's outcome_unknown
+// reply is dequeued by the hub and its 'online' verdict write is still
+// in flight (parked on a test-held store lock) when the connection
+// drops. The matched reply must still be delivered — RunTurn surfaces
+// the genuine worker error, never a no-response disconnect — so the
+// finalize persists 'online' protection and a fresh-hub restart keeps
+// the thread and run guarded with no wake and no re-execution.
+func TestDagOnlineVerdictDropDuringPersistKeepsProtection(t *testing.T) {
+	ctx := context.Background()
+	localRT := newRecRuntime(reportHandler)
+	turnStarted := make(chan struct{})
+	releaseTurn := make(chan struct{})
+	var once, relOnce sync.Once
+	openTurn := func() { relOnce.Do(func() { close(releaseTurn) }) }
+	t.Cleanup(openTurn)
+	var calls atomic.Int32
+	remoteRT := newRecRuntime(func(tctx context.Context, agent store.Agent, th store.Thread, init, prompt string, onEvent func(runtime.Event)) (string, error) {
+		if calls.Add(1) == 1 {
+			once.Do(func() { close(turnStarted) })
+			<-releaseTurn
+			return "", fmt.Errorf("%w: MARKER-ONLINE-ANOMALY-PROBE", runtime.ErrOutcomeUnknown)
+		}
+		return reportHandler(tctx, agent, th, init, prompt, onEvent)
+	})
+	// The replacement connection's runtime: any turn it records means
+	// the online anomaly was wrongly auto-run.
+	remoteRT2 := newRecRuntime(reportHandler)
+
+	st, sched, wsMgr, dbPath := setupContextLayerTestRuntimes(t, map[string]runtime.Runtime{"mock": localRT})
+	mgr, workers := startDagNodeWorkers(t, sched, wsMgr, localRT,
+		struct {
+			id       string
+			runtimes map[string]runtime.Runtime
+			maxConc  int
+		}{id: "node-a", runtimes: map[string]runtime.Runtime{"remote-mock": remoteRT}},
+	)
+	seedRemoteAgent(t, st, "remoter", "remote-mock", "plan")
+	if err := st.UpdateThreadNodeID(ctx, "th-1", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.InsertMessage(ctx, store.Message{
+		ThreadID: "th-1", AuthorType: "system", AuthorID: "dag", Kind: "speech", Content: "TASK-DROP-ORIGIN",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedDagGraph(t, st, "th-1", "g-drop", "planner",
+		dagTask("ta", "remoter", "remoter", "read", "分析任务"))
+	sched.launchTaskGraph(ctx, "th-1", "g-drop")
+
+	// The worker turn is provably parked before it can answer.
+	select {
+	case <-turnStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("task turn never reached the worker")
+	}
+
+	// Baseline: a control RPC on the same connection answers while the
+	// turn is parked — the worker handles requests concurrently.
+	exec, err := mgr.Get("node-a")
+	if err != nil {
+		t.Fatalf("node-a not online: %v", err)
+	}
+	if _, err := exec.InspectLocalPath(ctx, t.TempDir()); err != nil {
+		t.Fatalf("baseline control RPC failed: %v", err)
+	}
+
+	// Park the verdict's persistence: a second connection holds the
+	// store's write lock, so MarkRunOutcomeOnline stays in flight until
+	// the test releases it — the "attribution still pending" window.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	rawDB.SetMaxOpenConns(1)
+	if _, err := rawDB.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	releaseLock := func() {
+		if _, err := rawDB.Exec("ROLLBACK"); err != nil {
+			t.Errorf("release store lock: %v", err)
+		}
+	}
+
+	// The worker now answers outcome_unknown on the live conn; the hub
+	// dequeues the reply and the verdict write blocks on the lock.
+	openTurn()
+
+	// Proof the read loop is inside the verdict persistence: the
+	// inspect response arrives on the wire but cannot be consumed
+	// while the loop is parked, so the control call times out.
+	ctlCtx, ctlCancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	_, ctlErr := exec.InspectLocalPath(ctlCtx, t.TempDir())
+	ctlCancel()
+	if !errors.Is(ctlErr, context.DeadlineExceeded) {
+		t.Fatalf("control RPC during verdict persistence = %v, want deadline (read loop not parked)", ctlErr)
+	}
+
+	// Retire the connection generation while the verdict write is
+	// still parked: kill the worker and dial a replacement under the
+	// same node id. The hub registers the new conn and close()s the
+	// old RemoteNode — rn.done fires while the matched reply is still
+	// mid-delivery. A replaced node never fires the offline callback,
+	// so the freeze can only come from the turn's own finalize.
+	deadConn := workerConnID(t, workers[0])
+	workers[0].cancel()
+	select {
+	case <-workers[0].done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+	workers[0].worker.Shutdown()
+	restartDagWorker(t, ctx, workers[0], map[string]runtime.Runtime{"remote-mock": remoteRT2})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if exec2, err := mgr.Get("node-a"); err == nil && exec2.Info().ConnID != deadConn {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replacement worker did not take over the connection")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Release the lock: the verdict lands, the matched response is
+	// delivered across the retired connection, and the turn finalizes
+	// as an online anomaly — never a no-response disconnect.
+	releaseLock()
+
+	// The freeze must settle: thread + task outcome_unknown.
+	waitDagTaskFrozen(t, st, "th-1", "g-drop", "ta")
+
+	tasks := graphTasks(t, st, "g-drop")
+	runID := tasks["ta"].RunID
+	if runID == "" {
+		t.Fatal("task ta has no run id")
+	}
+	run, err := st.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != "outcome_unknown" {
+		t.Fatalf("run status = %s, want outcome_unknown", run.Status)
+	}
+	if oc, _, _, err := st.RunOutcomeAttribution(ctx, runID); err != nil || oc != store.OutcomeCauseOnline {
+		t.Fatalf("run attribution = %q (err %v), want 'online'", oc, err)
+	}
+	// The delivered reply — not a disconnect — is what RunTurn
+	// surfaced: the persisted error carries the worker's own text and
+	// never the in-flight-disconnect wording.
+	if !strings.Contains(run.ErrorMsg, "MARKER-ONLINE-ANOMALY-PROBE") {
+		t.Fatalf("run error lost the worker's outcome text: %q", run.ErrorMsg)
+	}
+	if strings.Contains(run.ErrorMsg, "disconnected while") {
+		t.Fatalf("run error reports a no-response disconnect for a matched reply: %q", run.ErrorMsg)
+	}
+	if wk, err := st.GetOutcomeWake(ctx, "th-1"); err == nil && wk.WakePending {
+		t.Fatal("outcome wake armed for an online anomaly")
+	}
+
+	// Simulate the crash: the whole hub dies with the daemon.
+	_ = st.CheckpointAndClose()
+
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.CheckpointAndClose() })
+	if _, err := st2.RecoverOnStartup(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// The crashed state must read back fully guarded.
+	th2, err := st2.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th2.Status != "outcome_unknown" {
+		t.Fatalf("thread after restart = %s, want outcome_unknown", th2.Status)
+	}
+	tk2, err := st2.GetDagTask(ctx, "g-drop", "ta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tk2.Status != "outcome_unknown" {
+		t.Fatalf("task after restart = %s, want outcome_unknown", tk2.Status)
+	}
+	run2, err := st2.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run2.Status != "outcome_unknown" {
+		t.Fatalf("run after restart = %s, want outcome_unknown", run2.Status)
+	}
+	if oc, _, _, err := st2.RunOutcomeAttribution(ctx, runID); err != nil || oc != store.OutcomeCauseOnline {
+		t.Fatalf("run attribution after restart = %q (err %v), want 'online'", oc, err)
+	}
+	if wk, err := st2.GetOutcomeWake(ctx, "th-1"); err == nil && wk.WakePending {
+		t.Fatal("outcome wake armed after restart")
+	}
+
+	// Fresh scheduler on the reopened store, attached to a BRAND-NEW hub
+	// whose worker dials only after SetNodeManager — the node-online
+	// callback drives the resume scan by itself, like a real restart.
+	remoteRT3 := newRecRuntime(reportHandler)
+	fm2 := &fakeMessenger{}
+	coord2 := approval.NewCoordinator(st2, nil)
+	sched2 := New(st2, map[string]runtime.Runtime{"mock": localRT}, coord2, fm2, t.TempDir())
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sched2.Shutdown(c)
+	})
+	sched2.SetWorkspaceManager(wsMgr)
+	startFreshHubWorker(t, sched2, localRT, remoteRT3, "node-a")
+
+	// Give the online callback and repeated scans every chance to fire;
+	// the refusal is store-level, so the guarded state can only persist.
+	for i := 0; i < 3; i++ {
+		sched2.ResumeOutcomeUnknownThreads(ctx)
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	th3, err := st2.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th3.Status != "outcome_unknown" {
+		t.Fatalf("thread auto-resumed after restart: %s", th3.Status)
+	}
+	tk3, err := st2.GetDagTask(ctx, "g-drop", "ta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tk3.Status != "outcome_unknown" {
+		t.Fatalf("task auto-advanced after restart: %s", tk3.Status)
+	}
+	run3, err := st2.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run3.Status != "outcome_unknown" {
+		t.Fatalf("run auto-resumed after restart: %s", run3.Status)
+	}
+	if n := runCount(t, st2, "th-1"); n != 1 {
+		t.Fatalf("resume spawned extra runs: %d total", n)
+	}
+	if _, _, _, turns := remoteRT3.snapshot(); len(turns) != 0 {
+		t.Fatalf("fresh worker executed %d turns — online anomaly was auto-run", len(turns))
+	}
+	if _, _, _, turns := remoteRT2.snapshot(); len(turns) != 0 {
+		t.Fatalf("replacement worker executed %d turns — online anomaly was auto-run", len(turns))
 	}
 	if _, _, _, turns := localRT.snapshot(); len(turns) != 0 {
 		t.Fatalf("coordinator ran %d turns — recovery note was dispatched", len(turns))

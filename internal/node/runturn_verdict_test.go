@@ -411,12 +411,11 @@ func TestRunTurnVerdictSilentOnLateReplyAfterCancel(t *testing.T) {
 }
 
 // The verdict is captured at the same linearization point as the
-// pending/hook dequeue: once the read loop has popped the response, a
-// concurrent close() cannot turn it into a "no response" disconnect.
-// Here the verdict callback is deliberately blocked so the reply is
-// received and processed while RunTurn still surfaces the disconnect
-// error — the verdict remains the authoritative receipt proof the
-// scheduler persists before any cancel cleanup.
+// pending/hook dequeue, and a matched reply is owed to its caller even
+// across close(): while the verdict callback is still running, closing
+// the connection must NOT turn the reply into a "no response"
+// disconnect — RunTurn waits for the in-flight delivery and then
+// surfaces the genuine decoded response.
 func TestRunTurnVerdictSurvivesConcurrentClose(t *testing.T) {
 	mgr, wsURL, cleanup := startTestHub(t, "tok", nil)
 	defer cleanup()
@@ -462,26 +461,36 @@ func TestRunTurnVerdictSurvivesConcurrentClose(t *testing.T) {
 		t.Fatal("verdict callback was not invoked for the matching response")
 	}
 
-	// Closing the connection now makes RunTurn observe a disconnect —
-	// the response channel is still empty because the read loop is
-	// blocked inside the verdict callback ahead of delivery.
+	// Closing the connection while the verdict callback is still
+	// running must not surface a no-response disconnect: the reply was
+	// already matched, so RunTurn owes its caller the genuine response
+	// once the hooks finish. It has to keep waiting.
 	rn.close()
 	select {
 	case err := <-resCh:
+		t.Fatalf("RunTurn returned %v while the matched response was still mid-delivery", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// Releasing the callback lets the delivery complete: RunTurn now
+	// decodes the actual worker reply — the outcome_unknown error —
+	// not an in-flight disconnect.
+	release()
+	select {
+	case err := <-resCh:
 		var disc *InFlightDisconnectError
-		if !errors.As(err, &disc) {
-			t.Fatalf("expected in-flight disconnect error, got %v", err)
+		if errors.As(err, &disc) {
+			t.Fatalf("matched response was misreported as a disconnect: %v", err)
 		}
 		if !errors.Is(err, ErrTurnOutcomeUnknown) {
 			t.Fatalf("expected ErrTurnOutcomeUnknown chain, got %v", err)
 		}
+		if !strings.Contains(err.Error(), "proc died mid-turn") {
+			t.Fatalf("RunTurn lost the worker's error text: %v", err)
+		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("RunTurn did not return after close")
+		t.Fatal("RunTurn did not return after the verdict completed")
 	}
-
-	// Releasing the callback lets the already-received verdict complete
-	// exactly once — receipt evidence survives the disconnect surface.
-	release()
 	waitForHook(t, "blocked verdict to finish", func() bool { return fired.Load() == 1 })
 
 	v, ok := got.Load().(RunTurnVerdict)
