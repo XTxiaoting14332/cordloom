@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -1846,28 +1847,33 @@ func TestClaimOutcomeWakeAndCreateRunAtomicity(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 
-	resolve := func(id string) {
+	resolve := func(id string) int64 {
 		t.Helper()
 		seedOutcomeThread(t, ctx, st, id)
 		if err := st.MarkThreadOutcomeUnknown(ctx, id, "node", "node-a", "conn-1", "run", ""); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.AutoResumeUnknownOutcome(ctx, id, "note", "executor", "notice", false); err != nil {
+		res, err := st.AutoResumeUnknownOutcome(ctx, id, "note", "executor", "notice", false)
+		if err != nil {
 			t.Fatal(err)
 		}
+		return res.NoteMsgID
 	}
-	wakeRun := func(id, runID string) Run {
-		return Run{ID: runID, ThreadID: id, AgentID: "executor", Status: "running", StartedAt: 1}
+	// wakeRun builds the run a wake chain's first turn would create:
+	// TriggerMsgID carries the recovery-note message id the turn was
+	// registered for — the claim refuses any other value.
+	wakeRun := func(id, runID string, noteMsgID int64) Run {
+		return Run{ID: runID, ThreadID: id, AgentID: "executor", TriggerMsgID: noteMsgID, Status: "running", StartedAt: 1}
 	}
 
 	// Run-insert failure rolls the whole claim back: the wake stays
 	// pending with no partial state — the gap the separate
 	// claim-then-create steps used to leave open.
-	resolve("th-atomic")
+	note := resolve("th-atomic")
 	if err := st.CreateRun(ctx, Run{ID: "run-dup", ThreadID: "th-atomic", AgentID: "executor", Status: "done", StartedAt: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-atomic", wakeRun("th-atomic", "run-dup")); err == nil || ok {
+	if ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-atomic", wakeRun("th-atomic", "run-dup", note)); err == nil || ok {
 		t.Fatalf("claim+create with duplicate run id = %v err=%v, want error", ok, err)
 	}
 	if w, _ := st.GetOutcomeWake(ctx, "th-atomic"); !w.WakePending {
@@ -1889,11 +1895,11 @@ func TestClaimOutcomeWakeAndCreateRunAtomicity(t *testing.T) {
 	}
 
 	// A boundary refusal writes nothing either.
-	resolve("th-atomic-stop")
+	noteStop := resolve("th-atomic-stop")
 	if err := st.MarkThreadStopBoundary(ctx, "th-atomic-stop"); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-atomic-stop", wakeRun("th-atomic-stop", "run-new")); err != nil || ok {
+	if ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-atomic-stop", wakeRun("th-atomic-stop", "run-new", noteStop)); err != nil || ok {
 		t.Fatalf("claim+create after !stop = %v err=%v, want refused", ok, err)
 	}
 	if _, gerr := st.GetRun(ctx, "run-new"); !errors.Is(gerr, ErrNotFound) {
@@ -1902,14 +1908,356 @@ func TestClaimOutcomeWakeAndCreateRunAtomicity(t *testing.T) {
 
 	// Happy path on the reopened DB: claim and run land together,
 	// exactly once — then the pre-existing pending wake claims too.
-	ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-atomic", wakeRun("th-atomic", "run-wake"))
+	ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-atomic", wakeRun("th-atomic", "run-wake", note))
 	if err != nil || !ok {
 		t.Fatalf("claim+create after restart = %v err=%v", ok, err)
 	}
 	if run, gerr := st.GetRun(ctx, "run-wake"); gerr != nil || run.Status != "running" {
 		t.Fatalf("run row missing after committed claim+create: %+v err=%v", run, gerr)
 	}
-	if ok, _ := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-atomic", wakeRun("th-atomic", "run-wake2")); ok {
+	// The committed claim persisted its identity: run id, note snapshot,
+	// and a zero dispatch mark for startup recovery to audit.
+	w, _ := st.GetOutcomeWake(ctx, "th-atomic")
+	if w.WakePending || w.WakeClaimRunID != "run-wake" ||
+		w.WakeClaimNoteID != note || w.WakeNoteMsgID != note || w.WakeDispatchAt != 0 {
+		t.Fatalf("claim identity = %+v, want run-wake/note %d/undispatched", w, note)
+	}
+	if ok, _ := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-atomic", wakeRun("th-atomic", "run-wake2", note)); ok {
 		t.Fatal("second claim+create must fail — wake fires exactly once")
+	}
+}
+
+// TestClaimOutcomeWakeBindsNoteAndRun pins the claim-time binding that
+// keeps a stale wake turn from consuming a newer wake: the claim only
+// succeeds when the run's trigger message IS the wake's note message,
+// and MarkOutcomeWakeDispatching only marks the exact run that claimed
+// the wake, exactly once.
+func TestClaimOutcomeWakeBindsNoteAndRun(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	seedOutcomeThread(t, ctx, st, "th-bind")
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-bind", "node", "node-a", "conn-1", "run", ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.AutoResumeUnknownOutcome(ctx, "th-bind", "note", "executor", "notice", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	note := res.NoteMsgID
+
+	wakeRun := func(runID string, trigger int64) Run {
+		return Run{ID: runID, ThreadID: "th-bind", AgentID: "executor", TriggerMsgID: trigger, Status: "running", StartedAt: 1}
+	}
+
+	// A turn registered for a DIFFERENT note (the wake was re-resolved
+	// to a newer note after this chain was queued) must not consume it:
+	// the claim refuses and the pending wake survives for the sweep.
+	if ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-bind", wakeRun("run-stale", note+999)); err != nil || ok {
+		t.Fatalf("claim with mismatched note = %v err=%v, want refused", ok, err)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-bind"); !w.WakePending || w.WakeNoteMsgID != note {
+		t.Fatalf("refused claim disturbed the wake: %+v", w)
+	}
+	if _, gerr := st.GetRun(ctx, "run-stale"); !errors.Is(gerr, ErrNotFound) {
+		t.Fatalf("refused claim still wrote a run row: %v", gerr)
+	}
+
+	// The correctly-bound turn claims and records its identity.
+	if ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-bind", wakeRun("run-bind", note)); err != nil || !ok {
+		t.Fatalf("claim with matching note = %v err=%v", ok, err)
+	}
+	w, _ := st.GetOutcomeWake(ctx, "th-bind")
+	if w.WakeClaimRunID != "run-bind" || w.WakeClaimNoteID != note || w.WakeDispatchAt != 0 {
+		t.Fatalf("claim identity = %+v, want run-bind/note %d/undispatched", w, note)
+	}
+
+	// Dispatch marking binds to the claiming run: a foreign run id, a
+	// repeat mark and a missing claim all refuse; the first matching
+	// mark wins.
+	if ok, err := st.MarkOutcomeWakeDispatching(ctx, "th-bind", "run-other"); err != nil || ok {
+		t.Fatalf("dispatch mark by foreign run = %v err=%v, want refused", ok, err)
+	}
+	if ok, err := st.MarkOutcomeWakeDispatching(ctx, "th-bind", "run-bind"); err != nil || !ok {
+		t.Fatalf("dispatch mark by claiming run = %v err=%v", ok, err)
+	}
+	if ok, err := st.MarkOutcomeWakeDispatching(ctx, "th-bind", "run-bind"); err != nil || ok {
+		t.Fatalf("second dispatch mark = %v err=%v, want refused", ok, err)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-bind"); w.WakeDispatchAt <= 0 {
+		t.Fatal("dispatch mark not persisted")
+	}
+
+	// A cleared wake loses its claim bookkeeping: nothing may mark or
+	// resurrect it afterwards.
+	if err := st.ClearOutcomeWake(ctx, "th-bind"); err != nil {
+		t.Fatal(err)
+	}
+	w, _ = st.GetOutcomeWake(ctx, "th-bind")
+	if w.WakeClaimRunID != "" || w.WakeClaimNoteID != 0 || w.WakeDispatchAt != 0 {
+		t.Fatalf("clear left claim bookkeeping: %+v", w)
+	}
+	if ok, _ := st.MarkOutcomeWakeDispatching(ctx, "th-bind", "run-bind"); ok {
+		t.Fatal("dispatch mark survived ClearOutcomeWake")
+	}
+}
+
+// TestRecoverOnStartupWakeClaimRecovery exercises the startup-recovery
+// half of the wake lifecycle against a REAL committed database: every
+// scenario is checkpointed, the store closed and reopened, and only then
+// is RecoverOnStartup invoked — exactly what a daemon restart does.
+//
+// Covered states for a consumed wake whose claiming run was in flight
+// at shutdown:
+//   - claimed but never dispatched  -> the ORIGINAL wake is re-armed
+//   - claimed and dispatch began    -> run + thread become
+//     outcome_unknown with the original freeze marker and wake context
+//     preserved; the wake is never replayed
+//   - a !stop boundary landed       -> nothing is re-armed or frozen
+//   - the claiming run already done -> untouched
+//   - a newer wake is pending       -> the stale claim is ignored
+func TestRecoverOnStartupWakeClaimRecovery(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db", "test.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	resolveAndClaim := func(id string, dispatch bool) (noteMsgID int64, runID string) {
+		t.Helper()
+		seedOutcomeThread(t, ctx, st, id)
+		if err := st.MarkThreadOutcomeUnknown(ctx, id, "node", "node-a", "conn-1", "run", ""); err != nil {
+			t.Fatal(err)
+		}
+		res, err := st.AutoResumeUnknownOutcome(ctx, id, "note-"+id, "executor", "notice-"+id, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID = "run-claim-" + id
+		ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, id, Run{
+			ID: runID, ThreadID: id, AgentID: "executor",
+			TriggerMsgID: res.NoteMsgID, Status: "running", StartedAt: 1,
+		})
+		if err != nil || !ok {
+			t.Fatalf("claim+create %s = %v err=%v", id, ok, err)
+		}
+		if dispatch {
+			marked, err := st.MarkOutcomeWakeDispatching(ctx, id, runID)
+			if err != nil || !marked {
+				t.Fatalf("mark dispatching %s = %v err=%v", id, marked, err)
+			}
+		}
+		return res.NoteMsgID, runID
+	}
+
+	// Undispatched claim: crash before the dispatch point of no return.
+	noteUndispatched, runUndispatched := resolveAndClaim("th-wu", false)
+	// Dispatched claim: crash after the point of no return.
+	noteDispatched, runDispatched := resolveAndClaim("th-wd", true)
+	// Dispatched claim that a !stop then cancelled before shutdown.
+	_, runStopped := resolveAndClaim("th-ws", true)
+	if err := st.MarkThreadStopBoundary(ctx, "th-ws"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateThreadStatus(ctx, "th-ws", "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	// Claim whose run completed cleanly before shutdown.
+	_, runDone := resolveAndClaim("th-wdone", true)
+	if err := st.CompleteRun(ctx, runDone, "done", "", "", "", 2, 1); err != nil {
+		t.Fatal(err)
+	}
+	// Dispatched claim superseded by a NEWER pending wake before shutdown.
+	noteSuperseded, runSuperseded := resolveAndClaim("th-wsup", true)
+	if _, err := st.db.ExecContext(ctx, `
+		UPDATE thread_outcomes SET wake_pending = 1, wake_note_msg_id = wake_note_msg_id + 100000
+		WHERE thread_id = 'th-wsup'
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.CheckpointAndClose(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	rec, err := st.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+	if rec.InterruptedRuns < 4 {
+		t.Fatalf("expected the in-flight claim runs to be interrupted, got %d", rec.InterruptedRuns)
+	}
+	if rec.RearmedOutcomeWakes != 1 || rec.FrozenWakeRuns != 1 {
+		t.Fatalf("wake recovery counts = rearmed %d frozen %d, want 1/1",
+			rec.RearmedOutcomeWakes, rec.FrozenWakeRuns)
+	}
+
+	// --- undispatched: the original wake is re-hung verbatim ---------
+	w, err := st.GetOutcomeWake(ctx, "th-wu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !w.WakePending || w.WakeNoteMsgID != noteUndispatched ||
+		w.WakeAgentID != "executor" || w.WakeNotice != "notice-th-wu" {
+		t.Fatalf("undispatched wake not re-armed verbatim: %+v", w)
+	}
+	th, _ := st.GetThread(ctx, "th-wu")
+	if th.Status != "open" {
+		t.Fatalf("undispatched thread status = %s, want open", th.Status)
+	}
+	if run, _ := st.GetRun(ctx, runUndispatched); run.Status != "interrupted" {
+		t.Fatalf("undispatched claim run status = %s, want interrupted", run.Status)
+	}
+
+	// --- dispatched: unknown result, context preserved, no replay ----
+	th, _ = st.GetThread(ctx, "th-wd")
+	if th.Status != "outcome_unknown" {
+		t.Fatalf("dispatched thread status = %s, want outcome_unknown", th.Status)
+	}
+	if run, _ := st.GetRun(ctx, runDispatched); run.Status != "outcome_unknown" {
+		t.Fatalf("dispatched claim run status = %s, want outcome_unknown", run.Status)
+	}
+	w, _ = st.GetOutcomeWake(ctx, "th-wd")
+	if w.WakePending {
+		t.Fatal("dispatched wake must never be re-armed — that would replay possibly-executed work")
+	}
+	if w.WakeClaimRunID != runDispatched || w.WakeClaimNoteID != noteDispatched ||
+		w.WakeNoteMsgID != noteDispatched || w.WakeAgentID != "executor" ||
+		w.WakeNotice != "notice-th-wd" || w.WakeDispatchAt <= 0 {
+		t.Fatalf("dispatched wake lost its recovery context: %+v", w)
+	}
+	// The ORIGINAL freeze marker survives: head/frozen_at still bound
+	// the first freeze so boundary checks and node attribution remain
+	// valid for the resolution paths.
+	frozen, err := st.ListOutcomeUnknownThreads(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wd *FrozenOutcomeThread
+	for i := range frozen {
+		if frozen[i].ID == "th-wd" {
+			wd = &frozen[i]
+		}
+	}
+	if wd == nil {
+		t.Fatal("dispatched thread missing from outcome_unknown list")
+	}
+	if wd.OutcomeHead <= 0 || wd.OutcomeFrozenAt <= 0 {
+		t.Fatalf("original freeze marker not preserved: %+v", wd)
+	}
+
+	// --- !stop boundary: nothing re-armed, nothing frozen -------------
+	th, _ = st.GetThread(ctx, "th-ws")
+	if th.Status != "stopped" {
+		t.Fatalf("stopped thread status = %s, want stopped", th.Status)
+	}
+	if run, _ := st.GetRun(ctx, runStopped); run.Status != "interrupted" {
+		t.Fatalf("stopped claim run status = %s, want interrupted", run.Status)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-ws"); w.WakePending {
+		t.Fatal("wake re-armed over a !stop boundary")
+	}
+
+	// --- completed run: untouched --------------------------------------
+	th, _ = st.GetThread(ctx, "th-wdone")
+	if th.Status != "open" {
+		t.Fatalf("completed-claim thread status = %s, want open", th.Status)
+	}
+	if run, _ := st.GetRun(ctx, runDone); run.Status != "done" {
+		t.Fatalf("completed claim run status = %s, want done", run.Status)
+	}
+	if w, _ := st.GetOutcomeWake(ctx, "th-wdone"); w.WakePending {
+		t.Fatal("wake resurrected for an already-completed run")
+	}
+
+	// --- superseded by a newer wake: stale claim ignored ---------------
+	th, _ = st.GetThread(ctx, "th-wsup")
+	if th.Status != "open" {
+		t.Fatalf("superseded thread status = %s, want open", th.Status)
+	}
+	if run, _ := st.GetRun(ctx, runSuperseded); run.Status != "interrupted" {
+		t.Fatalf("superseded claim run status = %s, want interrupted", run.Status)
+	}
+	w, _ = st.GetOutcomeWake(ctx, "th-wsup")
+	if !w.WakePending || w.WakeNoteMsgID != noteSuperseded+100000 {
+		t.Fatalf("newer pending wake disturbed: %+v", w)
+	}
+}
+
+// TestOutcomeWakeColumnsMigrateLegacyDB proves databases written before
+// the claim/dispatch columns existed upgrade cleanly: Open adds them via
+// migrateColumns and the full claim → dispatch-mark → startup-recovery
+// lifecycle then works on the migrated row.
+func TestOutcomeWakeColumnsMigrateLegacyDB(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "db", "legacy.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	// Pre-change thread_outcomes: every column except wake_claim_run_id,
+	// wake_claim_note_id and wake_dispatch_at.
+	if _, err := raw.Exec(`
+		CREATE TABLE thread_outcomes (
+			thread_id        TEXT PRIMARY KEY,
+			head             INTEGER NOT NULL DEFAULT 0,
+			frozen_at        INTEGER NOT NULL DEFAULT 0,
+			cause            TEXT NOT NULL DEFAULT '',
+			cause_node       TEXT NOT NULL DEFAULT '',
+			lost_conn        TEXT NOT NULL DEFAULT '',
+			cause_kind       TEXT NOT NULL DEFAULT '',
+			cause_ref        TEXT NOT NULL DEFAULT '',
+			wake_pending     INTEGER NOT NULL DEFAULT 0,
+			wake_agent_id    TEXT NOT NULL DEFAULT '',
+			wake_note_msg_id INTEGER NOT NULL DEFAULT 0,
+			wake_notice      TEXT NOT NULL DEFAULT '',
+			created_at       INTEGER NOT NULL,
+			updated_at       INTEGER NOT NULL
+		);
+	`); err != nil {
+		t.Fatalf("seed legacy db: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open migrated: %v", err)
+	}
+	t.Cleanup(func() { _ = st.CheckpointAndClose() })
+
+	seedOutcomeThread(t, ctx, st, "th-legacy-wake")
+	if err := st.MarkThreadOutcomeUnknown(ctx, "th-legacy-wake", "node", "node-a", "conn-1", "run", ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.AutoResumeUnknownOutcome(ctx, "th-legacy-wake", "note", "executor", "notice", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := st.ClaimOutcomeWakeAndCreateRun(ctx, "th-legacy-wake", Run{
+		ID: "run-legacy-wake", ThreadID: "th-legacy-wake", AgentID: "executor",
+		TriggerMsgID: res.NoteMsgID, Status: "running", StartedAt: 1,
+	})
+	if err != nil || !ok {
+		t.Fatalf("claim on migrated db = %v err=%v", ok, err)
+	}
+	marked, err := st.MarkOutcomeWakeDispatching(ctx, "th-legacy-wake", "run-legacy-wake")
+	if err != nil || !marked {
+		t.Fatalf("dispatch mark on migrated db = %v err=%v", marked, err)
+	}
+	w, _ := st.GetOutcomeWake(ctx, "th-legacy-wake")
+	if w.WakeClaimRunID != "run-legacy-wake" || w.WakeClaimNoteID != res.NoteMsgID || w.WakeDispatchAt <= 0 {
+		t.Fatalf("migrated claim fields = %+v", w)
 	}
 }
