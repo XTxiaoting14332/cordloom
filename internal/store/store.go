@@ -350,13 +350,18 @@ type Store struct {
 	dbPath            string
 	verdictDir        string
 	addedThreadNodeID bool
-	// verdictMu serializes durable online-verdict record writes against
-	// auto-resume admission: recordOnlineVerdict holds the write lock
-	// across its atomic rename and AutoResumeUnknownOutcome holds the
-	// read lock across the side-log scan AND the auto_resumed commit,
-	// so a verdict record can never slip between the guard and the
-	// transition it protects.
-	verdictMu sync.RWMutex
+	// verdictLocks isolates durable online-verdict record writes per
+	// run: recordOnlineVerdict holds only its run's stripe across the
+	// atomic rename, while AutoResumeUnknownOutcome holds the stripes
+	// of every 'outcome_unknown' run it would flip across the side-log
+	// scan AND the auto_resumed commit — a verdict record can never
+	// slip between the guard and the transition it protects, yet an
+	// auto-resume parked on the SQLite connection or write lock never
+	// blocks verdicts for unrelated runs. Stripes are always acquired
+	// in ascending index order, so multi-stripe holders cannot
+	// deadlock, and writers never hold a stripe while acquiring the
+	// database connection.
+	verdictLocks [verdictLockStripes]sync.Mutex
 }
 
 // Open initializes SQLite with WAL mode, busy timeout, foreign keys, 0700 dir, 0600 file, and MaxOpenConns(1).
@@ -2633,10 +2638,10 @@ func (s *Store) OutcomeFreezeCause(ctx context.Context, threadID string) (string
 // 'outcome_unknown' run on the thread falls outside the freeze's
 // recorded scope (an online anomaly that landed while the thread was
 // already frozen keeps its own human-confirmation protection), when any
-// run this transition would flip still has a durable online-verdict
-// record whose SQLite attribution never committed (the side log is
-// checked inside the transaction, serialized against record writes by
-// verdictMu — main-db 'node'/'startup' proof alone is not sufficient),
+// run this transition would flip still has durable online-verdict
+// evidence whose SQLite attribution never committed (the side log is
+// checked inside the transaction under the per-run verdict stripes —
+// main-db 'node'/'startup' proof alone is not sufficient),
 // or — for DAG-attributed freezes (refuseIfGraphPaused) — when a task
 // graph on the thread is explicitly paused. The recovery note and the
 // pending-wake intent are written in the SAME transaction, so unlock
@@ -2646,19 +2651,12 @@ func (s *Store) OutcomeFreezeCause(ctx context.Context, threadID string) (string
 // ErrNoUnknownOutcome for every guard failure so callers can treat
 // races with !confirm/!retry/!reset uniformly.
 func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, expected OutcomeFreezeIdentity, noteContent, wakeAgentID, wakeNotice string, refuseIfGraphPaused bool) (AutoResumeResult, error) {
-	// The durable-verdict scan below and the auto_resumed commit must be
-	// atomic against verdict record writes: MarkRunOutcomeOnline
-	// persists its side-log record BEFORE the SQLite attribution UPDATE,
-	// so a failed write (or a crash in between) leaves the run row still
-	// showing 'node'/'startup' proof while the anomaly record waits
-	// unmerged. Holding the read lock for the whole call serializes the
-	// scan against recordOnlineVerdict's rename — a record either
-	// verifiably exists at scan time (resume refuses) or lands only
-	// after this commit (the run is already resolved and the verdict
-	// legitimately loses the race).
-	s.verdictMu.RLock()
-	defer s.verdictMu.RUnlock()
-
+	// NOTE: no verdict lock is held while acquiring the SQLite
+	// connection or waiting on its write lock — that head-of-line
+	// blocking is exactly what let a parked resume stall verdict
+	// persistence for unrelated runs. The per-run stripes are taken
+	// below, only after every database guard has passed and only for
+	// the 'outcome_unknown' runs this transaction would flip.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return AutoResumeResult{}, err
@@ -2741,7 +2739,7 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, e
 	}
 
 	// Durable-verdict guard: the coverage check above reads only the
-	// main database, but a pending side-log record proves an online
+	// main database, but pending side-log evidence proves an online
 	// anomaly whose attribution write never committed — the run row can
 	// still carry 'node'/'startup' proof. Resuming past it would stamp
 	// 'auto_resumed' and let verdict cleanup retire the record as
@@ -2749,7 +2747,22 @@ func (s *Store) AutoResumeUnknownOutcome(ctx context.Context, threadID string, e
 	// human-confirmation protection. Any pending record for a run this
 	// transition would flip refuses the whole resume; records belonging
 	// to other threads or non-unknown runs never block it.
-	pending, err := s.threadHasPendingOnlineVerdict(ctx, tx, threadID)
+	//
+	// The check and the commit are serialized per run: holding every
+	// flipped run's verdict stripe from here through tx.Commit makes a
+	// racing recordOnlineVerdict either verifiably exist at check time
+	// (resume refuses) or land only after the commit (the run is
+	// resolved and the verdict legitimately loses the race). Only these
+	// runs' stripes are held, so an auto-resume waiting on the SQLite
+	// connection or write lock never blocks verdicts for unrelated
+	// turns.
+	unknownIDs, err := outcomeUnknownRunIDs(ctx, tx, threadID)
+	if err != nil {
+		return AutoResumeResult{}, err
+	}
+	unlockVerdicts := s.lockOnlineVerdictStripes(unknownIDs)
+	defer unlockVerdicts()
+	pending, err := s.runsHavePendingOnlineVerdict(unknownIDs)
 	if err != nil {
 		return AutoResumeResult{}, err
 	}

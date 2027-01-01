@@ -52,6 +52,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -94,6 +95,75 @@ type pendingOnlineVerdict struct {
 }
 
 var onlineVerdictTmpSeq atomic.Uint64
+
+// verdictLockStripes is the number of per-run stripes serializing
+// durable verdict record writes against auto-resume admission. Runs
+// mapping to the same stripe merely serialize briefly — the critical
+// sections are pure file I/O, never a SQLite wait — so a collision
+// costs a little latency, never correctness or head-of-line blocking.
+const verdictLockStripes = 64
+
+// verdictStripeIndex maps a run id to its verdict lock stripe. FNV-1a
+// keeps the mapping cheap and stable; run ids are server-generated so
+// no adversarial distribution concerns apply.
+func verdictStripeIndex(runID string) int {
+	var h uint32 = 2166136261
+	for i := 0; i < len(runID); i++ {
+		h ^= uint32(runID[i])
+		h *= 16777619
+	}
+	return int(h % verdictLockStripes)
+}
+
+// lockOnlineVerdictStripes acquires the verdict stripes of every run
+// in runIDs in ascending index order and returns the release func.
+// The caller must hold the result until its guarded transition commits
+// or rolls back: that is what collapses "record visible at check time"
+// and "record committed before the transition" into the only two
+// outcomes a racing verdict can have for those runs. Stripe collisions
+// between DIFFERENT runs only serialize unrelated work briefly.
+func (s *Store) lockOnlineVerdictStripes(runIDs []string) func() {
+	if s.verdictDir == "" {
+		return func() {}
+	}
+	seen := make(map[int]struct{}, len(runIDs))
+	idx := make([]int, 0, len(runIDs))
+	for _, id := range runIDs {
+		i := verdictStripeIndex(id)
+		if _, ok := seen[i]; ok {
+			continue
+		}
+		seen[i] = struct{}{}
+		idx = append(idx, i)
+	}
+	sort.Ints(idx)
+	for _, i := range idx {
+		s.verdictLocks[i].Lock()
+	}
+	return func() {
+		for i := len(idx) - 1; i >= 0; i-- {
+			s.verdictLocks[idx[i]].Unlock()
+		}
+	}
+}
+
+// lockAllOnlineVerdictStripes serializes a whole side-log scan against
+// every verdict record write. readOnlineVerdictRecords uses it so a
+// recordOnlineVerdict rename landing mid-scan can never hand
+// quarantineOnlineVerdict a fresh VALID payload to move aside as
+// "corrupt". The scan is pure file I/O — it never waits on SQLite —
+// so holding every stripe here cannot re-create the head-of-line
+// blocking the per-run isolation removed.
+func (s *Store) lockAllOnlineVerdictStripes() func() {
+	for i := range s.verdictLocks {
+		s.verdictLocks[i].Lock()
+	}
+	return func() {
+		for i := len(s.verdictLocks) - 1; i >= 0; i-- {
+			s.verdictLocks[i].Unlock()
+		}
+	}
+}
 
 // onlineVerdictFileName maps a run id to its record file name. Safe ids
 // (the production format run-<unixnano>-<seq>) are used verbatim;
@@ -145,15 +215,18 @@ func (s *Store) recordOnlineVerdict(runID string) error {
 	if s.verdictDir == "" {
 		return nil
 	}
-	// The rename below is the durable commit point. Holding verdictMu
-	// across it lets AutoResumeUnknownOutcome's read-locked admission
+	// The rename below is the durable commit point. Holding only THIS
+	// run's stripe across it lets AutoResumeUnknownOutcome's admission
 	// scan treat "record visible" and "record committed" as one
-	// linearization: a verdict either verifiably exists before the
-	// resume's side-log check (resume refuses) or lands only after the
-	// auto_resumed commit (the run is resolved and the verdict
-	// legitimately loses the race).
-	s.verdictMu.Lock()
-	defer s.verdictMu.Unlock()
+	// linearization for this run: a verdict either verifiably exists
+	// before the resume's side-log check (resume refuses) or lands only
+	// after the auto_resumed commit (the run is resolved and the verdict
+	// legitimately loses the race). Verdicts for unrelated runs — and
+	// an auto-resume parked on the SQLite connection or write lock —
+	// are never blocked by this write.
+	stripe := &s.verdictLocks[verdictStripeIndex(runID)]
+	stripe.Lock()
+	defer stripe.Unlock()
 	name, err := onlineVerdictFileName(runID)
 	if err != nil {
 		return err
@@ -219,6 +292,14 @@ func (s *Store) readOnlineVerdictRecords() ([]pendingOnlineVerdict, error) {
 	if s.verdictDir == "" {
 		return nil, nil
 	}
+	// Hold every stripe for the scan: a recordOnlineVerdict rename
+	// landing between ReadDir and quarantineOnlineVerdict could
+	// otherwise move a fresh VALID payload aside as "corrupt". The
+	// scan is pure file I/O and never waits on SQLite, so this
+	// all-stripe hold is bounded and cannot starve verdict writers the
+	// way a lock held across a database wait would.
+	unlock := s.lockAllOnlineVerdictStripes()
+	defer unlock()
 	entries, err := os.ReadDir(s.verdictDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -341,56 +422,107 @@ func (s *Store) cleanupOnlineVerdicts(ctx context.Context, records []pendingOnli
 	return nil
 }
 
-// threadHasPendingOnlineVerdict reports whether any run currently in
-// 'outcome_unknown' on threadID still has a durable verdict record on
-// disk. AutoResumeUnknownOutcome consults it inside its transaction:
-// the record is written BEFORE MarkRunOutcomeOnline's SQLite
-// attribution UPDATE, so a failed write — or a crash between the two —
-// leaves the run row showing 'node'/'startup' proof while the anomaly
-// waits unmerged in the side log. Existence is the test, not validity:
-// a corrupt record still proves a verdict was recorded (recovery
-// quarantines and reports it separately), and only the exact per-run
-// file name counts, so records for other threads or non-unknown runs
-// never block this resume. The caller must hold verdictMu (read lock
-// suffices) across both this check and the guarded transition.
-func (s *Store) threadHasPendingOnlineVerdict(ctx context.Context, tx sqlTx, threadID string) (bool, error) {
-	if s.verdictDir == "" {
-		return false, nil
-	}
+// outcomeUnknownRunIDs lists every run an auto-resume transition would
+// flip: all 'outcome_unknown' runs on the thread, read inside the
+// caller's transaction so the set matches the guarded UPDATE's
+// snapshot exactly.
+func outcomeUnknownRunIDs(ctx context.Context, tx sqlTx, threadID string) ([]string, error) {
 	rows, err := tx.QueryContext(ctx,
 		`SELECT id FROM runs WHERE thread_id = ? AND status = 'outcome_unknown'`, threadID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	var ids []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			_ = rows.Close()
-			return false, err
+			return nil, err
 		}
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return false, err
+		return nil, err
 	}
 	_ = rows.Close()
-	for _, id := range ids {
+	return ids, nil
+}
+
+// runsHavePendingOnlineVerdict reports whether any run in runIDs still
+// has durable verdict evidence on disk. Existence is the test, not
+// validity: a live record proves a verdict was recorded whose SQLite
+// attribution may never have committed, and a QUARANTINED corrupt
+// record (<name>.corrupt-<ts>-<ns>) proves the same — recovery moved it
+// aside for forensics, but the anomaly's protection must keep failing
+// closed for exactly its run until a human resolves it, across any
+// number of restarts. Only the exact per-run file names count, so
+// records belonging to other runs never block this resume. The caller
+// must hold every listed run's verdict stripe across both this check
+// and the guarded commit.
+func (s *Store) runsHavePendingOnlineVerdict(runIDs []string) (bool, error) {
+	if s.verdictDir == "" || len(runIDs) == 0 {
+		return false, nil
+	}
+	names := make([]string, 0, len(runIDs))
+	for _, id := range runIDs {
 		name, err := onlineVerdictFileName(id)
 		if err != nil {
-			// An id that can never name a record file cannot have one.
+			// An id that can never name a record file cannot have evidence.
 			continue
 		}
-		_, err = os.Stat(filepath.Join(s.verdictDir, name))
-		if err == nil {
-			return true, nil
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return false, nil
+	}
+	entries, err := os.ReadDir(s.verdictDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
 		}
-		if !os.IsNotExist(err) {
-			return false, fmt.Errorf("stat online verdict %s: %w", name, err)
+		return false, fmt.Errorf("list online verdicts: %w", err)
+	}
+	for _, name := range names {
+		for _, e := range entries {
+			if e.Name() == name || isQuarantinedVerdictFile(e.Name(), name) {
+				return true, nil
+			}
 		}
 	}
 	return false, nil
+}
+
+// isQuarantinedVerdictFile reports whether entry is the quarantine
+// remnant of record file name — "<name>.corrupt-<yyyymmdd-hhmmss>-
+// <unixnano>" exactly as quarantineOnlineVerdict names it. The strict
+// suffix keeps a DIFFERENT run's record whose own file name merely
+// shares the prefix (a run id may itself contain ".corrupt-") from
+// counting as this run's evidence.
+func isQuarantinedVerdictFile(entry, name string) bool {
+	rest, ok := strings.CutPrefix(entry, name+".corrupt-")
+	if !ok {
+		return false
+	}
+	i := strings.LastIndexByte(rest, '-')
+	if i <= 0 || i == len(rest)-1 {
+		return false
+	}
+	ts, ns := rest[:i], rest[i+1:]
+	if len(ts) != len("20060102-150405") || ts[8] != '-' {
+		return false
+	}
+	for j := 0; j < len(ts); j++ {
+		if j != 8 && (ts[j] < '0' || ts[j] > '9') {
+			return false
+		}
+	}
+	for j := 0; j < len(ns); j++ {
+		if ns[j] < '0' || ns[j] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // PendingOnlineVerdicts lists the durable verdict records still waiting
