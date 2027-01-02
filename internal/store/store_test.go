@@ -3821,3 +3821,65 @@ func TestRecoverOnStartupLegacyRunsColumns(t *testing.T) {
 		t.Fatalf("legacy freeze invented attribution: %+v", frozen[0])
 	}
 }
+
+func TestUpdateRunStatusDoesNotResurrectTerminalRun(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	if err := st.CreateChannel(ctx, Channel{ID: "ch-ur", DiscordChannelID: "dc-ur", Name: "ur"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateThread(ctx, Thread{ID: "th-ur", ChannelID: "ch-ur", DiscordThreadID: "dt-ur", Title: "ur", Status: "open"}); err != nil {
+		t.Fatal(err)
+	}
+	// Live run transitions still succeed: running -> waiting_approval -> running -> done.
+	if err := st.CreateRun(ctx, Run{ID: "run-live", ThreadID: "th-ur", AgentID: "executor", Status: "running", StartedAt: 100}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"waiting_approval", "running", "done"} {
+		if err := st.UpdateRunStatus(ctx, "run-live", want, 0); err != nil {
+			t.Fatalf("UpdateRunStatus(%s): %v", want, err)
+		}
+		got, err := st.GetRun(ctx, "run-live")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != want {
+			t.Fatalf("live run status = %q, want %q", got.Status, want)
+		}
+	}
+
+	// Terminal run written by CompleteRunDetailed must never be overwritten back to running/waiting_approval.
+	if err := st.CreateRun(ctx, Run{ID: "run-term", ThreadID: "th-ur", AgentID: "executor", Status: "running", StartedAt: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteRunDetailed(ctx, RunCompletion{
+		ID:         "run-term",
+		ThreadID:   "th-ur",
+		Status:     "outcome_unknown",
+		Action:     "dag_task",
+		ErrMsg:     "disconnected",
+		EndedAt:    300,
+		DurationMs: 100000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, stale := range []string{"running", "waiting_approval"} {
+		if err := st.UpdateRunStatus(ctx, "run-term", stale, 0); err != nil {
+			t.Fatalf("UpdateRunStatus(%s) on terminal run: %v", stale, err)
+		}
+		got, err := st.GetRun(ctx, "run-term")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != "outcome_unknown" {
+			t.Fatalf("terminal run resurrected to %q by UpdateRunStatus(%s)", got.Status, stale)
+		}
+	}
+	c, err := st.ActivityCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Runs != 0 {
+		t.Fatalf("ActivityCounts.Runs = %d, want 0", c.Runs)
+	}
+}

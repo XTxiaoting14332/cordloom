@@ -2223,6 +2223,7 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 	turnProg := e.progress.beginTurn(t.ID, agent.Name, false)
 	defer turnProg.close()
 	defer e.setTaskApprovalWait(runID, false)
+	var turnDone atomic.Bool
 	delivery := e.beginTurnDelivery(t.ID)
 	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
 		RunID:              runID,
@@ -2248,6 +2249,9 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 			return false, 0
 		},
 		OnApprovalWait: func(waiting bool) {
+			if turnDone.Load() {
+				return
+			}
 			mt.onApprovalWait(waiting, time.Now())
 			e.setTaskApprovalWait(runID, waiting)
 			turnProg.setApproval(waiting)
@@ -2292,6 +2296,8 @@ func (e *dagEngine) executeTask(t store.DagTask, runID, wsOverride, taskNode str
 		preRunTurnEvalHook()
 	}
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, turnPrompt, onEvent)
+	turnDone.Store(true)
+	e.setTaskApprovalWait(runID, false)
 	e.endTurnDelivery(t.ID)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.
@@ -2552,6 +2558,7 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 	turnProg := e.progress.beginTurn(t.ID, reviewer.Name, true)
 	defer turnProg.close()
 	defer e.setTaskApprovalWait(runID, false)
+	var turnDone atomic.Bool
 	delivery := e.beginTurnDelivery(t.ID)
 	turnCtx := runtime.WithTurnMeta(ctx, runtime.TurnMeta{
 		RunID:              runID,
@@ -2561,6 +2568,9 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		TurnDelivery:       delivery,
 		PreDispatch:        preRunTurnPreDispatchHook,
 		OnApprovalWait: func(waiting bool) {
+			if turnDone.Load() {
+				return
+			}
 			mt.onApprovalWait(waiting, time.Now())
 			e.setTaskApprovalWait(runID, waiting)
 			turnProg.setApproval(waiting)
@@ -2603,6 +2613,8 @@ func (e *dagEngine) executeReviewTurnWithVerify(t store.DagTask, reviewer store.
 		preRunTurnEvalHook()
 	}
 	reply, runErr := rt.RunTurn(turnCtx, runtimeSID, reviewPrompt, onEvent)
+	turnDone.Store(true)
+	e.setTaskApprovalWait(runID, false)
 	e.endTurnDelivery(t.ID)
 	cancelTurn()
 	// Single end timestamp for duration_ms, runtime_ms and approval-wait close.

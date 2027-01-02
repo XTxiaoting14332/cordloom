@@ -4409,10 +4409,14 @@ func (s *Store) ListRunsPage(ctx context.Context, threadID string, before *RunCu
 
 func (s *Store) UpdateRunStatus(ctx context.Context, id, status string, startedAt int64) error {
 	if startedAt > 0 {
-		_, err := s.db.ExecContext(ctx, "UPDATE runs SET status=?, started_at=? WHERE id=?", status, startedAt, id)
+		_, err := s.db.ExecContext(ctx,
+			"UPDATE runs SET status=?, started_at=? WHERE id=? AND status IN ('queued','running','waiting_approval') AND ended_at = 0",
+			status, startedAt, id)
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, "UPDATE runs SET status=? WHERE id=?", status, id)
+	_, err := s.db.ExecContext(ctx,
+		"UPDATE runs SET status=? WHERE id=? AND status IN ('queued','running','waiting_approval') AND ended_at = 0",
+		status, id)
 	return err
 }
 

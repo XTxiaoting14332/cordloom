@@ -3802,3 +3802,88 @@ func TestDynamicVerifyOnReportBlocksFailureAndAllowsSuccess(t *testing.T) {
 		t.Fatalf("report with passing dynamic verify should mark thread done, got %q", th.Status)
 	}
 }
+
+func TestLateApprovalWaitDoesNotResurrectOutcomeUnknownRun(t *testing.T) {
+	ctx := context.Background()
+	var capturedMu sync.Mutex
+	var capturedWait func(bool)
+	st, sched, _, mockRT := setupSchedulerTest(t, func(runCtx context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		meta := runtime.TurnMetaFromContext(runCtx)
+		if meta.OnApprovalWait == nil {
+			return "", fmt.Errorf("missing OnApprovalWait callback")
+		}
+		capturedMu.Lock()
+		capturedWait = meta.OnApprovalWait
+		capturedMu.Unlock()
+		meta.OnApprovalWait(true)
+		return "", fmt.Errorf("turn execution outcome unknown after disconnect: %w: %w",
+			node.ErrTurnOutcomeUnknown,
+			&node.InFlightDisconnectError{
+				NodeID: "nightwind",
+				Method: "runtime.run_turn",
+				Cause:  node.ErrNodeOffline,
+			})
+	})
+
+	agent := store.Agent{ID: "executor", Name: "执行者", Runtime: "mock"}
+	th, err := st.GetThread(ctx, "th-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid, err := mockRT.EnsureSession(ctx, agent, th, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := &threadCtrl{}
+	_, _, _, runID, _, err := sched.runRuntimeWithProgress(ctx, tc, th, agent, mockRT, sid, "prompt", 0, false, "", &turnMetrics{})
+	if err == nil {
+		t.Fatal("expected disconnect error from RunTurn")
+	}
+
+	sched.mu.Lock()
+	waitingAfter := tc.waitingApproval
+	reasonAfter := tc.waitReason
+	sched.mu.Unlock()
+	if waitingAfter || reasonAfter != "" {
+		t.Fatalf("approval wait not cleared after RunTurn return: waiting=%v reason=%q", waitingAfter, reasonAfter)
+	}
+
+	run, err := st.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != "outcome_unknown" {
+		t.Fatalf("run status after disconnect = %q, want outcome_unknown", run.Status)
+	}
+
+	capturedMu.Lock()
+	late := capturedWait
+	capturedMu.Unlock()
+	if late == nil {
+		t.Fatal("expected captured OnApprovalWait callback")
+	}
+	late(false)
+	late(true)
+
+	run, err = st.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != "outcome_unknown" {
+		t.Fatalf("late OnApprovalWait resurrected run to %q, want outcome_unknown", run.Status)
+	}
+	counts, err := st.ActivityCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.Runs != 0 {
+		t.Fatalf("ActivityCounts.Runs = %d, want 0", counts.Runs)
+	}
+	sched.mu.Lock()
+	waitingLate := tc.waitingApproval
+	reasonLate := tc.waitReason
+	sched.mu.Unlock()
+	if waitingLate || reasonLate != "" {
+		t.Fatalf("late OnApprovalWait mutated threadCtrl: waiting=%v reason=%q", waitingLate, reasonLate)
+	}
+}

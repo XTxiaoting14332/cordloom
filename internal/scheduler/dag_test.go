@@ -3253,3 +3253,58 @@ func TestDispatchGuardrailErrorDoesNotAutoRetry(t *testing.T) {
 		t.Fatalf("guardrail rejection must not set waiting_human, got %q", th.Status)
 	}
 }
+
+func TestDagLateApprovalWaitDoesNotResurrectOutcomeUnknownRun(t *testing.T) {
+	ctx := context.Background()
+	var capturedMu sync.Mutex
+	var capturedWait func(bool)
+	rt := newRecRuntime(func(runCtx context.Context, _ store.Agent, _ store.Thread, _, _ string, _ func(runtime.Event)) (string, error) {
+		meta := runtime.TurnMetaFromContext(runCtx)
+		if meta.OnApprovalWait == nil {
+			return "", fmt.Errorf("missing OnApprovalWait callback")
+		}
+		capturedMu.Lock()
+		capturedWait = meta.OnApprovalWait
+		capturedMu.Unlock()
+		meta.OnApprovalWait(true)
+		return "", runtime.ErrOutcomeUnknown
+	})
+	st, sched, _ := setupContextLayerTest(t, rt)
+	seedDagGraph(t, st, "th-1", "g-late-wait", "planner",
+		dagTask("t1", "planner", "规划者", "read", "任务A"),
+	)
+	sched.launchTaskGraph(ctx, "th-1", "g-late-wait")
+	waitDagTerminal(t, st, "g-late-wait")
+
+	run, err := st.LatestUnknownOutcomeRun(ctx, "th-1")
+	if err != nil {
+		t.Fatalf("LatestUnknownOutcomeRun: %v", err)
+	}
+	if run.Status != "outcome_unknown" {
+		t.Fatalf("run status = %q, want outcome_unknown", run.Status)
+	}
+
+	capturedMu.Lock()
+	late := capturedWait
+	capturedMu.Unlock()
+	if late == nil {
+		t.Fatal("expected captured OnApprovalWait callback")
+	}
+	late(false)
+	late(true)
+
+	got, err := st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "outcome_unknown" {
+		t.Fatalf("late OnApprovalWait resurrected DAG run to %q, want outcome_unknown", got.Status)
+	}
+	counts, err := st.ActivityCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.Runs != 0 {
+		t.Fatalf("ActivityCounts.Runs = %d, want 0", counts.Runs)
+	}
+}

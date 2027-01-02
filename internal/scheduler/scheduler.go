@@ -4441,6 +4441,7 @@ func (s *Scheduler) runRuntimeWithProgress(
 	s.mu.Unlock()
 
 	coAuthorEnabled := s.gitCoAuthorEnabled(ctx)
+	var turnDone atomic.Bool
 	turnCtx = runtime.WithTurnMeta(turnCtx, runtime.TurnMeta{
 		RunID:              runID,
 		ThreadID:           th.ID,
@@ -4459,6 +4460,9 @@ func (s *Scheduler) runRuntimeWithProgress(
 			return tc.bypassApproval, tc.bypassSeq
 		},
 		OnApprovalWait: func(waiting bool) {
+			if turnDone.Load() {
+				return
+			}
 			mt.onApprovalWait(waiting, time.Now())
 			pauseMu.Lock()
 			now := time.Now()
@@ -4631,6 +4635,13 @@ func (s *Scheduler) runRuntimeWithProgress(
 		}
 		runTurnInvoked = true
 		reply, err = rt.RunTurn(runCtx, sessionID, turnPrompt, onEvent)
+		turnDone.Store(true)
+		s.mu.Lock()
+		if tc.waitingApproval {
+			tc.waitingApproval = false
+			tc.waitReason = ""
+		}
+		s.mu.Unlock()
 		if err == nil {
 			// A clean return proves end-to-end execution even when the
 			// runtime emitted no events — the notice is still owed once.
