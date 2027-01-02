@@ -451,6 +451,7 @@ describe('WorkbenchView batch stats card', () => {
     ])
 
     render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+    fireEvent.click(await screen.findByRole('tab', { name: /执行可视化/ }))
     await screen.findByText('全零批次')
 
     const card = batchCard('全零批次')
@@ -475,6 +476,7 @@ describe('WorkbenchView batch stats card', () => {
     ])
 
     render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+    fireEvent.click(await screen.findByRole('tab', { name: /执行可视化/ }))
     await screen.findByText('无样本批次')
 
     const card = batchCard('无样本批次')
@@ -641,7 +643,8 @@ describe('WorkbenchView workflow runs', () => {
 
     render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
 
-    expect(await screen.findByText('自动化验证')).toBeTruthy()
+    fireEvent.click(await screen.findByRole('tab', { name: /自动化验证/ }))
+    expect(await screen.findByTestId('runs-section-panel-verify')).toBeTruthy()
     expect(screen.getByText('tests')).toBeTruthy()
     expect(screen.getByText('lint')).toBeTruthy()
     expect(screen.getByText('失败')).toBeTruthy()
@@ -652,12 +655,15 @@ describe('WorkbenchView workflow runs', () => {
     expect(screen.getByText('5.2s')).toBeTruthy()
   })
 
-  it('hides the verification section when a thread has no runs', async () => {
+  it('shows empty state on verification tab when a thread has no runs', async () => {
     mockApi.threadWorkflowRuns.mockResolvedValue([])
     render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
-    // Wait for the runs tab to finish loading, then the section must stay hidden.
+    // Default section is logs; verification cards are not rendered there.
     expect(await screen.findByText('该 Thread 暂无执行记录')).toBeTruthy()
-    expect(screen.queryByText('自动化验证')).toBeNull()
+    expect(screen.queryByTestId('runs-section-panel-verify')).toBeNull()
+
+    fireEvent.click(screen.getByRole('tab', { name: /自动化验证/ }))
+    expect(await screen.findByText('该 Thread 暂无自动化验证记录')).toBeTruthy()
   })
 })
 
@@ -686,6 +692,7 @@ describe('WorkbenchView execution visualization', () => {
     mockApi.threadTaskGraphs.mockResolvedValue(makeGraph())
 
     render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+    fireEvent.click(await screen.findByRole('tab', { name: /执行可视化/ }))
     const panel = await screen.findByTestId('execution-viz')
     expect(panel.textContent).toContain('执行可视化')
     // Waterfall is the default view and contains the run row.
@@ -705,6 +712,7 @@ describe('WorkbenchView execution visualization', () => {
     )
 
     const { rerender } = render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+    fireEvent.click(await screen.findByRole('tab', { name: /执行可视化/ }))
     await screen.findByTestId('wf-row-run-viz')
     // Switch to tree view.
     fireEvent.click(screen.getByRole('button', { name: '分配树' }))
@@ -716,6 +724,91 @@ describe('WorkbenchView execution visualization', () => {
     rerender(renderView({ threads, selectedThreadId: 'th-b', activeSubTab: 'runs' }))
     await screen.findByText(/暂无任务图/)
     expect(screen.queryByTestId('graph-svg-g1')).toBeNull()
+  })
+})
+
+describe('WorkbenchView runs section partitioning', () => {
+  function makeTask(id: string) {
+    return {
+      graph_id: 'g-part', id, thread_id: 'th-a', goal: `goal-${id}`, agent_id: 'executor',
+      agent_name: '', access: 'read', deps: '', dep_ids: [] as string[], status: 'running',
+      result: '', run_id: '', error: '', node_hint: '', assigned_node: 'node-1',
+      assign_reason: '', node_snapshot: '', assigned_at: 0, lease_owner: '',
+      lease_expires_at: 0, migrate_attempts: 0, base_sha: '', task_branch: '',
+      workspace_path: '', result_sha: '', change_summary: '', integration_status: '',
+      created_at: 0, started_at: 0, finished_at: 0, duration_s: 1,
+    }
+  }
+
+  beforeEach(() => {
+    mockApi.runs.mockResolvedValue({ items: [makeRun2('run-p1')], hasMore: false, nextCursor: '' })
+    mockApi.threadTaskGraphs.mockResolvedValue([{
+      id: 'g-part', thread_id: 'th-a', coordinator_agent_id: 'planner', status: 'active',
+      summary: '', created_at: 0, updated_at: 0, aggregated_at: 0,
+      tasks: [makeTask('t1'), makeTask('t2')],
+    }])
+    mockApi.threadWorkflowRuns.mockResolvedValue([{
+      id: 'wfr-p1', thread_id: 'th-a', channel_id: 'ch-1', task_name: 'unit-tests',
+      config_hash: 'h1', workspace_version: 'v1', node_id: 'local', status: 'failed',
+      exit_code: 1, duration_ms: 1500, output_tail: 'boom', trigger: 'handoff',
+      agent_run_id: 'run-p1', created_at: 1700000000, started_at: 1700000001, finished_at: 1700000002,
+    }])
+    mockApi.runLog.mockResolvedValue({ log: 'DEEP-LINK-LOG' })
+  })
+
+  it('defaults to logs and switches cleanly between all four sections with counts', async () => {
+    render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+
+    expect(await screen.findByTestId('runs-section-panel-logs')).toBeTruthy()
+    expect(await screen.findByTestId('run-card-run-p1')).toBeTruthy()
+    expect(screen.queryByTestId('execution-viz')).toBeNull()
+    expect(screen.queryByTestId('task-board')).toBeNull()
+
+    expect(screen.getByTestId('runs-section-tab-logs').textContent).toContain('1')
+    expect(screen.getByTestId('runs-section-tab-board').textContent).toContain('2')
+    expect(screen.getByTestId('runs-section-tab-verify').textContent).toContain('1')
+
+    fireEvent.click(screen.getByTestId('runs-section-tab-viz'))
+    expect(screen.getByTestId('runs-section-panel-viz')).toBeTruthy()
+    expect(screen.getByTestId('execution-viz')).toBeTruthy()
+    expect(screen.queryByTestId('run-card-run-p1')).toBeNull()
+    expect(screen.queryByTestId('task-board')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('runs-section-tab-board'))
+    expect(screen.getByTestId('runs-section-panel-board')).toBeTruthy()
+    expect(screen.getByTestId('task-board')).toBeTruthy()
+    expect(screen.queryByTestId('execution-viz')).toBeNull()
+    expect(screen.queryByTestId('run-card-run-p1')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('runs-section-tab-verify'))
+    expect(screen.getByTestId('runs-section-panel-verify')).toBeTruthy()
+    expect(screen.getByText('unit-tests')).toBeTruthy()
+    expect(screen.queryByTestId('task-board')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('runs-section-tab-logs'))
+    expect(screen.getByTestId('runs-section-panel-logs')).toBeTruthy()
+    expect(screen.getByTestId('run-card-run-p1')).toBeTruthy()
+  })
+
+  it('switches back to logs when focusRunId triggers from another section', async () => {
+    const handled = vi.fn()
+    const { rerender } = render(renderView({ threads, selectedThreadId: 'th-a', activeSubTab: 'runs' }))
+    await screen.findByTestId('run-card-run-p1')
+
+    fireEvent.click(screen.getByTestId('runs-section-tab-verify'))
+    expect(screen.getByTestId('runs-section-panel-verify')).toBeTruthy()
+
+    rerender(renderView({
+      threads,
+      selectedThreadId: 'th-a',
+      activeSubTab: 'runs',
+      focusRunId: 'run-p1',
+      onFocusRunHandled: handled,
+    }))
+
+    expect(await screen.findByTestId('runs-section-panel-logs')).toBeTruthy()
+    expect(await screen.findByText('DEEP-LINK-LOG')).toBeTruthy()
+    expect(handled).toHaveBeenCalledTimes(1)
   })
 })
 

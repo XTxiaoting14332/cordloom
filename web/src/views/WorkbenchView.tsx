@@ -4,10 +4,12 @@ import {
   ArrowLeft,
   Bot,
   ChevronDown,
+  ClipboardCheck,
   ExternalLink,
   FileDiff,
   GitBranch,
   HardDriveDownload,
+  Kanban,
   MessageSquare,
   Play,
   RefreshCw,
@@ -17,9 +19,11 @@ import {
   Server,
   ShieldAlert,
   Square,
+  Terminal,
   Trash2,
   Unlink,
   User,
+  Workflow,
 } from 'lucide-react'
 import { api } from '../api'
 import { DiffViewer } from '../components/DiffViewer'
@@ -55,6 +59,7 @@ import {
 } from '../utils'
 
 export type WorkbenchSubTab = 'messages' | 'runs' | 'diff' | 'approvals'
+export type RunsSection = 'logs' | 'viz' | 'board' | 'verify'
 export type ThreadFilter = 'all' | 'running' | 'pending'
 
 interface WorkbenchViewProps {
@@ -585,6 +590,13 @@ export function WorkbenchView({
   const [batches, setBatches] = useState<ThreadBatchWithStats[]>([])
   const [taskGraphs, setTaskGraphs] = useState<TaskGraph[]>([])
   const [wfRuns, setWfRuns] = useState<WorkflowRun[]>([])
+  const [runsSection, setRunsSection] = useState<RunsSection>('logs')
+
+  const hasLiveRun = threadRuns.some((r) => r.status === 'running' || r.status === 'waiting_approval')
+  const taskBoardCount = taskGraphs.reduce((sum, g) => sum + g.tasks.length, 0)
+  const hasActiveGraph = taskGraphs.some((g) => g.status === 'active')
+  const wfHasFailed = wfRuns.some((w) => w.status === 'failed')
+  const wfHasLive = wfRuns.some((w) => w.status === 'running' || w.status === 'queued')
 
   const [threadAppr, setThreadAppr] = useState<PageState<Approval>>(emptyPage())
   const [allAppr, setAllAppr] = useState<PageState<Approval>>(emptyPage())
@@ -1338,6 +1350,7 @@ export function WorkbenchView({
   useEffect(() => {
     if (!focusRunId || activeSubTab !== 'runs') return
     if (!selectedThread || selectedThread.id !== selectedThreadId) return
+    setRunsSection('logs')
     void openRunLog(focusRunId)
     onFocusRunHandled?.()
   }, [focusRunId, activeSubTab, selectedThread?.id, selectedThreadId, onFocusRunHandled, openRunLog])
@@ -2242,164 +2255,268 @@ export function WorkbenchView({
             </Tabs.Content>
 
             {/* Runs tab */}
-            <Tabs.Content value="runs" className="wb-tab-scroll min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto focus:outline-none">
-              <div className="max-w-5xl mx-auto w-full min-w-0 space-y-3.5">
-                <ExecutionViz
-                  runs={threadRuns}
-                  batches={batches}
-                  graphs={taskGraphs}
-                  agents={agents}
-                  nodeLabel={nodeLabel}
-                  fetchRunLog={async (id) => (await api.runLog(id, 300)).log}
-                  hasMoreRuns={runsPage.hasMore}
-                  loading={runsLoading}
-                  resetKey={selectedThread?.id}
-                />
-                {wfRuns.length > 0 && (
-                  <div className="space-y-2">
-                    <div className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
-                      自动化验证
-                    </div>
-                    {wfRuns.map((wr) => {
-                      const st = wfRunStatusMeta(wr.status)
-                      const live = wr.status === 'queued' || wr.status === 'running'
-                      return (
-                        <div key={wr.id} className="stripe-card px-3.5 py-3 md:px-4 min-w-0">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2 min-w-0">
-                              <Badge tone={st.tone} dot pulse={live}>
-                                {st.label}
-                              </Badge>
-                              <span className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6] font-mono break-all">
-                                {wr.task_name}
-                              </span>
-                              {wr.exit_code !== 0 && wr.status !== 'queued' && wr.status !== 'running' && (
-                                <span className="font-mono text-[11px] text-rose-500">exit {wr.exit_code}</span>
+            <Tabs.Content value="runs" className="min-w-0 flex flex-col md:flex-1 md:min-h-0 focus:outline-none">
+              <div
+                data-testid="runs-section-bar"
+                className="shrink-0 border-b border-[#E3E8EE] dark:border-[#262B34] bg-[#F7F8FA]/60 dark:bg-[#0D0F12]/60 px-3.5 md:px-6"
+              >
+                <div
+                  role="tablist"
+                  aria-label="执行记录分区"
+                  className="max-w-5xl mx-auto w-full flex items-center gap-1 overflow-x-auto"
+                >
+                  {(
+                    [
+                      {
+                        id: 'logs' as RunsSection,
+                        label: '执行日志',
+                        icon: Terminal,
+                        count: threadRuns.length,
+                        countClass: 'text-[#697386] dark:text-[#768191]',
+                        livePulse: hasLiveRun,
+                      },
+                      {
+                        id: 'viz' as RunsSection,
+                        label: '执行可视化',
+                        icon: Workflow,
+                        count: undefined,
+                        countClass: '',
+                        livePulse: false,
+                      },
+                      {
+                        id: 'board' as RunsSection,
+                        label: '任务板',
+                        icon: Kanban,
+                        count: taskBoardCount,
+                        countClass: hasActiveGraph
+                          ? 'text-[#5469D4] dark:text-[#A6B3F7]'
+                          : 'text-[#697386] dark:text-[#768191]',
+                        livePulse: false,
+                      },
+                      {
+                        id: 'verify' as RunsSection,
+                        label: '自动化验证',
+                        icon: ClipboardCheck,
+                        count: wfRuns.length,
+                        countClass: wfHasFailed
+                          ? 'text-rose-500 dark:text-rose-400'
+                          : wfHasLive
+                            ? 'text-[#5469D4] dark:text-[#A6B3F7]'
+                            : 'text-[#697386] dark:text-[#768191]',
+                        livePulse: false,
+                      },
+                    ] as const
+                  ).map((sec) => {
+                    const active = runsSection === sec.id
+                    const Icon = sec.icon
+                    return (
+                      <button
+                        key={sec.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        data-testid={`runs-section-tab-${sec.id}`}
+                        onClick={() => setRunsSection(sec.id)}
+                        className={`shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 px-2.5 py-2.5 text-xs font-medium border-b-2 -mb-px cursor-pointer transition-colors ${
+                          active
+                            ? 'border-[#5469D4] text-[#4356B8] dark:border-[#A6B3F7] dark:text-[#A6B3F7]'
+                            : 'border-transparent text-[#697386] dark:text-[#A3ADB9] hover:text-[#1A1F36] dark:hover:text-[#F1F3F6]'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span>{sec.label}</span>
+                        {sec.livePulse && (
+                          <span
+                            aria-hidden="true"
+                            className="w-1.5 h-1.5 rounded-full bg-[#5469D4] dark:bg-[#A6B3F7] animate-pulse shrink-0"
+                          />
+                        )}
+                        {sec.count !== undefined && (
+                          <span className={`font-mono text-[11px] tabular-nums ${active ? '' : sec.countClass}`}>
+                            {sec.count}
+                          </span>
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div
+                role="tabpanel"
+                data-testid={`runs-section-panel-${runsSection}`}
+                className="wb-tab-scroll min-w-0 px-3.5 py-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:p-6 md:pb-6 md:flex-1 md:overflow-y-auto"
+              >
+                <div className="max-w-5xl mx-auto w-full min-w-0 space-y-3.5">
+                  {runsSection === 'viz' && (
+                    <>
+                      <ExecutionViz
+                        runs={threadRuns}
+                        batches={batches}
+                        graphs={taskGraphs}
+                        agents={agents}
+                        nodeLabel={nodeLabel}
+                        fetchRunLog={async (id) => (await api.runLog(id, 300)).log}
+                        hasMoreRuns={runsPage.hasMore}
+                        loading={runsLoading}
+                        resetKey={selectedThread?.id}
+                      />
+                      {batches.length > 0 && (
+                        <div className="space-y-2">
+                          <div className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
+                            批次统计
+                          </div>
+                          {batches.map((b) => (
+                            <BatchStatsCard key={b.id} batch={b} agentMap={agentMap} />
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {runsSection === 'board' && selectedThread && (
+                    <TaskBoard
+                      threadId={selectedThread.id}
+                      graphs={taskGraphs}
+                      agents={agents}
+                      agentMap={agentMap}
+                      nodeLabel={nodeLabel}
+                      disabled={selectedThread.status === 'outcome_unknown'}
+                      onToast={toast}
+                      onSubmitted={() => {
+                        void loadThreadTaskGraphs(selectedThread.id)
+                        void loadThreadRuns(selectedThread.id)
+                      }}
+                    />
+                  )}
+
+                  {runsSection === 'verify' && (
+                    wfRuns.length === 0 ? (
+                      <div className="py-12 text-center text-xs text-[#697386]">该 Thread 暂无自动化验证记录</div>
+                    ) : (
+                      <div className="space-y-2">
+                        {wfRuns.map((wr) => {
+                          const st = wfRunStatusMeta(wr.status)
+                          const live = wr.status === 'queued' || wr.status === 'running'
+                          return (
+                            <div key={wr.id} className="stripe-card px-3.5 py-3 md:px-4 min-w-0">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                  <Badge tone={st.tone} dot pulse={live}>
+                                    {st.label}
+                                  </Badge>
+                                  <span className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6] font-mono break-all">
+                                    {wr.task_name}
+                                  </span>
+                                  {wr.exit_code !== 0 && wr.status !== 'queued' && wr.status !== 'running' && (
+                                    <span className="font-mono text-[11px] text-rose-500">exit {wr.exit_code}</span>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#697386] dark:text-[#A3ADB9]">
+                                  <span className="font-mono tabular-nums">{fmtDuration(wr.duration_ms)}</span>
+                                  <span className="font-mono text-[11px]">{nodeLabel(wr.node_id)}</span>
+                                  <span className="font-mono text-[11px]">{fmtTime(wr.started_at || wr.created_at)}</span>
+                                </div>
+                              </div>
+                              {wr.output_tail && (
+                                <pre className="mt-2 max-w-full text-[11px] leading-relaxed font-mono text-[#4F5B76] dark:text-[#A3ADB9] bg-[#F7F8FA] dark:bg-[#1A1E25]/60 rounded-lg px-3 py-2 overflow-x-auto md:max-h-40 md:overflow-y-auto whitespace-pre-wrap break-all">
+                                  {wr.output_tail}
+                                </pre>
                               )}
                             </div>
-                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#697386] dark:text-[#A3ADB9]">
-                              <span className="font-mono tabular-nums">{fmtDuration(wr.duration_ms)}</span>
-                              <span className="font-mono text-[11px]">{nodeLabel(wr.node_id)}</span>
-                              <span className="font-mono text-[11px]">{fmtTime(wr.started_at || wr.created_at)}</span>
-                            </div>
-                          </div>
-                          {wr.output_tail && (
-                            <pre className="mt-2 max-w-full text-[11px] leading-relaxed font-mono text-[#4F5B76] dark:text-[#A3ADB9] bg-[#F7F8FA] dark:bg-[#1A1E25]/60 rounded-lg px-3 py-2 overflow-x-auto md:max-h-40 md:overflow-y-auto whitespace-pre-wrap break-all">
-                              {wr.output_tail}
-                            </pre>
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-                {batches.length > 0 && (
-                  <div className="space-y-2">
-                    <div className="text-xs font-semibold text-[#1A1F36] dark:text-[#F1F3F6]">
-                      批次统计
-                    </div>
-                    {batches.map((b) => (
-                      <BatchStatsCard key={b.id} batch={b} agentMap={agentMap} />
-                    ))}
-                  </div>
-                )}
-                {selectedThread && (
-                  <TaskBoard
-                    threadId={selectedThread.id}
-                    graphs={taskGraphs}
-                    agents={agents}
-                    agentMap={agentMap}
-                    nodeLabel={nodeLabel}
-                    disabled={selectedThread.status === 'outcome_unknown'}
-                    onToast={toast}
-                    onSubmitted={() => {
-                      void loadThreadTaskGraphs(selectedThread.id)
-                      void loadThreadRuns(selectedThread.id)
-                    }}
-                  />
-                )}
-                {runsLoading ? (
-                  <div className="py-12 text-center text-xs text-[#697386]">正在加载执行记录...</div>
-                ) : threadRuns.length === 0 ? (
-                  <div className="py-12 text-center text-xs text-[#697386]">该 Thread 暂无执行记录</div>
-                ) : (
-                  threadRuns.map((run) => {
-                    const st = runStatusMeta(run.status)
-                    const ag = agentMap.get(run.agent_id)
-                    const isLogOpen = openLogRunId === run.id
-                    const isLive = run.status === 'running' || run.status === 'waiting_approval'
-                    return (
-                      <div key={run.id} className="stripe-card overflow-hidden min-w-0" data-testid={`run-card-${run.id}`}>
-                        <div className="px-3.5 py-3 md:px-4 md:py-3.5 flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2 md:gap-2.5 min-w-0">
-                            <Badge tone={st.tone} dot pulse={isLive}>
-                              {st.label}
-                            </Badge>
-                            <span className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6] break-words">
-                              {ag?.name || run.agent_id}
-                            </span>
-                            {run.is_repair && <Badge tone="amber">修复轮</Badge>}
-                            {run.batch_id && <Badge tone="sky" title={run.batch_id}>批次</Badge>}
-                            {run.metrics?.action_parse === 'local' && <Badge tone="emerald" title="动作块经本地确定性修复，未额外调用模型">本地修复</Badge>}
-                            {run.action && <span className="font-mono text-xs text-[#697386] dark:text-[#A3ADB9] break-all min-w-0">{run.action}</span>}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-[#697386] dark:text-[#A3ADB9] min-w-0 w-full sm:w-auto justify-between sm:justify-end">
-                            <span className="inline-flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
-                              <span className="font-mono tabular-nums shrink-0 whitespace-nowrap">{fmtDuration(run.duration_ms)}</span>
-                              {run.token_usage && (() => {
-                                const tu = fmtTokenUsage(run.token_usage)
-                                return (
-                                  <span title={tu.title} className="font-mono tabular-nums truncate max-w-full sm:max-w-[260px]">
-                                    {tu.label}
-                                  </span>
-                                )
-                              })()}
-                              <span className="font-mono text-[11px] shrink-0 whitespace-nowrap">{fmtTime(run.started_at)}</span>
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => void toggleRunLog(run.id)}
-                              className="h-7.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] hover:border-[#5469D4]/40 hover:text-[#5469D4] dark:hover:text-[#A6B3F7] inline-flex items-center shrink-0 whitespace-nowrap cursor-pointer transition-colors"
-                            >
-                              {isLogOpen ? '收起日志' : isLive ? '实时日志' : '查看日志'}
-                            </button>
-                          </div>
-                        </div>
-
-                        <RunStageMetrics run={run} />
-
-                        {run.error_msg && (
-                          <div className="px-3.5 pb-3 md:px-4 md:pb-3.5 text-xs text-rose-600 dark:text-rose-400 font-mono whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{run.error_msg}</div>
-                        )}
-
-                        {isLogOpen && (
-                          <div className="border-t border-[#E3E8EE] dark:border-[#262B34] bg-[#1A1F36] text-slate-200 p-3.5 md:p-4">
-                            {runLogLoading ? (
-                              <div className="text-xs text-slate-400">加载日志中...</div>
-                            ) : (
-                              <pre className="max-w-full text-[11.5px] leading-relaxed font-mono overflow-x-auto md:max-h-96 md:overflow-y-auto whitespace-pre-wrap break-all">
-                                {runLogText}
-                              </pre>
-                            )}
-                          </div>
-                        )}
+                          )
+                        })}
                       </div>
                     )
-                  })
-                )}
-                {runsPage.hasMore && (
-                  <div className="flex justify-center pt-1">
-                    <button
-                      type="button"
-                      disabled={runsPage.loadingMore}
-                      onClick={() => void loadMoreRuns()}
-                      className="px-3 py-1.5 rounded-lg border border-dashed border-[#D4DBE3] dark:border-[#323946] text-[11px] font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-[#4356B8] dark:hover:text-[#A6B3F7] hover:border-[#5469D4]/40 cursor-pointer transition-colors disabled:opacity-50"
-                    >
-                      {runsPage.loadingMore ? '加载中…' : '加载更早的执行记录'}
-                    </button>
-                  </div>
-                )}
+                  )}
+
+                  {runsSection === 'logs' && (
+                    <>
+                      {runsLoading ? (
+                        <div className="py-12 text-center text-xs text-[#697386]">正在加载执行记录...</div>
+                      ) : threadRuns.length === 0 ? (
+                        <div className="py-12 text-center text-xs text-[#697386]">该 Thread 暂无执行记录</div>
+                      ) : (
+                        threadRuns.map((run) => {
+                          const st = runStatusMeta(run.status)
+                          const ag = agentMap.get(run.agent_id)
+                          const isLogOpen = openLogRunId === run.id
+                          const isLive = run.status === 'running' || run.status === 'waiting_approval'
+                          return (
+                            <div key={run.id} className="stripe-card overflow-hidden min-w-0" data-testid={`run-card-${run.id}`}>
+                              <div className="px-3.5 py-3 md:px-4 md:py-3.5 flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-2 md:gap-2.5 min-w-0">
+                                  <Badge tone={st.tone} dot pulse={isLive}>
+                                    {st.label}
+                                  </Badge>
+                                  <span className="text-[13px] font-semibold text-[#1A1F36] dark:text-[#F1F3F6] break-words">
+                                    {ag?.name || run.agent_id}
+                                  </span>
+                                  {run.is_repair && <Badge tone="amber">修复轮</Badge>}
+                                  {run.batch_id && <Badge tone="sky" title={run.batch_id}>批次</Badge>}
+                                  {run.metrics?.action_parse === 'local' && <Badge tone="emerald" title="动作块经本地确定性修复，未额外调用模型">本地修复</Badge>}
+                                  {run.action && <span className="font-mono text-xs text-[#697386] dark:text-[#A3ADB9] break-all min-w-0">{run.action}</span>}
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-[#697386] dark:text-[#A3ADB9] min-w-0 w-full sm:w-auto justify-between sm:justify-end">
+                                  <span className="inline-flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+                                    <span className="font-mono tabular-nums shrink-0 whitespace-nowrap">{fmtDuration(run.duration_ms)}</span>
+                                    {run.token_usage && (() => {
+                                      const tu = fmtTokenUsage(run.token_usage)
+                                      return (
+                                        <span title={tu.title} className="font-mono tabular-nums truncate max-w-full sm:max-w-[260px]">
+                                          {tu.label}
+                                        </span>
+                                      )
+                                    })()}
+                                    <span className="font-mono text-[11px] shrink-0 whitespace-nowrap">{fmtTime(run.started_at)}</span>
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => void toggleRunLog(run.id)}
+                                    className="h-7.5 px-3 rounded-lg border border-[#D4DBE3] dark:border-[#323946] bg-white dark:bg-[#1A1E25]/80 text-xs font-medium text-[#4F5B76] dark:text-[#F1F3F6] hover:border-[#5469D4]/40 hover:text-[#5469D4] dark:hover:text-[#A6B3F7] inline-flex items-center shrink-0 whitespace-nowrap cursor-pointer transition-colors"
+                                  >
+                                    {isLogOpen ? '收起日志' : isLive ? '实时日志' : '查看日志'}
+                                  </button>
+                                </div>
+                              </div>
+
+                              <RunStageMetrics run={run} />
+
+                              {run.error_msg && (
+                                <div className="px-3.5 pb-3 md:px-4 md:pb-3.5 text-xs text-rose-600 dark:text-rose-400 font-mono whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{run.error_msg}</div>
+                              )}
+
+                              {isLogOpen && (
+                                <div className="border-t border-[#E3E8EE] dark:border-[#262B34] bg-[#1A1F36] text-slate-200 p-3.5 md:p-4">
+                                  {runLogLoading ? (
+                                    <div className="text-xs text-slate-400">加载日志中...</div>
+                                  ) : (
+                                    <pre className="max-w-full text-[11.5px] leading-relaxed font-mono overflow-x-auto md:max-h-96 md:overflow-y-auto whitespace-pre-wrap break-all">
+                                      {runLogText}
+                                    </pre>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })
+                      )}
+                      {runsPage.hasMore && (
+                        <div className="flex justify-center pt-1">
+                          <button
+                            type="button"
+                            disabled={runsPage.loadingMore}
+                            onClick={() => void loadMoreRuns()}
+                            className="px-3 py-1.5 rounded-lg border border-dashed border-[#D4DBE3] dark:border-[#323946] text-[11px] font-medium text-[#697386] dark:text-[#A3ADB9] hover:text-[#4356B8] dark:hover:text-[#A6B3F7] hover:border-[#5469D4]/40 cursor-pointer transition-colors disabled:opacity-50"
+                          >
+                            {runsPage.loadingMore ? '加载中…' : '加载更早的执行记录'}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
               </div>
             </Tabs.Content>
 
